@@ -865,7 +865,6 @@ class SDKTestSuite : public Blockchain {
         ContractReflectionInterface::getFunctionName(func)
       );
       std::vector<Hash> topicsToFilter;
-      static_assert(ABI::always_false<TupleType>, "");
       if (!anonymous) topicsToFilter.push_back(eventSignature);
       std::vector<Event> filteredEvents;
       auto allEvents = this->getEvents(txHash);
