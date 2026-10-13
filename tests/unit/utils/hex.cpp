@@ -72,11 +72,15 @@ namespace THex {
     }
 
     SECTION("fromBytes") {
-      Bytes bytes{0x12, 0x34};
-      Hex hex = Hex::fromBytes(bytes, false);
-      Hex hexStrict = Hex::fromBytes(bytes, true);
-      REQUIRE_THAT(hex.get(), Equals("1234"));
-      REQUIRE_THAT(hexStrict.get(), Equals("0x1234"));
+      const Bytes bytes{0x01, 0x23, 0x45, 0xab, 0xcd, 0xef};
+      const Bytes empty;
+
+      REQUIRE_THAT(Hex::fromBytes(bytes, false, false).get(), Equals("012345abcdef"));
+      REQUIRE_THAT(Hex::fromBytes(bytes, true, false).get(), Equals("0x012345abcdef"));
+      REQUIRE_THAT(Hex::fromBytes(bytes, false, true).get(), Equals("012345ABCDEF"));
+      REQUIRE_THAT(Hex::fromBytes(bytes, true, true).get(), Equals("0x012345ABCDEF"));
+      REQUIRE_THAT(Hex::fromBytes(empty, false, false).get(), Equals(""));
+      REQUIRE_THAT(Hex::fromBytes(empty, true, true).get(), Equals("0x"));
     }
 
     SECTION("fromUTF8") {

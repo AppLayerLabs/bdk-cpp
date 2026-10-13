@@ -35,12 +35,9 @@ bool Hex::isValid(const std::string_view hex, bool strict) {
 }
 
 Hex Hex::fromBytes(View<Bytes> bytes, bool strict, bool upper) {
-  auto beg = bytes.begin();
-  auto end = bytes.end();
   static const char* digits_lower = "0123456789abcdef";
   static const char* digits_upper = "0123456789ABCDEF";
   const char* digits = upper ? digits_upper : digits_lower;
-  size_t off = strict ? 2 : 0;
   std::string hex(bytes.size() * 2 + (strict ? 2 : 0), '0');
   std::size_t pos = 0;
   if (strict) {
