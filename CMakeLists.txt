@@ -59,7 +59,7 @@ if(DEBUG)
     "$<$<COMPILE_LANGUAGE:CXX>:-fno-eliminate-unused-debug-types>"
     "$<$<COMPILE_LANGUAGE:CXX>:-fstack-protector>"
   )
-  add_link_options(-fsanitize=address)
+  add_link_options("$<$<LINK_LANGUAGE:CXX>:-fsanitize=address>")
 elseif(SONARQUBE_ANALYSIS)
   add_compile_options(
     "$<$<COMPILE_LANGUAGE:CXX>:-O0>"
@@ -67,7 +67,7 @@ elseif(SONARQUBE_ANALYSIS)
     "$<$<COMPILE_LANGUAGE:CXX>:-Wno-c++26-extensions>"
     "$<$<COMPILE_LANGUAGE:CXX>:--coverage>"
   )
-  add_link_options(--coverage)
+  add_link_options("$<$<LINK_LANGUAGE:CXX>:--coverage>")
 else()
   add_compile_options(
     "$<$<COMPILE_LANGUAGE:CXX>:-O2>"
