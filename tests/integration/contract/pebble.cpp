@@ -177,5 +177,10 @@ namespace TPEBBLE {
       REQUIRE(sdk.callViewFunction(pebbleAddr, &Pebble::getAuthorizer) == authorizerAccount.address);
     }
   }
+
+  TEST_CASE("Pebble GCC16 destructor rollback", "[integration][contract][pebble][gcc16-dtor-regression]") {
+    SDKTestSuite sdk = SDKTestSuite::createNewEnvironment("testPebbleGCC16DestructorRollback");
+    REQUIRE_NOTHROW(sdk.deployContract<Pebble>(uint256_t(100000)));
+  }
 }
 

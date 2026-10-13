@@ -188,6 +188,17 @@ add_subdirectory(src/net)
 add_subdirectory(src/utils)
 add_subdirectory(tests)
 
+# GCC 16 can combine adjacent Pebble destructor stores into an aligned SIMD
+# store even though the destination is only 8-byte aligned. Disable only that
+# optimization, only for this translation unit, on affected compiler versions.
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND
+   CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL 16)
+  set_property(
+    SOURCE "${CMAKE_SOURCE_DIR}/src/contract/templates/pebble.cpp"
+    APPEND PROPERTY COMPILE_OPTIONS -fno-tree-slp-vectorize
+  )
+endif()
+
 add_library(bdk_lib STATIC
   ${UTILS_HEADERS} ${UTILS_SOURCES} ${CONTRACT_HEADERS} ${CONTRACT_SOURCES}
   ${CORE_HEADERS} ${CORE_SOURCES} ${NET_HEADERS} ${NET_SOURCES}
