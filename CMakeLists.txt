@@ -50,11 +50,30 @@ set(CMAKE_CXX_STANDARD_REQUIRED TRUE)
 set(CMAKE_CXX_EXTENSIONS OFF)
 if(DEBUG)
   # Extra -f params provide faster compile time
-  set(CMAKE_CXX_FLAGS "-O0 -g -Wno-c++26-extensions -fsanitize=address -fno-inline -fno-eliminate-unused-debug-types -fstack-protector")
+  add_compile_options(
+    "$<$<COMPILE_LANGUAGE:CXX>:-O0>"
+    "$<$<COMPILE_LANGUAGE:CXX>:-g>"
+    "$<$<COMPILE_LANGUAGE:CXX>:-Wno-c++26-extensions>"
+    "$<$<COMPILE_LANGUAGE:CXX>:-fsanitize=address>"
+    "$<$<COMPILE_LANGUAGE:CXX>:-fno-inline>"
+    "$<$<COMPILE_LANGUAGE:CXX>:-fno-eliminate-unused-debug-types>"
+    "$<$<COMPILE_LANGUAGE:CXX>:-fstack-protector>"
+  )
+  add_link_options(-fsanitize=address)
 elseif(SONARQUBE_ANALYSIS)
-  set(CMAKE_CXX_FLAGS "-O0 -g -Wno-c++26-extensions --coverage")
+  add_compile_options(
+    "$<$<COMPILE_LANGUAGE:CXX>:-O0>"
+    "$<$<COMPILE_LANGUAGE:CXX>:-g>"
+    "$<$<COMPILE_LANGUAGE:CXX>:-Wno-c++26-extensions>"
+    "$<$<COMPILE_LANGUAGE:CXX>:--coverage>"
+  )
+  add_link_options(--coverage)
 else()
-  set(CMAKE_CXX_FLAGS "-O2 -Wno-c++26-extensions -Werror=unused-variable")
+  add_compile_options(
+    "$<$<COMPILE_LANGUAGE:CXX>:-O2>"
+    "$<$<COMPILE_LANGUAGE:CXX>:-Wno-c++26-extensions>"
+    "$<$<COMPILE_LANGUAGE:CXX>:-Werror=unused-variable>"
+  )
 endif()
 if(USE_LINT)
   set(CMAKE_CXX_CLANG_TIDY "clang-tidy;-header-filter=.;-checks=-*,abseil-*,boost-*,bugprone-*,cert-*,clang-analyzer-*,concurrency-*,cppcoreguidelines-*,hicpp-*,misc-*,modernize-*,performance-*,portability-*,readability-*")
