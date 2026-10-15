@@ -307,14 +307,31 @@ namespace TEvmCallKindTotality {
 }
 
 TEST_CASE(
-  "EVM host rejects unhandled and future call kinds without effects",
+  "EVM host rejects CALLCODE without effects",
   "[unit][contract][evmcontractexecutor][evmc-kind-totality]"
 ) {
-  using namespace TEvmCallKindTotality;
-  SECTION("CALLCODE") { requireRejectedInChild(EVMC_CALLCODE); }
-  SECTION("EOFCREATE") { requireRejectedInChild(EVMC_EOFCREATE); }
-  SECTION("future enum value six") { requireRejectedInChild(static_cast<evmc_call_kind>(6)); }
-  SECTION("future enum value seven") { requireRejectedInChild(static_cast<evmc_call_kind>(7)); }
+  TEvmCallKindTotality::requireRejectedInChild(EVMC_CALLCODE);
+}
+
+TEST_CASE(
+  "EVM host rejects EOFCREATE without effects",
+  "[unit][contract][evmcontractexecutor][evmc-kind-totality]"
+) {
+  TEvmCallKindTotality::requireRejectedInChild(EVMC_EOFCREATE);
+}
+
+TEST_CASE(
+  "EVM host rejects future call kind 6 without effects",
+  "[unit][contract][evmcontractexecutor][evmc-kind-totality]"
+) {
+  TEvmCallKindTotality::requireRejectedInChild(static_cast<evmc_call_kind>(6));
+}
+
+TEST_CASE(
+  "EVM host rejects future call kind 7 without effects",
+  "[unit][contract][evmcontractexecutor][evmc-kind-totality]"
+) {
+  TEvmCallKindTotality::requireRejectedInChild(static_cast<evmc_call_kind>(7));
 }
 
 TEST_CASE(
