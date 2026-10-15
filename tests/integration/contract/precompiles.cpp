@@ -8,6 +8,8 @@ See the LICENSE.txt file in the project root for more information.
 #include "libs/catch2/catch_amalgamated.hpp"
 
 #include "contract/precompiles/precompiles.h"
+#include "contract/contracthost.h"
+#include "evmone/evmone.h"
 
 #include "bytes/hex.h"
 
@@ -54,5 +56,174 @@ namespace TPRECOMPILES {
       REQUIRE(result == expectedResult);
     }
   }
+}
+
+namespace TPrecompileZeroRouting {
+  constexpr Address sender = bytes::hex("0x00dead00665771855a34155f5e7405489df2c3c6");
+  constexpr Address zero{};
+  // 0x06 is currently outside the implemented registry. This is a control for
+  // this narrow routing fix, not an assertion about a future fork profile.
+  constexpr Address adjacent = bytes::hex("0x0000000000000000000000000000000000000006");
+  constexpr Address caller = bytes::hex("0x0000000000000000000000000000000000001234");
+  constexpr Address randomness = bytes::hex("0x1000000000000000000000000000100000000001");
+
+  struct Result {
+    bool succeeded = false;
+    Bytes output;
+    uint64_t gasLeft = 0;
+    uint256_t senderBalance = 0;
+    uint256_t targetBalance = 0;
+    uint256_t callerBalance = 0;
+    uint64_t senderNonce = 0;
+    size_t events = 0;
+  };
+
+  Bytes nestedCode(bool isStatic, Byte target, Byte value, bool input) {
+    Bytes code;
+    if (input) {
+      code.insert(code.end(), {0x60, 0xa5, 0x60, 0x00, 0x53}); // MSTORE8(0, 0xa5)
+    }
+    // The callee returns the CALL/STATICCALL success bit as a 32-byte word.
+    code.insert(code.end(), {0x60, 0x00, 0x60, 0x00, 0x60, Byte(input), 0x60, 0x00});
+    if (!isStatic) code.insert(code.end(), {0x60, value});
+    code.insert(code.end(), {0x60, target, 0x61, 0xff, 0xff, Byte(isStatic ? 0xfa : 0xf1),
+                             0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3});
+    return code;
+  }
+
+  Result run(SDKTestSuite& sdk, evmc_vm* vm, const Address& target,
+             bool isStatic, bool input, uint64_t value, bool nested = false) {
+    ExecutionContext::Storage slots;
+    ExecutionContext::Accounts accounts;
+    ExecutionContext::Contracts contracts;
+    ExecutionContext::EVMContracts evmContracts;
+    accounts.emplace(sender, NonNullUniquePtr<Account>(uint256_t(100), uint64_t(3)));
+    accounts.emplace(target, NonNullUniquePtr<Account>(uint256_t(0), uint64_t(0)));
+    if (nested) {
+      auto code = std::make_shared<Bytes>(nestedCode(isStatic, target[19], Byte(value), input));
+      auto account = NonNullUniquePtr<Account>(uint256_t(100), uint64_t(1));
+      account->code = code;
+      account->codeHash = Utils::sha3(*code);
+      account->contractType = ContractType::EVM;
+      accounts.emplace(caller, std::move(account));
+      evmContracts.emplace(Utils::sha3(*code), code);
+    }
+    ExecutionContext context = ExecutionContext::Builder()
+      .storage(slots).accounts(accounts).contracts(contracts).evmContracts(evmContracts)
+      .blockGasLimit(1'000'000).blockNumber(1).blockTimestamp(1).txIndex(0)
+      .blockCoinbase(Address{}).txOrigin(sender).blockHash(Hash{}).txHash(Hash{})
+      .chainId(uint256_t(1)).txGasPrice(uint256_t(0)).build();
+    Gas gas(1'000'000);
+    const uint256_t sentValue = value;
+    const uint256_t zeroValue = 0;
+    const Bytes data = input ? Bytes{0xa5} : Bytes{};
+    const Bytes emptyData;
+    Result result;
+    {
+      ContractHost host(vm, sdk.getStorage(), Hash{}, context);
+      try {
+        if (nested) {
+          EncodedCallMessage msg(sender, caller, gas, zeroValue, View<Bytes>(emptyData));
+          result.output = host.execute(msg);
+        } else if (isStatic) {
+          EncodedStaticCallMessage msg(sender, target, gas, View<Bytes>(data));
+          result.output = host.execute(msg);
+        } else {
+          EncodedCallMessage msg(sender, target, gas, sentValue, View<Bytes>(data));
+          result.output = host.execute(msg);
+        }
+        result.succeeded = true;
+      } catch (const std::exception&) {
+        result.succeeded = false;
+      }
+    }
+    result.gasLeft = uint64_t(gas);
+    result.senderBalance = accounts.at(sender)->balance;
+    result.targetBalance = accounts.at(target)->balance;
+    result.callerBalance = nested ? accounts.at(caller)->balance : 0;
+    result.senderNonce = accounts.at(sender)->nonce;
+    result.events = context.getEvents().size();
+    return result;
+  }
+}
+
+TEST_CASE("Zero address follows ordinary no-code routing in the normal host",
+          "[integration][contract][precompiles][zero-routing]") {
+  using namespace TPrecompileZeroRouting;
+  auto sdk = SDKTestSuite::createNewEnvironment("PrecompileZeroRoutingRoot");
+  std::unique_ptr<evmc_vm, void(*)(evmc_vm*)> vm(evmc_create_evmone(), evmc_destroy);
+  for (const bool isStatic : {false, true}) {
+    for (const bool input : {false, true}) {
+      for (const uint64_t value : {uint64_t(0), uint64_t(7)}) {
+        if (isStatic && value) continue; // STATICCALL cannot carry value.
+        const auto control = run(sdk, vm.get(), adjacent, isStatic, input, value);
+        const auto actual = run(sdk, vm.get(), zero, isStatic, input, value);
+        CAPTURE(isStatic, input, value);
+        REQUIRE(control.succeeded == !input);
+        REQUIRE(control.output.empty());
+        REQUIRE(control.gasLeft == 1'000'000 - 21'000);
+        REQUIRE(control.senderBalance == uint256_t(100 - (input ? 0 : value)));
+        REQUIRE(control.targetBalance == uint256_t(input ? 0 : value));
+        REQUIRE(control.senderNonce == 3);
+        REQUIRE(control.events == 0);
+        REQUIRE(actual.succeeded == control.succeeded);
+        REQUIRE(actual.output == control.output);
+        REQUIRE(actual.gasLeft == control.gasLeft);
+        REQUIRE(actual.senderBalance == control.senderBalance);
+        REQUIRE(actual.targetBalance == control.targetBalance);
+        REQUIRE(actual.senderNonce == control.senderNonce);
+        REQUIRE(actual.events == control.events);
+      }
+    }
+  }
+}
+
+TEST_CASE("Nested EVM zero calls match ordinary no-code calls",
+          "[integration][contract][precompiles][zero-routing]") {
+  using namespace TPrecompileZeroRouting;
+  auto sdk = SDKTestSuite::createNewEnvironment("PrecompileZeroRoutingNested");
+  std::unique_ptr<evmc_vm, void(*)(evmc_vm*)> vm(evmc_create_evmone(), evmc_destroy);
+  for (const bool isStatic : {false, true}) {
+    for (const bool input : {false, true}) {
+      for (const uint64_t value : {uint64_t(0), uint64_t(7)}) {
+        if (isStatic && value) continue;
+        const auto control = run(sdk, vm.get(), adjacent, isStatic, input, value, true);
+        const auto actual = run(sdk, vm.get(), zero, isStatic, input, value, true);
+        CAPTURE(isStatic, input, value);
+        REQUIRE(control.succeeded);
+        REQUIRE(actual.succeeded);
+        REQUIRE(control.output.size() == 32);
+        REQUIRE(control.output.back() == Byte(!input));
+        REQUIRE(actual.output == control.output);
+        REQUIRE(actual.gasLeft == control.gasLeft);
+        REQUIRE(actual.senderBalance == control.senderBalance);
+        REQUIRE(actual.targetBalance == control.targetBalance);
+        REQUIRE(actual.callerBalance == control.callerBalance);
+        REQUIRE(actual.senderNonce == control.senderNonce);
+        REQUIRE(actual.events == control.events);
+        REQUIRE(actual.targetBalance == uint256_t(input ? 0 : value));
+        REQUIRE(actual.callerBalance == uint256_t(100 - (input ? 0 : value)));
+        REQUIRE(actual.senderNonce == 3);
+        REQUIRE(actual.events == 0);
+      }
+    }
+  }
+}
+
+TEST_CASE("Existing precompile address set remains registered",
+          "[integration][contract][precompiles][zero-routing]") {
+  using namespace TPrecompileZeroRouting;
+  PrecompiledContractExecutor executor{RandomGen(Hash{})};
+  REQUIRE_FALSE(executor.isPrecompiled(zero));
+  REQUIRE_FALSE(executor.isPrecompiled(adjacent));
+  for (Byte last = 1; last <= 5; ++last) {
+    Address address{};
+    address[19] = last;
+    REQUIRE(executor.isPrecompiled(address));
+  }
+  Address blake{};
+  blake[19] = 9;
+  REQUIRE(executor.isPrecompiled(blake));
+  REQUIRE(executor.isPrecompiled(randomness));
 }
 
