@@ -17,7 +17,10 @@ See the LICENSE.txt file in the project root for more information.
 
 #include "utils/utils.h"
 
-#include <array>
+#include <cerrno>
+#include <csignal>
+#include <sys/wait.h>
+#include <unistd.h>
 
 /**
  * Test cases
@@ -188,104 +191,159 @@ TEST_CASE("EVM Message Executor Tests", "[unit][contract][evmcontractexecutor]")
   // }
 }
 
-namespace {
-  struct CallKindRecorder {
-    size_t calls = 0;
+namespace TEvmCallKindTotality {
+  struct ProbeHandler {
+    unsigned calls = 0;
 
-    template<class Message> auto onMessage(Message&) {
+    Bytes onMessage(concepts::CallMessage auto&&) {
       ++calls;
-      if constexpr (concepts::CreateMessage<Message>) {
-        return Address{};
-      } else {
-        return Bytes{uint8_t(0x5a)};
-      }
+      return Bytes{0x5a};
+    }
+
+    Address onMessage(concepts::CreateMessage auto&&) {
+      ++calls;
+      return Address{};
     }
   };
 
-  struct CallKindHarness {
+  struct Fixture {
     ExecutionContext::Storage storage;
     ExecutionContext::Accounts accounts;
     ExecutionContext::Contracts contracts;
     ExecutionContext::EVMContracts evmContracts;
     ExecutionContext context;
-    CallKindRecorder recorder;
+    ProbeHandler handler;
     EvmContractExecutor executor;
-    const Hash slot = bytes::hex("0x0000000000000000000000000000000000000000000000000000000000000001");
-    const Hash stored = bytes::hex("0x00000000000000000000000000000000000000000000000000000000000000a5");
 
-    CallKindHarness()
+    Fixture()
       : context(ExecutionContext::Builder()
           .storage(storage).accounts(accounts).contracts(contracts).evmContracts(evmContracts)
-          .blockGasLimit(500000).blockNumber(1).blockTimestamp(1).txIndex(0)
-          .chainId(uint256_t(1)).txGasPrice(uint256_t(0)).build()),
-        executor(AnyEncodedMessageHandler::from(recorder), context, nullptr, IndexingMode::DISABLED) {
-      accounts.emplace(ORIGIN_ADDRESS, Account(uint256_t(1000), uint64_t(7)));
-      storage.emplace(StorageKeyView(ORIGIN_ADDRESS, slot), stored);
+          .blockGasLimit(1000000).blockNumber(1).blockTimestamp(1).txIndex(0)
+          .blockCoinbase(Address{}).txOrigin(ORIGIN_ADDRESS)
+          .blockHash(Hash{}).txHash(Hash{}).chainId(uint256_t(1)).txGasPrice(uint256_t(0))
+          .build()),
+        executor(AnyEncodedMessageHandler::from(handler), context, nullptr, IndexingMode::RPC_TRACE) {
+      storage.emplace(StorageKey{ORIGIN_ADDRESS, Hash{}}, sentinelStorageValue());
+      accounts.emplace(ORIGIN_ADDRESS, NonNullUniquePtr<Account>(uint256_t(17), uint64_t(3)));
+    }
+
+    static Hash sentinelStorageValue() { return Utils::sha3(Bytes{0x42}); }
+
+    bool unchanged() const {
+      const auto slot = storage.find(StorageKey{ORIGIN_ADDRESS, Hash{}});
+      const auto account = accounts.find(ORIGIN_ADDRESS);
+      return handler.calls == 0 && storage.size() == 1 && slot != storage.end() &&
+        slot->second == sentinelStorageValue() && accounts.size() == 1 &&
+        account != accounts.end() && account->second->balance == uint256_t(17) &&
+        account->second->nonce == 3 && account->second->codeHash == Hash{} &&
+        account->second->code == nullptr &&
+        account->second->contractType == ContractType::NOT_A_CONTRACT &&
+        contracts.empty() && evmContracts.empty() && context.getEvents().empty();
     }
   };
 
-  evmc_message makeCallKindProbe(evmc_call_kind kind) {
-    static constexpr std::array<uint8_t, 2> input{0x12, 0x34};
+  evmc_message message(evmc_call_kind kind) {
     evmc_message msg{};
     msg.kind = kind;
     msg.gas = 12345;
-    msg.sender.bytes[19] = 0x11;
-    msg.recipient.bytes[19] = 0x22;
-    msg.code_address.bytes[19] = 0x33;
-    msg.value.bytes[31] = 0x01;
-    msg.input_data = input.data();
-    msg.input_size = input.size();
+    msg.sender = bytes::cast<evmc_address>(ORIGIN_ADDRESS);
+    msg.recipient = bytes::cast<evmc_address>(ORIGIN_ADDRESS);
+    msg.code_address = bytes::cast<evmc_address>(ORIGIN_ADDRESS);
+    msg.value.bytes[31] = 5;
     return msg;
   }
 
-  void requireRejectedWithoutEffects(CallKindHarness& harness, evmc_call_kind kind) {
-    const auto result = harness.executor.call(makeCallKindProbe(kind));
-    REQUIRE(result.status_code == EVMC_FAILURE);
-    REQUIRE(result.gas_left == 0);
-    REQUIRE(result.gas_refund == 0);
-    REQUIRE(result.output_data == nullptr);
-    REQUIRE(result.output_size == 0);
-    REQUIRE(harness.recorder.calls == 0);
-    REQUIRE(harness.accounts.size() == 1);
-    REQUIRE(harness.accounts.at(ORIGIN_ADDRESS)->balance == uint256_t(1000));
-    REQUIRE(harness.accounts.at(ORIGIN_ADDRESS)->nonce == 7);
-    REQUIRE(harness.storage.size() == 1);
-    REQUIRE(harness.context.retrieve(ORIGIN_ADDRESS, harness.slot) == harness.stored);
-    REQUIRE(harness.contracts.empty());
-    REQUIRE(harness.evmContracts.empty());
-    REQUIRE(harness.context.getEvents().empty());
+  int rejectedKindCode(Fixture& fixture, evmc_call_kind kind) {
+    auto msg = message(kind);
+    evmc_status_code firstStatus = EVMC_SUCCESS;
+    for (int repeat = 0; repeat < 2; ++repeat) {
+      const auto result = fixture.executor.call(msg);
+      if (result.status_code != EVMC_FAILURE) return 10;
+      if (result.gas_left != 0) return 11;
+      if (result.gas_refund != 0) return 12;
+      if (result.output_size != 0) return 13;
+      if (result.output_data != nullptr) return 16;
+      if (!fixture.unchanged()) return 14;
+      if (repeat == 1 && result.status_code != firstStatus) return 15;
+      firstStatus = result.status_code;
+    }
+    return 0;
+  }
+
+  void requireRejectedInChild(evmc_call_kind kind) {
+    Fixture fixture; // Prove setup succeeds before isolating a potentially aborting call.
+    REQUIRE(fixture.unchanged());
+    const pid_t child = ::fork();
+    REQUIRE(child >= 0);
+    if (child == 0) {
+      int code = 20;
+      try {
+        code = rejectedKindCode(fixture, kind);
+      } catch (...) {
+        code = 21;
+      }
+      ::_exit(code);
+    }
+
+    int status = 0;
+    bool reaped = false;
+    for (int attempt = 0; attempt < 500; ++attempt) {
+      const pid_t observed = ::waitpid(child, &status, WNOHANG);
+      if (observed == child) { reaped = true; break; }
+      if (observed == -1 && errno != EINTR) break;
+      ::usleep(10000);
+    }
+    if (!reaped) {
+      ::kill(child, SIGKILL);
+      ::waitpid(child, &status, 0);
+    }
+    CAPTURE(kind);
+    CAPTURE(status);
+    REQUIRE(reaped);
+    REQUIRE(WIFEXITED(status));
+    REQUIRE(WEXITSTATUS(status) == 0);
+    REQUIRE(fixture.unchanged());
   }
 }
 
-TEST_CASE("EVMC CALLCODE is rejected before host mutation", "[unit][contract][evmcontractexecutor][evmc-call-kind-totality][evmc-callcode]") {
-  CallKindHarness harness;
-  requireRejectedWithoutEffects(harness, EVMC_CALLCODE);
+TEST_CASE(
+  "EVM host rejects unhandled and future call kinds without effects",
+  "[unit][contract][evmcontractexecutor][evmc-kind-totality]"
+) {
+  using namespace TEvmCallKindTotality;
+  SECTION("CALLCODE") { requireRejectedInChild(EVMC_CALLCODE); }
+  SECTION("EOFCREATE") { requireRejectedInChild(EVMC_EOFCREATE); }
+  SECTION("future enum value six") { requireRejectedInChild(static_cast<evmc_call_kind>(6)); }
+  SECTION("future enum value seven") { requireRejectedInChild(static_cast<evmc_call_kind>(7)); }
 }
 
-TEST_CASE("EVMC EOFCREATE is rejected before host mutation", "[unit][contract][evmcontractexecutor][evmc-call-kind-totality][evmc-eofcreate]") {
-  CallKindHarness harness;
-  requireRejectedWithoutEffects(harness, EVMC_EOFCREATE);
-}
-
-TEST_CASE("EVMC future call kind 6 is rejected before host mutation", "[unit][contract][evmcontractexecutor][evmc-call-kind-totality][evmc-unknown-6]") {
-  CallKindHarness harness;
-  requireRejectedWithoutEffects(harness, static_cast<evmc_call_kind>(6));
-}
-
-TEST_CASE("EVMC future call kind 7 is rejected before host mutation", "[unit][contract][evmcontractexecutor][evmc-call-kind-totality][evmc-unknown-7]") {
-  CallKindHarness harness;
-  requireRejectedWithoutEffects(harness, static_cast<evmc_call_kind>(7));
-}
-
-TEST_CASE("EVMC CALL still reaches the existing host handler", "[unit][contract][evmcontractexecutor][evmc-call-kind-totality][evmc-valid-control]") {
-  CallKindHarness harness;
-  const auto result = harness.executor.call(makeCallKindProbe(EVMC_CALL));
+TEST_CASE(
+  "EVM host retains direct dispatch for supported call kinds",
+  "[unit][contract][evmcontractexecutor][evmc-kind-totality]"
+) {
+  using namespace TEvmCallKindTotality;
+  Fixture fixture;
+  evmc_call_kind kind = EVMC_CALL;
+  bool isCreate = false;
+  bool isStatic = false;
+  SECTION("CALL") { kind = EVMC_CALL; }
+  SECTION("STATICCALL") { kind = EVMC_CALL; isStatic = true; }
+  SECTION("DELEGATECALL") { kind = EVMC_DELEGATECALL; }
+  SECTION("CREATE") { kind = EVMC_CREATE; isCreate = true; }
+  SECTION("CREATE2") { kind = EVMC_CREATE2; isCreate = true; }
+  auto msg = message(kind);
+  if (isStatic) msg.flags = EVMC_STATIC;
+  const auto result = fixture.executor.call(msg);
   REQUIRE(result.status_code == EVMC_SUCCESS);
-  REQUIRE(result.gas_left == 12345);
+  REQUIRE(result.gas_left == msg.gas);
   REQUIRE(result.gas_refund == 0);
-  REQUIRE(result.output_size == 1);
-  REQUIRE(result.output_data != nullptr);
-  REQUIRE(result.output_data[0] == uint8_t(0x5a));
-  REQUIRE(harness.recorder.calls == 1);
+  REQUIRE(fixture.handler.calls == 1);
+  if (isCreate) {
+    REQUIRE(result.output_size == 0);
+  } else {
+    REQUIRE(result.output_size == 1);
+    REQUIRE(result.output_data != nullptr);
+    REQUIRE(result.output_data[0] == 0x5a);
+  }
 }
 
