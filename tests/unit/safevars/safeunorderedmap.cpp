@@ -8,8 +8,11 @@ See the LICENSE.txt file in the project root for more information.
 #include "libs/catch2/catch_amalgamated.hpp"
 
 #include "contract/variables/safeunorderedmap.h" // safehash.h
+#include "contract/dynamiccontract.h"
 
+#include <functional>
 #include <random>
+#include <stdexcept>
 #include <unordered_map>
 
 namespace TSafeUnorderedMap {
@@ -711,6 +714,54 @@ namespace TSafeUnorderedMapRegression {
     bool operator==(const CountedValue&) const = default;
   };
 
+  struct ThrowOnMarkerCopy {
+    uint64_t value = 0;
+    static inline std::function<bool()> atInsertedKey;
+
+    ThrowOnMarkerCopy() = default;
+    explicit ThrowOnMarkerCopy(uint64_t current) : value(current) {}
+    ThrowOnMarkerCopy(const ThrowOnMarkerCopy& other) : value(other.value) {
+      if (atInsertedKey && atInsertedKey()) throw std::runtime_error("new-key marker copy");
+    }
+    ThrowOnMarkerCopy(ThrowOnMarkerCopy&&) noexcept = default;
+    ThrowOnMarkerCopy& operator=(const ThrowOnMarkerCopy&) = default;
+    ThrowOnMarkerCopy& operator=(ThrowOnMarkerCopy&&) noexcept = default;
+    bool operator==(const ThrowOnMarkerCopy&) const = default;
+  };
+
+  // SafeHash's pair overload uses boost::hash_combine on its second component.
+  size_t hash_value(const ThrowOnMarkerCopy& value) noexcept { return value.value; }
+
+  using FaultKey = std::pair<uint64_t, ThrowOnMarkerCopy>;
+  using FaultMap = SafeUnorderedMap<FaultKey, uint64_t>;
+  using FaultRawMap = boost::unordered_flat_map<FaultKey, uint64_t, SafeHash>;
+
+  template <typename Operation> void requireMarkerFailureRestoresEmpty(Operation&& operation) {
+    FaultMap map;
+    const FaultKey key{7, ThrowOnMarkerCopy(11)};
+    bool reachedInsertedKey = false;
+    ThrowOnMarkerCopy::atInsertedKey = [&] {
+      const bool inserted = map.size() == 1 && map.contains(key);
+      reachedInsertedKey |= inserted;
+      return inserted;
+    };
+    bool caught = false;
+    try {
+      operation(map, key);
+    } catch (const std::runtime_error&) {
+      caught = true;
+    } catch (...) {
+      ThrowOnMarkerCopy::atInsertedKey = {};
+      throw;
+    }
+    ThrowOnMarkerCopy::atInsertedKey = {};
+    REQUIRE(caught);
+    REQUIRE(reachedInsertedKey); // fault was after live insertion, during marker key copy
+    REQUIRE(map.empty()); // iterator erase completed without another key copy
+    map.revert();
+    REQUIRE(map.empty());
+  }
+
   void requireMapEquals(
     const Map& actual, const std::unordered_map<std::string, uint64_t>& expected
   ) {
@@ -728,6 +779,80 @@ namespace TSafeUnorderedMapRegression {
   ) {
     Map map;
     REQUIRE(map.begin() == map.end());
+    map.revert();
+    REQUIRE(map.empty());
+  }
+
+  TEST_CASE(
+    "SafeUnorderedMap insertion marker failures leave no unjournaled key",
+    "[unit][safevars][safeunorderedmap][undo-regression][undo-noncrash-regression][undo-marker-fault]"
+  ) {
+    SECTION("lvalue insert") {
+      requireMarkerFailureRestoresEmpty([](FaultMap& map, const FaultKey& key) {
+        const FaultRawMap::value_type value{key, 1};
+        map.insert(value);
+      });
+    }
+    SECTION("rvalue insert") {
+      requireMarkerFailureRestoresEmpty([](FaultMap& map, const FaultKey& key) {
+        FaultRawMap::value_type value{key, 1};
+        map.insert(std::move(value));
+      });
+    }
+    SECTION("forwarded pair insert") {
+      requireMarkerFailureRestoresEmpty([](FaultMap& map, const FaultKey& key) {
+        std::pair<FaultKey, uint64_t> value{key, 1};
+        map.insert(std::move(value));
+      });
+    }
+    SECTION("hinted lvalue insert") {
+      requireMarkerFailureRestoresEmpty([](FaultMap& map, const FaultKey& key) {
+        const FaultRawMap::value_type value{key, 1};
+        map.insert(map.cbegin(), value);
+      });
+    }
+    SECTION("hinted rvalue insert") {
+      requireMarkerFailureRestoresEmpty([](FaultMap& map, const FaultKey& key) {
+        FaultRawMap::value_type value{key, 1};
+        map.insert(map.cbegin(), std::move(value));
+      });
+    }
+    SECTION("hinted forwarded pair insert") {
+      requireMarkerFailureRestoresEmpty([](FaultMap& map, const FaultKey& key) {
+        std::pair<FaultKey, uint64_t> value{key, 1};
+        map.insert(map.cbegin(), std::move(value));
+      });
+    }
+    SECTION("emplace") {
+      requireMarkerFailureRestoresEmpty([](FaultMap& map, const FaultKey& key) {
+        map.emplace(key, 1);
+      });
+    }
+    SECTION("emplace hint") {
+      requireMarkerFailureRestoresEmpty([](FaultMap& map, const FaultKey& key) {
+        map.emplace_hint(map.cbegin(), key, 1);
+      });
+    }
+    SECTION("lvalue try emplace") {
+      requireMarkerFailureRestoresEmpty([](FaultMap& map, const FaultKey& key) {
+        map.try_emplace(key, 1);
+      });
+    }
+  }
+
+  TEST_CASE(
+    "SafeUnorderedMap registration failure erases a just-inserted key",
+    "[unit][safevars][safeunorderedmap][undo-regression][undo-noncrash-regression][undo-registration-fault]"
+  ) {
+    DynamicContract owner(
+      "SafeUnorderedMapFaultOwner", Address(Utils::randBytes(20)),
+      Address(Utils::randBytes(20)), uint64_t(1)
+    );
+    Map map(&owner);
+    map.enableRegister();
+    const std::string key = "created";
+    REQUIRE_THROWS_AS(map.try_emplace(key, 1), DynamicException);
+    REQUIRE(map.empty());
     map.revert();
     REQUIRE(map.empty());
   }

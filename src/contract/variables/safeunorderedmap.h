@@ -40,6 +40,18 @@ template <typename Key, typename T> class SafeUnorderedMap : public SafeBase {
       }
     }
 
+    /** Undo a genuine insertion if enrollment or its new-key marker fails. */
+    template <typename Iterator> void journalInserted(Iterator inserted) {
+      try {
+        markAsUsed();
+        // Preserve any earlier first-state entry for an erased/reinserted key.
+        this->copy_.try_emplace(inserted->first, std::nullopt);
+      } catch (...) {
+        this->value_.erase(inserted);
+        throw;
+      }
+    }
+
   public:
     /**
      * Constructor.
@@ -153,11 +165,7 @@ template <typename Key, typename T> class SafeUnorderedMap : public SafeBase {
     ) {
       auto ret = this->value_.insert(value);
       // Only register as changed if insert was successful.
-      if (ret.second) {
-        markAsUsed();
-        // We must use try_emplace here because the key might already exist in copy_ (and we NEVER overwrite copy_).
-        this->copy_.try_emplace(ret.first->first, std::nullopt);
-      }
+      if (ret.second) journalInserted(ret.first);
       return ret;
     }
 
@@ -173,11 +181,7 @@ template <typename Key, typename T> class SafeUnorderedMap : public SafeBase {
     ) {
       auto ret = this->value_.insert(std::move(value));
       // Only register as changed if insert was successful.
-      if (ret.second) {
-        markAsUsed();
-        // We must use try_emplace here because the key might already exist in copy_ (and we NEVER overwrite copy_).
-        this->copy_.try_emplace((*ret.first).first, std::nullopt);
-      }
+      if (ret.second) journalInserted(ret.first);
       return ret;
     }
 
@@ -185,11 +189,7 @@ template <typename Key, typename T> class SafeUnorderedMap : public SafeBase {
     std::pair<typename boost::unordered_flat_map<Key, T, SafeHash>::const_iterator, bool> insert(P&& value) {
       auto ret = this->value_.insert(std::move(value));
       // Only register as changed if insert was successful.
-      if (ret.second) {
-        markAsUsed();
-        // We must use try_emplace here because the key might already exist in copy_ (and we NEVER overwrite copy_).
-        this->copy_.try_emplace(ret.first->first, std::nullopt);
-      }
+      if (ret.second) journalInserted(ret.first);
       return ret;
     }
     ///@}
@@ -206,10 +206,7 @@ template <typename Key, typename T> class SafeUnorderedMap : public SafeBase {
     ) {
       const auto sizeBefore = this->value_.size();
       auto ret = this->value_.insert(hint, value);
-      if (this->value_.size() != sizeBefore) {
-        markAsUsed();
-        this->copy_.try_emplace(ret->first, std::nullopt);
-      }
+      if (this->value_.size() != sizeBefore) journalInserted(ret);
       return ret;
     }
 
@@ -226,10 +223,7 @@ template <typename Key, typename T> class SafeUnorderedMap : public SafeBase {
     ) {
       const auto sizeBefore = this->value_.size();
       auto ret = this->value_.insert(hint, std::move(value));
-      if (this->value_.size() != sizeBefore) {
-        markAsUsed();
-        this->copy_.try_emplace(ret->first, std::nullopt);
-      }
+      if (this->value_.size() != sizeBefore) journalInserted(ret);
       return ret;
     }
     template <class P> typename boost::unordered_flat_map<Key, T, SafeHash>::const_iterator insert(
@@ -237,10 +231,7 @@ template <typename Key, typename T> class SafeUnorderedMap : public SafeBase {
     ) {
       const auto sizeBefore = this->value_.size();
       auto ret = this->value_.insert(hint, std::forward<decltype(value)>(value));
-      if (this->value_.size() != sizeBefore) {
-        markAsUsed();
-        this->copy_.try_emplace(ret->first, std::nullopt);
-      }
+      if (this->value_.size() != sizeBefore) journalInserted(ret);
       return ret;
     }
     ///@}
@@ -399,11 +390,7 @@ template <typename Key, typename T> class SafeUnorderedMap : public SafeBase {
       // emplace is the same as insert, it doesn`t replace the value if it already exists.
       // So as there is no "copy" is the
       auto ret = this->value_.emplace(std::forward<Args>(args)...);
-      if (ret.second) {
-        markAsUsed();
-        // We must use try_emplace here because the key might already exist in copy_ (and we NEVER overwrite copy_).
-        this->copy_.try_emplace(ret.first->first, std::nullopt);
-      }
+      if (ret.second) journalInserted(ret.first);
       markAsUsed(); return ret;
     }
 
@@ -418,10 +405,7 @@ template <typename Key, typename T> class SafeUnorderedMap : public SafeBase {
     ) {
       const auto sizeBefore = this->value_.size();
       auto ret = this->value_.emplace_hint(hint, std::forward<Args>(args)...);
-      if (this->value_.size() != sizeBefore) {
-        markAsUsed();
-        this->copy_.try_emplace(ret->first, std::nullopt);
-      }
+      if (this->value_.size() != sizeBefore) journalInserted(ret);
       return ret;
     }
 
@@ -435,11 +419,7 @@ template <typename Key, typename T> class SafeUnorderedMap : public SafeBase {
     template <typename... Args> std::pair<typename boost::unordered_flat_map<Key, T, SafeHash>::const_iterator, bool>
     try_emplace(const Key& key, Args&&... args) {
       auto ret = this->value_.try_emplace(key, std::forward<Args>(args)...);
-      if (ret.second) {
-        markAsUsed();
-        // We must use try_emplace here because the key might already exist in copy_ (and we NEVER overwrite copy_).
-        this->copy_.try_emplace(key, std::nullopt);
-      }
+      if (ret.second) journalInserted(ret.first);
       return ret;
     }
 
