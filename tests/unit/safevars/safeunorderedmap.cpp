@@ -762,6 +762,29 @@ namespace TSafeUnorderedMapRegression {
     REQUIRE(map.empty());
   }
 
+  template <typename Operation> void requireForwardedPairPrejournals(Operation&& operation) {
+    static_assert(std::is_same_v<FaultRawMap::init_type, std::pair<FaultKey, uint64_t>>);
+    FaultMap map;
+    const FaultKey key{7, ThrowOnMarkerCopy(11)};
+    bool copiedAfterInsertion = false;
+    ThrowOnMarkerCopy::atInsertedKey = [&] {
+      const bool inserted = map.size() == 1 && map.contains(key);
+      copiedAfterInsertion |= inserted;
+      return inserted;
+    };
+    try {
+      operation(map, key);
+    } catch (...) {
+      ThrowOnMarkerCopy::atInsertedKey = {};
+      throw;
+    }
+    ThrowOnMarkerCopy::atInsertedKey = {};
+    REQUIRE_FALSE(copiedAfterInsertion);
+    REQUIRE(map.contains(key));
+    map.revert();
+    REQUIRE(map.empty());
+  }
+
   void requireMapEquals(
     const Map& actual, const std::unordered_map<std::string, uint64_t>& expected
   ) {
@@ -799,8 +822,8 @@ namespace TSafeUnorderedMapRegression {
         map.insert(std::move(value));
       });
     }
-    SECTION("forwarded pair insert") {
-      requireMarkerFailureRestoresEmpty([](FaultMap& map, const FaultKey& key) {
+    SECTION("forwarded pair dispatches to prejournaled init_type") {
+      requireForwardedPairPrejournals([](FaultMap& map, const FaultKey& key) {
         std::pair<FaultKey, uint64_t> value{key, 1};
         map.insert(std::move(value));
       });
@@ -817,8 +840,8 @@ namespace TSafeUnorderedMapRegression {
         map.insert(map.cbegin(), std::move(value));
       });
     }
-    SECTION("hinted forwarded pair insert") {
-      requireMarkerFailureRestoresEmpty([](FaultMap& map, const FaultKey& key) {
+    SECTION("hinted forwarded pair dispatches to prejournaled init_type") {
+      requireForwardedPairPrejournals([](FaultMap& map, const FaultKey& key) {
         std::pair<FaultKey, uint64_t> value{key, 1};
         map.insert(map.cbegin(), std::move(value));
       });
