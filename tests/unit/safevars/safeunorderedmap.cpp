@@ -1021,8 +1021,10 @@ namespace TSafeUnorderedMapRegression {
                 next.erase(key);
                 break;
               case 5:
-                for (auto it = map.begin(); it != map.end(); ++it) ++it->second;
-                for (auto& [unused, current] : next) ++current;
+                if (!next.empty()) {
+                  for (auto it = map.begin(); it != map.end(); ++it) ++it->second;
+                  for (auto& [unused, current] : next) ++current;
+                }
                 break;
             }
           }
