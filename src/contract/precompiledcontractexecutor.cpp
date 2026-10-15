@@ -49,5 +49,5 @@ bool PrecompiledContractExecutor::isPrecompiled(View<Address> address) const {
     return false;
   }
 
-  return address[19] <= 0x05 || address[19] == 0x09;
+  return (address[19] >= 0x01 && address[19] <= 0x05) || address[19] == 0x09;
 }
