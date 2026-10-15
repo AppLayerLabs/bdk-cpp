@@ -14,6 +14,7 @@ See the LICENSE.txt file in the project root for more information.
 #include <random>
 #include <stdexcept>
 #include <unordered_map>
+#include <vector>
 
 namespace TSafeUnorderedMap {
   TEST_CASE("SafeUnorderedMap Class", "[unit][safevars][safeunorderedmap]") {
@@ -1246,6 +1247,69 @@ namespace TSafeUnorderedMapRegression {
     }
     // Mutable acquisition traverses O(N * A) entries; this bound measures
     // scalar value copies only, not lookup work or deep generic mapped values.
+  }
+
+  TEST_CASE(
+    "SafeUnorderedMap mutable aliases enroll before escaping to a host",
+    "[unit][safevars][safeunorderedmap][undo-edge]"
+  ) {
+    DynamicContract owner(
+      "SafeUnorderedMapEdgeOwner", Address(Utils::randBytes(20)),
+      Address(Utils::randBytes(20)), uint64_t(1)
+    );
+    RawMap initial{{"present", 4}, {"other", 9}};
+    Map map(&owner, initial);
+    map.enableRegister();
+
+    // This owner has no host. Const reads are legal; obtaining a mutable alias
+    // must attempt host enrollment, which throws before the alias escapes.
+    REQUIRE(std::as_const(map).find("present") != map.cend());
+    REQUIRE(std::as_const(map).find("absent") == map.cend());
+    SECTION("mutable find") {
+      REQUIRE_THROWS_AS(map.find("present"), DynamicException);
+    }
+    SECTION("duplicate init_type returns a mutable iterator") {
+      RawMap::init_type duplicate{"present", 99};
+      REQUIRE_THROWS_AS(map.insert(std::move(duplicate)), DynamicException);
+    }
+    REQUIRE(map == initial);
+    map.revert();
+    REQUIRE(map == initial);
+  }
+
+  TEST_CASE(
+    "SafeUnorderedMap restores nested values after a mixed-operation failure",
+    "[unit][safevars][safeunorderedmap][undo-edge]"
+  ) {
+    using DeepRawMap = boost::unordered_flat_map<std::string, std::vector<uint64_t>, SafeHash>;
+    using DeepMap = SafeUnorderedMap<std::string, std::vector<uint64_t>>;
+    DeepRawMap initial;
+    initial.try_emplace("alpha", std::vector<uint64_t>{1, 2});
+    initial.try_emplace("beta", std::vector<uint64_t>{3});
+    initial.try_emplace("gamma", std::vector<uint64_t>{4, 5, 6});
+    DeepMap map(initial);
+    const auto before = map.get();
+    bool failureInjected = false;
+
+    try {
+      map.insert_or_assign(std::string("alpha"), std::vector<uint64_t>{7, 8});
+      for (auto it = map.begin(); it != map.end(); ++it) it->second.push_back(90);
+      DeepRawMap::init_type duplicate{"beta", std::vector<uint64_t>{99}};
+      const auto result = map.insert(std::move(duplicate));
+      REQUIRE_FALSE(result.second);
+      result.first->second.push_back(91);
+      map.try_emplace(std::string("created"), std::vector<uint64_t>{10});
+      REQUIRE(map.size() == 4);
+      failureInjected = true;
+      throw std::runtime_error("simulated transaction failure");
+    } catch (const std::runtime_error&) {
+      REQUIRE(failureInjected);
+      map.revert();
+    }
+
+    REQUIRE(failureInjected);
+    REQUIRE(map == before);
+    REQUIRE_FALSE(map.contains("created"));
   }
 }
 
