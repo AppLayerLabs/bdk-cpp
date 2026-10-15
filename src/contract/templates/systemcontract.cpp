@@ -10,6 +10,7 @@ See the LICENSE.txt file in the project root for more information.
 #include "../../utils/strconv.h"
 
 #include <set>
+#include <utility>
 
 // REVIEW: Should we make a PubKey an actual ABI type instead? (that is, a
 // type that can be used as a parameter type for registerd CPP contract methods)
@@ -52,8 +53,8 @@ void SystemContract::recordDelegationDelta(const PubKey& validator, const uint64
   }
   // consider the vote deltas we have already accumulated in previous delegate/undelegate
   // txs processed before in this current block
-  auto dit = delegationDeltas_.find(validator);
-  if (dit != delegationDeltas_.end()) {
+  auto dit = std::as_const(delegationDeltas_).find(validator);
+  if (dit != delegationDeltas_.cend()) {
     checker += dit->second;
   }
   // consider the present vote delta being applied by the caller
@@ -176,7 +177,7 @@ void SystemContract::stake() {
 void SystemContract::unstake(const uint256_t& amount) {
   // tx sender (caller) is withdrawing amount native token value
   const Address& caller = this->getCaller();
-  if (stakes_.find(caller) == stakes_.end()) {
+  if (std::as_const(stakes_).find(caller) == stakes_.cend()) {
     throw DynamicException("No stake");
   }
   const uint64_t amount64 = encodeAmount(amount);
@@ -197,7 +198,7 @@ void SystemContract::unstake(const uint256_t& amount) {
 void SystemContract::delegate(const std::string& validatorPubKey, const uint256_t& amount) {
   PubKey validator = pubKeyFromString(validatorPubKey);
   const Address& caller = this->getCaller();
-  if (stakes_.find(caller) == stakes_.end()) {
+  if (std::as_const(stakes_).find(caller) == stakes_.cend()) {
     throw DynamicException("No stake");
   }
   uint64_t amount64 = encodeAmount(amount);
@@ -212,7 +213,12 @@ void SystemContract::delegate(const std::string& validatorPubKey, const uint256_
     stakes_.erase(caller);
   }
   Address vAddr = Secp256k1::toAddress(validator); // Generate validator's eth address from validator pub key
-  if (delegations_.find(vAddr) == delegations_.end() || delegations_[vAddr].find(validator) == delegations_[vAddr].end()) {
+  const auto& delegations = std::as_const(delegations_);
+  auto validatorDelegations = delegations.find(vAddr);
+  if (
+    validatorDelegations == delegations.cend()
+    || validatorDelegations->second.find(validator) == validatorDelegations->second.cend()
+  ) {
     // It is only possible to delegate to a validator key if that validator key has a delegation to itself already.
     // Since the validator does not currently have a delegation to itself, this delegation must be from self, that is, caller must be vAddr.
     if (vAddr != caller) {
@@ -226,10 +232,12 @@ void SystemContract::delegate(const std::string& validatorPubKey, const uint256_
 void SystemContract::undelegate(const std::string& validatorPubKey, const uint256_t& amount) {
   PubKey validator = pubKeyFromString(validatorPubKey);
   const Address& caller = this->getCaller();
-  if (delegations_.find(caller) == delegations_.end()) {
+  const auto& delegations = std::as_const(delegations_);
+  auto callerDelegations = delegations.find(caller);
+  if (callerDelegations == delegations.cend()) {
     throw DynamicException("No delegations");
   }
-  if (delegations_[caller].find(validator) == delegations_[caller].end()) {
+  if (callerDelegations->second.find(validator) == callerDelegations->second.cend()) {
     throw DynamicException("No delegation to validator");
   }
   uint64_t amount64 = encodeAmount(amount);
@@ -387,8 +395,8 @@ void SystemContract::finishBlock(std::vector<std::pair<PubKey, uint64_t>>& valid
     uint64_t electedValidatorCount = 0;
     while (sit != sorted.end() && vIdx < numSlots_.get()) {
       ++electedValidatorCount;
-      auto tit = targetSlots_.find(sit->validator);
-      if (tit != targetSlots_.end()) {
+      auto tit = std::as_const(targetSlots_).find(sit->validator);
+      if (tit != targetSlots_.cend()) {
         int64_t slotsVote = static_cast<int64_t>(tit->second); // cast is OK since slotsVote < maxSlots_
         if (slotsVote > numSlots_.get()) {
           slotsVote = std::min(slotsVote, static_cast<int64_t>(maxSlots_.get())); // ensure whatever maxSlots_ is cannot be exceeded

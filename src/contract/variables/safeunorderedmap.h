@@ -25,6 +25,21 @@ template <typename Key, typename T> class SafeUnorderedMap : public SafeBase {
     boost::unordered_flat_map<Key, T, SafeHash> value_; ///< Current ("original") value.
     boost::unordered_flat_map<Key, std::optional<T>, SafeHash> copy_; ///< Previous ("temporary") value. Stores changed keys only.
 
+    /**
+     * Retain the transaction-start value of every element before exposing a
+     * mutable iterator. A raw unordered-map iterator may advance to any later
+     * element, so retaining only the initially referenced key cannot make the
+     * public iterator API rollback-safe.
+     */
+    void snapshotForMutableIterator() {
+      // Enroll before any allocation or value copy can throw so a failed
+      // snapshot cannot leave partial undo state outside host finalization.
+      markAsUsed();
+      for (const auto& [key, value] : this->value_) {
+        this->copy_.try_emplace(key, std::in_place, value);
+      }
+    }
+
   public:
     /**
      * Constructor.
@@ -55,7 +70,8 @@ template <typename Key, typename T> class SafeUnorderedMap : public SafeBase {
      */
     inline size_t count(const Key &key) const { return this->value_.count(key); }
 
-    // TODO: find, begin() and end() are NOT safe at the moment! we need SafeIterators to do this right (normal iterator doesn't have copy logic)
+    // Mutable iterators retain a whole-map first-state snapshot because callers
+    // can advance a raw iterator beyond the initially returned element.
 
     /**
      * Find a given key (non-const).
@@ -64,7 +80,7 @@ template <typename Key, typename T> class SafeUnorderedMap : public SafeBase {
      */
     const typename boost::unordered_flat_map<Key, T, SafeHash>::iterator find(const Key& key) {
       auto it = this->value_.find(key);
-      if (it != this->value_.end()) this->copy_.try_emplace((*it).first, std::in_place, (*it).second);
+      if (it != this->value_.end()) snapshotForMutableIterator();
       return it;
     }
 
@@ -86,20 +102,17 @@ template <typename Key, typename T> class SafeUnorderedMap : public SafeBase {
 
     /// Get an iterator to the start of the original map value.
     inline const typename boost::unordered_flat_map<Key, T>::iterator begin() {
-      // begin() points to *the* first element (if it exists), so a copy is required
-      if (
-        auto itValue = this->value_.find((*this->value_.begin()).first);
-        itValue != this->value_.end()
-      ) {
-        this->copy_.try_emplace((*itValue).first, std::in_place, (*itValue).second);
-      }
-      markAsUsed(); return this->value_.begin();
+      snapshotForMutableIterator();
+      return this->value_.begin();
     }
 
     /// Get an iterator to the end of the original map value.
     inline const typename boost::unordered_flat_map<Key, T>::iterator end() {
-      // end() points to *past* the last element (not *the* last one), so no copy is required
-      markAsUsed(); return this->value_.end();
+      // No element is reachable by forward progression from end(). Keep the
+      // registration behavior without repeatedly copying the map in loop
+      // comparisons.
+      markAsUsed();
+      return this->value_.end();
     }
 
     /// Get a const iterator to the start of the original map value.
@@ -191,11 +204,10 @@ template <typename Key, typename T> class SafeUnorderedMap : public SafeBase {
       typename boost::unordered_flat_map<Key, T, SafeHash>::const_iterator hint,
       const typename boost::unordered_flat_map<Key, T, SafeHash>::value_type& value
     ) {
+      const auto sizeBefore = this->value_.size();
       auto ret = this->value_.insert(hint, value);
-      // Only register as changed if insert was successful.
-      if (ret != this->value_.cend()) {
+      if (this->value_.size() != sizeBefore) {
         markAsUsed();
-        // We must use try_emplace here because the key might already exist in copy_ (and we NEVER overwrite copy_).
         this->copy_.try_emplace(ret->first, std::nullopt);
       }
       return ret;
@@ -212,11 +224,10 @@ template <typename Key, typename T> class SafeUnorderedMap : public SafeBase {
       typename boost::unordered_flat_map<Key, T, SafeHash>::const_iterator hint,
       typename boost::unordered_flat_map<Key, T, SafeHash>::value_type&& value
     ) {
+      const auto sizeBefore = this->value_.size();
       auto ret = this->value_.insert(hint, std::move(value));
-      // Only register as changed if insert was successful.
-      if (ret != this->value_.cend()) {
+      if (this->value_.size() != sizeBefore) {
         markAsUsed();
-        // We must use try_emplace here because the key might already exist in copy_ (and we NEVER overwrite copy_).
         this->copy_.try_emplace(ret->first, std::nullopt);
       }
       return ret;
@@ -224,11 +235,10 @@ template <typename Key, typename T> class SafeUnorderedMap : public SafeBase {
     template <class P> typename boost::unordered_flat_map<Key, T, SafeHash>::const_iterator insert(
       typename boost::unordered_flat_map<Key, T, SafeHash>::const_iterator hint, P&& value
     ) {
+      const auto sizeBefore = this->value_.size();
       auto ret = this->value_.insert(hint, std::forward<decltype(value)>(value));
-      // Only register as changed if insert was successful.
-      if (ret != this->value_.cend()) {
+      if (this->value_.size() != sizeBefore) {
         markAsUsed();
-        // We must use try_emplace here because the key might already exist in copy_ (and we NEVER overwrite copy_).
         this->copy_.try_emplace(ret->first, std::nullopt);
       }
       return ret;
@@ -283,9 +293,8 @@ template <typename Key, typename T> class SafeUnorderedMap : public SafeBase {
      */
     std::pair<typename boost::unordered_flat_map<Key, T, SafeHash>::iterator, bool>
     insert(typename boost::unordered_flat_map<Key, T, SafeHash>::init_type&& nh) {
-      // Since node will be moved we can't rely on insert return as it'll be empty,
-      // so we have to predict if insert will fail or not
-      if (!this->value_.contains(nh.first)) { markAsUsed(); this->copy_.try_emplace(nh.first, std::nullopt); }
+      snapshotForMutableIterator();
+      if (!this->value_.contains(nh.first)) this->copy_.try_emplace(nh.first, std::nullopt);
       return this->value_.insert(std::move(nh));
     }
 
@@ -407,10 +416,10 @@ template <typename Key, typename T> class SafeUnorderedMap : public SafeBase {
     template <typename... Args> typename boost::unordered_flat_map<Key, T, SafeHash>::const_iterator emplace_hint(
       typename boost::unordered_flat_map<Key, T, SafeHash>::const_iterator hint, Args&&... args
     ) {
+      const auto sizeBefore = this->value_.size();
       auto ret = this->value_.emplace_hint(hint, std::forward<Args>(args)...);
-      if (ret != this->value_.cend()) {
+      if (this->value_.size() != sizeBefore) {
         markAsUsed();
-        // We must use try_emplace here because the key might already exist in copy_ (and we NEVER overwrite copy_).
         this->copy_.try_emplace(ret->first, std::nullopt);
       }
       return ret;
@@ -443,13 +452,11 @@ template <typename Key, typename T> class SafeUnorderedMap : public SafeBase {
      */
     template <typename... Args> std::pair<typename boost::unordered_flat_map<Key, T, SafeHash>::const_iterator, bool>
     try_emplace(Key&& key, Args&&... args) {
-      auto ret = this->value_.try_emplace(std::move(key), std::forward<Args>(args)...);
-      if (ret.second) {
-        markAsUsed();
-        // We must use try_emplace here because the key might already exist in copy_ (and we NEVER overwrite copy_).
+      if (!this->value_.contains(key)) {
         this->copy_.try_emplace(key, std::nullopt);
+        markAsUsed();
       }
-      return ret;
+      return this->value_.try_emplace(std::move(key), std::forward<Args>(args)...);
     }
 
     /**

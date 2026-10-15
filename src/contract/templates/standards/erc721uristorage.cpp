@@ -9,6 +9,8 @@ See the LICENSE.txt file in the project root for more information.
 
 #include "../../../utils/strconv.h"
 
+#include <utility>
+
 ERC721URIStorage::ERC721URIStorage(const Address& address, const DB& db)
   : DynamicContract(address, db),
     ERC721(address, db),
@@ -70,7 +72,10 @@ Address ERC721URIStorage::update_(const Address& to, const uint256_t& tokenId, c
   } else {
     prevOwner = this->ownerOf_(tokenId);
   }
-  if (prevOwner == Address() && this->_tokenURIs.find(tokenId) != this->_tokenURIs.end()) {
+  if (
+    prevOwner == Address()
+    && std::as_const(this->_tokenURIs).find(tokenId) != this->_tokenURIs.cend()
+  ) {
     this->_tokenURIs.erase(tokenId);
   }
   return prevOwner;

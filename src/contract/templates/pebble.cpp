@@ -12,6 +12,8 @@ See the LICENSE.txt file in the project root for more information.
 #include "../../utils/uintconv.h"
 #include "../../utils/strconv.h"
 
+#include <utility>
+
 Pebble::Pebble(const Address& address, const DB& db)
   : DynamicContract(address, db), ERC721(address, db), ERC721URIStorage(address, db), Ownable(address, db),
     maxSupply_(this), tokenIds_(this), tokenRarity_(this),
@@ -145,7 +147,7 @@ void Pebble::mintNFT(const Address& to, const uint64_t& num) {
  #ifdef BUILD_TESTNET
   ReentrancyGuard guard(this->reentrancyLock_);
   if (this->getBlockHeight() > 2200) {
-    auto it = this->minters_.find(this->getCaller());
+    auto it = std::as_const(this->minters_).find(this->getCaller());
     if (it == this->minters_.cend() || !it->second) {
       throw DynamicException("Minter not allowed");
     }
@@ -167,7 +169,7 @@ void Pebble::mintNFT(const Address& to, const uint64_t& num) {
   #endif
   #ifndef BUILD_TESTNET
   ReentrancyGuard guard(this->reentrancyLock_);
-  auto it = this->minters_.find(this->getCaller());
+  auto it = std::as_const(this->minters_).find(this->getCaller());
   if (it == this->minters_.cend() || !it->second) {
     throw DynamicException("Minter not allowed");
   }

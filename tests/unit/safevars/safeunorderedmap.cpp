@@ -9,6 +9,9 @@ See the LICENSE.txt file in the project root for more information.
 
 #include "contract/variables/safeunorderedmap.h" // safehash.h
 
+#include <random>
+#include <unordered_map>
+
 namespace TSafeUnorderedMap {
   TEST_CASE("SafeUnorderedMap Class", "[unit][safevars][safeunorderedmap]") {
     SECTION("Constructor") {
@@ -681,6 +684,418 @@ namespace TSafeUnorderedMap {
       map.commit();
       REQUIRE(map.size() == 50);
     }
+  }
+}
+
+namespace TSafeUnorderedMapRegression {
+  using Map = SafeUnorderedMap<std::string, uint64_t>;
+  using RawMap = boost::unordered_flat_map<std::string, uint64_t, SafeHash>;
+
+  struct CountedValue {
+    uint64_t value = 0;
+    static inline size_t copies = 0;
+
+    CountedValue() = default;
+    explicit CountedValue(uint64_t current) : value(current) {}
+    CountedValue(const CountedValue& other) : value(other.value) { ++copies; }
+    CountedValue(CountedValue&& other) noexcept : value(other.value) {}
+    CountedValue& operator=(const CountedValue& other) {
+      value = other.value;
+      ++copies;
+      return *this;
+    }
+    CountedValue& operator=(CountedValue&& other) noexcept {
+      value = other.value;
+      return *this;
+    }
+    bool operator==(const CountedValue&) const = default;
+  };
+
+  void requireMapEquals(
+    const Map& actual, const std::unordered_map<std::string, uint64_t>& expected
+  ) {
+    REQUIRE(actual.size() == expected.size());
+    for (const auto& [key, value] : expected) {
+      const auto it = actual.find(key);
+      REQUIRE(it != actual.cend());
+      REQUIRE(it->second == value);
+    }
+  }
+
+  TEST_CASE(
+    "SafeUnorderedMap empty mutable begin returns end",
+    "[unit][safevars][safeunorderedmap][undo-regression][undo-empty-begin]"
+  ) {
+    Map map;
+    REQUIRE(map.begin() == map.end());
+    map.revert();
+    REQUIRE(map.empty());
+  }
+
+  TEST_CASE(
+    "SafeUnorderedMap mutable iteration snapshots progression",
+    "[unit][safevars][safeunorderedmap][undo-regression][undo-noncrash-regression][undo-iterator-progression]"
+  ) {
+    Map map({{"alpha", 1}, {"beta", 2}, {"gamma", 3}});
+    const auto before = map.get();
+
+    for (auto it = map.begin(); it != map.end(); ++it) it->second += 100;
+    map.revert();
+
+    REQUIRE(map == before);
+  }
+
+  TEST_CASE(
+    "SafeUnorderedMap mutable find snapshots iterator progression",
+    "[unit][safevars][safeunorderedmap][undo-regression][undo-noncrash-regression][undo-find-progression]"
+  ) {
+    Map map({{"alpha", 1}, {"beta", 2}, {"gamma", 3}});
+    const auto before = map.get();
+    auto first = map.cbegin();
+    REQUIRE(first != map.cend());
+    const std::string firstKey = first->first;
+    auto it = map.find(firstKey);
+    REQUIRE(it != map.end());
+    ++it;
+    REQUIRE(it != map.end());
+    it->second += 100;
+
+    map.revert();
+    REQUIRE(map == before);
+  }
+
+  TEST_CASE(
+    "SafeUnorderedMap duplicate init_type insertion returns a rollback-safe iterator",
+    "[unit][safevars][safeunorderedmap][undo-regression][undo-noncrash-regression][undo-init-existing-iterator]"
+  ) {
+    Map map({{"existing", 7}, {"other", 9}});
+    const auto before = map.get();
+
+    RawMap::init_type duplicate{"existing", 99};
+    auto duplicateResult = map.insert(std::move(duplicate));
+    REQUIRE_FALSE(duplicateResult.second);
+    duplicateResult.first->second = 70;
+    map.revert();
+    REQUIRE(map == before);
+  }
+
+  TEST_CASE(
+    "SafeUnorderedMap new init_type iterator progression is rollback-safe",
+    "[unit][safevars][safeunorderedmap][undo-regression][undo-noncrash-regression][undo-init-new-progression]"
+  ) {
+    Map map({{"existing", 7}, {"other", 9}});
+    bool progressedIntoExisting = false;
+
+    for (size_t attempt = 0; attempt < 1024 && !progressedIntoExisting; ++attempt) {
+      const auto before = map.get();
+      RawMap::init_type inserted{"created-" + std::to_string(attempt), 11};
+      auto insertedResult = map.insert(std::move(inserted));
+      REQUIRE(insertedResult.second);
+      insertedResult.first->second = 12;
+      auto next = insertedResult.first;
+      ++next;
+      if (next != map.end()) {
+        next->second += 200;
+        progressedIntoExisting = true;
+        map.revert();
+        REQUIRE(map == before);
+      } else {
+        // Grow the table deterministically until Boost exposes a successor for
+        // a newly inserted element; each terminal insertion is a completed
+        // transaction and must not leave undo state behind.
+        map.commit();
+      }
+    }
+    REQUIRE(progressedIntoExisting);
+  }
+
+  TEST_CASE(
+    "SafeUnorderedMap rvalue try_emplace journals before moving the key",
+    "[unit][safevars][safeunorderedmap][undo-regression][undo-noncrash-regression][undo-move-key]"
+  ) {
+    Map map({{"existing", 7}});
+    std::string key = "move-observable-key";
+    const auto result = map.try_emplace(std::move(key), 42);
+    REQUIRE(result.second);
+    REQUIRE(map.contains("move-observable-key"));
+
+    map.revert();
+    REQUIRE_FALSE(map.contains("move-observable-key"));
+    REQUIRE_FALSE(map.contains(""));
+    REQUIRE(std::as_const(map).at("existing") == 7);
+  }
+
+  TEST_CASE(
+    "SafeUnorderedMap hint insertions distinguish duplicates from new keys",
+    "[unit][safevars][safeunorderedmap][undo-regression][undo-noncrash-regression][undo-hint-regression]"
+  ) {
+    SECTION("copy value hint") {
+      Map map({{"existing", 7}});
+      RawMap::value_type duplicate{"existing", 99};
+      REQUIRE(map.insert(map.cbegin(), duplicate)->second == 7);
+      map.revert();
+      REQUIRE(std::as_const(map).at("existing") == 7);
+    }
+
+    SECTION("moved value hint") {
+      Map map({{"existing", 7}});
+      RawMap::value_type duplicate{"existing", 99};
+      REQUIRE(map.insert(map.cbegin(), std::move(duplicate))->second == 7);
+      map.revert();
+      REQUIRE(std::as_const(map).at("existing") == 7);
+    }
+
+    SECTION("forwarded pair hint") {
+      Map map({{"existing", 7}});
+      std::pair<std::string, uint64_t> duplicate{"existing", 99};
+      REQUIRE(map.insert(map.cbegin(), duplicate)->second == 7);
+      map.revert();
+      REQUIRE(std::as_const(map).at("existing") == 7);
+    }
+
+    SECTION("init_type hint") {
+      Map map({{"existing", 7}});
+      RawMap::init_type duplicate{"existing", 99};
+      REQUIRE(map.insert(map.cbegin(), std::move(duplicate))->second == 7);
+      map.revert();
+      REQUIRE(std::as_const(map).at("existing") == 7);
+    }
+
+    SECTION("emplace hint") {
+      Map map({{"existing", 7}});
+      REQUIRE(map.emplace_hint(map.cbegin(), "existing", 99)->second == 7);
+      map.revert();
+      REQUIRE(std::as_const(map).at("existing") == 7);
+    }
+
+    SECTION("try_emplace copy and moved-key hints") {
+      Map map({{"existing", 7}});
+      REQUIRE(map.try_emplace(map.cbegin(), std::string("created-copy"), 8)->second == 8);
+      std::string moved = "created-move";
+      REQUIRE(map.try_emplace(map.cbegin(), std::move(moved), 9)->second == 9);
+      map.revert();
+      REQUIRE(map.size() == 1);
+      REQUIRE(std::as_const(map).at("existing") == 7);
+    }
+  }
+
+  TEST_CASE(
+    "SafeUnorderedMap bounded sequences match a reference map",
+    "[unit][safevars][safeunorderedmap][undo-regression][undo-noncrash-regression][undo-model-regression]"
+  ) {
+    Map map({{"key-0", 10}, {"key-1", 20}, {"key-2", 30}});
+    std::unordered_map<std::string, uint64_t> reference{
+      {"key-0", 10}, {"key-1", 20}, {"key-2", 30}
+    };
+    std::mt19937_64 random(0x534146454d4150ULL);
+
+    for (size_t round = 0; round < 64; ++round) {
+      auto nextReference = reference;
+      const std::string key = "key-" + std::to_string(random() % 8);
+      const uint64_t value = random();
+      switch (random() % 5) {
+        case 0:
+          map.insert_or_assign(key, value);
+          nextReference.insert_or_assign(key, value);
+          break;
+        case 1:
+          map.try_emplace(map.cbegin(), key, value);
+          nextReference.try_emplace(key, value);
+          break;
+        case 2: {
+          std::pair<std::string, uint64_t> item{key, value};
+          map.insert(map.cbegin(), item);
+          nextReference.insert(item);
+          break;
+        }
+        case 3:
+          if (auto it = map.find(key); it != map.end()) {
+            it->second ^= value;
+            nextReference.at(key) ^= value;
+          }
+          break;
+        case 4:
+          for (auto it = map.begin(); it != map.end(); ++it) it->second += 1;
+          for (auto& [unused, current] : nextReference) current += 1;
+          break;
+      }
+
+      if ((random() & 1U) == 0) {
+        map.revert();
+      } else {
+        map.commit();
+        reference = std::move(nextReference);
+      }
+      requireMapEquals(map, reference);
+    }
+  }
+
+  TEST_CASE(
+    "SafeUnorderedMap mixed operations retain each transaction start state",
+    "[unit][safevars][safeunorderedmap][undo-regression][undo-noncrash-regression][undo-multioperation]"
+  ) {
+    Map map({{"key-0", 10}, {"key-1", 20}, {"key-2", 30}});
+    std::unordered_map<std::string, uint64_t> reference{
+      {"key-0", 10}, {"key-1", 20}, {"key-2", 30}
+    };
+    std::mt19937_64 random(0x4d495845444d4150ULL);
+
+    for (size_t round = 0; round < 64; ++round) {
+      const auto start = reference;
+      auto next = start;
+      switch (round % 4) {
+        case 0: {
+          map.insert_or_assign("key-0", 100 + round);
+          next.insert_or_assign("key-0", 100 + round);
+          map.find("key-0")->second += 3;
+          next.at("key-0") += 3;
+          for (auto it = map.begin(); it != map.end(); ++it) ++it->second;
+          for (auto& [key, value] : next) ++value;
+          RawMap::init_type duplicate{"key-0", 999};
+          auto result = map.insert(std::move(duplicate));
+          REQUIRE_FALSE(result.second);
+          result.first->second ^= 7;
+          next.at("key-0") ^= 7;
+          break;
+        }
+        case 1: {
+          const std::string created = "created-" + std::to_string(round);
+          REQUIRE(map.try_emplace(std::string(created), 40).second);
+          next.try_emplace(created, 40);
+          map.find(created)->second += 2;
+          next.at(created) += 2;
+          REQUIRE(map.erase(created) == 1);
+          next.erase(created);
+          map.insert_or_assign(created, 55);
+          next.insert_or_assign(created, 55);
+          map.at(created) += 4;
+          next.at(created) += 4;
+          RawMap::value_type duplicate{created, 999};
+          REQUIRE(map.insert(map.cbegin(), duplicate)->second == next.at(created));
+          REQUIRE(map.emplace_hint(map.cbegin(), created, 999)->second == next.at(created));
+          REQUIRE(map.try_emplace(map.cbegin(), created, 999)->second == next.at(created));
+          break;
+        }
+        case 2: {
+          map.erase("key-1");
+          next.erase("key-1");
+          map.insert_or_assign("key-1", 70 + round);
+          next.insert_or_assign("key-1", 70 + round);
+          map.clear();
+          next.clear();
+          map.try_emplace("key-0", 5 + round);
+          next.try_emplace("key-0", 5 + round);
+          map["key-0"] += 3;
+          next.at("key-0") += 3;
+          map.at("key-0") += 2;
+          next.at("key-0") += 2;
+          break;
+        }
+        case 3: {
+          for (size_t operation = 0; operation < 8; ++operation) {
+            const auto key = "key-" + std::to_string(random() % 8);
+            const uint64_t value = random() % 1000;
+            switch (random() % 6) {
+              case 0:
+                map.insert_or_assign(key, value);
+                next.insert_or_assign(key, value);
+                break;
+              case 1:
+                map.try_emplace(map.cbegin(), key, value);
+                next.try_emplace(key, value);
+                break;
+              case 2: {
+                std::pair<std::string, uint64_t> item{key, value};
+                map.insert(map.cbegin(), item);
+                next.insert(item);
+                break;
+              }
+              case 3:
+                if (auto it = map.find(key); it != map.cend()) {
+                  it->second ^= value;
+                  next.at(key) ^= value;
+                }
+                break;
+              case 4:
+                map.erase(key);
+                next.erase(key);
+                break;
+              case 5:
+                for (auto it = map.begin(); it != map.end(); ++it) ++it->second;
+                for (auto& [unused, current] : next) ++current;
+                break;
+            }
+          }
+          break;
+        }
+      }
+
+      requireMapEquals(map, next); // independently updated live state, before finalization
+      if ((round / 4) % 2 == 0) {
+        map.revert();
+        requireMapEquals(map, start);
+      } else {
+        map.commit();
+        reference = std::move(next);
+        requireMapEquals(map, reference);
+      }
+    }
+  }
+
+  TEST_CASE(
+    "SafeUnorderedMap starts a fresh iterator snapshot after commit and revert",
+    "[unit][safevars][safeunorderedmap][undo-regression][undo-noncrash-regression][undo-snapshot-lifecycle]"
+  ) {
+    Map map({{"alpha", 1}, {"beta", 2}, {"gamma", 3}});
+    const auto original = map.get();
+
+    for (auto it = map.begin(); it != map.end(); ++it) it->second += 10;
+    map.revert();
+    REQUIRE(map == original);
+
+    for (auto it = map.begin(); it != map.end(); ++it) it->second += 20;
+    map.commit();
+    const auto committed = map.get();
+    REQUIRE(committed != original);
+
+    for (auto it = map.begin(); it != map.end(); ++it) it->second += 30;
+    map.revert();
+    REQUIRE(map == committed);
+  }
+
+  TEST_CASE(
+    "SafeUnorderedMap whole-map iterator snapshots stay within a bounded workload",
+    "[unit][safevars][safeunorderedmap][undo-regression][undo-noncrash-regression][undo-resource-bound]"
+  ) {
+    constexpr size_t entryCount = 1024;
+    constexpr size_t repeatedAliases = 32;
+    SafeUnorderedMap<std::string, CountedValue> map;
+    for (size_t i = 0; i < entryCount; ++i) {
+      map.try_emplace("resource-key-" + std::to_string(i), CountedValue(i));
+    }
+    map.commit();
+    CountedValue::copies = 0; // exclude fixture construction and reference setup
+
+    auto first = map.find("resource-key-0");
+    REQUIRE(first != map.cend());
+    REQUIRE(CountedValue::copies == entryCount);
+    CountedValue::copies = 0;
+
+    for (size_t i = 0; i < repeatedAliases; ++i) {
+      auto it = map.find("resource-key-" + std::to_string(i));
+      REQUIRE(it != map.cend());
+      it->second.value += entryCount;
+    }
+    for (auto it = map.begin(); it != map.end(); ++it) ++it->second.value;
+    REQUIRE(CountedValue::copies == 0); // no recopy of retained first states
+
+    map.revert();
+    REQUIRE(CountedValue::copies <= entryCount); // at most one restore copy per entry
+    for (size_t i = 0; i < entryCount; ++i) {
+      REQUIRE(std::as_const(map).at("resource-key-" + std::to_string(i)).value == i);
+    }
+    // Mutable acquisition traverses O(N * A) entries; this bound measures
+    // scalar value copies only, not lookup work or deep generic mapped values.
   }
 }
 

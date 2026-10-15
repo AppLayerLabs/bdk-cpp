@@ -48,7 +48,7 @@ uint256_t ERC20Wrapper::getUserBalance(const Address& token, const Address& user
 
 void ERC20Wrapper::withdraw(const Address& token, const uint256_t& value) {
   auto it = this->tokensAndBalances_.find(token);
-  if (it == this->tokensAndBalances_.end()) throw DynamicException("Token not found");
+  if (it == this->tokensAndBalances_.cend()) throw DynamicException("Token not found");
   auto itUser = it->second.find(this->getCaller());
   if (itUser == it->second.end()) throw DynamicException("User not found");
   if (itUser->second <= value) throw DynamicException("ERC20Wrapper: Not enough balance");
@@ -58,7 +58,7 @@ void ERC20Wrapper::withdraw(const Address& token, const uint256_t& value) {
 
 void ERC20Wrapper::transferTo(const Address& token, const Address& to, const uint256_t& value) {
   auto it = this->tokensAndBalances_.find(token);
-  if (it == this->tokensAndBalances_.end()) throw DynamicException("Token not found");
+  if (it == this->tokensAndBalances_.cend()) throw DynamicException("Token not found");
   auto itUser = it->second.find(this->getCaller());
   if (itUser == it->second.end()) throw DynamicException("User not found");
   if (itUser->second <= value) throw DynamicException("ERC20Wrapper: Not enough balance");

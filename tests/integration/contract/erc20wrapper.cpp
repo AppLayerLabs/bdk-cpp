@@ -143,5 +143,45 @@ namespace TERC20Wrapper {
       REQUIRE_THROWS(sdk.callFunction(erc20Wrapper, &ERC20Wrapper::transferTo, erc20, dest, uint256_t("250000000000000000")));
     }
   }
+
+  TEST_CASE(
+    "ERC20Wrapper estimateGas discards SafeUnorderedMap iterator mutations",
+    "[integration][contract][erc20wrapper][safeunorderedmap-host-regression]"
+  ) {
+    SDKTestSuite sdk = SDKTestSuite::createNewEnvironment(
+      "testERC20WrapperSafeUnorderedMapSimulationRollback"
+    );
+    const Address erc20 = sdk.deployContract<ERC20>(
+      std::string("TestToken"), std::string("TST"), uint8_t(18), uint256_t(1'000)
+    );
+    const Address erc20Wrapper = sdk.deployContract<ERC20Wrapper>();
+    const Address owner = sdk.getChainOwnerAccount().address;
+
+    sdk.callFunction(erc20, &ERC20::approve, erc20Wrapper, uint256_t(500));
+    sdk.callFunction(erc20Wrapper, &ERC20Wrapper::deposit, erc20, uint256_t(500));
+    REQUIRE(sdk.callViewFunction(
+      erc20Wrapper, &ERC20Wrapper::getUserBalance, erc20, owner
+    ) == uint256_t(500));
+
+    ERC20Wrapper::registerContract();
+    const Functor withdrawFunctor = ABI::FunctorEncoder::encode<Address, uint256_t>(
+      ContractReflectionInterface::getFunctionName(&ERC20Wrapper::withdraw)
+    );
+    Bytes callData;
+    Utils::appendBytes(callData, UintConv::uint32ToBytes(withdrawFunctor.value));
+    Utils::appendBytes(callData, ABI::Encoder::encodeData(erc20, uint256_t(100)));
+    Gas gas(1'000'000'000);
+
+    REQUIRE_NOTHROW(sdk.getState().estimateGas(
+      EncodedCallMessage(owner, erc20Wrapper, gas, uint256_t(0), callData)
+    ));
+
+    REQUIRE(sdk.callViewFunction(
+      erc20Wrapper, &ERC20Wrapper::getUserBalance, erc20, owner
+    ) == uint256_t(500));
+    REQUIRE(sdk.callViewFunction(
+      erc20, &ERC20::balanceOf, erc20Wrapper
+    ) == uint256_t(500));
+  }
 }
 
