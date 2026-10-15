@@ -17,6 +17,8 @@ See the LICENSE.txt file in the project root for more information.
 
 #include "utils/utils.h"
 
+#include <array>
+
 /**
  * Test cases
  * 
@@ -184,5 +186,106 @@ TEST_CASE("EVM Message Executor Tests", "[unit][contract][evmcontractexecutor]")
 
   //   env.executor.execute(EncodedCallMessage(accountAddress, delegatorAddress, gas, value, input));
   // }
+}
+
+namespace {
+  struct CallKindRecorder {
+    size_t calls = 0;
+
+    template<class Message> auto onMessage(Message&) {
+      ++calls;
+      if constexpr (concepts::CreateMessage<Message>) {
+        return Address{};
+      } else {
+        return Bytes{uint8_t(0x5a)};
+      }
+    }
+  };
+
+  struct CallKindHarness {
+    ExecutionContext::Storage storage;
+    ExecutionContext::Accounts accounts;
+    ExecutionContext::Contracts contracts;
+    ExecutionContext::EVMContracts evmContracts;
+    ExecutionContext context;
+    CallKindRecorder recorder;
+    EvmContractExecutor executor;
+    const Hash slot = bytes::hex("0x0000000000000000000000000000000000000000000000000000000000000001");
+    const Hash stored = bytes::hex("0x00000000000000000000000000000000000000000000000000000000000000a5");
+
+    CallKindHarness()
+      : context(ExecutionContext::Builder()
+          .storage(storage).accounts(accounts).contracts(contracts).evmContracts(evmContracts)
+          .blockGasLimit(500000).blockNumber(1).blockTimestamp(1).txIndex(0)
+          .chainId(uint256_t(1)).txGasPrice(uint256_t(0)).build()),
+        executor(AnyEncodedMessageHandler::from(recorder), context, nullptr, IndexingMode::DISABLED) {
+      accounts.emplace(ORIGIN_ADDRESS, Account(uint256_t(1000), uint64_t(7)));
+      storage.emplace(StorageKeyView(ORIGIN_ADDRESS, slot), stored);
+    }
+  };
+
+  evmc_message makeCallKindProbe(evmc_call_kind kind) {
+    static constexpr std::array<uint8_t, 2> input{0x12, 0x34};
+    evmc_message msg{};
+    msg.kind = kind;
+    msg.gas = 12345;
+    msg.sender.bytes[19] = 0x11;
+    msg.recipient.bytes[19] = 0x22;
+    msg.code_address.bytes[19] = 0x33;
+    msg.value.bytes[31] = 0x01;
+    msg.input_data = input.data();
+    msg.input_size = input.size();
+    return msg;
+  }
+
+  void requireRejectedWithoutEffects(CallKindHarness& harness, evmc_call_kind kind) {
+    const auto result = harness.executor.call(makeCallKindProbe(kind));
+    REQUIRE(result.status_code == EVMC_FAILURE);
+    REQUIRE(result.gas_left == 0);
+    REQUIRE(result.gas_refund == 0);
+    REQUIRE(result.output_data == nullptr);
+    REQUIRE(result.output_size == 0);
+    REQUIRE(harness.recorder.calls == 0);
+    REQUIRE(harness.accounts.size() == 1);
+    REQUIRE(harness.accounts.at(ORIGIN_ADDRESS)->balance == uint256_t(1000));
+    REQUIRE(harness.accounts.at(ORIGIN_ADDRESS)->nonce == 7);
+    REQUIRE(harness.storage.size() == 1);
+    REQUIRE(harness.context.retrieve(ORIGIN_ADDRESS, harness.slot) == harness.stored);
+    REQUIRE(harness.contracts.empty());
+    REQUIRE(harness.evmContracts.empty());
+    REQUIRE(harness.context.getEvents().empty());
+  }
+}
+
+TEST_CASE("EVMC CALLCODE is rejected before host mutation", "[unit][contract][evmcontractexecutor][evmc-call-kind-totality][evmc-callcode]") {
+  CallKindHarness harness;
+  requireRejectedWithoutEffects(harness, EVMC_CALLCODE);
+}
+
+TEST_CASE("EVMC EOFCREATE is rejected before host mutation", "[unit][contract][evmcontractexecutor][evmc-call-kind-totality][evmc-eofcreate]") {
+  CallKindHarness harness;
+  requireRejectedWithoutEffects(harness, EVMC_EOFCREATE);
+}
+
+TEST_CASE("EVMC future call kind 6 is rejected before host mutation", "[unit][contract][evmcontractexecutor][evmc-call-kind-totality][evmc-unknown-6]") {
+  CallKindHarness harness;
+  requireRejectedWithoutEffects(harness, static_cast<evmc_call_kind>(6));
+}
+
+TEST_CASE("EVMC future call kind 7 is rejected before host mutation", "[unit][contract][evmcontractexecutor][evmc-call-kind-totality][evmc-unknown-7]") {
+  CallKindHarness harness;
+  requireRejectedWithoutEffects(harness, static_cast<evmc_call_kind>(7));
+}
+
+TEST_CASE("EVMC CALL still reaches the existing host handler", "[unit][contract][evmcontractexecutor][evmc-call-kind-totality][evmc-valid-control]") {
+  CallKindHarness harness;
+  const auto result = harness.executor.call(makeCallKindProbe(EVMC_CALL));
+  REQUIRE(result.status_code == EVMC_SUCCESS);
+  REQUIRE(result.gas_left == 12345);
+  REQUIRE(result.gas_refund == 0);
+  REQUIRE(result.output_size == 1);
+  REQUIRE(result.output_data != nullptr);
+  REQUIRE(result.output_data[0] == uint8_t(0x5a));
+  REQUIRE(harness.recorder.calls == 1);
 }
 

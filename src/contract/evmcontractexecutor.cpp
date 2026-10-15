@@ -362,6 +362,18 @@ void EvmContractExecutor::set_transient_storage(const evmc::address &addr, const
 }
 
 evmc::Result EvmContractExecutor::call(const evmc_message& msg) noexcept {
+  // Reject kinds without a supported message mapping before constructing a
+  // message or invoking the handler. EVMC_FAILURE consumes the supplied gas.
+  switch (msg.kind) {
+    case EVMC_DELEGATECALL:
+    case EVMC_CALL:
+    case EVMC_CREATE:
+    case EVMC_CREATE2:
+      break;
+    default:
+      return evmc::Result(EVMC_FAILURE);
+  }
+
   Gas gas(msg.gas);
   const uint256_t value = EVMCConv::evmcUint256ToUint256(msg.value);
 
@@ -409,5 +421,5 @@ evmc::Result EvmContractExecutor::call(const evmc_message& msg) noexcept {
     return process(encodedMessage);
   }
 
-  std::unreachable();
+  return evmc::Result(EVMC_FAILURE);
 }
