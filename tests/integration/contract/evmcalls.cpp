@@ -582,6 +582,32 @@ namespace TNativeValueEvmCall {
   constexpr Address nonpayCaller = bytes::hex("0x000000000000000000000000000000000000b101");
   constexpr Address viewCaller = bytes::hex("0x000000000000000000000000000000000000b102");
   constexpr Address payableCaller = bytes::hex("0x000000000000000000000000000000000000b103");
+  constexpr Address specialAddress = bytes::hex("0x000000000000000000000000000000000000a103");
+
+  struct SpecialContract : DynamicContract {
+    uint256_t observedLocal = 0;
+    uint256_t observedAdapter = 0;
+    unsigned receives = 0;
+    unsigned fallbacks = 0;
+
+    SpecialContract() : DynamicContract("NativeValueSpecial", specialAddress, sender, 1) {}
+
+  protected:
+    void registerContractFunctions() override {}
+
+    void receive(const evmc_message& callInfo) override {
+      ++receives;
+      observedLocal = getValue();
+      observedAdapter = EVMCConv::evmcUint256ToUint256(callInfo.value);
+    }
+
+    Bytes fallback(const evmc_message& callInfo) override {
+      ++fallbacks;
+      observedLocal = getValue();
+      observedAdapter = EVMCConv::evmcUint256ToUint256(callInfo.value);
+      return Bytes{0x5a};
+    }
+  };
 
   struct TempRoot {
     std::filesystem::path path = std::filesystem::temp_directory_path() /
@@ -681,26 +707,44 @@ namespace TNativeValueEvmCall {
       return result;
     }
 
+    Outcome callNative(const Address& target, const uint256_t& value, const Bytes& input) {
+      Gas gas(3'000'000);
+      EncodedCallMessage msg(sender, target, gas, value, View<Bytes>(input));
+      Outcome result;
+      {
+        ContractHost host(vm.get(), chain.testStorage(), Hash{}, context);
+        try {
+          result.output = host.execute(msg);
+          result.succeeded = true;
+        } catch (const std::exception&) {
+          result.succeeded = false;
+        }
+      }
+      return result;
+    }
+
     uint256_t balance(const Address& address) const { return accounts.at(address)->balance; }
   };
 }
 
 TEST_CASE("EVM CALL to native functions enforces the forwarded value", "[native-value]") {
   using namespace TNativeValueEvmCall;
-  Fixture fixture;
   const uint256_t amount("4294967297"); // Detect truncation to 32 bits.
-  const auto startingBalance = fixture.balance(sender);
 
   for (const Address& caller : {nonpayCaller, viewCaller}) {
     CAPTURE(caller.hex(true).get());
+    Fixture fixture;
+    const auto startingBalance = fixture.balance(sender);
     const auto result = fixture.call(caller, amount);
-    REQUIRE_FALSE(result.succeeded);
-    REQUIRE(fixture.balance(sender) == startingBalance);
-    REQUIRE(fixture.balance(caller) == 0);
-    REQUIRE(fixture.balance(simpleAddress) == 0);
-    REQUIRE(fixture.context.getEvents().empty());
+    CHECK_FALSE(result.succeeded);
+    CHECK(fixture.balance(sender) == startingBalance);
+    CHECK(fixture.balance(caller) == 0);
+    CHECK(fixture.balance(simpleAddress) == 0);
+    CHECK(fixture.context.getEvents().empty());
   }
 
+  Fixture fixture;
+  const auto startingBalance = fixture.balance(sender);
   for (const Address& caller : {nonpayCaller, viewCaller}) {
     CAPTURE(caller.hex(true).get());
     const auto result = fixture.call(caller, 0);
@@ -719,4 +763,32 @@ TEST_CASE("EVM CALL to native functions enforces the forwarded value", "[native-
   REQUIRE(fixture.balance(payableCaller) == 0);
   REQUIRE(fixture.balance(wrapperAddress) == amount);
   REQUIRE(fixture.wrapper->balanceOf(payableCaller) == amount);
+}
+
+TEST_CASE("Native receive and fallback retain their distinct value-bearing routes", "[native-value]") {
+  using namespace TNativeValueEvmCall;
+  Fixture fixture;
+  auto special = std::make_unique<SpecialContract>();
+  auto* contract = special.get();
+  fixture.addNative(specialAddress, std::move(special));
+  const auto startingBalance = fixture.balance(sender);
+
+  const auto receive = fixture.callNative(specialAddress, uint256_t(11), Bytes{});
+  REQUIRE(receive.succeeded);
+  REQUIRE(receive.output.empty());
+  REQUIRE(contract->receives == 1);
+  REQUIRE(contract->fallbacks == 0);
+  REQUIRE(contract->observedLocal == 11);
+  CHECK(contract->observedAdapter == 11);
+  REQUIRE(fixture.balance(specialAddress) == 11);
+
+  const auto fallback = fixture.callNative(specialAddress, uint256_t(17), Bytes{0xfe, 0xed, 0xbe, 0xef});
+  REQUIRE(fallback.succeeded);
+  REQUIRE(fallback.output == Bytes{0x5a});
+  REQUIRE(contract->receives == 1);
+  REQUIRE(contract->fallbacks == 1);
+  REQUIRE(contract->observedLocal == 17);
+  CHECK(contract->observedAdapter == 17);
+  REQUIRE(fixture.balance(specialAddress) == 28);
+  REQUIRE(fixture.balance(sender) == startingBalance - 28);
 }

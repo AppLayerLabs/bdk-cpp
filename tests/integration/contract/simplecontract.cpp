@@ -8,10 +8,141 @@ See the LICENSE.txt file in the project root for more information.
 #include "libs/catch2/catch_amalgamated.hpp"
 
 #include "contract/templates/simplecontract.h"
+#include "contract/templates/nativewrapper.h"
+#include "contract/contracthost.h"
+#include "evmone/evmone.h"
 
 #include "../../sdktestsuite.hpp"
 
 namespace TSimpleContract {
+  TEST_CASE("Direct encoded native value admission and rollback", "[integration][contract][native-value]") {
+    // Construct only local storage. Blockchain::start(), which launches Comet
+    // and RPC, is deliberately absent from this direct ContractHost fixture.
+    struct OfflineChain final : Blockchain {
+      using Blockchain::Blockchain;
+      Storage& storage() { return storage_; }
+    };
+    const std::string root = Utils::getTestDumpPath() + "/directEncodedNativeValueOffline";
+    std::filesystem::remove_all(root);
+    OfflineChain chain(SDKTestSuite::getOptionsForTest(root), "direct-native-value-offline");
+    std::unique_ptr<evmc_vm, void(*)(evmc_vm*)> vm(evmc_create_evmone(), evmc_destroy);
+    REQUIRE(vm != nullptr);
+
+    const Address owner = SDKTestSuite::chainOwnerAccount().address;
+    const Address simple = Address(Hex::toBytes("0x0000000000000000000000000000000000000101"));
+    const Address wrapper = Address(Hex::toBytes("0x0000000000000000000000000000000000000102"));
+    const uint256_t value("4294967297");
+    const uint256_t ownerInitial("1000000000000000000000");
+    ExecutionContext::Storage slots;
+    ExecutionContext::Accounts accounts;
+    ExecutionContext::Contracts contracts;
+    ExecutionContext::EVMContracts evmContracts;
+    accounts.emplace(owner, NonNullUniquePtr<Account>(ownerInitial, uint64_t(0)));
+    accounts.emplace(simple, NonNullUniquePtr<Account>(uint256_t(0), uint64_t(1)));
+    accounts.emplace(wrapper, NonNullUniquePtr<Account>(uint256_t(0), uint64_t(1)));
+    accounts.at(simple)->contractType = ContractType::CPP;
+    accounts.at(wrapper)->contractType = ContractType::CPP;
+    auto simpleContract = std::make_unique<SimpleContract>(
+      std::string("before"), uint256_t(7),
+      std::make_tuple(std::string("tuple"), uint256_t(11)), simple, owner, uint64_t(8080));
+    auto* simplePtr = simpleContract.get();
+    contracts.emplace(simple, std::move(simpleContract));
+    auto nativeWrapper = std::make_unique<NativeWrapper>(
+      std::string("Wrapped"), std::string("W"), uint8_t(18), wrapper, owner, uint64_t(8080));
+    auto* wrapperPtr = nativeWrapper.get();
+    contracts.emplace(wrapper, std::move(nativeWrapper));
+
+    const auto encodedSelector = [] (const auto& method) {
+      const auto selector = ABI::FunctorEncoder::encode<>(
+        ContractReflectionInterface::getFunctionName(method));
+      Bytes data;
+      Utils::appendBytes(data, UintConv::uint32ToBytes(selector.value));
+      return data;
+    };
+    SimpleContract::registerContract();
+    NativeWrapper::registerContract();
+    const Bytes depositData = encodedSelector(&NativeWrapper::deposit);
+    const Bytes viewData = encodedSelector(&SimpleContract::getName);
+    Bytes writeData;
+    const auto writeSelector = ABI::FunctorEncoder::encode<std::string>(
+      ContractReflectionInterface::getFunctionName(&SimpleContract::setName));
+    Utils::appendBytes(writeData, UintConv::uint32ToBytes(writeSelector.value));
+    Utils::appendBytes(writeData, ABI::Encoder::encodeData<std::string>(std::string("forbidden")));
+
+    const auto call = [&] (const Address& target, const uint256_t& sent, const Bytes& data, bool staticCall = false) {
+      ExecutionContext context = ExecutionContext::Builder()
+        .storage(slots).accounts(accounts).contracts(contracts).evmContracts(evmContracts)
+        .blockGasLimit(1'000'000).blockNumber(1).blockTimestamp(1).txIndex(0)
+        .blockCoinbase(Address{}).txOrigin(owner).blockHash(Hash{}).txHash(Hash{})
+        .chainId(uint256_t(8080)).txGasPrice(uint256_t(0)).build();
+      Gas gas(1'000'000);
+      bool succeeded = false;
+      {
+        ContractHost host(vm.get(), chain.storage(), Hash{}, context);
+        try {
+          if (staticCall) {
+            EncodedStaticCallMessage msg(owner, target, gas, View<Bytes>(data));
+            host.execute(msg);
+          } else {
+            EncodedCallMessage msg(owner, target, gas, sent, View<Bytes>(data));
+            host.execute(msg);
+          }
+          succeeded = true;
+        } catch (const std::exception&) {
+          // ContractHost's destructor rolls the entire failed frame back.
+        }
+      }
+      return succeeded;
+    };
+    const auto events = [&] { return chain.storage().events().getEvents({}, 100).size(); };
+
+    // Payable V reaches both the transfer and BaseContract::getValue() mint.
+    REQUIRE(call(wrapper, value, depositData));
+    REQUIRE(accounts.at(wrapper)->balance == value);
+    REQUIRE(wrapperPtr->balanceOf(owner) == value);
+    REQUIRE(accounts.at(owner)->balance == ownerInitial - value);
+
+    // NonPayable V must not retain its transfer, SafeString write or event.
+    const size_t eventCount = events();
+    CHECK_FALSE(call(simple, value, writeData));
+    CHECK(accounts.at(simple)->balance == 0);
+    CHECK(accounts.at(owner)->balance == ownerInitial - value);
+    CHECK(simplePtr->getName() == "before");
+    CHECK(events() == eventCount);
+
+    // View is a separate ordinary CALL rejection, distinct from STATICCALL.
+    CHECK_FALSE(call(simple, value, viewData));
+    CHECK(accounts.at(simple)->balance == 0);
+    CHECK(accounts.at(owner)->balance == ownerInitial - value);
+    CHECK(simplePtr->getName() == "before");
+    CHECK(events() == eventCount);
+
+    // SimpleContract declares neither receive nor fallback. Both unmatched
+    // paths retain their default rejection policy and must undo the transfer.
+    const uint256_t beforeSpecialOwner = accounts.at(owner)->balance;
+    const uint256_t beforeSpecialSimple = accounts.at(simple)->balance;
+    const size_t beforeSpecialEvents = events();
+    CHECK_FALSE(call(simple, value, Bytes{}));
+    CHECK(accounts.at(owner)->balance == beforeSpecialOwner);
+    CHECK(accounts.at(simple)->balance == beforeSpecialSimple);
+    CHECK_FALSE(call(simple, value, Bytes{0xde, 0xad, 0xbe, 0xef}));
+    CHECK(accounts.at(owner)->balance == beforeSpecialOwner);
+    CHECK(accounts.at(simple)->balance == beforeSpecialSimple);
+    CHECK(events() == beforeSpecialEvents);
+
+    // A failed frame cannot leave stale admission metadata in later frames.
+    REQUIRE(call(simple, 0, viewData));
+    REQUIRE(call(simple, 0, viewData, true));
+    CHECK_FALSE(call(simple, 0, writeData, true));
+    const size_t eventsBeforeZeroWrite = events();
+    REQUIRE(call(simple, 0, writeData));
+    REQUIRE(simplePtr->getName() == "forbidden");
+    REQUIRE(events() == eventsBeforeZeroWrite + 1);
+    REQUIRE(call(wrapper, value, depositData));
+    CHECK(accounts.at(wrapper)->balance == value * 2);
+    CHECK(wrapperPtr->balanceOf(owner) == value * 2);
+  }
+
   TEST_CASE("SimpleContract class", "[integration][contract][simplecontract]") {
     SECTION("SimpleContract creation and dump") {
       Address simpleContract;
