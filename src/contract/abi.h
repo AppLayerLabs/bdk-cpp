@@ -12,6 +12,7 @@ See the LICENSE.txt file in the project root for more information.
 #include "../utils/uintconv.h"
 #include "../utils/strconv.h"
 #include "../utils/utils.h" // FunctionTypes, libs/json.hpp -> string
+#include <limits>
 
 /// Namespace for Solidity ABI-related operations.
 namespace ABI {
@@ -863,6 +864,90 @@ namespace ABI {
 
   /// Namespace for ABI-decoding functions.
   namespace Decoder {
+    // The limits are expressed in ABI words and bytes, independently of host object size.
+    // Each root decode owns one context; recursive frames and revisited tails share it.
+    struct DecodeContext {
+      size_t elements = 0;
+      size_t logicalBytes = 0;
+      size_t work = 0;
+      size_t depth = 0;
+      size_t elementLimit;
+      size_t byteLimit;
+      size_t workLimit;
+      static constexpr size_t depthLimit = 64;
+
+      static size_t scaled(size_t n, size_t factor, size_t extra) {
+        if (n > (std::numeric_limits<size_t>::max() - extra) / factor)
+          return std::numeric_limits<size_t>::max();
+        return n * factor + extra;
+      }
+
+      explicit DecodeContext(size_t rootSize)
+        : elementLimit(scaled(rootSize / 32, 8, 64)),
+          byteLimit(scaled(rootSize, 2, 1024)),
+          workLimit(scaled(rootSize / 32, 16, 64)) {}
+
+      static void charge(size_t& used, size_t amount, size_t limit) {
+        if (used > limit || amount > limit - used)
+          throw std::length_error("ABI decode budget exceeded");
+        used += amount;
+      }
+      void addElements(size_t n) { charge(elements, n, elementLimit); }
+      void addBytes(size_t n) { charge(logicalBytes, n, byteLimit); }
+      void addWork(size_t n = 1) { charge(work, n, workLimit); }
+    };
+
+    struct DecodeFrame {
+      DecodeContext& context;
+      explicit DecodeFrame(DecodeContext& ctx) : context(ctx) {
+        if (ctx.depth >= DecodeContext::depthLimit)
+          throw std::length_error("ABI nesting limit exceeded");
+        ++ctx.depth;
+        ctx.addWork();
+      }
+      ~DecodeFrame() { --context.depth; }
+    };
+
+    inline void requireRange(const View<Bytes>& bytes, uint64_t start, size_t length) {
+      if (start > bytes.size() || length > bytes.size() - static_cast<size_t>(start))
+        throw std::length_error("ABI data out of range");
+    }
+
+    inline size_t readSizeWord(const View<Bytes>& bytes, uint64_t start, DecodeContext& context) {
+      requireRange(bytes, start, 32);
+      context.addWork();
+      size_t value = 0;
+      for (size_t i = 0; i < 32; ++i) {
+        const size_t digit = bytes[static_cast<size_t>(start) + i];
+        if (value > (std::numeric_limits<size_t>::max() - digit) / 256)
+          throw std::length_error("ABI structural word exceeds machine size");
+        value = value * 256 + digit;
+      }
+      return value;
+    }
+
+    inline size_t readOffset(const View<Bytes>& bytes, uint64_t& index, DecodeContext& context) {
+      const size_t offset = readSizeWord(bytes, index, context);
+      index = static_cast<uint64_t>(static_cast<size_t>(index) + 32);
+      requireRange(bytes, offset, 0);
+      return offset;
+    }
+
+    inline size_t checkedProduct(size_t count, size_t width) {
+      if (width && count > std::numeric_limits<size_t>::max() / width)
+        throw std::length_error("ABI head size overflow");
+      return count * width;
+    }
+
+    template<typename T> constexpr size_t minimumHeadBytes();
+    template<typename T, size_t... I> constexpr size_t tupleMinimumHeadBytes(std::index_sequence<I...>) {
+      return (size_t(0) + ... + minimumHeadBytes<std::tuple_element_t<I, T>>());
+    }
+    template<typename T> constexpr size_t minimumHeadBytes() {
+      if constexpr (isTuple<T>::value && !isDynamic<T>())
+        return tupleMinimumHeadBytes<T>(std::make_index_sequence<std::tuple_size_v<T>>{});
+      else return 32;
+    }
     /**
      * Decode a uint256.
      * @param bytes The data string to decode.
@@ -884,7 +969,7 @@ namespace ABI {
     /// @cond
     // General template for bytes to type decoding
     template<typename T, typename Enable = void> struct TypeDecoder {
-      static T decode(const View<Bytes>&, const uint64_t&) {
+      static T decode(const View<Bytes>&, uint64_t&, DecodeContext&) {
         static_assert(always_false<T>, "TypeName specialization for this type is not defined");
         return T();
       }
@@ -892,8 +977,10 @@ namespace ABI {
 
     // Specialization for default solidity types
     template <> struct TypeDecoder<Address> {
-      static Address decode(const View<Bytes>& bytes, uint64_t& index) {
-        if (index + 32 > bytes.size()) throw std::length_error("Data too short for address");
+      static Address decode(const View<Bytes>& bytes, uint64_t& index, DecodeContext& context) {
+        requireRange(bytes, index, 32);
+        context.addWork();
+        context.addBytes(32);
         auto result = Address(bytes.subspan(index + 12, 20));
         index += 32;
         return result;
@@ -901,8 +988,10 @@ namespace ABI {
     };
 
     template <> struct TypeDecoder<Hash> {
-      static Hash decode(const View<Bytes>& bytes, uint64_t& index) {
-        if (index + 32 > bytes.size()) { throw std::length_error("Data too short for hash"); }
+      static Hash decode(const View<Bytes>& bytes, uint64_t& index, DecodeContext& context) {
+        requireRange(bytes, index, 32);
+        context.addWork();
+        context.addBytes(32);
         auto result = Hash(bytes.subspan(index, 32));
         index += 32;
         return result;
@@ -910,8 +999,10 @@ namespace ABI {
     };
 
     template <> struct TypeDecoder<bool> {
-      static bool decode(const View<Bytes>& bytes, uint64_t& index) {
-        if (index + 32 > bytes.size()) throw std::length_error("Data too short for bool");
+      static bool decode(const View<Bytes>& bytes, uint64_t& index, DecodeContext& context) {
+        requireRange(bytes, index, 32);
+        context.addWork();
+        context.addBytes(32);
         bool result = (bytes[index + 31] == 0x01);
         index += 32;
         return result;
@@ -919,35 +1010,23 @@ namespace ABI {
     };
 
     template <> struct TypeDecoder<Bytes> {
-      static Bytes decode(const View<Bytes>& bytes, uint64_t& index) {
-        if (index + 32 > bytes.size()) throw std::length_error("Data too short for bytes");
-        Bytes tmp(bytes.begin() + index, bytes.begin() + index + 32);
-        uint64_t bytesStart = Utils::fromBigEndian<uint64_t>(tmp);
-        index += 32;
-
-        // Get bytes length
-        tmp.clear();
-        if (bytesStart + 32 > bytes.size()) throw std::length_error("Data too short for bytes");
-        tmp.insert(tmp.end(), bytes.begin() + bytesStart, bytes.begin() + bytesStart + 32);
-        uint64_t bytesLength = Utils::fromBigEndian<uint64_t>(tmp);
-
-        // Size sanity check
-        if (bytesStart + 32 + bytesLength > bytes.size()) throw std::length_error("Data too short for bytes");
-
-        // Get bytes data
-        tmp.clear();
-        tmp.insert(tmp.end(), bytes.begin() + bytesStart + 32, bytes.begin() + bytesStart + 32 + bytesLength);
-        return tmp;
+      static Bytes decode(const View<Bytes>& bytes, uint64_t& index, DecodeContext& context) {
+        const size_t bytesStart = readOffset(bytes, index, context);
+        const size_t bytesLength = readSizeWord(bytes, bytesStart, context);
+        const size_t dataStart = bytesStart + 32;
+        requireRange(bytes, dataStart, bytesLength);
+        context.addBytes(bytesLength);
+        return Bytes(bytes.begin() + dataStart, bytes.begin() + dataStart + bytesLength);
       }
     };
 
     template<size_t N> struct TypeDecoder<FixedBytes<N>> {
       static_assert(N <= 32);
 
-      static FixedBytes<N> decode(const View<Bytes>& bytes, uint64_t& index) {
-        if (index + 32 > bytes.size())
-          throw std::length_error("Data too short for bytes");
-
+      static FixedBytes<N> decode(const View<Bytes>& bytes, uint64_t& index, DecodeContext& context) {
+        requireRange(bytes, index, 32);
+        context.addWork();
+        context.addBytes(32);
         FixedBytes<N> result;
         std::ranges::copy(bytes.subspan(index, N), result.begin());
         return result;
@@ -955,25 +1034,13 @@ namespace ABI {
     };
 
     template <> struct TypeDecoder<std::string> {
-      static std::string decode(const View<Bytes>& bytes, uint64_t& index) {
-        if (index + 32 > bytes.size()) throw std::length_error("Data too short for string 1");
-        std::string tmp(bytes.begin() + index, bytes.begin() + index + 32);
-        uint64_t bytesStart = Utils::fromBigEndian<uint64_t>(tmp);
-        index += 32;  // Move index to next 32 bytes
-
-        // Get bytes length
-        tmp.clear();
-        if (bytesStart + 32 > bytes.size()) throw std::length_error("Data too short for string 2");
-        tmp.insert(tmp.end(), bytes.begin() + bytesStart, bytes.begin() + bytesStart + 32);
-        uint64_t bytesLength = Utils::fromBigEndian<uint64_t>(tmp);
-
-        // Size sanity check
-        if (bytesStart + 32 + bytesLength > bytes.size()) throw std::length_error("Data too short for string 3");
-
-        // Get bytes data
-        tmp.clear();
-        tmp.insert(tmp.end(), bytes.begin() + bytesStart + 32, bytes.begin() + bytesStart + 32 + bytesLength);
-        return tmp;
+      static std::string decode(const View<Bytes>& bytes, uint64_t& index, DecodeContext& context) {
+        const size_t bytesStart = readOffset(bytes, index, context);
+        const size_t bytesLength = readSizeWord(bytes, bytesStart, context);
+        const size_t dataStart = bytesStart + 32;
+        requireRange(bytes, dataStart, bytesLength);
+        context.addBytes(bytesLength);
+        return std::string(bytes.begin() + dataStart, bytes.begin() + dataStart + bytesLength);
       }
     };
 
@@ -992,7 +1059,9 @@ namespace ABI {
       std::is_same_v<T, int224_t> || std::is_same_v<T, int232_t> || std::is_same_v<T, int240_t> ||
       std::is_same_v<T, int248_t> || std::is_same_v<T, int256_t>
     struct TypeDecoder<T> {
-      static T decode(const View<Bytes>& bytes, uint64_t& index) {
+      static T decode(const View<Bytes>& bytes, uint64_t& index, DecodeContext& context) {
+        context.addWork();
+        context.addBytes(32);
         return static_cast<T>(decodeInt(bytes, index));
       }
     };
@@ -1012,26 +1081,30 @@ namespace ABI {
       std::is_same_v<T, uint224_t> || std::is_same_v<T, uint232_t> || std::is_same_v<T, uint240_t> ||
       std::is_same_v<T, uint248_t> || std::is_same_v<T, uint256_t>
     struct TypeDecoder<T> {
-        static T decode(const View<Bytes>& bytes, uint64_t& index) {
+        static T decode(const View<Bytes>& bytes, uint64_t& index, DecodeContext& context) {
+          context.addWork();
+          context.addBytes(32);
           return static_cast<T>(decodeUint(bytes, index));
         }
     };
 
     // Specialization for enum types
     template <typename T> requires std::is_enum_v<T> struct TypeDecoder<T> {
-      static T decode(const View<Bytes>& bytes, uint64_t& index) {
+      static T decode(const View<Bytes>& bytes, uint64_t& index, DecodeContext& context) {
+        context.addWork();
+        context.addBytes(32);
         return static_cast<T>(decodeUint(bytes, index));
       }
     };
 
     // Forward declaration of TypeDecode<std::vector<T>> so TypeDecoder<std::tuple<Ts...>> can see it.
     template <typename T> requires isVectorV<T> struct TypeDecoder<T> {
-      static T decode(const View<Bytes>& bytes, uint64_t& index);
+      static T decode(const View<Bytes>& bytes, uint64_t& index, DecodeContext& context);
     };
 
     // Forward declaration of TypeDecode<std::array<T,N>> so TypeDecoder<std::tuple<Ts...>> can see it.
     template <typename T> requires isArrayV<T> struct TypeDecoder<T> {
-      static T decode(const View<Bytes>& bytes, uint64_t& index);
+      static T decode(const View<Bytes>& bytes, uint64_t& index, DecodeContext& context);
     };
 
     /**
@@ -1043,85 +1116,73 @@ namespace ABI {
      * @param index The point on the encoded string to start decoding.
      * @param ret The tuple object to "return". Needs to be a reference and created outside the function due to recursion.
      */
-    template<typename TupleLike, size_t I = 0> void decodeTuple(const View<Bytes>& bytes, uint64_t& index, TupleLike& ret) {
+    template<typename TupleLike, size_t I = 0> void decodeTuple(const View<Bytes>& bytes, uint64_t& index, TupleLike& ret, DecodeContext& context) {
       if constexpr (I < std::tuple_size_v<TupleLike>) {
         using SelectedType = typename std::tuple_element<I, TupleLike>::type;
-        std::get<I>(ret) = TypeDecoder<SelectedType>::decode(bytes, index);
-        decodeTuple<TupleLike, I + 1>(bytes, index, ret);
+        std::get<I>(ret) = TypeDecoder<SelectedType>::decode(bytes, index, context);
+        decodeTuple<TupleLike, I + 1>(bytes, index, ret, context);
       }
     }
 
     // Specialization for std::tuple<Ts...>
     template <typename T> requires isTuple<T>::value struct TypeDecoder<T> {
-      static T decode(const View<Bytes>& bytes, uint64_t& index) {
+      static T decode(const View<Bytes>& bytes, uint64_t& index, DecodeContext& context) {
+        DecodeFrame frame(context);
         T ret;
         if constexpr (isTupleOfDynamicTypes<T>::value) {
-          if (index + 32 > bytes.size()) throw std::length_error("Data too short for tuple of dynamic types");
-          Bytes tmp(bytes.begin() + index, bytes.begin() + index + 32);
-          uint64_t offset = Utils::fromBigEndian<uint64_t>(tmp);
-          index += 32;
+          const size_t offset = readOffset(bytes, index, context);
           uint64_t newIndex = 0;
           auto view = bytes.subspan(offset);
-          decodeTuple<T>(view, newIndex, ret);
+          decodeTuple<T>(view, newIndex, ret, context);
           return ret;
         }
-        if (index + 32 * std::tuple_size_v<T> > bytes.size()) throw std::length_error("Data too short for tuple");
-        decodeTuple<T>(bytes, index, ret);
+        requireRange(bytes, index, minimumHeadBytes<T>());
+        decodeTuple<T>(bytes, index, ret, context);
         return ret;
       }
     };
 
     /// Specialization for std::vector<T>
-    template <typename T> requires isVectorV<T> T TypeDecoder<T>::decode(const View<Bytes>& bytes, uint64_t& index) {
+    template <typename T> requires isVectorV<T> T TypeDecoder<T>::decode(const View<Bytes>& bytes, uint64_t& index, DecodeContext& context) {
+      DecodeFrame frame(context);
       using ElementType = vectorElementTypeT<T>;
-      std::vector<ElementType> retVector;
-
-      // Get array offset
-      if (index + 32 > bytes.size()) throw std::length_error("Data too short for vector");
-      Bytes tmp(bytes.begin() + index, bytes.begin() + index + 32);
-      uint64_t arrayStart = Utils::fromBigEndian<uint64_t>(tmp);
-      index += 32;
-
-      // Get array length
-      tmp.clear();
-      if (arrayStart + 32 > bytes.size()) throw std::length_error("Data too short for vector");
-      tmp.insert(tmp.end(), bytes.begin() + arrayStart, bytes.begin() + arrayStart + 32);
-      uint64_t arrayLength = Utils::fromBigEndian<uint64_t>(tmp);
-
-      if (arrayStart + 32 > bytes.size()) throw std::length_error("Data too short for vector");
+      const size_t arrayStart = readOffset(bytes, index, context);
+      const size_t arrayLength = readSizeWord(bytes, arrayStart, context);
+      const size_t elementBase = arrayStart + 32;
+      requireRange(bytes, elementBase, 0);
       uint64_t newIndex = 0;
-      auto view = bytes.subspan(arrayStart + 32);
-      for (uint64_t i = 0; i < arrayLength; i++) {
-        retVector.emplace_back(TypeDecoder<ElementType>::decode(view, newIndex)); // Hic sunt recursis
+      auto view = bytes.subspan(elementBase);
+      requireRange(view, 0, checkedProduct(arrayLength, minimumHeadBytes<ElementType>()));
+      context.addElements(arrayLength);
+      context.addBytes(checkedProduct(arrayLength, 32));
+      std::vector<ElementType> retVector;
+      if (arrayLength > retVector.max_size()) throw std::length_error("ABI vector too large");
+      for (size_t i = 0; i < arrayLength; ++i) {
+        context.addWork();
+        retVector.emplace_back(TypeDecoder<ElementType>::decode(view, newIndex, context));
       }
       return retVector;
     };
 
     /// Specialization for std::array<T,N>
-    template <typename T> requires isArrayV<T> T TypeDecoder<T>::decode(const View<Bytes>& bytes, uint64_t& index) {
+    template <typename T> requires isArrayV<T> T TypeDecoder<T>::decode(const View<Bytes>& bytes, uint64_t& index, DecodeContext& context) {
+      DecodeFrame frame(context);
       using ElementType = arrayElementTypeT<T>;
-      // Get the size of the array
       constexpr size_t argumentArrSize = std::tuple_size_v<T>;
-      std::array<ElementType, argumentArrSize> retArray;
-
-      // Get array offset
-      if (index + 32 > bytes.size()) throw std::length_error("Data too short for array");
-      Bytes tmp(bytes.begin() + index, bytes.begin() + index + 32);
-      uint64_t arrayStart = Utils::fromBigEndian<uint64_t>(tmp);
-      index += 32;
-
-      // Get array length
-      tmp.clear();
-      if (arrayStart + 32 > bytes.size()) throw std::length_error("Data too short for array");
-      tmp.insert(tmp.end(), bytes.begin() + arrayStart, bytes.begin() + arrayStart + 32);
-      uint64_t arrayLength = Utils::fromBigEndian<uint64_t>(tmp);
-
+      const size_t arrayStart = readOffset(bytes, index, context);
+      const size_t arrayLength = readSizeWord(bytes, arrayStart, context);
       if (arrayLength != argumentArrSize) throw std::length_error("Array length does not match the expected size");
-      if (arrayStart + 32 > bytes.size()) throw std::length_error("Data too short for array");
+      const size_t elementBase = arrayStart + 32;
+      requireRange(bytes, elementBase, 0);
       uint64_t newIndex = 0;
-      auto view = bytes.subspan(arrayStart + 32);
-      for (uint64_t i = 0; i < arrayLength; i++) {
-        retArray[i] = TypeDecoder<ElementType>::decode(view, newIndex); // Hic sunt recursis
+      auto view = bytes.subspan(elementBase);
+      requireRange(view, 0, checkedProduct(arrayLength, minimumHeadBytes<ElementType>()));
+      context.addElements(arrayLength);
+      context.addBytes(checkedProduct(arrayLength, 32));
+      std::array<ElementType, argumentArrSize> retArray;
+      for (size_t i = 0; i < arrayLength; ++i) {
+        context.addWork();
+        retArray[i] = TypeDecoder<ElementType>::decode(view, newIndex, context);
       }
       return retArray;
     };
@@ -1130,7 +1191,7 @@ namespace ABI {
     /// Specialization of decodeTupleHelper() for when tuple index is the last one
     template<std::size_t Index = 0, typename... Args>
     requires (Index == sizeof...(Args))
-    void decodeTupleHelper(const View<Bytes>&, const uint64_t&, std::tuple<Args...>&) {
+    void decodeTupleHelper(const View<Bytes>&, const uint64_t&, std::tuple<Args...>&, DecodeContext&) {
       // End of recursion, do nothing
     }
 
@@ -1144,11 +1205,11 @@ namespace ABI {
      */
     template<std::size_t Index = 0, typename... Args>
     requires (Index < sizeof...(Args))
-    void decodeTupleHelper(const View<Bytes>& encodedData, uint64_t& index, std::tuple<Args...>& tuple) {
+    void decodeTupleHelper(const View<Bytes>& encodedData, uint64_t& index, std::tuple<Args...>& tuple, DecodeContext& context) {
       // TODO: Technically, we could pass std::get<Index>(tuple) as a reference to decode<>().
       // But, it is worth to reduce code readability for a few nanoseconds? Need to benchmark.
-      std::get<Index>(tuple) = TypeDecoder<std::tuple_element_t<Index, std::tuple<Args...>>>::decode(encodedData, index);
-      decodeTupleHelper<Index + 1, Args...>(encodedData, index, tuple);
+      std::get<Index>(tuple) = TypeDecoder<std::tuple_element_t<Index, std::tuple<Args...>>>::decode(encodedData, index, context);
+      decodeTupleHelper<Index + 1, Args...>(encodedData, index, tuple, context);
     }
 
     /**
@@ -1160,11 +1221,13 @@ namespace ABI {
      */
     template<typename... Args>
     inline std::tuple<Args...> decodeData(const View<Bytes>& encodedData, uint64_t index = 0) {
+      requireRange(encodedData, index, 0);
+      DecodeContext context(encodedData.size());
       if constexpr (sizeof...(Args) == 0) {
         return std::tuple<>();
       } else {
         std::tuple<Args...> ret;
-        decodeTupleHelper<0, Args...>(encodedData, index, ret);
+        decodeTupleHelper<0, Args...>(encodedData, index, ret, context);
         return ret;
       }
     }
