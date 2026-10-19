@@ -80,15 +80,19 @@ class DynamicContract : public BaseContract {
     void registerFunction(
       const Functor& functor, const std::function<Bytes(const evmc_message& tx)>& f, const FunctionTypes& type
     ) {
+      if (type != FunctionTypes::NonPayable && type != FunctionTypes::Payable && type != FunctionTypes::View) {
+        throw DynamicException("Invalid function type for registerFunction.");
+      }
       this->evmFunctions_[functor] = f;
+      this->nonpayableFunctions_.erase(functor);
+      this->payableFunctions_.erase(functor);
+      this->viewFunctions_.erase(functor);
       if (type == FunctionTypes::NonPayable) {
         this->nonpayableFunctions_.insert(functor);
       } else if (type == FunctionTypes::Payable) {
         this->payableFunctions_.insert(functor);
-      } else if (type == FunctionTypes::View) {
-        this->viewFunctions_.insert(functor);
       } else {
-        throw DynamicException("Invalid function type for registerFunction.");
+        this->viewFunctions_.insert(functor);
       }
     }
 

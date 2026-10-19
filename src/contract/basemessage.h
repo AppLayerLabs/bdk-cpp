@@ -62,7 +62,7 @@ public:
   constexpr const uint256_t& value() const { return value_; }
 
 private:
-  const uint256_t& value_;
+  const uint256_t value_;
 };
 
 class InputField {
