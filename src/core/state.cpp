@@ -821,6 +821,13 @@ bool State::validateTransactionInternal(const TxBlock& tx, bool affectsMempool, 
     mm = &mempoolModel_;
   }
 
+  // Pending nonces are keyed by uint64_t. Boost's checked conversion of a
+  // larger parsed nonce throws, so reject it before any canonical-model lookup.
+  const uint256_t txNonce = tx.getNonce();
+  if (txNonce > uint256_t(std::numeric_limits<uint64_t>::max())) {
+    return false;
+  }
+
   // Iterators specific for looking up the tx into the state's mempoolModel_
   // (and NOT the custom MM, if any)
   MempoolModelIt stateFromIt = mempoolModel_.find(tx.getFrom());
@@ -918,7 +925,6 @@ bool State::validateTransactionInternal(const TxBlock& tx, bool affectsMempool, 
   const uint256_t accBalance = accountIt->second->balance;
   const uint256_t accNonce = accountIt->second->nonce;
 
-  const uint256_t txNonce = tx.getNonce();
   const uint64_t txNonceUint64 = static_cast<uint64_t>(txNonce);
 
   // If a block has multiple transactions for the same account within it, then

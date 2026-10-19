@@ -280,6 +280,129 @@ bool blockchainCheckDeposit(
  */
 namespace TBlockchain {
   auto createTestDumpPath = SDKTestSuite::createTestDumpPath;
+  TEST_CASE("High nonce rejection preserves pending models and accounts", "[integration][core][nonce-admission-edge]") {
+    // A direct State check needs no running Comet process or RPC endpoint.
+    const std::string dumpPath = createTestDumpPath("FullNonceAdmission");
+    const Options options = SDKTestSuite::getOptionsForTest(
+      dumpPath, false, "", SDKTestSuite::getTestPort(), SDKTestSuite::getTestPort(),
+      0, 1, {}, 0
+    );
+    Blockchain blockchain(options, dumpPath);
+
+    const Bytes validatorKeyBytes = base64::decode_into<Bytes>(cometTestKeys[0].priv_key);
+    const PrivKey validatorKey(validatorKeyBytes);
+    const Bytes validatorPubKey = Secp256k1::toPub(validatorKey).asBytes();
+    Bytes appHash;
+    blockchain.initChain(0, std::to_string(options.getChainID()), {}, 1,
+                         {{validatorPubKey, 10}}, appHash);
+
+    const TestAccount sender(PrivKey(Hex::toBytes(
+      "b9cabd91158568020828a524ccd77e3500ed1d83c0bd07b402db9444bd951484"
+    )));
+    const Address recipient(Hex::toBytes("0x000000000000000000000000000000000000dead"));
+    const uint256_t balance("1000000000000000000");
+    const uint256_t cost("21000000000000"); // 21,000 gas at a cap of 1,000,000,000.
+    const uint256_t nonce2To64("18446744073709551616");
+    const uint256_t nonce2To64Plus1("18446744073709551617");
+    blockchain.state().setBalance(sender.address, balance);
+    REQUIRE(blockchain.state().getNativeNonce(sender.address) == 0);
+    REQUIRE(blockchain.state().getNativeBalance(sender.address) == balance);
+    const uint256_t recipientBalance = blockchain.state().getNativeBalance(recipient);
+
+    auto signedAndParsed = [&](const uint256_t& nonce) {
+      const TxBlock signedTx(recipient, sender.address, {}, options.getChainID(),
+                             nonce, 0, 0, 1000000000, 21000, sender.privKey);
+      const Bytes wire = signedTx.rlpSerialize();
+      const TxBlock parsed(wire, options.getChainID());
+      REQUIRE(parsed.getNonce() == nonce);
+      REQUIRE(parsed.getFrom() == sender.address);
+      REQUIRE(parsed.rlpSerialize() == wire);
+      REQUIRE(parsed.hash() == signedTx.hash());
+      return parsed;
+    };
+
+    const TxBlock pending0 = signedAndParsed(0);
+    const TxBlock ordinary1 = signedAndParsed(1);
+    const TxBlock high0 = signedAndParsed(nonce2To64);
+    const TxBlock high1 = signedAndParsed(nonce2To64Plus1);
+    REQUIRE(pending0.hash() != ordinary1.hash());
+    REQUIRE(pending0.hash() != high0.hash());
+    REQUIRE(pending0.hash() != high1.hash());
+    REQUIRE(high0.hash() != high1.hash());
+
+    MempoolModel seeded;
+    REQUIRE(blockchain.state().validateTransaction(pending0, false, &seeded));
+    REQUIRE(seeded.size() == 1);
+    REQUIRE(seeded.at(sender.address).size() == 1);
+    REQUIRE(seeded.at(sender.address).at(0).size() == 1);
+    REQUIRE(seeded.at(sender.address).at(0).at(pending0.hash()).first == cost);
+    REQUIRE_FALSE(seeded.at(sender.address).at(0).at(pending0.hash()).second);
+
+    MempoolModel ordinary = seeded;
+    REQUIRE(blockchain.state().validateTransaction(ordinary1, false, &ordinary));
+    REQUIRE(ordinary.at(sender.address).at(1).at(ordinary1.hash()).first == cost);
+    REQUIRE_FALSE(ordinary.at(sender.address).at(1).at(ordinary1.hash()).second);
+
+    // An empty model probes the early guard but is not the seeded alias case.
+    MempoolModel empty;
+    bool emptyAdmitted = false;
+    std::string emptyError;
+    try {
+      emptyAdmitted = blockchain.state().validateTransaction(high0, false, &empty);
+    } catch (const std::exception& ex) {
+      emptyError = ex.what();
+    }
+    INFO("Empty-model high nonce exception: " << emptyError);
+    CHECK(emptyError.empty());
+    CHECK_FALSE(emptyAdmitted);
+    CHECK(empty.empty());
+
+    // The oracle uses the full literal nonce, independent of the uint64 key type.
+    // Both attempts must reject without changing the valid pending transaction.
+    for (const TxBlock* high : {&high0, &high1}) {
+      MempoolModel probe = seeded;
+      bool admitted = false;
+      std::string error;
+      try {
+        admitted = blockchain.state().validateTransaction(*high, false, &probe);
+      } catch (const std::exception& ex) {
+        error = ex.what();
+      }
+      INFO("High nonce " << high->getNonce().str() << " exception: " << error);
+      CHECK(error.empty());
+      CHECK_FALSE(admitted);
+      CHECK(probe == seeded);
+      CHECK(blockchain.state().getNativeNonce(sender.address) == 0);
+      CHECK(blockchain.state().getNativeBalance(sender.address) == balance);
+      CHECK(blockchain.state().getNativeBalance(recipient) == recipientBalance);
+    }
+
+    // Public State admission creates a canonical sender entry. This sends the
+    // two high values through the earlier lookup conversion in state.cpp.
+    REQUIRE(blockchain.state().validateTransaction(pending0, true));
+    for (const TxBlock* high : {&high0, &high1}) {
+      MempoolModel probe = seeded;
+      bool admitted = false;
+      std::string error;
+      try {
+        admitted = blockchain.state().validateTransaction(*high, true, &probe);
+      } catch (const std::exception& ex) {
+        error = ex.what();
+      }
+      INFO("Canonical pending sender, high nonce " << high->getNonce().str()
+           << " exception: " << error);
+      CHECK(error.empty());
+      CHECK_FALSE(admitted);
+      CHECK(probe == seeded);
+      CHECK(blockchain.state().getNativeNonce(sender.address) == 0);
+      CHECK(blockchain.state().getNativeBalance(sender.address) == balance);
+      CHECK(blockchain.state().getNativeBalance(recipient) == recipientBalance);
+      CHECK(blockchain.state().validateTransaction(pending0, false));
+    }
+    // A contiguous ordinary nonce remains admissible in the canonical model.
+    CHECK(blockchain.state().validateTransaction(ordinary1, true));
+  }
+
   TEST_CASE("Blockchain Class", "[integration][core][blockchain]") {
     std::string testDumpPath = Utils::getTestDumpPath();
 
