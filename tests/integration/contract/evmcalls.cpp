@@ -596,12 +596,23 @@ namespace TNativeValueEvmCall {
     SpecialContract() : DynamicContract("NativeValueSpecial", specialAddress, sender, 1) {
       counter_.commit();
       counter_.enableRegister();
+      registerContractFunctions();
     }
 
     uint256_t counter() const { return counter_.get(); }
 
+    uint256_t oldPayableProbe() const { return 1; }
+    uint256_t viewProbe() const { return 7; }
+    uint256_t nonPayableProbe() const { return 9; }
+
   protected:
-    void registerContractFunctions() override {}
+    void registerContractFunctions() override {
+      // Re-registering a selector replaces its callback and its mutability.
+      registerMemberFunction("collisionView", &SpecialContract::oldPayableProbe, FunctionTypes::Payable, this);
+      registerMemberFunction("collisionView", &SpecialContract::viewProbe, FunctionTypes::View, this);
+      registerMemberFunction("collisionNonPayable", &SpecialContract::oldPayableProbe, FunctionTypes::Payable, this);
+      registerMemberFunction("collisionNonPayable", &SpecialContract::nonPayableProbe, FunctionTypes::NonPayable, this);
+    }
 
     void receive(const evmc_message& callInfo) override {
       ++receives;
@@ -615,7 +626,7 @@ namespace TNativeValueEvmCall {
       observedAdapter = EVMCConv::evmcUint256ToUint256(callInfo.value);
       counter_ += getValue();
       if (throwOnFallback) {
-        emitEvent("NativeValueFailure", std::make_tuple(getValue()));
+        emitEvent("NativeValueFailure", std::make_tuple(EventParam<uint256_t, false>(getValue())));
         throw DynamicException("NativeValueFailure");
       }
       return Bytes{0x5a};
@@ -785,6 +796,63 @@ TEST_CASE("EVM CALL to native functions enforces the forwarded value", "[native-
   REQUIRE(fixture.balance(wrapperAddress) == amount);
   REQUIRE(fixture.wrapper->balanceOf(payableCaller) == amount);
   REQUIRE(fixture.slots.contains(StorageKey{payableCaller, Hash{}}));
+}
+
+TEST_CASE("Encoded native message owns its call value", "[native-value]") {
+  using namespace TNativeValueEvmCall;
+  const uint256_t original("4294967297");
+  const auto selector = [](const char* name) {
+    return UintConv::uint32ToBytes(ABI::FunctorEncoder::encode<>(name).value);
+  };
+  for (const char* method : {"getNameNonView", "getName"}) {
+    CAPTURE(method);
+    Fixture fixture;
+    fixture.accounts.at(sender)->balance = original;
+    const auto result = fixture.callNative(
+      simpleAddress, fixture.accounts.at(sender)->balance, selector(method));
+    CHECK_FALSE(result.succeeded);
+    CHECK(fixture.balance(sender) == original);
+    CHECK(fixture.balance(simpleAddress) == 0);
+    CHECK(fixture.balance(sender) + fixture.balance(simpleAddress) == original);
+    CHECK(fixture.context.getEvents().empty());
+  }
+
+  Fixture fixture;
+  fixture.accounts.at(sender)->balance = original;
+  const auto deposit = fixture.callNative(
+    wrapperAddress, fixture.accounts.at(sender)->balance, selector("deposit"));
+  REQUIRE(deposit.succeeded);
+  REQUIRE(fixture.balance(sender) == 0);
+  REQUIRE(fixture.balance(wrapperAddress) == original);
+  REQUIRE(fixture.balance(sender) + fixture.balance(wrapperAddress) == original);
+  REQUIRE(fixture.wrapper->balanceOf(sender) == original);
+}
+
+TEST_CASE("Native selector replacement updates value admission", "[native-value]") {
+  using namespace TNativeValueEvmCall;
+  Fixture fixture;
+  auto special = std::make_unique<SpecialContract>();
+  fixture.addNative(specialAddress, std::move(special));
+  const auto initialSender = fixture.balance(sender);
+  const auto selector = [](const char* name) {
+    return UintConv::uint32ToBytes(ABI::FunctorEncoder::encode<>(name).value);
+  };
+  const auto checkReplaced = [&](const char* name, const uint256_t& expected) {
+    const Bytes input = selector(name);
+    const auto rejected = fixture.callNative(specialAddress, uint256_t(37), input);
+    CHECK_FALSE(rejected.succeeded);
+    CHECK(fixture.balance(sender) == initialSender);
+    CHECK(fixture.balance(specialAddress) == 0);
+    CHECK(fixture.context.getEvents().empty());
+    const auto zeroValue = fixture.callNative(specialAddress, uint256_t(0), input);
+    REQUIRE(zeroValue.succeeded);
+    REQUIRE(zeroValue.output.size() == 32);
+    REQUIRE(UintConv::bytesToUint256(zeroValue.output) == expected);
+    REQUIRE(fixture.balance(sender) == initialSender);
+    REQUIRE(fixture.balance(specialAddress) == 0);
+  };
+  checkReplaced("collisionView", uint256_t(7));
+  checkReplaced("collisionNonPayable", uint256_t(9));
 }
 
 TEST_CASE("Native receive and fallback retain their distinct value-bearing routes", "[native-value]") {

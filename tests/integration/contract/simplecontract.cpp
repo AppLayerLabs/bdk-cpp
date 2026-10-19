@@ -30,6 +30,9 @@ namespace TSimpleContract {
 
     const Address owner = SDKTestSuite::chainOwnerAccount().address;
     const Address outsider = Address(Hex::toBytes("0x0000000000000000000000000000000000000103"));
+    const Address aliasSender = Address(Hex::toBytes("0x0000000000000000000000000000000000000104"));
+    const Address aliasSimple = Address(Hex::toBytes("0x0000000000000000000000000000000000000105"));
+    const Address aliasPayableSender = Address(Hex::toBytes("0x0000000000000000000000000000000000000106"));
     const Address simple = Address(Hex::toBytes("0x0000000000000000000000000000000000000101"));
     const Address wrapper = Address(Hex::toBytes("0x0000000000000000000000000000000000000102"));
     const uint256_t value("4294967297");
@@ -40,15 +43,24 @@ namespace TSimpleContract {
     ExecutionContext::EVMContracts evmContracts;
     accounts.emplace(owner, NonNullUniquePtr<Account>(ownerInitial, uint64_t(0)));
     accounts.emplace(outsider, NonNullUniquePtr<Account>(value, uint64_t(0)));
+    accounts.emplace(aliasSender, NonNullUniquePtr<Account>(value, uint64_t(0)));
+    accounts.emplace(aliasPayableSender, NonNullUniquePtr<Account>(value, uint64_t(0)));
     accounts.emplace(simple, NonNullUniquePtr<Account>(uint256_t(0), uint64_t(1)));
+    accounts.emplace(aliasSimple, NonNullUniquePtr<Account>(uint256_t(0), uint64_t(1)));
     accounts.emplace(wrapper, NonNullUniquePtr<Account>(uint256_t(0), uint64_t(1)));
     accounts.at(simple)->contractType = ContractType::CPP;
+    accounts.at(aliasSimple)->contractType = ContractType::CPP;
     accounts.at(wrapper)->contractType = ContractType::CPP;
     auto simpleContract = std::make_unique<SimpleContract>(
       std::string("before"), uint256_t(7),
       std::make_tuple(std::string("tuple"), uint256_t(11)), simple, owner, uint64_t(8080));
     auto* simplePtr = simpleContract.get();
     contracts.emplace(simple, std::move(simpleContract));
+    auto aliasSimpleContract = std::make_unique<SimpleContract>(
+      std::string("alias-before"), uint256_t(7),
+      std::make_tuple(std::string("tuple"), uint256_t(11)), aliasSimple, aliasSender, uint64_t(8080));
+    auto* aliasSimplePtr = aliasSimpleContract.get();
+    contracts.emplace(aliasSimple, std::move(aliasSimpleContract));
     auto nativeWrapper = std::make_unique<NativeWrapper>(
       std::string("Wrapped"), std::string("W"), uint8_t(18), wrapper, owner, uint64_t(8080));
     auto* wrapperPtr = nativeWrapper.get();
@@ -166,6 +178,22 @@ namespace TSimpleContract {
     REQUIRE(call(wrapper, value, depositData));
     CHECK(accounts.at(wrapper)->balance == value * 2);
     CHECK(wrapperPtr->balanceOf(owner) == value * 2);
+
+    // The encoded message deliberately borrows the sender account's balance
+    // as its value. Transfer changes that account before native admission and
+    // getValue inspect the message; both must still observe the original V.
+    const size_t beforeAliasedEvents = events();
+    CHECK_FALSE(callFrom(aliasSender, aliasSimple, accounts.at(aliasSender)->balance, writeData));
+    CHECK(accounts.at(aliasSender)->balance == value);
+    CHECK(accounts.at(aliasSimple)->balance == 0);
+    CHECK(aliasSimplePtr->getName() == "alias-before");
+    CHECK(events() == beforeAliasedEvents);
+
+    const uint256_t beforeAliasedWrapper = accounts.at(wrapper)->balance;
+    REQUIRE(callFrom(aliasPayableSender, wrapper, accounts.at(aliasPayableSender)->balance, depositData));
+    CHECK(accounts.at(aliasPayableSender)->balance == 0);
+    CHECK(accounts.at(wrapper)->balance == beforeAliasedWrapper + value);
+    CHECK(wrapperPtr->balanceOf(aliasPayableSender) == value);
     REQUIRE(call(wrapper, 0, depositData));
     CHECK(accounts.at(wrapper)->balance == value * 2);
     CHECK(wrapperPtr->balanceOf(owner) == value * 2);
