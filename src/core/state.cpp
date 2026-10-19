@@ -7,6 +7,8 @@ See the LICENSE.txt file in the project root for more information.
 
 #include <evmone/evmone.h>
 
+#include <limits>
+
 #include "state.h"
 #include "blockchain.h"
 
@@ -884,6 +886,19 @@ bool State::validateTransactionInternal(const TxBlock& tx, bool affectsMempool, 
   // This could only ever be a false prerequisite if CometBFT somehow persisted
   //   its mempool on disk and the BDK node process didn't. But it doesn't, so
   //   if it isn't in mempoolModel_, then CometBFT must not have it in its mempool.
+
+  // Execution uses a uint64_t Gas budget and passes it to EVMC as int64_t.
+  // Compare the full parsed value before either conversion or pending insertion.
+  if (tx.getGasLimit() > uint256_t(std::numeric_limits<int64_t>::max())) {
+    if (alreadyInMempool) {
+      if (affectsMempool) {
+        removeTxFromMempoolModel(tx, stateFromIt, stateNonceIt, stateHashIt);
+      } else {
+        *txEjectFlagPtr = true;
+      }
+    }
+    return false;
+  }
 
   // The transaction is invalid if the originator account simply doesn't exist.
   auto accountIt = this->accounts_.find(tx.getFrom());

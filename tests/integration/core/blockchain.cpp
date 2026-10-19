@@ -13,7 +13,72 @@ See the LICENSE.txt file in the project root for more information.
 
 #include "../../sdktestsuite.hpp"
 
+#include <array>
 #include <filesystem>
+#include <limits>
+#include <tuple>
+
+TEST_CASE("State admits only signed-representable type-2 gas [gas-width-edge]", "[gas-width-edge]") {
+  // Use the local State admission path without starting Comet or RPC services.
+  const std::string path = SDKTestSuite::createTestDumpPath("edgeGasWidth");
+  const Options options = SDKTestSuite::getOptionsForTest(path);
+  Blockchain blockchain(options, path);
+  State& state = blockchain.state();
+
+  const TestAccount sender(PrivKey(Hex::toBytes(
+    "ce974dad85cf9593db9d5c3e89ca8c67ca0f841dc97c2c58c6ea2038e4fa6d8d")));
+  const Address recipient(Hex::toBytes("13b5c424686de186bc5268d5cfe6aa4200ca9aee"));
+  const uint256_t fundedBalance(1'000'000);
+  state.setBalance(sender.address, fundedBalance);
+  REQUIRE(state.getNativeBalance(sender.address) == fundedBalance);
+  REQUIRE(state.getNativeNonce(sender.address) == 0);
+
+  const uint256_t signedMax(std::numeric_limits<int64_t>::max());
+  const std::array<std::tuple<const char*, uint256_t, bool>, 5> cases{{
+    {"ordinary gas", uint256_t(21'000), true},
+    {"INT64_MAX", signedMax, true},
+    {"INT64_MAX plus one", signedMax + 1, false},
+    {"UINT64_MAX", uint256_t(std::numeric_limits<uint64_t>::max()), false},
+    {"uint64 alias plus ordinary gas", (uint256_t(1) << 64) + 21'000, false},
+  }};
+
+  for (const auto& [label, gasLimit, expectedAdmission] : cases) {
+    INFO(label << " declared gas=" << gasLimit);
+    // A real signature and canonical type-2 RLP roundtrip establish that the
+    // full-width field reaches admission; zero fees isolate the width rule.
+    const TxBlock signedTx(recipient, sender.address, {}, options.getChainID(),
+      0, 0, 0, 0, gasLimit, sender.privKey);
+    const Bytes raw = signedTx.rlpSerialize();
+    REQUIRE(raw.front() == 0x02);
+    const TxBlock parsed(raw, options.getChainID());
+    REQUIRE(parsed.getGasLimit() == gasLimit);
+    REQUIRE(parsed.getFrom() == sender.address);
+    REQUIRE(parsed.rlpSerialize() == raw);
+
+    MempoolModel model;
+    const uint256_t senderBalanceBefore = state.getNativeBalance(sender.address);
+    const uint64_t senderNonceBefore = state.getNativeNonce(sender.address);
+    const uint256_t recipientBalanceBefore = state.getNativeBalance(recipient);
+    const uint64_t recipientNonceBefore = state.getNativeNonce(recipient);
+    bool admitted = false;
+    REQUIRE_NOTHROW(admitted = state.validateTransaction(parsed, true, &model));
+    CHECK(admitted == expectedAdmission);
+    if (expectedAdmission) {
+      CHECK(model.count(sender.address) == 1);
+      if (model.count(sender.address) == 1) {
+        const auto nonceIt = model.at(sender.address).find(senderNonceBefore);
+        REQUIRE(nonceIt != model.at(sender.address).end());
+        CHECK(nonceIt->second.count(parsed.hash()) == 1);
+      }
+    } else {
+      CHECK(model.empty());
+    }
+    CHECK(state.getNativeBalance(sender.address) == senderBalanceBefore);
+    CHECK(state.getNativeNonce(sender.address) == senderNonceBefore);
+    CHECK(state.getNativeBalance(recipient) == recipientBalanceBefore);
+    CHECK(state.getNativeNonce(recipient) == recipientNonceBefore);
+  }
+}
 
 /**
  * Create a test transaction that calls a CPP contract with some arguments.
@@ -72,6 +137,96 @@ void blockchainCallCpp(
   //  certain timeout, or we would have to add some extra facilities to
   //  Blockchain to make testing contracts easier.
   REQUIRE(blockchain.comet().sendTransaction(txBytes) > 0);
+}
+
+TEST_CASE("Type-2 gas limit admission preserves execution domain [gas-guard]", "[gas-guard]") {
+  // State admission is exercised directly. The Blockchain is never started,
+  // so no Comet node, RPC listener, or transaction relay participates.
+  const std::string path = SDKTestSuite::createTestDumpPath("gasLimitAdmission");
+  const Options options = SDKTestSuite::getOptionsForTest(path);
+  Blockchain blockchain(options, path);
+  State& state = blockchain.state();
+
+  const TestAccount sender(PrivKey(Hex::toBytes(
+    "ce974dad85cf9593db9d5c3e89ca8c67ca0f841dc97c2c58c6ea2038e4fa6d8d")));
+  const Address recipient(Hex::toBytes("13b5c424686de186bc5268d5cfe6aa4200ca9aee"));
+  const uint256_t fundedBalance(1'000'000);
+  state.setBalance(sender.address, fundedBalance);
+  REQUIRE(state.getNativeBalance(sender.address) == fundedBalance);
+  REQUIRE(state.getNativeNonce(sender.address) == 0);
+
+  const std::array<std::pair<const char*, uint256_t>, 4> cases{{
+    {"ordinary gas 21000", uint256_t(21000)},
+    {"largest signed EVMC gas INT64_MAX", uint256_t(std::numeric_limits<int64_t>::max())},
+    {"signed EVMC boundary 2^63", uint256_t(1) << 63},
+    {"uint64 alias 2^64+21000", (uint256_t(1) << 64) + 21000}
+  }};
+  for (const auto& [label, gasLimit] : cases) {
+    DYNAMIC_SECTION(label) {
+      // Zero fees and value isolate representability from affordability. The
+      // sender still exists and has a positive balance and its current nonce.
+      const TxBlock signedTx(recipient, sender.address, {}, options.getChainID(),
+        0, 0, 0, 0, gasLimit, sender.privKey);
+      const Bytes raw = signedTx.rlpSerialize();
+      REQUIRE(raw[0] == 0x02);
+      const TxBlock parsed(raw, options.getChainID());
+      REQUIRE(parsed.getGasLimit() == gasLimit);
+      REQUIRE(parsed.getFrom() == sender.address);
+      REQUIRE(parsed.rlpSerialize() == raw);
+
+      MempoolModel model;
+      const uint256_t senderBalanceBefore = state.getNativeBalance(sender.address);
+      const uint64_t senderNonceBefore = state.getNativeNonce(sender.address);
+      const uint256_t recipientBalanceBefore = state.getNativeBalance(recipient);
+      const uint64_t recipientNonceBefore = state.getNativeNonce(recipient);
+      const bool admitted = state.validateTransaction(parsed, true, &model);
+      const bool representable = gasLimit <= uint256_t(std::numeric_limits<int64_t>::max());
+      INFO("declared gas=" << gasLimit << " admitted=" << admitted
+        << " model senders=" << model.size());
+      CHECK(admitted == representable);
+      if (representable) {
+        CHECK(model.count(sender.address) == 1);
+        if (model.count(sender.address) == 1) {
+          CHECK(model.at(sender.address).at(senderNonceBefore).count(parsed.hash()) == 1);
+        }
+      } else {
+        CHECK(model.empty());
+      }
+      CHECK(state.getNativeBalance(sender.address) == senderBalanceBefore);
+      CHECK(state.getNativeNonce(sender.address) == senderNonceBefore);
+      CHECK(state.getNativeBalance(recipient) == recipientBalanceBefore);
+      CHECK(state.getNativeNonce(recipient) == recipientNonceBefore);
+    }
+  }
+}
+
+TEST_CASE("Oversized canonical type-2 gas is rejected before pending insertion [gas-guard]", "[gas-guard]") {
+  const std::string path = SDKTestSuite::createTestDumpPath("gasGuardStandalone");
+  const Options options = SDKTestSuite::getOptionsForTest(path);
+  Blockchain blockchain(options, path);
+  State& state = blockchain.state();
+  const TestAccount sender(PrivKey(Hex::toBytes(
+    "ce974dad85cf9593db9d5c3e89ca8c67ca0f841dc97c2c58c6ea2038e4fa6d8d")));
+  const Address recipient(Hex::toBytes("13b5c424686de186bc5268d5cfe6aa4200ca9aee"));
+  const uint256_t fundedBalance(1'000'000);
+  state.setBalance(sender.address, fundedBalance);
+  const uint256_t highGas = uint256_t(1) << 63;
+  const TxBlock signedTx(recipient, sender.address, {}, options.getChainID(),
+    0, 0, 0, 0, highGas, sender.privKey);
+  const Bytes raw = signedTx.rlpSerialize();
+  REQUIRE(raw[0] == 0x02);
+  const TxBlock parsed(raw, options.getChainID());
+  REQUIRE(parsed.getGasLimit() == highGas);
+  REQUIRE(parsed.getFrom() == sender.address);
+  REQUIRE(parsed.rlpSerialize() == raw);
+
+  MempoolModel model;
+  CHECK_FALSE(state.validateTransaction(parsed, true, &model));
+  CHECK(model.empty());
+  CHECK(state.getNativeBalance(sender.address) == fundedBalance);
+  CHECK(state.getNativeNonce(sender.address) == 0);
+  CHECK(state.getNativeBalance(recipient) == 0);
+  CHECK(state.getNativeNonce(recipient) == 0);
 }
 
 void blockchainSendNativeTokens(
