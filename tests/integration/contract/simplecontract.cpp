@@ -33,6 +33,7 @@ namespace TSimpleContract {
     const Address aliasSender = Address(Hex::toBytes("0x0000000000000000000000000000000000000104"));
     const Address aliasSimple = Address(Hex::toBytes("0x0000000000000000000000000000000000000105"));
     const Address aliasPayableSender = Address(Hex::toBytes("0x0000000000000000000000000000000000000106"));
+    const Address aliasViewSender = Address(Hex::toBytes("0x0000000000000000000000000000000000000107"));
     const Address simple = Address(Hex::toBytes("0x0000000000000000000000000000000000000101"));
     const Address wrapper = Address(Hex::toBytes("0x0000000000000000000000000000000000000102"));
     const uint256_t value("4294967297");
@@ -45,6 +46,7 @@ namespace TSimpleContract {
     accounts.emplace(outsider, NonNullUniquePtr<Account>(value, uint64_t(0)));
     accounts.emplace(aliasSender, NonNullUniquePtr<Account>(value, uint64_t(0)));
     accounts.emplace(aliasPayableSender, NonNullUniquePtr<Account>(value, uint64_t(0)));
+    accounts.emplace(aliasViewSender, NonNullUniquePtr<Account>(value, uint64_t(0)));
     accounts.emplace(simple, NonNullUniquePtr<Account>(uint256_t(0), uint64_t(1)));
     accounts.emplace(aliasSimple, NonNullUniquePtr<Account>(uint256_t(0), uint64_t(1)));
     accounts.emplace(wrapper, NonNullUniquePtr<Account>(uint256_t(0), uint64_t(1)));
@@ -182,6 +184,15 @@ namespace TSimpleContract {
     // The encoded message deliberately borrows the sender account's balance
     // as its value. Transfer changes that account before native admission and
     // getValue inspect the message; both must still observe the original V.
+    const uint256_t beforeAliasedViewSimple = accounts.at(simple)->balance;
+    const std::string beforeAliasedViewName = simplePtr->getName();
+    const size_t beforeAliasedViewEvents = events();
+    CHECK_FALSE(callFrom(aliasViewSender, simple, accounts.at(aliasViewSender)->balance, viewData));
+    CHECK(accounts.at(aliasViewSender)->balance == value);
+    CHECK(accounts.at(simple)->balance == beforeAliasedViewSimple);
+    CHECK(simplePtr->getName() == beforeAliasedViewName);
+    CHECK(events() == beforeAliasedViewEvents);
+
     const size_t beforeAliasedEvents = events();
     CHECK_FALSE(callFrom(aliasSender, aliasSimple, accounts.at(aliasSender)->balance, writeData));
     CHECK(accounts.at(aliasSender)->balance == value);
