@@ -29,6 +29,7 @@ namespace TSimpleContract {
     REQUIRE(vm != nullptr);
 
     const Address owner = SDKTestSuite::chainOwnerAccount().address;
+    const Address outsider = Address(Hex::toBytes("0x0000000000000000000000000000000000000103"));
     const Address simple = Address(Hex::toBytes("0x0000000000000000000000000000000000000101"));
     const Address wrapper = Address(Hex::toBytes("0x0000000000000000000000000000000000000102"));
     const uint256_t value("4294967297");
@@ -38,6 +39,7 @@ namespace TSimpleContract {
     ExecutionContext::Contracts contracts;
     ExecutionContext::EVMContracts evmContracts;
     accounts.emplace(owner, NonNullUniquePtr<Account>(ownerInitial, uint64_t(0)));
+    accounts.emplace(outsider, NonNullUniquePtr<Account>(value, uint64_t(0)));
     accounts.emplace(simple, NonNullUniquePtr<Account>(uint256_t(0), uint64_t(1)));
     accounts.emplace(wrapper, NonNullUniquePtr<Account>(uint256_t(0), uint64_t(1)));
     accounts.at(simple)->contractType = ContractType::CPP;
@@ -69,22 +71,23 @@ namespace TSimpleContract {
     Utils::appendBytes(writeData, UintConv::uint32ToBytes(writeSelector.value));
     Utils::appendBytes(writeData, ABI::Encoder::encodeData<std::string>(std::string("forbidden")));
 
-    const auto call = [&] (const Address& target, const uint256_t& sent, const Bytes& data, bool staticCall = false) {
+    const auto callFrom = [&] (const Address& from, const Address& target, const uint256_t& sent,
+                               const Bytes& data, bool staticCall = false, uint64_t gasLimit = 1'000'000) {
       ExecutionContext context = ExecutionContext::Builder()
         .storage(slots).accounts(accounts).contracts(contracts).evmContracts(evmContracts)
         .blockGasLimit(1'000'000).blockNumber(1).blockTimestamp(1).txIndex(0)
-        .blockCoinbase(Address{}).txOrigin(owner).blockHash(Hash{}).txHash(Hash{})
+        .blockCoinbase(Address{}).txOrigin(from).blockHash(Hash{}).txHash(Hash{})
         .chainId(uint256_t(8080)).txGasPrice(uint256_t(0)).build();
-      Gas gas(1'000'000);
+      Gas gas(gasLimit);
       bool succeeded = false;
       {
         ContractHost host(vm.get(), chain.storage(), Hash{}, context);
         try {
           if (staticCall) {
-            EncodedStaticCallMessage msg(owner, target, gas, View<Bytes>(data));
+            EncodedStaticCallMessage msg(from, target, gas, View<Bytes>(data));
             host.execute(msg);
           } else {
-            EncodedCallMessage msg(owner, target, gas, sent, View<Bytes>(data));
+            EncodedCallMessage msg(from, target, gas, sent, View<Bytes>(data));
             host.execute(msg);
           }
           succeeded = true;
@@ -93,6 +96,9 @@ namespace TSimpleContract {
         }
       }
       return succeeded;
+    };
+    const auto call = [&] (const Address& target, const uint256_t& sent, const Bytes& data, bool staticCall = false) {
+      return callFrom(owner, target, sent, data, staticCall);
     };
     const auto events = [&] { return chain.storage().events().getEvents({}, 100).size(); };
 
@@ -130,15 +136,37 @@ namespace TSimpleContract {
     CHECK(accounts.at(simple)->balance == beforeSpecialSimple);
     CHECK(events() == beforeSpecialEvents);
 
+    // A body exception after admission and an OOG at the native call charge
+    // must each restore the entire frame, including a value transfer.
+    const uint256_t beforeExceptionOwner = accounts.at(owner)->balance;
+    const uint256_t beforeExceptionOutsider = accounts.at(outsider)->balance;
+    const uint256_t beforeExceptionSimple = accounts.at(simple)->balance;
+    const size_t beforeExceptionEvents = events();
+    CHECK_FALSE(callFrom(outsider, simple, 0, writeData)); // setName requires creator.
+    CHECK(accounts.at(outsider)->balance == beforeExceptionOutsider);
+    CHECK(accounts.at(simple)->balance == beforeExceptionSimple);
+    CHECK(events() == beforeExceptionEvents);
+    const uint256_t beforeOOGWrapper = accounts.at(wrapper)->balance;
+    const uint256_t beforeOOGMint = wrapperPtr->balanceOf(owner);
+    CHECK_FALSE(callFrom(owner, wrapper, value, depositData, false, CONTRACT_EXECUTION_COST));
+    CHECK(accounts.at(owner)->balance == beforeExceptionOwner);
+    CHECK(accounts.at(wrapper)->balance == beforeOOGWrapper);
+    CHECK(wrapperPtr->balanceOf(owner) == beforeOOGMint);
+    CHECK(events() == beforeExceptionEvents);
+
     // A failed frame cannot leave stale admission metadata in later frames.
     REQUIRE(call(simple, 0, viewData));
     REQUIRE(call(simple, 0, viewData, true));
     CHECK_FALSE(call(simple, 0, writeData, true));
+    CHECK_FALSE(call(wrapper, 0, depositData, true));
     const size_t eventsBeforeZeroWrite = events();
     REQUIRE(call(simple, 0, writeData));
     REQUIRE(simplePtr->getName() == "forbidden");
     REQUIRE(events() == eventsBeforeZeroWrite + 1);
     REQUIRE(call(wrapper, value, depositData));
+    CHECK(accounts.at(wrapper)->balance == value * 2);
+    CHECK(wrapperPtr->balanceOf(owner) == value * 2);
+    REQUIRE(call(wrapper, 0, depositData));
     CHECK(accounts.at(wrapper)->balance == value * 2);
     CHECK(wrapperPtr->balanceOf(owner) == value * 2);
   }
