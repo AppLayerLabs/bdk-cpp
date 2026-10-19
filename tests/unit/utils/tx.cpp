@@ -1195,5 +1195,38 @@ TEST_CASE("Canonical maximum-width type-2 fields [tx-rlp]", "[tx-rlp]") {
   }
 }
 
+TEST_CASE("Root length canonicality and one-byte data boundary [tx-rlp] [tx-rlp]", "[tx-rlp][tx-rlp]") {
+  // The complete signed envelope is fixed independently of TxBlock's encoder.
+  const Bytes canonical = Hex::toBytes("02f87501826e5c8402faf0808510b3a67cc282520894eb38eab2a8d5f448d7d47005b64697e159aa284e88078cbf1fc56d4f1080c080a0763458eaffb9745026fc6360443e7ff8d171824d0410d48fdf06c08c7d4a8306a031b3d8f1753acc4239ffe0584536f12095651f72a61c684ef221aaa97a315328");
+  REQUIRE(canonical[1] == 0xf8);
+  REQUIRE(canonical[2] == 0x75);
+  Bytes noncanonical = canonical;
+  noncanonical[1] = 0xf9;
+  noncanonical.insert(noncanonical.begin() + 2, 0x00);
+
+  const std::array<std::pair<Byte, Bytes>, 3> controls{{
+    {0x7f, Bytes{0x7f}},
+    {0x80, Bytes{0x81, 0x80}},
+    {0xff, Bytes{0x81, 0xff}}
+  }};
+  for (bool verifySig : {false, true}) {
+    INFO("verifySig=" << verifySig);
+    REQUIRE(TxBlock(canonical, 1, verifySig).rlpSerialize() == canonical);
+    REQUIRE_THROWS_AS(TxBlock(noncanonical, 1, verifySig), DynamicException);
+    for (const auto& [value, encodedData] : controls) {
+      INFO("data byte=" << static_cast<unsigned>(value));
+      auto encodedFields = fields();
+      encodedFields[7] = encodedData;
+      const Bytes raw = envelope(encodedFields);
+      REQUIRE(raw[1] == 0xf8);
+      REQUIRE(raw[2] == ((value == 0x7f) ? 0x75 : 0x76));
+      const TxBlock tx(raw, 1, verifySig);
+      REQUIRE(tx.getData() == Bytes{value});
+      REQUIRE(tx.rlpSerialize() == raw);
+      REQUIRE(tx.hash() == Utils::sha3(raw));
+    }
+  }
+}
+
 } // namespace TTXEnvelope
 
