@@ -4,6 +4,11 @@
 #include "../../src/contract/templates/mintableerc20.h" // mintableerc20.h
 #include "../../sdktestsuite.hpp"
 #include "contract/templates/simplecontract.h"
+#include "core/blockchain.h"
+#include "evmone/evmone.h"
+
+#include <chrono>
+#include <filesystem>
 
 namespace TEVMCALL {
 
@@ -568,4 +573,150 @@ namespace TEVMCALL {
 
     }
   }
+}
+
+namespace TNativeValueEvmCall {
+  constexpr Address sender = bytes::hex("0x00dead00665771855a34155f5e7405489df2c3c6");
+  constexpr Address simpleAddress = bytes::hex("0x000000000000000000000000000000000000a101");
+  constexpr Address wrapperAddress = bytes::hex("0x000000000000000000000000000000000000a102");
+  constexpr Address nonpayCaller = bytes::hex("0x000000000000000000000000000000000000b101");
+  constexpr Address viewCaller = bytes::hex("0x000000000000000000000000000000000000b102");
+  constexpr Address payableCaller = bytes::hex("0x000000000000000000000000000000000000b103");
+
+  struct TempRoot {
+    std::filesystem::path path = std::filesystem::temp_directory_path() /
+      ("bdk-native-value-evm-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+
+    TempRoot() { std::filesystem::create_directories(path); }
+    ~TempRoot() {
+      std::error_code error;
+      std::filesystem::remove_all(path, error);
+    }
+  };
+
+  // Blockchain construction provides Storage without start(), so this fixture
+  // executes the real ContractHost path without launching Comet or ABCI.
+  struct OfflineChain : Blockchain {
+    explicit OfflineChain(const std::filesystem::path& path)
+      : Blockchain(SDKTestSuite::getOptionsForTest(path.string()), "native-value-evm") {}
+
+    Storage& testStorage() { return storage_; }
+  };
+
+  Bytes callerCode(const Address& target, const char* function) {
+    const auto selector = UintConv::uint32ToBytes(ABI::FunctorEncoder::encode<>(function).value);
+    Bytes code{0x63}; // PUSH4 selector, left-aligned at memory offset zero.
+    code.insert(code.end(), selector.begin(), selector.end());
+    code.insert(code.end(), {0x60, 0xe0, 0x1b, 0x60, 0x00, 0x52}); // SHL 224; MSTORE.
+    // CALL(gas(), target, callvalue(), 0, 4, 0, 0), then return its success bit.
+    code.insert(code.end(), {0x60, 0x00, 0x60, 0x00, 0x60, 0x04, 0x60, 0x00, 0x34, 0x73});
+    code.insert(code.end(), target.begin(), target.end());
+    code.insert(code.end(), {0x5a, 0xf1, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3});
+    return code;
+  }
+
+  struct Fixture {
+    TempRoot root;
+    OfflineChain chain{root.path};
+    ExecutionContext::Storage slots;
+    ExecutionContext::Accounts accounts;
+    ExecutionContext::Contracts contracts;
+    ExecutionContext::EVMContracts evmContracts;
+    ExecutionContext context = ExecutionContext::Builder()
+      .storage(slots).accounts(accounts).contracts(contracts).evmContracts(evmContracts)
+      .blockGasLimit(3'000'000).blockNumber(1).blockTimestamp(1).txIndex(0)
+      .blockCoinbase(Address{}).txOrigin(sender).blockHash(Hash{}).txHash(Hash{})
+      .chainId(uint256_t(1)).txGasPrice(uint256_t(0)).build();
+    std::unique_ptr<evmc_vm, void(*)(evmc_vm*)> vm{evmc_create_evmone(), evmc_destroy};
+    NativeWrapper* wrapper = nullptr;
+
+    Fixture() {
+      accounts.emplace(sender, NonNullUniquePtr<Account>(uint256_t("100000000000000000000"), uint64_t(0)));
+      auto simple = std::make_unique<SimpleContract>(
+        std::string("initial"), uint256_t(7), std::make_tuple(std::string("initial"), uint256_t(7)),
+        simpleAddress, sender, uint64_t(1));
+      addNative(simpleAddress, std::move(simple));
+      auto nativeWrapper = std::make_unique<NativeWrapper>(
+        std::string("Wrapped"), std::string("WRP"), uint8_t(18), wrapperAddress, sender, uint64_t(1));
+      wrapper = nativeWrapper.get();
+      addNative(wrapperAddress, std::move(nativeWrapper));
+      addEvm(nonpayCaller, simpleAddress, "getNameNonView");
+      addEvm(viewCaller, simpleAddress, "getName");
+      addEvm(payableCaller, wrapperAddress, "deposit");
+    }
+
+    void addNative(const Address& address, std::unique_ptr<BaseContract> contract) {
+      auto account = NonNullUniquePtr<Account>(uint256_t(0), uint64_t(1));
+      account->contractType = ContractType::CPP;
+      accounts.emplace(address, std::move(account));
+      contracts.emplace(address, std::move(contract));
+    }
+
+    void addEvm(const Address& address, const Address& target, const char* function) {
+      auto code = std::make_shared<Bytes>(callerCode(target, function));
+      auto account = NonNullUniquePtr<Account>(uint256_t(0), uint64_t(1));
+      account->contractType = ContractType::EVM;
+      account->code = code;
+      account->codeHash = Utils::sha3(*code);
+      accounts.emplace(address, std::move(account));
+      evmContracts.emplace(Utils::sha3(*code), std::move(code));
+    }
+
+    struct Outcome { bool succeeded = false; Bytes output; };
+
+    Outcome call(const Address& caller, const uint256_t& value) {
+      Gas gas(3'000'000);
+      const Bytes empty;
+      EncodedCallMessage msg(sender, caller, gas, value, View<Bytes>(empty));
+      Outcome result;
+      {
+        ContractHost host(vm.get(), chain.testStorage(), Hash{}, context);
+        try {
+          result.output = host.execute(msg);
+          result.succeeded = true;
+        } catch (const std::exception&) {
+          result.succeeded = false;
+        }
+      }
+      return result;
+    }
+
+    uint256_t balance(const Address& address) const { return accounts.at(address)->balance; }
+  };
+}
+
+TEST_CASE("EVM CALL to native functions enforces the forwarded value", "[native-value]") {
+  using namespace TNativeValueEvmCall;
+  Fixture fixture;
+  const uint256_t amount("4294967297"); // Detect truncation to 32 bits.
+  const auto startingBalance = fixture.balance(sender);
+
+  for (const Address& caller : {nonpayCaller, viewCaller}) {
+    CAPTURE(caller.hex(true).get());
+    const auto result = fixture.call(caller, amount);
+    REQUIRE_FALSE(result.succeeded);
+    REQUIRE(fixture.balance(sender) == startingBalance);
+    REQUIRE(fixture.balance(caller) == 0);
+    REQUIRE(fixture.balance(simpleAddress) == 0);
+    REQUIRE(fixture.context.getEvents().empty());
+  }
+
+  for (const Address& caller : {nonpayCaller, viewCaller}) {
+    CAPTURE(caller.hex(true).get());
+    const auto result = fixture.call(caller, 0);
+    REQUIRE(result.succeeded);
+    REQUIRE(result.output.size() == 32);
+    REQUIRE(UintConv::bytesToUint256(result.output) == 1);
+    REQUIRE(fixture.balance(sender) == startingBalance);
+    REQUIRE(fixture.balance(simpleAddress) == 0);
+  }
+
+  const auto deposit = fixture.call(payableCaller, amount);
+  REQUIRE(deposit.succeeded);
+  REQUIRE(deposit.output.size() == 32);
+  REQUIRE(UintConv::bytesToUint256(deposit.output) == 1);
+  REQUIRE(fixture.balance(sender) == startingBalance - amount);
+  REQUIRE(fixture.balance(payableCaller) == 0);
+  REQUIRE(fixture.balance(wrapperAddress) == amount);
+  REQUIRE(fixture.wrapper->balanceOf(payableCaller) == amount);
 }
