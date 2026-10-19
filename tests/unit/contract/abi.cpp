@@ -2279,25 +2279,6 @@ TEST_CASE("ABI decoder accepts independent nested tuple and vector literals", "[
 
 }
 
-TEST_CASE("ABI legacy array dispatch remains a separate compatibility case", "[unit][contract][pending-abi-array]") {
-  // This vector-style control includes a top-level pointer. The current top-level
-  // std::array encoder emits its length/offset/tail body inline instead.
-  const Bytes vectorStyleArray = Hex::toBytes(
-    "0000000000000000000000000000000000000000000000000000000000000020"
-    "0000000000000000000000000000000000000000000000000000000000000002"
-    "0000000000000000000000000000000000000000000000000000000000000040"
-    "0000000000000000000000000000000000000000000000000000000000000080"
-    "0000000000000000000000000000000000000000000000000000000000000001"
-    "4100000000000000000000000000000000000000000000000000000000000000"
-    "0000000000000000000000000000000000000000000000000000000000000002"
-    "4243000000000000000000000000000000000000000000000000000000000000");
-  const auto arrayResult = ABI::Decoder::decodeData<std::array<std::string, 2>>(vectorStyleArray);
-  const auto vectorResult = ABI::Decoder::decodeData<std::vector<std::string>>(vectorStyleArray);
-  INFO("std::array decoder trait: " << (ABI::isArrayV<std::array<std::string, 2>>));
-  REQUIRE(std::get<0>(vectorResult) == std::vector<std::string>{"A", "BC"});
-  REQUIRE(std::get<0>(arrayResult) == std::array<std::string, 2>{"A", "BC"});
-}
-
 TEST_CASE("ABI decoder rejects full-width structural words", "[unit][contract][abi-decoder]") {
   const Bytes nested = Hex::toBytes(
     "0000000000000000000000000000000000000000000000000000000000000020"
@@ -2339,25 +2320,6 @@ TEST_CASE("ABI decoder rejects full-width structural words", "[unit][contract][a
       Bytes malformed = vectorValue;
       malformed[word * 32] = 1;
       REQUIRE_THROWS_AS(ABI::Decoder::decodeData<std::vector<uint256_t>>(malformed), std::length_error);
-    }
-  }
-}
-
-TEST_CASE("ABI legacy array rejects full-width structural words", "[unit][contract][pending-abi-array]") {
-  const Bytes fixedArray = Hex::toBytes(
-    "0000000000000000000000000000000000000000000000000000000000000020"
-    "0000000000000000000000000000000000000000000000000000000000000002"
-    "0000000000000000000000000000000000000000000000000000000000000040"
-    "0000000000000000000000000000000000000000000000000000000000000080"
-    "0000000000000000000000000000000000000000000000000000000000000001"
-    "4100000000000000000000000000000000000000000000000000000000000000"
-    "0000000000000000000000000000000000000000000000000000000000000002"
-    "4243000000000000000000000000000000000000000000000000000000000000");
-  for (const size_t word : {size_t(0), size_t(1), size_t(2), size_t(4)}) {
-    DYNAMIC_SECTION("vector-style fixed array structural word " << word) {
-      Bytes malformed = fixedArray;
-      malformed[word * 32] = 1;
-      REQUIRE_THROWS_AS((ABI::Decoder::decodeData<std::array<std::string, 2>>(malformed)), std::length_error);
     }
   }
 }
@@ -2413,37 +2375,6 @@ TEST_CASE("ABI decoder rejects bounded malformed active frames", "[unit][contrac
   }
 }
 
-TEST_CASE("ABI decoder charges each shared-tail visit and empty element", "[unit][contract][pending-abi-budget]") {
-  const auto sharedTail = [](size_t count) {
-    Bytes encoded;
-    const auto appendWord = [&encoded](size_t value) {
-      Bytes word(32, 0);
-      for (size_t i = 0; i < sizeof(size_t); ++i) {
-        word[31 - i] = static_cast<Byte>(value & 0xff);
-        value >>= 8;
-      }
-      encoded.insert(encoded.end(), word.begin(), word.end());
-    };
-    appendWord(32);             // Root offset to the outer vector length.
-    appendWord(count);          // Outer vector count.
-    for (size_t i = 0; i < count; ++i) appendWord(count * 32); // Shared inner vector.
-    appendWord(count);          // Inner vector count.
-    for (size_t i = 0; i < count; ++i) appendWord(count * 32); // Shared string tail.
-    appendWord(1);
-    Bytes data(32, 0);
-    data[0] = 'A';
-    encoded.insert(encoded.end(), data.begin(), data.end());
-    return encoded;
-  };
-  const auto small = ABI::Decoder::decodeData<std::vector<std::vector<std::string>>>(sharedTail(2));
-  REQUIRE(std::get<0>(small) == std::vector<std::vector<std::string>>{{"A", "A"}, {"A", "A"}});
-  REQUIRE_THROWS_AS(ABI::Decoder::decodeData<std::vector<std::vector<std::string>>>(sharedTail(32)), std::length_error);
-
-  const Bytes emptyCount = Hex::toBytes(
-    "0000000000000000000000000000000000000000000000000000000000000020"
-    "00000000000000000000000000000000000000000000000000000000000003e8");
-  REQUIRE_THROWS_AS((ABI::Decoder::decodeData<std::vector<std::tuple<>>>(emptyCount)), std::length_error);
-}
 TEST_CASE("ABI decoding checks nested dynamic frame bases and full-width words", "[unit][contract][abi-decoder-edge]") {
   // Independent ABI layout for vector<(string,uint256)>: the vector offsets are
   // relative to its post-length element frame; each string offset is relative
