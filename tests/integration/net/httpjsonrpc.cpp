@@ -103,18 +103,37 @@ template <typename T> json requestMethod(std::string method, T params) {
   ));
 }
 
+class TxRlpAdmissionBlockchain final : public Blockchain {
+  public:
+    using Blockchain::Blockchain;
+
+    bool hasCachedTransaction(const Hash& hash) const {
+      return txCache_.get(hash).has_value();
+    }
+
+    size_t pendingTransactionCount() {
+      std::shared_lock lock(mempoolMutex_);
+      return mempool_.size();
+    }
+};
+
 TEST_CASE("Malformed type-2 direct and HTTP admission [tx-rlp]", "[tx-rlp][integration][net]") {
-  SDKTestSuite sdk = SDKTestSuite::createNewEnvironment("testTxRlpAdmission");
-  sdkPortRPC = sdk.getOptions().getHttpPort();
-  sdk.getHttp().start();
+  const auto dumpPath = SDKTestSuite::createTestDumpPath("testTxRlpAdmission");
+  const Options options = SDKTestSuite::getOptionsForTest(dumpPath);
+  // Keep consensus stopped: malformed inputs must fail before any Comet relay.
+  TxRlpAdmissionBlockchain blockchain(options, dumpPath);
+  sdkPortRPC = options.getHttpPort();
+  blockchain.http().start();
   std::this_thread::sleep_for(std::chrono::milliseconds(100));
 
   const Address watched = Address(Hex::toBytes("0x27899fface558bde9f284ba5c8c91ec79ee60fd6"));
-  const auto balance = sdk.getNativeBalance(watched);
-  const auto nonce = sdk.getNativeNonce(watched);
-  const auto height = sdk.getState().getHeight();
-  const int mempoolCount = sdk.getNumUnconfirmedTxs();
-  REQUIRE(mempoolCount >= 0);
+  blockchain.state().setBalance(watched, uint256_t(123456));
+  const auto balance = blockchain.state().getNativeBalance(watched);
+  const auto nonce = blockchain.state().getNativeNonce(watched);
+  const auto height = blockchain.state().getHeight();
+  REQUIRE(balance == uint256_t(123456));
+  REQUIRE(height == 0);
+  REQUIRE(blockchain.pendingTransactionCount() == 0);
 
   const Bytes valid = Hex::toBytes("0x02f87501826e5c8402faf0808510b3a67cc282520894eb38eab2a8d5f448d7d47005b64697e159aa284e88078cbf1fc56d4f1080c080a0763458eaffb9745026fc6360443e7ff8d171824d0410d48fdf06c08c7d4a8306a031b3d8f1753acc4239ffe0584536f12095651f72a61c684ef221aaa97a315328");
   std::vector<Bytes> malformed = {
@@ -166,16 +185,19 @@ TEST_CASE("Malformed type-2 direct and HTTP admission [tx-rlp]", "[tx-rlp][integ
     for (bool verifySig : {false, true}) {
       REQUIRE_THROWS_AS(TxBlock(raw, 1, verifySig), DynamicException);
     }
-    REQUIRE_THROWS(sdk.eth_sendRawTransaction(json::array({param})));
+    REQUIRE_THROWS(blockchain.eth_sendRawTransaction(json::array({param})));
     const json response = requestMethod("eth_sendRawTransaction", json::array({param}));
     REQUIRE(response.contains("error"));
     REQUIRE_FALSE(response.contains("result"));
-    REQUIRE(sdk.getNativeBalance(watched) == balance);
-    REQUIRE(sdk.getNativeNonce(watched) == nonce);
-    REQUIRE(sdk.getState().getHeight() == height);
-    REQUIRE(sdk.getNumUnconfirmedTxs() == mempoolCount);
-    REQUIRE_FALSE(sdk.getUnconfirmedTx(Utils::sha3(raw)));
+    REQUIRE(blockchain.state().getNativeBalance(watched) == balance);
+    REQUIRE(blockchain.state().getNativeNonce(watched) == nonce);
+    REQUIRE(blockchain.state().getHeight() == height);
+    REQUIRE(blockchain.pendingTransactionCount() == 0);
+    const Hash hash = Utils::sha3(raw);
+    REQUIRE_FALSE(blockchain.getUnconfirmedTx(hash));
+    REQUIRE_FALSE(blockchain.hasCachedTransaction(hash));
   }
+  blockchain.http().stop();
 }
 
 namespace THTTPJsonRPC {
