@@ -67,6 +67,9 @@ private:
       msg.gas().use(CPP_CONTRACT_CALL_COST);
     }
 
+    const Address caller(msg.from());
+    const uint256_t value = messageValueOrZero(msg);
+
     const evmc_message evmcMsg{
       .kind = EVMC_CALL,
       .flags = (concepts::StaticCallMessage<decltype(msg)> ? EVMC_STATIC : evmc_flags(0)),
@@ -76,7 +79,7 @@ private:
       .sender = bytes::cast<evmc_address>(msg.from()),
       .input_data = msg.input().data(),
       .input_size = msg.input().size(),
-      .value = evmc_uint256be{},
+      .value = EVMCConv::uint256ToEvmcUint256(value),
       .create2_salt = evmc_bytes32{},
       .code_address = bytes::cast<evmc_address>(msg.to())
     };
@@ -87,9 +90,6 @@ private:
       transactional::checkpoint(contract.caller_),
       transactional::checkpoint(contract.value_)
     };
-
-    Address caller(msg.from());
-    uint256_t value = messageValueOrZero(msg);
 
     contract.caller_ = caller;
     contract.value_ = value;

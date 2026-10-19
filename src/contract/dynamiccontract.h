@@ -329,11 +329,10 @@ class DynamicContract : public BaseContract {
         return funcIt->second(callInfo);
       } else {
         // Delegate call is already treated by whoever calls evmEthCall, so only 0 flags exists
-        // If it is a nonpayable function, we must check if the value is zero
-        if (this->nonpayableFunctions_.contains(funcName)) {
-          if (!evmc::is_zero(callInfo.value)) {
-            throw DynamicException("Non-payable function called with value");
-          }
+        // Ordinary calls with value require explicit Payable registration.
+        // View methods are callable with zero value, but are not payable.
+        if (!evmc::is_zero(callInfo.value) && !this->payableFunctions_.contains(funcName)) {
+          throw DynamicException("Non-payable function called with value");
         }
         return funcIt->second(callInfo);
       }
