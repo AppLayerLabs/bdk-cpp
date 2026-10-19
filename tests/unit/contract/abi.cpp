@@ -2288,7 +2288,7 @@ TEST_CASE("ABI decoder accepts independent nested and historical array literals"
     "4243000000000000000000000000000000000000000000000000000000000000");
   const auto arrayResult = ABI::Decoder::decodeData<std::array<std::string, 2>>(historicalArray);
   const auto vectorResult = ABI::Decoder::decodeData<std::vector<std::string>>(historicalArray);
-  INFO("std::array decoder trait: " << ABI::isArrayV<std::array<std::string, 2>>);
+  INFO("std::array decoder trait: " << (ABI::isArrayV<std::array<std::string, 2>>));
   REQUIRE(std::get<0>(vectorResult) == std::vector<std::string>{"A", "BC"});
   REQUIRE(std::get<0>(arrayResult) == std::array<std::string, 2>{"A", "BC"});
 }
