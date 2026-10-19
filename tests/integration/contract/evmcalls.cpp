@@ -615,7 +615,7 @@ namespace TNativeValueEvmCall {
       observedAdapter = EVMCConv::evmcUint256ToUint256(callInfo.value);
       counter_ += getValue();
       if (throwOnFallback) {
-        emitEvent("NativeValueFailure");
+        emitEvent("NativeValueFailure", std::make_tuple(getValue()));
         throw DynamicException("NativeValueFailure");
       }
       return Bytes{0x5a};
