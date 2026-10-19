@@ -864,48 +864,13 @@ namespace ABI {
 
   /// Namespace for ABI-decoding functions.
   namespace Decoder {
-    // The limits are expressed in ABI words and bytes, independently of host object size.
-    // Each root decode owns one context; recursive frames and revisited tails share it.
+    // One context follows every view derived from the root ABI payload.
     struct DecodeContext {
-      size_t elements = 0;
-      size_t logicalBytes = 0;
-      size_t work = 0;
-      size_t depth = 0;
-      size_t elementLimit;
-      size_t byteLimit;
-      size_t workLimit;
-      static constexpr size_t depthLimit = 64;
-
-      static size_t scaled(size_t n, size_t factor, size_t extra) {
-        if (n > (std::numeric_limits<size_t>::max() - extra) / factor)
-          return std::numeric_limits<size_t>::max();
-        return n * factor + extra;
+      size_t rootSize;
+      explicit DecodeContext(size_t size) : rootSize(size) {}
+      void checkFrame(const View<Bytes>& bytes) const {
+        if (bytes.size() > rootSize) throw std::length_error("ABI frame exceeds root payload");
       }
-
-      explicit DecodeContext(size_t rootSize)
-        : elementLimit(scaled(rootSize / 32, 8, 64)),
-          byteLimit(scaled(rootSize, 2, 1024)),
-          workLimit(scaled(rootSize / 32, 16, 64)) {}
-
-      static void charge(size_t& used, size_t amount, size_t limit) {
-        if (used > limit || amount > limit - used)
-          throw std::length_error("ABI decode budget exceeded");
-        used += amount;
-      }
-      void addElements(size_t n) { charge(elements, n, elementLimit); }
-      void addBytes(size_t n) { charge(logicalBytes, n, byteLimit); }
-      void addWork(size_t n = 1) { charge(work, n, workLimit); }
-    };
-
-    struct DecodeFrame {
-      DecodeContext& context;
-      explicit DecodeFrame(DecodeContext& ctx) : context(ctx) {
-        if (ctx.depth >= DecodeContext::depthLimit)
-          throw std::length_error("ABI nesting limit exceeded");
-        ++ctx.depth;
-        ctx.addWork();
-      }
-      ~DecodeFrame() { --context.depth; }
     };
 
     inline void requireRange(const View<Bytes>& bytes, uint64_t start, size_t length) {
@@ -914,8 +879,8 @@ namespace ABI {
     }
 
     inline size_t readSizeWord(const View<Bytes>& bytes, uint64_t start, DecodeContext& context) {
+      context.checkFrame(bytes);
       requireRange(bytes, start, 32);
-      context.addWork();
       size_t value = 0;
       for (size_t i = 0; i < 32; ++i) {
         const size_t digit = bytes[static_cast<size_t>(start) + i];
@@ -979,8 +944,6 @@ namespace ABI {
     template <> struct TypeDecoder<Address> {
       static Address decode(const View<Bytes>& bytes, uint64_t& index, DecodeContext& context) {
         requireRange(bytes, index, 32);
-        context.addWork();
-        context.addBytes(32);
         auto result = Address(bytes.subspan(index + 12, 20));
         index += 32;
         return result;
@@ -990,8 +953,6 @@ namespace ABI {
     template <> struct TypeDecoder<Hash> {
       static Hash decode(const View<Bytes>& bytes, uint64_t& index, DecodeContext& context) {
         requireRange(bytes, index, 32);
-        context.addWork();
-        context.addBytes(32);
         auto result = Hash(bytes.subspan(index, 32));
         index += 32;
         return result;
@@ -1001,8 +962,6 @@ namespace ABI {
     template <> struct TypeDecoder<bool> {
       static bool decode(const View<Bytes>& bytes, uint64_t& index, DecodeContext& context) {
         requireRange(bytes, index, 32);
-        context.addWork();
-        context.addBytes(32);
         bool result = (bytes[index + 31] == 0x01);
         index += 32;
         return result;
@@ -1015,7 +974,6 @@ namespace ABI {
         const size_t bytesLength = readSizeWord(bytes, bytesStart, context);
         const size_t dataStart = bytesStart + 32;
         requireRange(bytes, dataStart, bytesLength);
-        context.addBytes(bytesLength);
         return Bytes(bytes.begin() + dataStart, bytes.begin() + dataStart + bytesLength);
       }
     };
@@ -1025,8 +983,6 @@ namespace ABI {
 
       static FixedBytes<N> decode(const View<Bytes>& bytes, uint64_t& index, DecodeContext& context) {
         requireRange(bytes, index, 32);
-        context.addWork();
-        context.addBytes(32);
         FixedBytes<N> result;
         std::ranges::copy(bytes.subspan(index, N), result.begin());
         return result;
@@ -1039,7 +995,6 @@ namespace ABI {
         const size_t bytesLength = readSizeWord(bytes, bytesStart, context);
         const size_t dataStart = bytesStart + 32;
         requireRange(bytes, dataStart, bytesLength);
-        context.addBytes(bytesLength);
         return std::string(bytes.begin() + dataStart, bytes.begin() + dataStart + bytesLength);
       }
     };
@@ -1060,8 +1015,6 @@ namespace ABI {
       std::is_same_v<T, int248_t> || std::is_same_v<T, int256_t>
     struct TypeDecoder<T> {
       static T decode(const View<Bytes>& bytes, uint64_t& index, DecodeContext& context) {
-        context.addWork();
-        context.addBytes(32);
         return static_cast<T>(decodeInt(bytes, index));
       }
     };
@@ -1082,8 +1035,6 @@ namespace ABI {
       std::is_same_v<T, uint248_t> || std::is_same_v<T, uint256_t>
     struct TypeDecoder<T> {
         static T decode(const View<Bytes>& bytes, uint64_t& index, DecodeContext& context) {
-          context.addWork();
-          context.addBytes(32);
           return static_cast<T>(decodeUint(bytes, index));
         }
     };
@@ -1091,8 +1042,6 @@ namespace ABI {
     // Specialization for enum types
     template <typename T> requires std::is_enum_v<T> struct TypeDecoder<T> {
       static T decode(const View<Bytes>& bytes, uint64_t& index, DecodeContext& context) {
-        context.addWork();
-        context.addBytes(32);
         return static_cast<T>(decodeUint(bytes, index));
       }
     };
@@ -1127,7 +1076,7 @@ namespace ABI {
     // Specialization for std::tuple<Ts...>
     template <typename T> requires isTuple<T>::value struct TypeDecoder<T> {
       static T decode(const View<Bytes>& bytes, uint64_t& index, DecodeContext& context) {
-        DecodeFrame frame(context);
+        context.checkFrame(bytes);
         T ret;
         if constexpr (isTupleOfDynamicTypes<T>::value) {
           const size_t offset = readOffset(bytes, index, context);
@@ -1144,7 +1093,7 @@ namespace ABI {
 
     /// Specialization for std::vector<T>
     template <typename T> requires isVectorV<T> T TypeDecoder<T>::decode(const View<Bytes>& bytes, uint64_t& index, DecodeContext& context) {
-      DecodeFrame frame(context);
+      context.checkFrame(bytes);
       using ElementType = vectorElementTypeT<T>;
       const size_t arrayStart = readOffset(bytes, index, context);
       const size_t arrayLength = readSizeWord(bytes, arrayStart, context);
@@ -1153,12 +1102,9 @@ namespace ABI {
       uint64_t newIndex = 0;
       auto view = bytes.subspan(elementBase);
       requireRange(view, 0, checkedProduct(arrayLength, minimumHeadBytes<ElementType>()));
-      context.addElements(arrayLength);
-      context.addBytes(checkedProduct(arrayLength, 32));
       std::vector<ElementType> retVector;
       if (arrayLength > retVector.max_size()) throw std::length_error("ABI vector too large");
       for (size_t i = 0; i < arrayLength; ++i) {
-        context.addWork();
         retVector.emplace_back(TypeDecoder<ElementType>::decode(view, newIndex, context));
       }
       return retVector;
@@ -1166,7 +1112,7 @@ namespace ABI {
 
     /// Specialization for std::array<T,N>
     template <typename T> requires isArrayV<T> T TypeDecoder<T>::decode(const View<Bytes>& bytes, uint64_t& index, DecodeContext& context) {
-      DecodeFrame frame(context);
+      context.checkFrame(bytes);
       using ElementType = arrayElementTypeT<T>;
       constexpr size_t argumentArrSize = std::tuple_size_v<T>;
       const size_t arrayStart = readOffset(bytes, index, context);
@@ -1177,11 +1123,8 @@ namespace ABI {
       uint64_t newIndex = 0;
       auto view = bytes.subspan(elementBase);
       requireRange(view, 0, checkedProduct(arrayLength, minimumHeadBytes<ElementType>()));
-      context.addElements(arrayLength);
-      context.addBytes(checkedProduct(arrayLength, 32));
       std::array<ElementType, argumentArrSize> retArray;
       for (size_t i = 0; i < arrayLength; ++i) {
-        context.addWork();
         retArray[i] = TypeDecoder<ElementType>::decode(view, newIndex, context);
       }
       return retArray;
