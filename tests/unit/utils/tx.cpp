@@ -1082,6 +1082,9 @@ TEST_CASE("Bounded canonical type-2 rejection corpus [tx-rlp]", "[tx-rlp]") {
   malformed.emplace_back("root string", Bytes{0x02, 0x80});
   malformed.emplace_back("oversized root length", Bytes{0x02, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff});
   malformed.emplace_back("root length leading zero", Bytes{0x02, 0xf9, 0x00, 0x75});
+  Bytes noncanonicalShortList{0x02, 0xf8, 55};
+  noncanonicalShortList.insert(noncanonicalShortList.end(), 55, 0x80);
+  malformed.emplace_back("long-list form at 55 bytes", noncanonicalShortList);
   const Bytes valid = envelope(fields());
   for (size_t size = 0; size < valid.size(); ++size) {
     malformed.emplace_back("truncation " + std::to_string(size), Bytes(valid.begin(), valid.begin() + size));

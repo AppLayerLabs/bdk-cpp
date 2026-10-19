@@ -185,8 +185,6 @@ uint64_t TxBlock::rlpSize() const {
   uint64_t reqBytesGasLimit = Utils::bytesRequired(this->gasLimit_);
   uint64_t reqBytesValue = Utils::bytesRequired(this->value_);
   uint64_t reqBytesData = this->data_.size();
-  uint64_t reqBytesR = Utils::bytesRequired(this->r_);
-  uint64_t reqBytesS = Utils::bytesRequired(this->s_);
 
   // Calculate total sizes
   total_size += (this->chainId_ < 0x80) ? 1 : 1 + reqBytesChainId;

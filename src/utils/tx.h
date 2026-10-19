@@ -80,7 +80,7 @@ class TxBlock {
      * @param bytes The raw tx bytes to parse.
      * @param requiredChainId Expected chain ID value.
      * @param verifySig `false` if signature verificaiton should be skipped, `true` to verify.
-     * @throw DynamicException on any parsing failure or expected chain ID mismatch.
+     * @throw DynamicException on malformed or unsupported type-2 input.
      */
     TxBlock(const View<Bytes> bytes, const uint64_t& requiredChainId, bool verifySig = true);
 
