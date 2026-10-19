@@ -2376,6 +2376,43 @@ TEST_CASE("ABI decoder preserves shared-tail aliases and checks public cursor", 
   REQUIRE_THROWS_AS(ABI::Decoder::decodeData<uint256_t>(one, UINT64_MAX), std::length_error);
 }
 
+TEST_CASE("ABI decoder rejects bounded malformed active frames", "[unit][contract][abi-decoder]") {
+  const Bytes stringValue = Hex::toBytes(
+    "0000000000000000000000000000000000000000000000000000000000000020"
+    "0000000000000000000000000000000000000000000000000000000000000001"
+    "4100000000000000000000000000000000000000000000000000000000000000");
+  SECTION("truncated string payload") {
+    Bytes malformed = stringValue;
+    malformed[63] = 2;
+    malformed.resize(65);
+    REQUIRE_THROWS_AS(ABI::Decoder::decodeData<std::string>(malformed), std::length_error);
+  }
+  SECTION("offset at end of frame") {
+    Bytes malformed = stringValue;
+    malformed[31] = 96;
+    REQUIRE_THROWS_AS(ABI::Decoder::decodeData<std::string>(malformed), std::length_error);
+  }
+  SECTION("declared length past frame") {
+    Bytes malformed = stringValue;
+    malformed[63] = 33;
+    REQUIRE_THROWS_AS(ABI::Decoder::decodeData<Bytes>(malformed), std::length_error);
+  }
+  const Bytes vectorValue = Hex::toBytes(
+    "0000000000000000000000000000000000000000000000000000000000000020"
+    "0000000000000000000000000000000000000000000000000000000000000001"
+    "0000000000000000000000000000000000000000000000000000000000000007");
+  SECTION("vector count exceeds available head") {
+    Bytes malformed = vectorValue;
+    malformed[63] = 2;
+    REQUIRE_THROWS_AS(ABI::Decoder::decodeData<std::vector<uint256_t>>(malformed), std::length_error);
+  }
+  SECTION("vector head product overflows") {
+    Bytes malformed = vectorValue;
+    for (size_t i = 56; i < 64; ++i) malformed[i] = 0xff;
+    REQUIRE_THROWS_AS(ABI::Decoder::decodeData<std::vector<uint256_t>>(malformed), std::length_error);
+  }
+}
+
 TEST_CASE("ABI decoder charges each shared-tail visit and empty element", "[unit][contract][pending-abi-budget]") {
   const auto sharedTail = [](size_t count) {
     Bytes encoded;
