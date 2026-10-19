@@ -1053,7 +1053,7 @@ namespace ABI {
 
     // Forward declaration of TypeDecode<std::array<T,N>> so TypeDecoder<std::tuple<Ts...>> can see it.
     template <typename T> requires isArrayV<T> struct TypeDecoder<T> {
-      static T decode(const View<Bytes>& bytes, uint64_t& index, DecodeContext& context);
+      static T decode(const View<Bytes>& bytes, uint64_t& index);
     };
 
     /**
@@ -1111,21 +1111,30 @@ namespace ABI {
     };
 
     /// Specialization for std::array<T,N>
-    template <typename T> requires isArrayV<T> T TypeDecoder<T>::decode(const View<Bytes>& bytes, uint64_t& index, DecodeContext& context) {
-      context.checkFrame(bytes);
+    template <typename T> requires isArrayV<T> T TypeDecoder<T>::decode(const View<Bytes>& bytes, uint64_t& index) {
       using ElementType = arrayElementTypeT<T>;
+      // Get the size of the array
       constexpr size_t argumentArrSize = std::tuple_size_v<T>;
-      const size_t arrayStart = readOffset(bytes, index, context);
-      const size_t arrayLength = readSizeWord(bytes, arrayStart, context);
-      if (arrayLength != argumentArrSize) throw std::length_error("Array length does not match the expected size");
-      const size_t elementBase = arrayStart + 32;
-      requireRange(bytes, elementBase, 0);
-      uint64_t newIndex = 0;
-      auto view = bytes.subspan(elementBase);
-      requireRange(view, 0, checkedProduct(arrayLength, minimumHeadBytes<ElementType>()));
       std::array<ElementType, argumentArrSize> retArray;
-      for (size_t i = 0; i < arrayLength; ++i) {
-        retArray[i] = TypeDecoder<ElementType>::decode(view, newIndex, context);
+
+      // Get array offset
+      if (index + 32 > bytes.size()) throw std::length_error("Data too short for array");
+      Bytes tmp(bytes.begin() + index, bytes.begin() + index + 32);
+      uint64_t arrayStart = Utils::fromBigEndian<uint64_t>(tmp);
+      index += 32;
+
+      // Get array length
+      tmp.clear();
+      if (arrayStart + 32 > bytes.size()) throw std::length_error("Data too short for array");
+      tmp.insert(tmp.end(), bytes.begin() + arrayStart, bytes.begin() + arrayStart + 32);
+      uint64_t arrayLength = Utils::fromBigEndian<uint64_t>(tmp);
+
+      if (arrayLength != argumentArrSize) throw std::length_error("Array length does not match the expected size");
+      if (arrayStart + 32 > bytes.size()) throw std::length_error("Data too short for array");
+      uint64_t newIndex = 0;
+      auto view = bytes.subspan(arrayStart + 32);
+      for (uint64_t i = 0; i < arrayLength; i++) {
+        retArray[i] = TypeDecoder<ElementType>::decode(view, newIndex); // Hic sunt recursis
       }
       return retArray;
     };
