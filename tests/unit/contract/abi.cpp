@@ -2444,5 +2444,52 @@ TEST_CASE("ABI decoder charges each shared-tail visit and empty element", "[unit
     "00000000000000000000000000000000000000000000000000000000000003e8");
   REQUIRE_THROWS_AS((ABI::Decoder::decodeData<std::vector<std::tuple<>>>(emptyCount)), std::length_error);
 }
-} // namespace TABI
+TEST_CASE("ABI decoding checks nested dynamic frame bases and full-width words", "[unit][contract][abi-decoder-edge]") {
+  // Independent ABI layout for vector<(string,uint256)>: the vector offsets are
+  // relative to its post-length element frame; each string offset is relative
+  // to its own tuple frame. These words are literal wire data, not encoder output.
+  const Bytes valid = Hex::toBytes(
+    "0000000000000000000000000000000000000000000000000000000000000020"
+    "0000000000000000000000000000000000000000000000000000000000000002"
+    "0000000000000000000000000000000000000000000000000000000000000040"
+    "00000000000000000000000000000000000000000000000000000000000000c0"
+    "0000000000000000000000000000000000000000000000000000000000000040"
+    "0000000000000000000000000000000000000000000000000000000000000011"
+    "0000000000000000000000000000000000000000000000000000000000000001"
+    "4100000000000000000000000000000000000000000000000000000000000000"
+    "0000000000000000000000000000000000000000000000000000000000000040"
+    "0000000000000000000000000000000000000000000000000000000000000022"
+    "0000000000000000000000000000000000000000000000000000000000000002"
+    "4243000000000000000000000000000000000000000000000000000000000000");
+  using Element = std::tuple<std::string, uint256_t>;
+  const std::vector<Element> expected{{"A", uint256_t(17)}, {"BC", uint256_t(34)}};
+  REQUIRE(std::get<0>(ABI::Decoder::decodeData<std::vector<Element>>(valid)) == expected);
 
+  SECTION("shared tuple tail remains valid") {
+    Bytes alias = valid;
+    alias[3 * 32 + 31] = 0x40;
+    const std::vector<Element> repeated{{"A", uint256_t(17)}, {"A", uint256_t(17)}};
+    REQUIRE(std::get<0>(ABI::Decoder::decodeData<std::vector<Element>>(alias)) == repeated);
+  }
+  SECTION("each reachable structural word uses all 256 bits") {
+    for (const size_t word : {size_t(1), size_t(2), size_t(3), size_t(4), size_t(6), size_t(8), size_t(10)}) {
+      DYNAMIC_SECTION("word " << word) {
+        Bytes malformed = valid;
+        malformed[word * 32 + 23] = 1; // Add 2^64 without changing low 64 bits.
+        REQUIRE_THROWS_AS(ABI::Decoder::decodeData<std::vector<Element>>(malformed), std::length_error);
+      }
+    }
+  }
+  SECTION("truncated nested payload rejects cleanly") {
+    Bytes truncated = valid;
+    truncated.resize(11 * 32 + 1);
+    REQUIRE_THROWS_AS(ABI::Decoder::decodeData<std::vector<Element>>(truncated), std::length_error);
+  }
+}
+
+TEST_CASE("ABI decoding checks the cursor of an empty public decode", "[unit][contract][abi-decoder-edge]") {
+  const Bytes empty;
+  REQUIRE(ABI::Decoder::decodeData<>(empty, 0) == std::tuple<>{});
+  REQUIRE_THROWS_AS(ABI::Decoder::decodeData<>(empty, UINT64_MAX), std::length_error);
+}
+} // namespace TABI
