@@ -8,6 +8,8 @@ See the LICENSE.txt file in the project root for more information.
 #include "libs/catch2/catch_amalgamated.hpp"
 
 #include "net/http/jsonrpc/call.h"
+#include "utils/dynamicexception.h"
+#include "utils/tx.h"
 
 #include "../../sdktestsuite.hpp"
 
@@ -16,6 +18,7 @@ See the LICENSE.txt file in the project root for more information.
 #include <boost/beast/core.hpp>
 #include <boost/beast/http.hpp>
 #include <boost/beast/websocket.hpp>
+#include <algorithm>
 
 std::string makeHTTPRequest(
   const std::string& reqBody, const std::string& host, const std::string& port,
@@ -113,14 +116,56 @@ TEST_CASE("Malformed type-2 direct and HTTP admission [tx-rlp]", "[tx-rlp][integ
   const int mempoolCount = sdk.getNumUnconfirmedTxs();
   REQUIRE(mempoolCount >= 0);
 
-  const std::vector<Bytes> malformed = {
+  const Bytes valid = Hex::toBytes("0x02f87501826e5c8402faf0808510b3a67cc282520894eb38eab2a8d5f448d7d47005b64697e159aa284e88078cbf1fc56d4f1080c080a0763458eaffb9745026fc6360443e7ff8d171824d0410d48fdf06c08c7d4a8306a031b3d8f1753acc4239ffe0584536f12095651f72a61c684ef221aaa97a315328");
+  std::vector<Bytes> malformed = {
     {},
     {0x02},
-    Hex::toBytes("0x02f87601826e5c8402faf0808510b3a67cc282520894eb38eab2a8d5f448d7d47005b64697e159aa284e88078cbf1fc56d4f1080c080a0763458eaffb9745026fc6360443e7ff8d171824d0410d48fdf06c08c7d4a8306a031b3d8f1753acc4239ffe0584536f12095651f72a61c684ef221aaa97a315328")
+    {0x01, 0xc0},
+    {0x02, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff},
+    {0x02, 0xf9, 0x00, 0x75}
   };
+  auto shortList = valid;
+  --shortList[2];
+  malformed.push_back(shortList);
+  auto longList = valid;
+  ++longList[2];
+  malformed.push_back(longList);
+  auto trailing = valid;
+  trailing.push_back(0x80);
+  malformed.push_back(trailing);
+  auto chainZero = valid;
+  chainZero[3] = 0x00;
+  malformed.push_back(chainZero);
+
+  // Change a complete 20-byte target into a nested list, preserving the
+  // enclosing RLP length so the failure is at the field type boundary.
+  auto nestedTarget = valid;
+  const Bytes target = Hex::toBytes("0x94eb38eab2a8d5f448d7d47005b64697e159aa284e");
+  const auto targetAt = std::search(nestedTarget.begin(), nestedTarget.end(), target.begin(), target.end());
+  REQUIRE(targetAt != nestedTarget.end());
+  const size_t targetOffset = std::distance(nestedTarget.begin(), targetAt);
+  nestedTarget.erase(nestedTarget.begin() + targetOffset, nestedTarget.begin() + targetOffset + target.size());
+  nestedTarget.insert(nestedTarget.begin() + targetOffset, 0xc0);
+  nestedTarget[2] -= 20;
+  malformed.push_back(nestedTarget);
+
+  // A nonempty access list remains unsupported even when its RLP is valid.
+  auto nonemptyAccess = valid;
+  const Bytes accessContext{0x80, 0xc0, 0x80, 0xa0};
+  const auto accessAt = std::search(nonemptyAccess.begin(), nonemptyAccess.end(), accessContext.begin(), accessContext.end());
+  REQUIRE(accessAt != nonemptyAccess.end());
+  const size_t accessOffset = std::distance(nonemptyAccess.begin(), accessAt) + 1;
+  nonemptyAccess[accessOffset] = 0xc1;
+  nonemptyAccess.insert(nonemptyAccess.begin() + accessOffset + 1, 0x80);
+  ++nonemptyAccess[2];
+  malformed.push_back(nonemptyAccess);
+
   for (const Bytes& raw : malformed) {
     const auto param = Hex::fromBytes(raw, true).forRPC();
     INFO("raw=" << param);
+    for (bool verifySig : {false, true}) {
+      REQUIRE_THROWS_AS(TxBlock(raw, 1, verifySig), DynamicException);
+    }
     REQUIRE_THROWS(sdk.eth_sendRawTransaction(json::array({param})));
     const json response = requestMethod("eth_sendRawTransaction", json::array({param}));
     REQUIRE(response.contains("error"));

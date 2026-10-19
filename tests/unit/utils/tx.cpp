@@ -12,6 +12,7 @@ See the LICENSE.txt file in the project root for more information.
 #include "bytes/random.h"
 #include <algorithm>
 #include <array>
+#include <limits>
 
 using Catch::Matchers::Equals;
 
@@ -1161,6 +1162,33 @@ TEST_CASE("Canonical type-2 data length transitions [tx-rlp]", "[tx-rlp]") {
       REQUIRE(parsed.hash() == signedTx.hash());
       REQUIRE(parsed.rlpSerialize() == raw);
     }
+  }
+}
+
+TEST_CASE("Canonical maximum-width type-2 fields [tx-rlp]", "[tx-rlp]") {
+  // These field encodings are fixed here, independently of TxBlock's encoder.
+  // The old parser folded nonce and gas through uint64_t even though the
+  // public transaction fields are uint256_t.
+  auto encodedFields = fields();
+  encodedFields[0] = Bytes{0x88, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
+  encodedFields[1] = Bytes(33, 0);
+  encodedFields[1][0] = 0xa0;
+  encodedFields[1][1] = 0x80;
+  encodedFields[1][32] = 0x01;
+  encodedFields[4] = Bytes(33, 0);
+  encodedFields[4][0] = 0xa0;
+  encodedFields[4][1] = 0x80;
+  encodedFields[4][32] = 0x02;
+  const Bytes raw = envelope(encodedFields);
+  const uint256_t upperBit = uint256_t(1) << 255;
+  const uint64_t maxChainId = std::numeric_limits<uint64_t>::max();
+  for (bool verifySig : {false, true}) {
+    INFO("verifySig=" << verifySig);
+    const TxBlock tx(raw, maxChainId, verifySig);
+    REQUIRE(tx.getChainId() == maxChainId);
+    REQUIRE(tx.getNonce() == upperBit + 1);
+    REQUIRE(tx.getGasLimit() == upperBit + 2);
+    REQUIRE(tx.rlpSerialize() == raw);
   }
 }
 
