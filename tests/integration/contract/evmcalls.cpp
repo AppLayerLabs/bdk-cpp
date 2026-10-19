@@ -832,27 +832,30 @@ TEST_CASE("Encoded native message owns its call value", "[native-value]") {
 
 TEST_CASE("Native selector replacement updates value admission", "[native-value]") {
   using namespace TNativeValueEvmCall;
-  Fixture fixture;
-  auto special = std::make_unique<SpecialContract>();
-  fixture.addNative(specialAddress, std::move(special));
-  const auto initialSender = fixture.balance(sender);
   const auto selector = [](const char* name) {
     const auto bytes = UintConv::uint32ToBytes(ABI::FunctorEncoder::encode<>(name).value);
     return Bytes(bytes.begin(), bytes.end());
   };
   const auto checkReplaced = [&](const char* name, const uint256_t& expected) {
     const Bytes input = selector(name);
-    const auto rejected = fixture.callNative(specialAddress, uint256_t(37), input);
+    Fixture rejectedFixture;
+    rejectedFixture.addNative(specialAddress, std::make_unique<SpecialContract>());
+    const auto initialSender = rejectedFixture.balance(sender);
+    const auto rejected = rejectedFixture.callNative(specialAddress, uint256_t(37), input);
     CHECK_FALSE(rejected.succeeded);
-    CHECK(fixture.balance(sender) == initialSender);
-    CHECK(fixture.balance(specialAddress) == 0);
-    CHECK(fixture.context.getEvents().empty());
-    const auto zeroValue = fixture.callNative(specialAddress, uint256_t(0), input);
+    CHECK(rejectedFixture.balance(sender) == initialSender);
+    CHECK(rejectedFixture.balance(specialAddress) == 0);
+    CHECK(rejectedFixture.context.getEvents().empty());
+
+    Fixture zeroFixture;
+    zeroFixture.addNative(specialAddress, std::make_unique<SpecialContract>());
+    const auto initialZeroSender = zeroFixture.balance(sender);
+    const auto zeroValue = zeroFixture.callNative(specialAddress, uint256_t(0), input);
     REQUIRE(zeroValue.succeeded);
     REQUIRE(zeroValue.output.size() == 32);
     REQUIRE(UintConv::bytesToUint256(zeroValue.output) == expected);
-    REQUIRE(fixture.balance(sender) == initialSender);
-    REQUIRE(fixture.balance(specialAddress) == 0);
+    REQUIRE(zeroFixture.balance(sender) == initialZeroSender);
+    REQUIRE(zeroFixture.balance(specialAddress) == 0);
   };
   checkReplaced("collisionView", uint256_t(7));
   checkReplaced("collisionNonPayable", uint256_t(9));
