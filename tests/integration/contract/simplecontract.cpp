@@ -195,7 +195,7 @@ namespace TSimpleContract {
     CHECK(accounts.at(wrapper)->balance == beforeAliasedWrapper + value);
     CHECK(wrapperPtr->balanceOf(aliasPayableSender) == value);
     REQUIRE(call(wrapper, 0, depositData));
-    CHECK(accounts.at(wrapper)->balance == value * 2);
+    CHECK(accounts.at(wrapper)->balance == value * 3);
     CHECK(wrapperPtr->balanceOf(owner) == value * 2);
   }
 

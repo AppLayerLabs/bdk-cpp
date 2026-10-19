@@ -608,10 +608,11 @@ namespace TNativeValueEvmCall {
   protected:
     void registerContractFunctions() override {
       // Re-registering a selector replaces its callback and its mutability.
-      registerMemberFunction("collisionView", &SpecialContract::oldPayableProbe, FunctionTypes::Payable, this);
-      registerMemberFunction("collisionView", &SpecialContract::viewProbe, FunctionTypes::View, this);
-      registerMemberFunction("collisionNonPayable", &SpecialContract::oldPayableProbe, FunctionTypes::Payable, this);
-      registerMemberFunction("collisionNonPayable", &SpecialContract::nonPayableProbe, FunctionTypes::NonPayable, this);
+      registerMemberFunctions(
+        std::make_tuple("collisionView", &SpecialContract::oldPayableProbe, FunctionTypes::Payable, this),
+        std::make_tuple("collisionView", &SpecialContract::viewProbe, FunctionTypes::View, this),
+        std::make_tuple("collisionNonPayable", &SpecialContract::oldPayableProbe, FunctionTypes::Payable, this),
+        std::make_tuple("collisionNonPayable", &SpecialContract::nonPayableProbe, FunctionTypes::NonPayable, this));
     }
 
     void receive(const evmc_message& callInfo) override {
@@ -802,7 +803,8 @@ TEST_CASE("Encoded native message owns its call value", "[native-value]") {
   using namespace TNativeValueEvmCall;
   const uint256_t original("4294967297");
   const auto selector = [](const char* name) {
-    return UintConv::uint32ToBytes(ABI::FunctorEncoder::encode<>(name).value);
+    const auto bytes = UintConv::uint32ToBytes(ABI::FunctorEncoder::encode<>(name).value);
+    return Bytes(bytes.begin(), bytes.end());
   };
   for (const char* method : {"getNameNonView", "getName"}) {
     CAPTURE(method);
@@ -835,7 +837,8 @@ TEST_CASE("Native selector replacement updates value admission", "[native-value]
   fixture.addNative(specialAddress, std::move(special));
   const auto initialSender = fixture.balance(sender);
   const auto selector = [](const char* name) {
-    return UintConv::uint32ToBytes(ABI::FunctorEncoder::encode<>(name).value);
+    const auto bytes = UintConv::uint32ToBytes(ABI::FunctorEncoder::encode<>(name).value);
+    return Bytes(bytes.begin(), bytes.end());
   };
   const auto checkReplaced = [&](const char* name, const uint256_t& expected) {
     const Bytes input = selector(name);
