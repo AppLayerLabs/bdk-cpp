@@ -131,8 +131,10 @@ TxBlock::TxBlock(const View<Bytes> bytes, const uint64_t& requiredChainId, bool 
   this->s_ = integerField<uint256_t>(fields, 32);
   if (!fields.atEnd()) throw DynamicException("Tx has extra RLP fields");
 
-  // Validate signature if verifySig flag is set
-  if (verifySig && !Secp256k1::verifySig(this->r_, this->s_, this->v_)) {
+  // Scalar range checks are required before recovery in either mode. Recovery
+  // still runs in both modes, as it did before this parser change.
+  (void)verifySig;
+  if (!Secp256k1::verifySig(this->r_, this->s_, this->v_)) {
     throw DynamicException("Invalid tx signature - doesn't fit elliptic curve verification");
   }
 

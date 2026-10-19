@@ -10,6 +10,8 @@ See the LICENSE.txt file in the project root for more information.
 #include "utils/tx.h" // ecdsa.h -> utils.h
 
 #include "bytes/random.h"
+#include <algorithm>
+#include <array>
 
 using Catch::Matchers::Equals;
 
@@ -1009,4 +1011,155 @@ namespace TTX {
     // TODO: not sure how to test last two throws (recover() and verifySig()) - see todo above and from ecdsa.cpp
   }
 }
+
+namespace TTXEnvelope {
+
+// Field encodings and expected envelope are fixed independently of TxBlock's
+// serializer. Changing one encoded field leaves every other field unchanged.
+const std::array<Bytes, 12> knownFields = {
+  Hex::toBytes("01"), Hex::toBytes("826e5c"), Hex::toBytes("8402faf080"),
+  Hex::toBytes("8510b3a67cc2"), Hex::toBytes("825208"),
+  Hex::toBytes("94eb38eab2a8d5f448d7d47005b64697e159aa284e"),
+  Hex::toBytes("88078cbf1fc56d4f10"), Hex::toBytes("80"), Hex::toBytes("c0"),
+  Hex::toBytes("80"),
+  Hex::toBytes("a0763458eaffb9745026fc6360443e7ff8d171824d0410d48fdf06c08c7d4a8306"),
+  Hex::toBytes("a031b3d8f1753acc4239ffe0584536f12095651f72a61c684ef221aaa97a315328")
+};
+
+Bytes envelope(const std::vector<Bytes>& fields) {
+  Bytes payload;
+  for (const Bytes& field : fields) payload.insert(payload.end(), field.begin(), field.end());
+  Bytes result{0x02};
+  if (payload.size() <= 55) result.push_back(static_cast<Byte>(0xc0 + payload.size()));
+  else {
+    size_t length = payload.size();
+    Bytes lengthBytes;
+    while (length) {
+      lengthBytes.insert(lengthBytes.begin(), static_cast<Byte>(length & 0xff));
+      length >>= 8;
+    }
+    result.push_back(static_cast<Byte>(0xf7 + lengthBytes.size()));
+    result.insert(result.end(), lengthBytes.begin(), lengthBytes.end());
+  }
+  result.insert(result.end(), payload.begin(), payload.end());
+  return result;
+}
+
+std::vector<Bytes> fields() { return {knownFields.begin(), knownFields.end()}; }
+
+TEST_CASE("Canonical type-2 transaction known answer [tx-rlp]", "[tx-rlp]") {
+  const Bytes known = Hex::toBytes("02f87501826e5c8402faf0808510b3a67cc282520894eb38eab2a8d5f448d7d47005b64697e159aa284e88078cbf1fc56d4f1080c080a0763458eaffb9745026fc6360443e7ff8d171824d0410d48fdf06c08c7d4a8306a031b3d8f1753acc4239ffe0584536f12095651f72a61c684ef221aaa97a315328");
+  REQUIRE(envelope(fields()) == known);
+  const auto encodedFields = fields();
+  const std::vector<Bytes> unsignedFields(encodedFields.begin(), encodedFields.begin() + 9);
+  const Bytes signingPreimage = envelope(unsignedFields);
+  REQUIRE(signingPreimage == Hex::toBytes("02f201826e5c8402faf0808510b3a67cc282520894eb38eab2a8d5f448d7d47005b64697e159aa284e88078cbf1fc56d4f1080c0"));
+  const Signature knownSignature = Secp256k1::makeSig(
+    uint256_t("53465405869430873365248981118909670428386485581419461107751901704540234875654"),
+    uint256_t("22481092492079163542744806243083258891162648924785755153837119151879964676904"),
+    0
+  );
+  const Address independentSender = Secp256k1::toAddress(
+    Secp256k1::recover(knownSignature, Utils::sha3(signingPreimage))
+  );
+  REQUIRE(independentSender == Address(Hex::toBytes("27899fface558bde9f284ba5c8c91ec79ee60fd6")));
+  for (bool verifySig : {false, true}) {
+    const TxBlock tx(known, 1, verifySig);
+    REQUIRE(tx.getChainId() == 1);
+    REQUIRE(tx.getNonce() == 28252);
+    REQUIRE(tx.getGasLimit() == 21000);
+    REQUIRE(tx.getFrom() == independentSender);
+    REQUIRE(tx.hash() == Hash(Hex::toBytes("06339421e7fb585e21c52e5c0a1ba1a55ac8691f6c085d344f444791dfec976c")));
+    REQUIRE(tx.rlpSerialize() == known);
+  }
+}
+
+TEST_CASE("Bounded canonical type-2 rejection corpus [tx-rlp]", "[tx-rlp]") {
+  std::vector<std::pair<std::string, Bytes>> malformed;
+  malformed.emplace_back("empty input", Bytes{});
+  malformed.emplace_back("only type byte", Bytes{0x02});
+  malformed.emplace_back("unsupported type", Bytes{0x01, 0xc0});
+  malformed.emplace_back("root string", Bytes{0x02, 0x80});
+  malformed.emplace_back("oversized root length", Bytes{0x02, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff});
+  malformed.emplace_back("root length leading zero", Bytes{0x02, 0xf9, 0x00, 0x75});
+  const Bytes valid = envelope(fields());
+  for (size_t size = 0; size < valid.size(); ++size) {
+    malformed.emplace_back("truncation " + std::to_string(size), Bytes(valid.begin(), valid.begin() + size));
+  }
+  auto shortList = valid;
+  --shortList[2];
+  malformed.emplace_back("short declared list", shortList);
+  auto longList = valid;
+  ++longList[2];
+  malformed.emplace_back("long declared list", longList);
+  auto trailing = valid;
+  trailing.push_back(0x80);
+  malformed.emplace_back("trailing byte", trailing);
+
+  auto addField = [&](const char* label, size_t field, Bytes encoding) {
+    auto changed = fields();
+    changed[field] = std::move(encoding);
+    malformed.emplace_back(label, envelope(changed));
+  };
+  addField("chain leading zero", 0, {0x82, 0x00, 0x01});
+  addField("chain encoded single byte", 0, {0x81, 0x01});
+  addField("chain zero byte", 0, {0x00});
+  addField("chain 9 bytes", 0, Bytes{0x89, 1, 0, 0, 0, 0, 0, 0, 0, 0});
+  addField("nonce 33 bytes", 1, [&]{ Bytes x(34, 0); x[0] = 0xa1; x[1] = 1; return x; }());
+  addField("gas 33 bytes", 4, [&]{ Bytes x(34, 0); x[0] = 0xa1; x[1] = 1; return x; }());
+  addField("fee 33 bytes", 2, [&]{ Bytes x(34, 0); x[0] = 0xa1; x[1] = 1; return x; }());
+  addField("value 33 bytes", 6, [&]{ Bytes x(34, 0); x[0] = 0xa1; x[1] = 1; return x; }());
+  addField("wrong target width", 5, Bytes{0x93});
+  addField("nested target list", 5, Bytes{0xc0});
+  addField("noncanonical long data at 55", 7, [&]{ Bytes x(57, 0x80); x[0] = 0xb8; x[1] = 55; return x; }());
+  addField("truncated data at 56", 7, Bytes{0xb8, 56, 0x80});
+  addField("data length leading zero", 7, Bytes{0xb9, 0x00, 0x38});
+  addField("nonempty access list", 8, Bytes{0xc1, 0x80});
+  addField("access list string", 8, Bytes{0x80});
+  addField("noncanonical y parity", 9, Bytes{0x81, 0x01});
+  addField("out of range y parity", 9, Bytes{0x02});
+  addField("R leading zero", 10, Bytes{0x82, 0x00, 0x01});
+  addField("zero R", 10, Bytes{0x80});
+  addField("R above curve order", 10, [&]{ Bytes x(33, 0xff); x[0] = 0xa0; return x; }());
+  addField("S 33 bytes", 11, [&]{ Bytes x(34, 0); x[0] = 0xa1; x[1] = 1; return x; }());
+  addField("S encoded single byte", 11, Bytes{0x81, 0x01});
+  addField("zero S", 11, Bytes{0x80});
+  auto missing = fields(); missing.pop_back();
+  malformed.emplace_back("missing field", envelope(missing));
+  auto extra = fields(); extra.push_back(Bytes{0x80});
+  malformed.emplace_back("extra field", envelope(extra));
+
+  for (bool verifySig : {false, true}) {
+    for (const auto& [label, raw] : malformed) {
+      INFO("verifySig=" << verifySig << " case=" << label);
+      REQUIRE_THROWS_AS(TxBlock(raw, 1, verifySig), DynamicException);
+    }
+  }
+}
+
+TEST_CASE("Canonical type-2 data length transitions [tx-rlp]", "[tx-rlp]") {
+  const PrivKey key(Hex::toBytes("ce974dad85cf9593db9d5c3e89ca8c67ca0f841dc97f2c58c6ea2038e4fa6d8d"));
+  const Address from = Secp256k1::toAddress(Secp256k1::toUPub(key));
+  const Address to(Hex::toBytes("13b5c424686de186bc5268d5cfe6aa4200ca9aee"));
+  for (size_t length : {size_t(1), size_t(55), size_t(56)}) {
+    const Bytes data(length, 0x7f);
+    const TxBlock signedTx(to, from, data, 1, 0, 0, 1, 1, 21000, key);
+    const Bytes raw = signedTx.rlpSerialize();
+    Bytes expectedDataPrefix;
+    if (length == 1) expectedDataPrefix = {0x7f};
+    else if (length == 55) expectedDataPrefix = {0xb7};
+    else expectedDataPrefix = {0xb8, 0x38};
+    expectedDataPrefix.insert(expectedDataPrefix.end(), data.begin(), data.end());
+    REQUIRE(std::search(raw.begin(), raw.end(), expectedDataPrefix.begin(), expectedDataPrefix.end()) != raw.end());
+    for (bool verifySig : {false, true}) {
+      const TxBlock parsed(raw, 1, verifySig);
+      REQUIRE(parsed.getData() == data);
+      REQUIRE(parsed.getFrom() == from);
+      REQUIRE(parsed.hash() == signedTx.hash());
+      REQUIRE(parsed.rlpSerialize() == raw);
+    }
+  }
+}
+
+} // namespace TTXEnvelope
 

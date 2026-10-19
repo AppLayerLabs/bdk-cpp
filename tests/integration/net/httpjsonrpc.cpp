@@ -100,6 +100,39 @@ template <typename T> json requestMethod(std::string method, T params) {
   ));
 }
 
+TEST_CASE("Malformed type-2 direct and HTTP admission [tx-rlp]", "[tx-rlp][integration][net]") {
+  SDKTestSuite sdk = SDKTestSuite::createNewEnvironment("testTxRlpAdmission");
+  sdkPortRPC = sdk.getOptions().getHttpPort();
+  sdk.getHttp().start();
+  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+
+  const Address watched = Address(Hex::toBytes("0x27899fface558bde9f284ba5c8c91ec79ee60fd6"));
+  const auto balance = sdk.getNativeBalance(watched);
+  const auto nonce = sdk.getNativeNonce(watched);
+  const auto height = sdk.getState().getHeight();
+  const int mempoolCount = sdk.getNumUnconfirmedTxs();
+  REQUIRE(mempoolCount >= 0);
+
+  const std::vector<Bytes> malformed = {
+    {},
+    {0x02},
+    Hex::toBytes("0x02f87601826e5c8402faf0808510b3a67cc282520894eb38eab2a8d5f448d7d47005b64697e159aa284e88078cbf1fc56d4f1080c080a0763458eaffb9745026fc6360443e7ff8d171824d0410d48fdf06c08c7d4a8306a031b3d8f1753acc4239ffe0584536f12095651f72a61c684ef221aaa97a315328")
+  };
+  for (const Bytes& raw : malformed) {
+    const auto param = Hex::fromBytes(raw, true).forRPC();
+    INFO("raw=" << param);
+    REQUIRE_THROWS(sdk.eth_sendRawTransaction(json::array({param})));
+    const json response = requestMethod("eth_sendRawTransaction", json::array({param}));
+    REQUIRE(response.contains("error"));
+    REQUIRE_FALSE(response.contains("result"));
+    REQUIRE(sdk.getNativeBalance(watched) == balance);
+    REQUIRE(sdk.getNativeNonce(watched) == nonce);
+    REQUIRE(sdk.getState().getHeight() == height);
+    REQUIRE(sdk.getNumUnconfirmedTxs() == mempoolCount);
+    REQUIRE_FALSE(sdk.getUnconfirmedTx(Utils::sha3(raw)));
+  }
+}
+
 namespace THTTPJsonRPC {
   TEST_CASE("HTTPJsonRPC Tests", "[integration][net][httpjsonrpc]") {
     SECTION("checkJsonRPCSpec") {
