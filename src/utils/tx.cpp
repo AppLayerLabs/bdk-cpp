@@ -9,44 +9,127 @@ See the LICENSE.txt file in the project root for more information.
 #include "bytes/cast.h"
 #include "dynamicexception.h"
 #include "evmcconv.h"
+#include <limits>
 
-TxBlock::TxBlock(const View<Bytes> bytes, const uint64_t& requiredChainId, bool verifySig) {
-  uint64_t index = 0;
-  View<Bytes> txData = bytes.subspan(1);
+namespace {
 
-  // Check if Tx is type 2 and if first byte is equal or higher than 0xf7, meaning it is a list
-  if (bytes[0] != 0x02) throw DynamicException("Tx is not type 2");
-  if (txData[0] < 0xf7) throw DynamicException("Tx is not a list");
+struct RlpItem {
+  View<Bytes> payload;
+  bool isList;
+};
 
-  // Get list length
-  uint8_t listLengthSize = txData[index] - 0xf7;
-  index++;
-  uint64_t listLength = Utils::fromBigEndian<uint64_t>(txData.subspan(index, listLengthSize));
-  index += listLengthSize; // Index is now at rlp[0] size
+// Every cursor operation checks its own remaining bytes before indexing or
+// slicing. A child cursor can therefore never run past its declared list.
+class RlpCursor {
+  View<Bytes> bytes_;
+  size_t offset_ = 0;
 
-  // Size sanity check
-  if (uint64_t listRealLength = txData.size() - listLengthSize - 1; listLength != listRealLength) {
-    throw DynamicException("Tx RLP returns different size than reported - expected "
-      + std::to_string(listRealLength) + ", got " + std::to_string(listLength)
-    );
+  size_t takeLength(size_t count) {
+    if (count == 0 || count > sizeof(size_t) || count > bytes_.size() - offset_) {
+      throw DynamicException("Invalid RLP length width");
+    }
+    if (bytes_[offset_] == 0) throw DynamicException("Noncanonical RLP length");
+    size_t length = 0;
+    for (size_t i = 0; i < count; ++i) {
+      const auto digit = bytes_[offset_ + i];
+      if (length > (std::numeric_limits<size_t>::max() - digit) / 256) {
+        throw DynamicException("RLP length overflow");
+      }
+      length = length * 256 + digit;
+    }
+    offset_ += count;
+    return length;
   }
 
-  // Parse each tx element individually in sequence
-  this->parseChainId(txData, index);
+  RlpItem takePayload(size_t length, bool isList) {
+    if (length > bytes_.size() - offset_) throw DynamicException("Truncated RLP payload");
+    const View<Bytes> payload = bytes_.subspan(offset_, length);
+    offset_ += length;
+    return {payload, isList};
+  }
+
+ public:
+  explicit RlpCursor(View<Bytes> bytes) : bytes_(bytes) {}
+
+  bool atEnd() const { return offset_ == bytes_.size(); }
+
+  RlpItem read() {
+    if (atEnd()) throw DynamicException("Missing RLP field");
+    const uint8_t prefix = bytes_[offset_++];
+    if (prefix < 0x80) return {bytes_.subspan(offset_ - 1, 1), false};
+    if (prefix <= 0xb7) {
+      const size_t length = prefix - 0x80;
+      if (length == 1 && offset_ < bytes_.size() && bytes_[offset_] < 0x80) {
+        throw DynamicException("Noncanonical RLP single byte");
+      }
+      return takePayload(length, false);
+    }
+    if (prefix <= 0xbf) {
+      const size_t length = takeLength(prefix - 0xb7);
+      if (length < 56) throw DynamicException("Noncanonical RLP long string");
+      return takePayload(length, false);
+    }
+    if (prefix <= 0xf7) return takePayload(prefix - 0xc0, true);
+    const size_t length = takeLength(prefix - 0xf7);
+    if (length < 56) throw DynamicException("Noncanonical RLP long list");
+    return takePayload(length, true);
+  }
+};
+
+View<Bytes> stringField(RlpCursor& cursor) {
+  const RlpItem item = cursor.read();
+  if (item.isList) throw DynamicException("RLP field must be a string");
+  return item.payload;
+}
+
+template<typename T>
+T integerField(RlpCursor& cursor, size_t maxBytes) {
+  const View<Bytes> payload = stringField(cursor);
+  if (payload.size() > maxBytes) throw DynamicException("RLP integer is too wide");
+  if (!payload.empty() && payload[0] == 0) throw DynamicException("Noncanonical RLP integer");
+  return Utils::fromBigEndian<T>(payload);
+}
+
+size_t scalarRlpSize(const uint256_t& value) {
+  return value < 0x80 ? 1 : 1 + Utils::bytesRequired(value);
+}
+
+} // namespace
+
+TxBlock::TxBlock(const View<Bytes> bytes, const uint64_t& requiredChainId, bool verifySig) {
+  if (bytes.empty() || bytes[0] != 0x02) throw DynamicException("Tx is not type 2");
+  RlpCursor envelope(bytes.subspan(1));
+  const RlpItem list = envelope.read();
+  if (!list.isList || !envelope.atEnd()) throw DynamicException("Tx is not one complete RLP list");
+  RlpCursor fields(list.payload);
+
+  this->chainId_ = integerField<uint64_t>(fields, 8);
   // FIXME: To enable this feature, need to fix some broken tests.
   //        Either that or just remove the requiredChainId param/feature entirely.
   //if (this->chainId_ != requiredChainId) {
   //  throw DynamicException("TxBlock(): chainId_ " + std::to_string(this->chainId_) + " != " + std::to_string(requiredChainId));
   //}
-  this->parseNonce(txData, index);
-  this->parseMaxPriorityFeePerGas(txData, index);
-  this->parseMaxFeePerGas(txData, index);
-  this->parseGasLimit(txData, index);
-  this->parseTo(txData, index);
-  this->parseValue(txData, index);
-  this->parseData(txData, index);
-  this->parseAccessList(txData, index);
-  this->parseVRS(txData, index);
+  (void)requiredChainId;
+  this->nonce_ = integerField<uint256_t>(fields, 32);
+  this->maxPriorityFeePerGas_ = integerField<uint256_t>(fields, 32);
+  this->maxFeePerGas_ = integerField<uint256_t>(fields, 32);
+  this->gasLimit_ = integerField<uint256_t>(fields, 32);
+  const View<Bytes> to = stringField(fields);
+  if (to.empty()) this->to_ = Address();
+  else if (to.size() == 20) this->to_ = Address(to);
+  else throw DynamicException("Receiver address is not 20 bytes");
+  this->value_ = integerField<uint256_t>(fields, 32);
+  const View<Bytes> data = stringField(fields);
+  this->data_.assign(data.begin(), data.end());
+  const RlpItem accessList = fields.read();
+  if (!accessList.isList || !accessList.payload.empty()) {
+    throw DynamicException("Access list is not empty");
+  }
+  this->v_ = integerField<uint8_t>(fields, 1);
+  if (this->v_ > 1) throw DynamicException("V is not 0 or 1");
+  this->r_ = integerField<uint256_t>(fields, 32);
+  this->s_ = integerField<uint256_t>(fields, 32);
+  if (!fields.atEnd()) throw DynamicException("Tx has extra RLP fields");
 
   // Validate signature if verifySig flag is set
   if (verifySig && !Secp256k1::verifySig(this->r_, this->s_, this->v_)) {
@@ -91,186 +174,6 @@ TxBlock::TxBlock(
   this->hash_ = Utils::sha3(this->rlpSerializeInternal(true)); // Include signature
 }
 
-void TxBlock::parseChainId(View<Bytes> txData, uint64_t& index) {
-  // If chainId > 0, get chainId from string.
-  // chainId can be a small string or the byte itself
-  if (
-    const uint8_t chainIdLength = (txData[index] >= 0x80) ? txData[index] - 0x80 : 0;
-    chainIdLength != 0
-  ) {
-    if (chainIdLength > 0x37) throw DynamicException("ChainId is too large");
-    index++; // Index at rlp[0] payload
-    this->chainId_ = Utils::fromBigEndian<uint64_t>(txData.subspan(index, chainIdLength));
-    index += chainIdLength; // Index at rlp[1] size
-  } else {
-    this->chainId_ = (txData[index] == 0x80)
-      ? 0 : Utils::fromBigEndian<uint64_t>(txData.subspan(index, 1));
-    index++; // Index at rlp[1] size
-  }
-}
-
-void TxBlock::parseNonce(View<Bytes> txData, uint64_t& index) {
-  // If nonce > 0, get nonce from string.
-  // nonce can be a small string or the byte itself
-  if (
-    const uint8_t nonceLength = (txData[index] >= 0x80) ? txData[index] - 0x80 : 0;
-    nonceLength != 0
-  ) {
-    if (nonceLength > 0x37) throw DynamicException("Nonce is too large");
-    index++; // Index at rlp[1] payload
-    this->nonce_ = Utils::fromBigEndian<uint64_t>(txData.subspan(index, nonceLength));
-    index += nonceLength; // Index at rlp[2] size
-  } else {
-    this->nonce_ = (txData[index] == 0x80)
-      ? 0 : Utils::fromBigEndian<uint64_t>(txData.subspan(index, 1));
-    index++; // Index at rlp[2] size
-  }
-}
-
-void TxBlock::parseMaxPriorityFeePerGas(View<Bytes> txData, uint64_t& index) {
-  // If maxPriorityFeePerGas > 0, get maxPriorityFeePerGas from string.
-  // maxPriorityFeePerGas can be a small string or the byte itself
-  if (
-    const uint8_t maxPriorityFeePerGasLength = (txData[index] >= 0x80) ? txData[index] - 0x80 : 0;
-    maxPriorityFeePerGasLength != 0
-  ) {
-    if (maxPriorityFeePerGasLength > 0x37) throw DynamicException("MaxPriorityFeePerGas is too large");
-    index++; // Index at rlp[2] payload
-    this->maxPriorityFeePerGas_ = Utils::fromBigEndian<uint256_t>(
-      txData.subspan(index, maxPriorityFeePerGasLength)
-    );
-    index += maxPriorityFeePerGasLength; // Index at rlp[3] size
-  } else {
-    this->maxPriorityFeePerGas_ = (txData[index] == 0x80)
-      ? 0 : Utils::fromBigEndian<uint256_t>(txData.subspan(index, 1));
-    index++; // Index at rlp[3] size
-  }
-}
-
-void TxBlock::parseMaxFeePerGas(View<Bytes> txData, uint64_t& index) {
-  // If maxFeePerGas > 0, get nonce from string.
-  // maxFeePerGas can be a small string or the byte itself
-  if (
-    const uint8_t maxFeePerGasLength = (txData[index] >= 0x80) ? txData[index] - 0x80 : 0;
-    maxFeePerGasLength != 0
-  ) {
-    if (maxFeePerGasLength > 0x37) throw DynamicException("MaxFeePerGas is too large");
-    index++; // Index at rlp[3] payload
-    this->maxFeePerGas_ = Utils::fromBigEndian<uint256_t>(txData.subspan(index, maxFeePerGasLength));
-    index += maxFeePerGasLength; // Index at rlp[4] size
-  } else {
-    this->maxFeePerGas_ = (txData[index] == 0x80)
-      ? 0 : Utils::fromBigEndian<uint256_t>(txData.subspan(index, 1));
-    index++; // Index at rlp[4] size
-  }
-}
-
-void TxBlock::parseGasLimit(View<Bytes> txData, uint64_t& index) {
-  // If gasLimit > 0, get gasLimit from string.
-  // gasLimit can be a small string or the byte itself
-  if (
-    const uint8_t gasLimitLength = (txData[index] >= 0x80) ? txData[index] - 0x80 : 0;
-    gasLimitLength != 0
-  ) {
-    if (gasLimitLength > 0x37) throw DynamicException("GasLimit is too large");
-    index++; // Index at rlp[0] payload
-    this->gasLimit_ = Utils::fromBigEndian<uint64_t>(txData.subspan(index, gasLimitLength));
-    index += gasLimitLength; // Index at rlp[1] size
-  } else {
-    this->gasLimit_ = (txData[index] == 0x80)
-      ? 0 : Utils::fromBigEndian<uint64_t>(txData.subspan(index, 1));
-    index++; // Index at rlp[1] size
-  }
-}
-
-void TxBlock::parseTo(View<Bytes> txData, uint64_t& index) {
-  // Get receiver address (to) - small string.
-  // It can either be 20 bytes or 0x80 (empty string, Address()). Anything else is invalid.
-  uint8_t toLength = txData[index] - 0x80;
-  if (toLength != 20 && toLength != 0) throw DynamicException(
-    "Receiver address (to) is not a 20 byte string (address)"
-  );
-  index++; // Index at rlp[5] payload
-  if (toLength == 0) {
-    this->to_ = Address();
-  } else {
-    this->to_ = Address(txData.subspan(index, 20));
-    index += 20; // Index at rlp[6] size
-  }
-}
-
-void TxBlock::parseValue(View<Bytes> txData, uint64_t& index) {
-  // Get value - small string or byte itself.
-  if (
-    uint8_t valueLength = (txData[index]) >= 0x80 ? txData[index] - 0x80 : 0;
-    valueLength != 0
-  ) {
-    if (valueLength > 0x37) throw DynamicException("Value is not a small string");
-    index++; // Index at rlp[6] payload
-    this->value_ = Utils::fromBigEndian<uint256_t>(txData.subspan(index, valueLength));
-    index += valueLength; // Index at rlp[7] size
-  } else {
-    this->value_ = (txData[index] == 0x80)
-      ? 0 : Utils::fromBigEndian<uint256_t>(txData.subspan(index, 1));
-    index++; // Index at rlp[7] size
-  }
-}
-
-void TxBlock::parseData(View<Bytes> txData, uint64_t& index) {
-  // Get data - it can be anything really, from nothing (0x80) to a big string (0xb7)
-  if (uint8_t(txData[index]) < 0x80) {
-    this->data_.assign(txData.begin() + index, txData.begin() + index + 1);
-    index++; // Index at rlp[8] payload
-  } else if (uint8_t(txData[index]) < 0xb7) {
-    uint8_t dataLength = txData[index] - 0x80;
-    index++; // Index at rlp[8] payload
-    if (dataLength > 0) {
-      this->data_.assign(txData.begin() + index, txData.begin() + index + dataLength);
-      index += dataLength; // Index at rlp[8] size
-    }
-  } else if (uint8_t(txData[index]) < 0xc0) {
-    uint8_t dataLengthSize = txData[index] - 0xb7;
-    index++; // Index at rlp[8] payload size
-    uint64_t dataLength = Utils::fromBigEndian<uint64_t>(txData.subspan(index, dataLengthSize));
-    index += dataLengthSize; // Index at rlp[8] payload
-    this->data_.assign(txData.begin() + index, txData.begin() + index + dataLength);
-    index += dataLength; // Index at rlp[8] size
-  } else {
-    throw DynamicException("Data is too large");
-  }
-}
-
-void TxBlock::parseAccessList(View<Bytes> txData, uint64_t& index) const {
-  // Get access list - ALWAYS 0xc0 (empty list)
-  if (txData[index] != 0xc0) throw DynamicException("Access list is not empty");
-  index++; // Index at rlp[9] size
-}
-
-void TxBlock::parseVRS(View<Bytes> txData, uint64_t& index) {
-  // Get v - always byte itself (1 byte)
-  if (txData[index] == 0x80) {
-    this->v_ = 0;
-  } else {
-    this->v_ = Utils::fromBigEndian<uint8_t>(txData.subspan(index, 1));
-    if (this->v_ > 0x01) throw DynamicException("V is not 0 or 1");
-  }
-  index++; // Index at rlp[10] size
-
-  // Get r - small string
-  uint8_t rLength = txData[index] - 0x80;
-  if (rLength > 0x20) throw DynamicException("R is bigger than 32 bytes");
-  index++; // Index at rlp[10] payload
-  this->r_ = Utils::fromBigEndian<uint256_t>(txData.subspan(index, rLength));
-  index += rLength; // Index at rlp[11] size
-
-  // Get s - small string
-  uint8_t sLength = txData[index] - 0x80;
-  if (sLength > 0x20) throw DynamicException("S is bigger than 32 bytes");
-  index++; // Index at rlp[11] payload
-  this->s_ = Utils::fromBigEndian<uint256_t>(txData.subspan(index, sLength));
-  index += sLength; // Index at rlp[12] size
-}
-
 uint64_t TxBlock::rlpSize() const {
   uint64_t total_size = 0;
   uint64_t reqBytesChainId = Utils::bytesRequired(this->chainId_);
@@ -293,7 +196,7 @@ uint64_t TxBlock::rlpSize() const {
   total_size += (this->value_ < 0x80) ? 1 : 1 + reqBytesValue;
   total_size += 1; // Access List
 
-  if (this->data_.size() == 0) {
+  if (this->data_.empty() || (this->data_.size() == 1 && this->data_[0] < 0x80)) {
     total_size += 1;
   } else if (reqBytesData <= 55) {
     total_size += 1 + reqBytesData;
@@ -302,8 +205,8 @@ uint64_t TxBlock::rlpSize() const {
   }
 
   total_size += 1; // V
-  total_size += 1 + reqBytesR;
-  total_size += 1 + reqBytesS;
+  total_size += scalarRlpSize(this->r_);
+  total_size += scalarRlpSize(this->s_);
   return total_size;
 }
 
@@ -330,7 +233,7 @@ Bytes TxBlock::rlpSerializeInternal(bool includeSig) const {
   total_size += (this->value_ < 0x80) ? 1 : 1 + reqBytesValue;
   total_size += 1; // Access List
 
-  if (this->data_.size() == 0) {
+  if (this->data_.empty() || (this->data_.size() == 1 && this->data_[0] < 0x80)) {
     total_size += 1;
   } else if (reqBytesData <= 55) {
     total_size += 1 + reqBytesData;
@@ -340,8 +243,8 @@ Bytes TxBlock::rlpSerializeInternal(bool includeSig) const {
 
   if (includeSig) {
     total_size += 1; // V
-    total_size += 1 + reqBytesR;
-    total_size += 1 + reqBytesS;
+    total_size += scalarRlpSize(this->r_);
+    total_size += scalarRlpSize(this->s_);
   }
 
   // Serialize everything, in order: total size, chainId, nonce, maxPriorityFeePerGas,
@@ -448,6 +351,8 @@ void TxBlock::serializeValue(Bytes& ret, const uint64_t& reqBytes) const {
 void TxBlock::serializeData(Bytes& ret, const uint64_t& reqBytes) const {
   if (this->data_.size() == 0) {
     ret.insert(ret.end(), 0x80);
+  } else if (this->data_.size() == 1 && this->data_[0] < 0x80) {
+    ret.insert(ret.end(), this->data_[0]);
   } else if (reqBytes <= 55) {
     ret.insert(ret.end(), char(reqBytes + 0x80));
     ret.insert(ret.end(), this->data_.begin(), this->data_.end());
@@ -460,10 +365,18 @@ void TxBlock::serializeData(Bytes& ret, const uint64_t& reqBytes) const {
 
 void TxBlock::serializeVRS(Bytes& ret, const uint64_t& reqBytesR, const uint64_t& reqBytesS) const {
   ret.insert(ret.end(), (this->v_ == 0x00) ? 0x80 : this->v_);
-  ret.insert(ret.end(), char(reqBytesR + 0x80));
-  Utils::appendBytes(ret, Utils::uintToBytes(this->r_));
-  ret.insert(ret.end(), char(reqBytesS + 0x80));
-  Utils::appendBytes(ret, Utils::uintToBytes(this->s_));
+  if (this->r_ == 0) ret.insert(ret.end(), 0x80);
+  else if (this->r_ < 0x80) ret.insert(ret.end(), static_cast<Byte>(this->r_));
+  else {
+    ret.insert(ret.end(), char(reqBytesR + 0x80));
+    Utils::appendBytes(ret, Utils::uintToBytes(this->r_));
+  }
+  if (this->s_ == 0) ret.insert(ret.end(), 0x80);
+  else if (this->s_ < 0x80) ret.insert(ret.end(), static_cast<Byte>(this->s_));
+  else {
+    ret.insert(ret.end(), char(reqBytesS + 0x80));
+    Utils::appendBytes(ret, Utils::uintToBytes(this->s_));
+  }
 }
 
 evmc_message TxBlock::txToMessage() const {

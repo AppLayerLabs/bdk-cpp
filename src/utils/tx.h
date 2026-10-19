@@ -37,25 +37,6 @@ class TxBlock {
 
     ///@{
     /**
-     * Parse the specified tx element from the raw byte data string starting from a given index.
-     * Used exclusively by the constructor.
-     * @param txData The raw data to parse.
-     * @param index The index to start parsing.
-     */
-    void parseChainId(View<Bytes> txData, uint64_t& index);
-    void parseNonce(View<Bytes> txData, uint64_t& index);
-    void parseMaxPriorityFeePerGas(View<Bytes> txData, uint64_t& index);
-    void parseMaxFeePerGas(View<Bytes> txData, uint64_t& index);
-    void parseGasLimit(View<Bytes> txData, uint64_t& index);
-    void parseTo(View<Bytes> txData, uint64_t& index);
-    void parseValue(View<Bytes> txData, uint64_t& index);
-    void parseData(View<Bytes> txData, uint64_t& index);
-    void parseAccessList(View<Bytes> txData, uint64_t& index) const; // We don't support access lists, therefore we don't alter the object
-    void parseVRS(View<Bytes> txData, uint64_t& index);
-    ///@}
-
-    ///@{
-    /**
      * Serialize the specified tx element to a raw byte string.
      * Used exclusively by rlpSerialize().
      * @param ret The raw byte string to serialize to.
