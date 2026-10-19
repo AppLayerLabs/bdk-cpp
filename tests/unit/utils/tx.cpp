@@ -1150,10 +1150,13 @@ TEST_CASE("Canonical type-2 data length transitions [tx-rlp]", "[tx-rlp]") {
     const TxBlock signedTx(to, from, data, 1, 0, 0, 1, 1, 21000, key);
     const Bytes raw = signedTx.rlpSerialize();
     Bytes expectedDataPrefix;
-    if (length == 1) expectedDataPrefix = {0x7f};
-    else if (length == 55) expectedDataPrefix = {0xb7};
-    else expectedDataPrefix = {0xb8, 0x38};
-    expectedDataPrefix.insert(expectedDataPrefix.end(), data.begin(), data.end());
+    if (length == 1) {
+      // A single byte below 0x80 is its own complete RLP encoding.
+      expectedDataPrefix = data;
+    } else {
+      expectedDataPrefix = (length == 55) ? Bytes{0xb7} : Bytes{0xb8, 0x38};
+      expectedDataPrefix.insert(expectedDataPrefix.end(), data.begin(), data.end());
+    }
     REQUIRE(std::search(raw.begin(), raw.end(), expectedDataPrefix.begin(), expectedDataPrefix.end()) != raw.end());
     for (bool verifySig : {false, true}) {
       const TxBlock parsed(raw, 1, verifySig);
