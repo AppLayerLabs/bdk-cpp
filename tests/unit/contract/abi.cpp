@@ -2547,4 +2547,170 @@ TEST_CASE("ABI cumulative budget rejects zero-width element visits", "[unit][con
     (void)ABI::Decoder::decodeData<std::vector<std::tuple<>>>(input);
   });
 }
+TEST_CASE("ABI fixed array current encoder wire and selector", "[unit][contract][abi-array]") {
+  using Strings = std::array<std::string, 2>;
+  const Strings value{"A", "BC"};
+  const Bytes encoded = ABI::Encoder::encodeData(value);
+
+  // Independent wire oracle: count, two offsets relative to the element head,
+  // then each string's length and padded content. There is no top-level pointer.
+  const Bytes inlineWire = Hex::toBytes(
+    "0000000000000000000000000000000000000000000000000000000000000002"
+    "0000000000000000000000000000000000000000000000000000000000000040"
+    "0000000000000000000000000000000000000000000000000000000000000080"
+    "0000000000000000000000000000000000000000000000000000000000000001"
+    "4100000000000000000000000000000000000000000000000000000000000000"
+    "0000000000000000000000000000000000000000000000000000000000000002"
+    "4243000000000000000000000000000000000000000000000000000000000000");
+  const Bytes vectorWire = ABI::Encoder::encodeData(std::vector<std::string>{"A", "BC"});
+
+  REQUIRE(encoded == inlineWire);
+  REQUIRE(encoded.size() == 7 * 32);
+  REQUIRE(vectorWire.size() == 8 * 32);
+  REQUIRE(Bytes(vectorWire.begin() + 32, vectorWire.end()) == inlineWire);
+  REQUIRE(ABI::FunctorEncoder::listArgumentTypes<Strings>() == "string[]");
+  REQUIRE(ABI::FunctorEncoder::encode<Strings>("arrayCase").value ==
+          ABI::FunctorEncoder::encode<std::vector<std::string>>("arrayCase").value);
+
+  const std::array<uint256_t, 2> staticValue{7, 9};
+  const Bytes staticWire = Hex::toBytes(
+    "0000000000000000000000000000000000000000000000000000000000000002"
+    "0000000000000000000000000000000000000000000000000000000000000007"
+    "0000000000000000000000000000000000000000000000000000000000000009");
+  REQUIRE(ABI::Encoder::encodeData(staticValue) == staticWire);
+  REQUIRE(ABI::FunctorEncoder::listArgumentTypes<decltype(staticValue)>() == "uint256[]");
+
+  // This array is classified as dynamic by isTupleOfDynamicTypes even though
+  // isArrayV is false, so its current top-level representation has a pointer.
+  using Nested = std::array<std::tuple<std::string, uint256_t>, 2>;
+  const Nested nested{{{"A", 7}, {"BC", 9}}};
+  const Bytes nestedWire = ABI::Encoder::encodeData(nested);
+  const Bytes nestedVectorWire = ABI::Encoder::encodeData(
+    std::vector<std::tuple<std::string, uint256_t>>{{"A", 7}, {"BC", 9}});
+  REQUIRE(ABI::isDynamic<Nested>());
+  REQUIRE(nestedWire.size() == 12 * 32);
+  REQUIRE(nestedWire[31] == 0x20);
+  REQUIRE(nestedWire == nestedVectorWire);
+  REQUIRE(ABI::FunctorEncoder::listArgumentTypes<Nested>() == "(string,uint256)[]");
+}
+
+TEST_CASE("ABI fixed array same-layout decoder oracle", "[unit][contract][abi-array]") {
+  using Strings = std::array<std::string, 2>;
+  const Strings value{"A", "BC"};
+  const Bytes wire = ABI::Encoder::encodeData(value);
+  INFO("isArrayV=" << ABI::isArrayV<Strings> << ", bytes=" << wire.size()
+       << ", selector=" << ABI::FunctorEncoder::encode<Strings>("arrayCase").value);
+
+  SECTION("current encoder roundtrip") {
+    REQUIRE(std::get<0>(ABI::Decoder::decodeData<Strings>(wire)) == value);
+  }
+  SECTION("malformed count rejects") {
+    Bytes malformed = wire;
+    malformed[31] = 3;
+    REQUIRE_THROWS_AS(ABI::Decoder::decodeData<Strings>(malformed), std::length_error);
+  }
+  SECTION("malformed high offset rejects") {
+    Bytes malformed = wire;
+    malformed[32] = 1;
+    REQUIRE_THROWS_AS(ABI::Decoder::decodeData<Strings>(malformed), std::length_error);
+  }
+  SECTION("static element array roundtrip") {
+    using Numbers = std::array<uint256_t, 2>;
+    const Numbers numbers{7, 9};
+    REQUIRE(std::get<0>(ABI::Decoder::decodeData<Numbers>(ABI::Encoder::encodeData(numbers))) == numbers);
+  }
+}
+
+TEST_CASE("ABI fixed array followed by dynamic argument", "[unit][contract][abi-array]") {
+  using Strings = std::array<std::string, 2>;
+  const Strings value{"A", "BC"};
+  const Bytes wire = ABI::Encoder::encodeData(value, std::string("Z"));
+
+  SECTION("current mixed layout") {
+    // The encoder's static classification counts the array as one head word,
+    // while it actually emits seven inline words before the next head word.
+    REQUIRE(wire.size() == 10 * 32);
+    REQUIRE(Bytes(wire.begin(), wire.begin() + 7 * 32) == ABI::Encoder::encodeData(value));
+    REQUIRE(wire[7 * 32 + 31] == 0x40);
+  }
+  SECTION("overlapping dynamic sibling rejects") {
+    REQUIRE_THROWS_AS((ABI::Decoder::decodeData<Strings, std::string>(wire)), std::length_error);
+  }
+}
+
+
+
+TEST_CASE("ABI fixed array rejects malformed source layout", "[unit][contract][abi-array]") {
+  using Strings = std::array<std::string, 2>;
+  const Bytes valid = Hex::toBytes(
+    "0000000000000000000000000000000000000000000000000000000000000002"
+    "0000000000000000000000000000000000000000000000000000000000000040"
+    "0000000000000000000000000000000000000000000000000000000000000080"
+    "0000000000000000000000000000000000000000000000000000000000000001"
+    "4100000000000000000000000000000000000000000000000000000000000000"
+    "0000000000000000000000000000000000000000000000000000000000000002"
+    "4243000000000000000000000000000000000000000000000000000000000000");
+  for (const size_t word : {size_t(0), size_t(1), size_t(2), size_t(3), size_t(5)}) {
+    DYNAMIC_SECTION("high structural word " << word) {
+      Bytes malformed = valid;
+      malformed[word * 32 + 23] = 1;
+      REQUIRE_THROWS_AS(ABI::Decoder::decodeData<Strings>(malformed), std::length_error);
+    }
+  }
+  SECTION("truncated array tail") {
+    Bytes malformed = valid;
+    malformed.resize(6 * 32 + 1);
+    REQUIRE_THROWS_AS(ABI::Decoder::decodeData<Strings>(malformed), std::length_error);
+  }
+  SECTION("wrong extent") {
+    Bytes malformed = valid;
+    malformed[31] = 1;
+    REQUIRE_THROWS_AS(ABI::Decoder::decodeData<Strings>(malformed), std::length_error);
+  }
+}
+
+TEST_CASE("ABI fixed array nested and zero extent source layouts", "[unit][contract][abi-array]") {
+  using Numbers = std::array<uint256_t, 2>;
+  using Nested = std::vector<Numbers>;
+  const Bytes nested = Hex::toBytes(
+    "0000000000000000000000000000000000000000000000000000000000000020"
+    "0000000000000000000000000000000000000000000000000000000000000002"
+    "0000000000000000000000000000000000000000000000000000000000000002"
+    "0000000000000000000000000000000000000000000000000000000000000007"
+    "0000000000000000000000000000000000000000000000000000000000000009"
+    "0000000000000000000000000000000000000000000000000000000000000002"
+    "000000000000000000000000000000000000000000000000000000000000000b"
+    "000000000000000000000000000000000000000000000000000000000000000d");
+  REQUIRE(ABI::Encoder::encodeData(Nested{{7, 9}, {11, 13}}) == nested);
+  REQUIRE(std::get<0>(ABI::Decoder::decodeData<Nested>(nested)) == Nested{{7, 9}, {11, 13}});
+  const Bytes zero = Hex::toBytes("0000000000000000000000000000000000000000000000000000000000000000");
+  REQUIRE(ABI::Encoder::encodeData(std::array<uint256_t, 0>{}) == zero);
+  REQUIRE(std::get<0>(ABI::Decoder::decodeData<std::array<uint256_t, 0>>(zero)).empty());
+  const Bytes fixed = Hex::toBytes(
+    "0000000000000000000000000000000000000000000000000000000000000002"
+    "4142434400000000000000000000000000000000000000000000000000000000"
+    "5758595a00000000000000000000000000000000000000000000000000000000");
+  using Fixed = std::array<FixedBytes<4>, 2>;
+  const Fixed expected{FixedBytes<4>{0x41,0x42,0x43,0x44}, FixedBytes<4>{0x57,0x58,0x59,0x5a}};
+  REQUIRE(std::get<0>(ABI::Decoder::decodeData<Fixed>(fixed)) == expected);
+}
+
+TEST_CASE("ABI fixed array mixed sibling offsets reject in every position", "[unit][contract][abi-array]") {
+  using Strings = std::array<std::string, 2>;
+  const Strings array{"A", "BC"};
+  const Bytes first = ABI::Encoder::encodeData(array, std::string("Z"));
+  const Bytes last = ABI::Encoder::encodeData(std::string("Z"), array);
+  const Bytes middle = ABI::Encoder::encodeData(std::string("Q"), array, std::string("Z"));
+  REQUIRE(first.size() == 10 * 32);
+  REQUIRE(last.size() == 10 * 32);
+  REQUIRE(middle.size() == 13 * 32);
+  REQUIRE(first[7 * 32 + 31] == 0x40);
+  REQUIRE(last[31] == 0x40);
+  REQUIRE(middle[31] == 0x60);
+  REQUIRE(middle[8 * 32 + 31] == 0xa0);
+  REQUIRE_THROWS_AS((ABI::Decoder::decodeData<Strings, std::string>(first)), std::length_error);
+  REQUIRE_THROWS_AS((ABI::Decoder::decodeData<std::string, Strings>(last)), std::length_error);
+  REQUIRE_THROWS_AS((ABI::Decoder::decodeData<std::string, Strings, std::string>(middle)), std::length_error);
+}
+
 } // namespace TABI

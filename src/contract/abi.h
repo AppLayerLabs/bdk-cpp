@@ -71,6 +71,11 @@ namespace ABI {
   /// Helper variable template for is_array.
   template <typename T> inline constexpr bool isArrayV = isArray<T>::value;
 
+  // Decoder-only recognition. The historical isArrayV result participates in
+  // encoder classification and must remain unchanged for the existing wire.
+  template <typename T> struct isDecodedArray : std::false_type {};
+  template <typename T, size_t N> struct isDecodedArray<std::array<T, N>> : std::true_type {};
+
   /// vectorElementType trait to get the element type of a vector.
   template <typename T> struct vectorElementType {};
 
@@ -868,6 +873,7 @@ namespace ABI {
     // use ABI bytes and words, not host object sizes or allocator capacity.
     struct DecodeContext {
       size_t rootSize;
+      const uint8_t* rootData;
       size_t visits = 0;
       size_t logicalBytes = 0;
       size_t work = 0;
@@ -877,6 +883,7 @@ namespace ABI {
       size_t byteLimit;
       size_t workLimit;
       static constexpr size_t depthLimit = 128;
+      std::array<size_t, depthLimit> frameEnd{};
 
       static size_t scaled(size_t input, size_t factor, size_t allowance) {
         if (input > (std::numeric_limits<size_t>::max() - allowance) / factor)
@@ -884,10 +891,23 @@ namespace ABI {
         return input * factor + allowance;
       }
 
-      explicit DecodeContext(size_t size)
-        : rootSize(size), visitLimit(scaled(size / 32, 64, 4096)),
-          byteLimit(scaled(size, 8, 16384)),
-          workLimit(scaled(size / 32, 64, 4096)) {}
+      explicit DecodeContext(const View<Bytes>& root)
+        : rootSize(root.size()), rootData(root.data()),
+          visitLimit(scaled(root.size() / 32, 64, 4096)),
+          byteLimit(scaled(root.size(), 8, 16384)),
+          workLimit(scaled(root.size() / 32, 64, 4096)) {}
+
+      size_t rootOffset(const View<Bytes>& bytes) const {
+        return static_cast<size_t>(bytes.data() - rootData);
+      }
+      void noteEnd(const View<Bytes>& bytes, size_t end) {
+        const size_t base = rootOffset(bytes);
+        if (end > std::numeric_limits<size_t>::max() - base)
+          throw std::length_error("ABI decoded end overflow");
+        for (size_t i = 0; i < depth; ++i)
+          frameEnd[i] = std::max(frameEnd[i], base + end);
+      }
+      size_t currentEnd() const { return frameEnd[depth - 1]; }
 
       static void requireCharge(size_t used, size_t amount, size_t limit) {
         if (used > limit || amount > limit - used)
@@ -905,6 +925,7 @@ namespace ABI {
         if (depth >= depthLimit) throw std::length_error("ABI nesting budget exceeded");
         charge(visits, 1, visitLimit);
         chargeWork();
+        frameEnd[depth] = 0;
         ++depth;
         peakDepth = std::max(peakDepth, depth);
       }
@@ -929,6 +950,7 @@ namespace ABI {
       context.checkFrame(bytes);
       requireRange(bytes, start, 32);
       context.chargeWork();
+      context.noteEnd(bytes, static_cast<size_t>(start) + 32);
       size_t value = 0;
       for (size_t i = 0; i < 32; ++i) {
         const size_t digit = bytes[static_cast<size_t>(start) + i];
@@ -950,6 +972,12 @@ namespace ABI {
       if (width && count > std::numeric_limits<size_t>::max() / width)
         throw std::length_error("ABI head size overflow");
       return count * width;
+    }
+
+    inline size_t paddedDynamicBytes(size_t length) {
+      if (length > std::numeric_limits<size_t>::max() - 31)
+        throw std::length_error("ABI padded length overflow");
+      return std::max<size_t>(32, ((length + 31) / 32) * 32);
     }
 
     template<typename T> constexpr size_t minimumHeadBytes();
@@ -1031,6 +1059,7 @@ namespace ABI {
         const size_t bytesLength = readSizeWord(bytes, bytesStart, context);
         const size_t dataStart = bytesStart + 32;
         requireRange(bytes, dataStart, bytesLength);
+        context.noteEnd(bytes, dataStart + paddedDynamicBytes(bytesLength));
         context.chargeBytes(bytesLength);
         context.chargeCopiedWords(bytesLength);
         return Bytes(bytes.begin() + dataStart, bytes.begin() + dataStart + bytesLength);
@@ -1046,6 +1075,7 @@ namespace ABI {
         context.chargeWork();
         FixedBytes<N> result;
         std::ranges::copy(bytes.subspan(index, N), result.begin());
+        index += 32;
         return result;
       }
     };
@@ -1056,6 +1086,7 @@ namespace ABI {
         const size_t bytesLength = readSizeWord(bytes, bytesStart, context);
         const size_t dataStart = bytesStart + 32;
         requireRange(bytes, dataStart, bytesLength);
+        context.noteEnd(bytes, dataStart + paddedDynamicBytes(bytesLength));
         context.chargeBytes(bytesLength);
         context.chargeCopiedWords(bytesLength);
         return std::string(bytes.begin() + dataStart, bytes.begin() + dataStart + bytesLength);
@@ -1120,9 +1151,31 @@ namespace ABI {
       static T decode(const View<Bytes>& bytes, uint64_t& index, DecodeContext& context);
     };
 
-    // Forward declaration of TypeDecode<std::array<T,N>> so TypeDecoder<std::tuple<Ts...>> can see it.
-    template <typename T> requires isArrayV<T> struct TypeDecoder<T> {
-      static T decode(const View<Bytes>& bytes, uint64_t& index);
+    // Explicit decoder dispatch leaves the historical encoder trait untouched.
+    template <typename T, size_t N> struct TypeDecoder<std::array<T, N>> {
+      static std::array<T, N> decode(const View<Bytes>& bytes, uint64_t& index, DecodeContext& context);
+    };
+
+    // The historical encoder puts an ordinary array body inline but counts it
+    // as one head word. A dynamic sibling pointer into that body is ambiguous.
+    // Collect both directions before accepting a complete argument frame.
+    struct SiblingLayout {
+      std::vector<std::pair<size_t, size_t>> inlineArrays;
+      std::vector<size_t> dynamicTargets;
+
+      template<typename T> void before(const View<Bytes>& bytes, uint64_t index, DecodeContext& context) {
+        if constexpr (isDynamic<T>()) dynamicTargets.push_back(readSizeWord(bytes, index, context));
+      }
+      template<typename T> void after(size_t begin, uint64_t end) {
+        if constexpr (isDecodedArray<T>::value && !isDynamic<T>())
+          inlineArrays.emplace_back(begin, static_cast<size_t>(end));
+      }
+      void validate() const {
+        for (const auto& [begin, end] : inlineArrays)
+          for (const size_t target : dynamicTargets)
+            if (begin <= target && target < end)
+              throw std::length_error("ABI dynamic sibling overlaps inline array");
+      }
     };
 
     /**
@@ -1134,11 +1187,14 @@ namespace ABI {
      * @param index The point on the encoded string to start decoding.
      * @param ret The tuple object to "return". Needs to be a reference and created outside the function due to recursion.
      */
-    template<typename TupleLike, size_t I = 0> void decodeTuple(const View<Bytes>& bytes, uint64_t& index, TupleLike& ret, DecodeContext& context) {
+    template<typename TupleLike, size_t I = 0> void decodeTuple(const View<Bytes>& bytes, uint64_t& index, TupleLike& ret, DecodeContext& context, SiblingLayout& layout) {
       if constexpr (I < std::tuple_size_v<TupleLike>) {
         using SelectedType = typename std::tuple_element<I, TupleLike>::type;
+        const size_t begin = static_cast<size_t>(index);
+        layout.before<SelectedType>(bytes, index, context);
         std::get<I>(ret) = decodeValue<SelectedType>(bytes, index, context);
-        decodeTuple<TupleLike, I + 1>(bytes, index, ret, context);
+        layout.after<SelectedType>(begin, index);
+        decodeTuple<TupleLike, I + 1>(bytes, index, ret, context, layout);
       }
     }
 
@@ -1147,15 +1203,18 @@ namespace ABI {
       static T decode(const View<Bytes>& bytes, uint64_t& index, DecodeContext& context) {
         context.checkFrame(bytes);
         T ret;
+        SiblingLayout layout;
         if constexpr (isTupleOfDynamicTypes<T>::value) {
           const size_t offset = readOffset(bytes, index, context);
           uint64_t newIndex = 0;
           auto view = bytes.subspan(offset);
-          decodeTuple<T>(view, newIndex, ret, context);
+          decodeTuple<T>(view, newIndex, ret, context, layout);
+          layout.validate();
           return ret;
         }
         requireRange(bytes, index, minimumHeadBytes<T>());
-        decodeTuple<T>(bytes, index, ret, context);
+        decodeTuple<T>(bytes, index, ret, context, layout);
+        layout.validate();
         return ret;
       }
     };
@@ -1184,30 +1243,37 @@ namespace ABI {
     };
 
     /// Specialization for std::array<T,N>
-    template <typename T> requires isArrayV<T> T TypeDecoder<T>::decode(const View<Bytes>& bytes, uint64_t& index) {
-      using ElementType = arrayElementTypeT<T>;
-      // Get the size of the array
-      constexpr size_t argumentArrSize = std::tuple_size_v<T>;
-      std::array<ElementType, argumentArrSize> retArray;
-
-      // Get array offset
-      if (index + 32 > bytes.size()) throw std::length_error("Data too short for array");
-      Bytes tmp(bytes.begin() + index, bytes.begin() + index + 32);
-      uint64_t arrayStart = Utils::fromBigEndian<uint64_t>(tmp);
-      index += 32;
-
-      // Get array length
-      tmp.clear();
-      if (arrayStart + 32 > bytes.size()) throw std::length_error("Data too short for array");
-      tmp.insert(tmp.end(), bytes.begin() + arrayStart, bytes.begin() + arrayStart + 32);
-      uint64_t arrayLength = Utils::fromBigEndian<uint64_t>(tmp);
-
-      if (arrayLength != argumentArrSize) throw std::length_error("Array length does not match the expected size");
-      if (arrayStart + 32 > bytes.size()) throw std::length_error("Data too short for array");
+    template <typename ElementType, size_t N>
+    std::array<ElementType, N> TypeDecoder<std::array<ElementType, N>>::decode(
+        const View<Bytes>& bytes, uint64_t& index, DecodeContext& context) {
+      context.checkFrame(bytes);
+      size_t arrayStart;
+      if constexpr (isDynamic<std::array<ElementType, N>>())
+        arrayStart = readOffset(bytes, index, context);
+      else {
+        requireRange(bytes, index, 0);
+        arrayStart = static_cast<size_t>(index);
+      }
+      const size_t arrayLength = readSizeWord(bytes, arrayStart, context);
+      if (arrayLength != N) throw std::length_error("Array length does not match the expected size");
+      const size_t elementBase = arrayStart + 32;
       uint64_t newIndex = 0;
-      auto view = bytes.subspan(arrayStart + 32);
-      for (uint64_t i = 0; i < arrayLength; i++) {
-        retArray[i] = TypeDecoder<ElementType>::decode(view, newIndex); // Hic sunt recursis
+      auto view = bytes.subspan(elementBase);
+      requireRange(view, 0, checkedProduct(N, minimumHeadBytes<ElementType>()));
+      context.checkVisits(N);
+      DecodeContext::requireCharge(context.work, N, context.workLimit);
+      context.chargeBytes(checkedProduct(N, 32));
+      std::array<ElementType, N> retArray{};
+      for (size_t i = 0; i < N; ++i) {
+        retArray[i] = decodeValue<ElementType>(view, newIndex, context);
+      }
+      if constexpr (!isDynamic<std::array<ElementType, N>>()) {
+        const size_t frameBegin = context.rootOffset(bytes);
+        const size_t reached = context.currentEnd() - frameBegin;
+        const size_t used = std::max(elementBase + static_cast<size_t>(newIndex), reached) - arrayStart;
+        const size_t bodyBytes = checkedProduct((used + 31) / 32, 32);
+        requireRange(bytes, arrayStart, bodyBytes);
+        index = arrayStart + bodyBytes;
       }
       return retArray;
     };
@@ -1216,14 +1282,16 @@ namespace ABI {
     T decodeValue(const View<Bytes>& bytes, uint64_t& index, DecodeContext& context) {
       context.checkFrame(bytes);
       DecodeVisit visit(context);
-      return TypeDecoder<T>::decode(bytes, index, context);
+      T result = TypeDecoder<T>::decode(bytes, index, context);
+      if (index <= bytes.size()) context.noteEnd(bytes, static_cast<size_t>(index));
+      return result;
     }
     ///@endcond
 
     /// Specialization of decodeTupleHelper() for when tuple index is the last one
     template<std::size_t Index = 0, typename... Args>
     requires (Index == sizeof...(Args))
-    void decodeTupleHelper(const View<Bytes>&, const uint64_t&, std::tuple<Args...>&, DecodeContext&) {
+    void decodeTupleHelper(const View<Bytes>&, const uint64_t&, std::tuple<Args...>&, DecodeContext&, SiblingLayout&) {
       // End of recursion, do nothing
     }
 
@@ -1237,11 +1305,15 @@ namespace ABI {
      */
     template<std::size_t Index = 0, typename... Args>
     requires (Index < sizeof...(Args))
-    void decodeTupleHelper(const View<Bytes>& encodedData, uint64_t& index, std::tuple<Args...>& tuple, DecodeContext& context) {
+    void decodeTupleHelper(const View<Bytes>& encodedData, uint64_t& index, std::tuple<Args...>& tuple, DecodeContext& context, SiblingLayout& layout) {
       // TODO: Technically, we could pass std::get<Index>(tuple) as a reference to decode<>().
       // But, it is worth to reduce code readability for a few nanoseconds? Need to benchmark.
-      std::get<Index>(tuple) = decodeValue<std::tuple_element_t<Index, std::tuple<Args...>>>(encodedData, index, context);
-      decodeTupleHelper<Index + 1, Args...>(encodedData, index, tuple, context);
+      using SelectedType = std::tuple_element_t<Index, std::tuple<Args...>>;
+      const size_t begin = static_cast<size_t>(index);
+      layout.before<SelectedType>(encodedData, index, context);
+      std::get<Index>(tuple) = decodeValue<SelectedType>(encodedData, index, context);
+      layout.after<SelectedType>(begin, index);
+      decodeTupleHelper<Index + 1, Args...>(encodedData, index, tuple, context, layout);
     }
 
     /**
@@ -1254,12 +1326,14 @@ namespace ABI {
     template<typename... Args>
     inline std::tuple<Args...> decodeData(const View<Bytes>& encodedData, uint64_t index = 0) {
       requireRange(encodedData, index, 0);
-      DecodeContext context(encodedData.size());
+      DecodeContext context(encodedData);
       if constexpr (sizeof...(Args) == 0) {
         return std::tuple<>();
       } else {
         std::tuple<Args...> ret;
-        decodeTupleHelper<0, Args...>(encodedData, index, ret, context);
+        SiblingLayout layout;
+        decodeTupleHelper<0, Args...>(encodedData, index, ret, context, layout);
+        layout.validate();
         return ret;
       }
     }
