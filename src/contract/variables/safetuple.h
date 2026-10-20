@@ -292,10 +292,10 @@ template<typename... Types> class SafeTuple : public SafeBase {
     }
 
     /// Commit the value.
-    inline void commit() override { clearCopy(this->copy_); this->registered_ = false; }
+    inline void commit() override { this->requireMutableAccess(); clearCopy(this->copy_); this->registered_ = false; }
 
     /// Revert the value.
-    inline void revert() override { copyAll(this->copy_, this->value_); this->registered_ = false; }
+    inline void revert() override { this->requireMutableAccess(); copyAll(this->copy_, this->value_); this->registered_ = false; }
 };
 
 /// Non-member get function for SafeTuple (const).

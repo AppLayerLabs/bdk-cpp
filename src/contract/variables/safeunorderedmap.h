@@ -584,10 +584,11 @@ template <typename Key, typename T> class SafeUnorderedMap : public SafeBase {
     ///@}
 
     /// Commit the value.
-    void commit() override { this->copy_.clear(); this->registered_ = false; }
+    void commit() override { this->requireMutableAccess(); this->copy_.clear(); this->registered_ = false; }
 
     /// Revert the value.
     void revert() override {
+      this->requireMutableAccess();
       for (const auto& [key, value] : this->copy_) {
         if (value == std::nullopt) {
           this->value_.erase(key);

@@ -14,10 +14,27 @@ See the LICENSE.txt file in the project root for more information.
 
 #include "../utils/uintconv.h"
 #include "../utils/strconv.h"
+#include "../utils/dynamicexception.h"
+#include <atomic>
+#include <memory>
+#include <mutex>
 
 // Forward declarations.
 class ContractHost;
 class State;
+class ExecutionContext;
+
+// A context owns this token. Contracts retain only a weak binding, so an
+// execution cannot leave a dangling pointer in a persistent native object.
+struct ExecutionCapabilityState {
+    std::atomic<bool> readOnly{false};
+
+    void requireMutable() const {
+      if (readOnly.load(std::memory_order_relaxed)) {
+        throw DynamicException("Read-only call cannot change state");
+      }
+    }
+};
 
 /// Class that maintains global variables for contracts.
 class ContractGlobals {
@@ -72,10 +89,31 @@ class BaseContract : public ContractLocals {
     const std::string contractName_; ///< Name of the contract, used to identify the Contract Class.
     const Address contractCreator_;  ///< Address of the creator of the contract.
     const uint64_t contractChainId_; ///< Chain where the contract is deployed.
+    mutable std::mutex capabilityMutex_;
+    mutable std::weak_ptr<ExecutionCapabilityState> capability_;
+
+    void bindExecutionCapability(const std::shared_ptr<ExecutionCapabilityState>& capability) const {
+      std::lock_guard lock(capabilityMutex_);
+      if (auto current = capability_.lock(); current != nullptr && current != capability) {
+        throw DynamicException("Contract is active in another execution context");
+      }
+      capability_ = capability;
+    }
+
+    friend class ExecutionContext;
 
   protected:
     mutable ContractHost* host_ = nullptr; ///< Reference to the ContractHost instance.
     bool reentrancyLock_ = false; ///< Lock (for reentrancy).
+
+    void requireMutableBoundContext() const {
+      std::shared_ptr<ExecutionCapabilityState> capability;
+      {
+        std::lock_guard lock(capabilityMutex_);
+        capability = capability_.lock();
+      }
+      if (capability != nullptr) capability->requireMutable();
+    }
 
   public:
     /**

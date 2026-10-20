@@ -175,10 +175,11 @@ template <typename T, unsigned N> class SafeArray : public SafeBase {
     ///@}
 
     /// Commit the value.
-    void commit() override { this->copy_ = nullptr; this->undo_ = nullptr; this->registered_ = false; }
+    void commit() override { this->requireMutableAccess(); this->copy_ = nullptr; this->undo_ = nullptr; this->registered_ = false; }
 
     /// Revert the value.
     void revert() override {
+      this->requireMutableAccess();
       if (this->copy_ != nullptr) this->value_ = *this->copy_;
       if (this->undo_ != nullptr && !this->undo_->empty()) this->processUndoStack();
       this->copy_ = nullptr; this->undo_ = nullptr; this->registered_ = false;

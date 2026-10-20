@@ -1255,6 +1255,9 @@ namespace TStaticCapabilityNative {
   constexpr Address evmCaller = bytes::hex("0x000000000000000000000000000000000000c102");
   constexpr Address recipient = bytes::hex("0x000000000000000000000000000000000000c103");
   constexpr Address created = bytes::hex("0x000000000000000000000000000000000000c104");
+  constexpr Address otherNative = bytes::hex("0x000000000000000000000000000000000000c105");
+  constexpr Address evmReadCaller = bytes::hex("0x000000000000000000000000000000000000c106");
+  constexpr Address journalAccount = bytes::hex("0x000000000000000000000000000000000000c107");
 
   struct Probe : DynamicContract {
     SafeUint256_t enrolled_{this};
@@ -1262,7 +1265,7 @@ namespace TStaticCapabilityNative {
     SafeString label_{this};
     SafeTuple<uint256_t> tuple_{this};
 
-    Probe() : DynamicContract("StaticCapabilityProbe", native, sender, 1) {
+    explicit Probe(const Address& self = native) : DynamicContract("StaticCapabilityProbe", self, sender, 1) {
       enrolled_.commit();
       enrolled_.enableRegister();
       disabled_.commit(); // Deliberately leave shouldRegister_ false.
@@ -1314,6 +1317,39 @@ namespace TStaticCapabilityNative {
       const_cast<SafeTuple<uint256_t>&>(tuple_) = std::move(replacement);
       return 1;
     }
+    uint256_t crossReadView() const {
+      return host_->getContract<Probe>(otherNative)->enrolled();
+    }
+    uint256_t crossWriteView() const {
+      auto* other = host_->getContract<Probe>(otherNative);
+      other->enrolled_ += uint256_t(1);
+      return other->enrolled();
+    }
+    uint256_t crossDisabledView() const {
+      auto* other = host_->getContract<Probe>(otherNative);
+      other->disabled_ += uint256_t(1);
+      return other->disabled();
+    }
+    uint256_t commitView() const {
+      const_cast<SafeUint256_t&>(enrolled_).commit();
+      return 1;
+    }
+    uint256_t revertView() const {
+      const_cast<SafeUint256_t&>(enrolled_).revert();
+      return 1;
+    }
+    uint256_t enableView() const {
+      const_cast<SafeUint256_t&>(disabled_).enableRegister();
+      return 1;
+    }
+    uint256_t contextCommitView() const {
+      host_->context().commit();
+      return 1;
+    }
+    uint256_t contextRevertView() const {
+      host_->context().revert();
+      return 1;
+    }
 
   protected:
     void registerContractFunctions() override {
@@ -1325,7 +1361,15 @@ namespace TStaticCapabilityNative {
         std::make_tuple("valueView", &Probe::valueView, FunctionTypes::View, this),
         std::make_tuple("createView", &Probe::createView, FunctionTypes::View, this),
         std::make_tuple("stringSwapView", &Probe::stringSwapView, FunctionTypes::View, this),
-        std::make_tuple("tupleMoveView", &Probe::tupleMoveView, FunctionTypes::View, this));
+        std::make_tuple("tupleMoveView", &Probe::tupleMoveView, FunctionTypes::View, this),
+        std::make_tuple("crossReadView", &Probe::crossReadView, FunctionTypes::View, this),
+        std::make_tuple("crossWriteView", &Probe::crossWriteView, FunctionTypes::View, this),
+        std::make_tuple("crossDisabledView", &Probe::crossDisabledView, FunctionTypes::View, this),
+        std::make_tuple("commitView", &Probe::commitView, FunctionTypes::View, this),
+        std::make_tuple("revertView", &Probe::revertView, FunctionTypes::View, this),
+        std::make_tuple("enableView", &Probe::enableView, FunctionTypes::View, this),
+        std::make_tuple("contextCommitView", &Probe::contextCommitView, FunctionTypes::View, this),
+        std::make_tuple("contextRevertView", &Probe::contextRevertView, FunctionTypes::View, this));
     }
   };
 
@@ -1401,6 +1445,104 @@ TEST_CASE("Native variable enrolled in a mutable frame stays guarded in a static
     CHECK(probePtr->enrolled() == 1);
   }
   CHECK(probePtr->enrolled() == 0); // The failure reverts the earlier native write.
+}
+
+TEST_CASE("Native static view cannot mutate another enrolled contract", "[integration][static-capability][static-capability-native-cross-owner]") {
+  using namespace TStaticCapabilityNative;
+  Fixture fixture;
+  fixture.addNative(native, std::make_unique<Probe>());
+  auto other = std::make_unique<Probe>(otherNative);
+  Probe* otherPtr = other.get();
+  fixture.addNative(otherNative, std::move(other));
+  addEvm(fixture, evmCaller, staticNativeCaller(native, "crossWriteView"));
+  addEvm(fixture, evmReadCaller, staticNativeCaller(native, "crossReadView"));
+
+  Gas mutableGas(3'000'000);
+  const Bytes enrollInput = selectorInput("enroll");
+  EncodedCallMessage enroll(sender, otherNative, mutableGas, uint256_t(0), enrollInput);
+  Gas readGas(3'000'000);
+  const Bytes empty;
+  EncodedCallMessage read(sender, evmReadCaller, readGas, uint256_t(0), empty);
+  Gas writeGas(3'000'000);
+  EncodedCallMessage write(sender, evmCaller, writeGas, uint256_t(0), empty);
+  {
+    ContractHost host(fixture.vm.get(), fixture.chain.testStorage(), Hash{}, fixture.context);
+    REQUIRE_NOTHROW(host.execute(enroll));
+    REQUIRE(otherPtr->enrolled() == 1);
+    CHECK_NOTHROW(host.execute(read)); // Cross-contract static reads remain valid.
+    CHECK(otherPtr->enrolled() == 1);
+    CHECK_THROWS(host.execute(write));
+    CHECK(otherPtr->enrolled() == 1);
+  }
+  CHECK(otherPtr->enrolled() == 0); // The failure reverts the prior mutable write.
+}
+
+TEST_CASE("Native static view cannot mutate another registration-disabled contract", "[integration][static-capability][static-capability-native-cross-owner]") {
+  using namespace TStaticCapabilityNative;
+  Fixture fixture;
+  fixture.addNative(native, std::make_unique<Probe>());
+  auto other = std::make_unique<Probe>(otherNative);
+  Probe* otherPtr = other.get();
+  fixture.addNative(otherNative, std::move(other));
+  addEvm(fixture, evmCaller, staticNativeCaller(native, "crossDisabledView"));
+
+  const auto result = fixture.call(evmCaller, 0);
+  CHECK_FALSE(result.succeeded);
+  CHECK(otherPtr->disabled() == 0);
+}
+
+TEST_CASE("Native static view cannot change SafeVariable lifecycle", "[integration][static-capability][static-capability-native-lifecycle]") {
+  using namespace TStaticCapabilityNative;
+  for (const char* method : {"commitView", "revertView", "enableView"}) {
+    CAPTURE(method);
+    Fixture fixture;
+    auto probe = std::make_unique<Probe>();
+    Probe* probePtr = probe.get();
+    fixture.addNative(native, std::move(probe));
+    addEvm(fixture, evmCaller, staticNativeCaller(native, method));
+
+    Gas mutableGas(3'000'000);
+    const Bytes enrollInput = selectorInput("enroll");
+    EncodedCallMessage enroll(sender, native, mutableGas, uint256_t(0), enrollInput);
+    Gas staticGas(3'000'000);
+    const Bytes empty;
+    EncodedCallMessage invoke(sender, evmCaller, staticGas, uint256_t(0), empty);
+    {
+      ContractHost host(fixture.vm.get(), fixture.chain.testStorage(), Hash{}, fixture.context);
+      REQUIRE_NOTHROW(host.execute(enroll));
+      REQUIRE(probePtr->enrolled() == 1);
+      CHECK_THROWS(host.execute(invoke));
+      CHECK(probePtr->enrolled() == 1);
+      CHECK(probePtr->disabled() == 0);
+    }
+    CHECK(probePtr->enrolled() == 0); // Failed native execution reverts the outer write.
+    CHECK(probePtr->disabled() == 0);
+  }
+}
+
+TEST_CASE("Native static view cannot finalize an outer execution journal", "[integration][static-capability][static-capability-context-lifecycle]") {
+  using namespace TStaticCapabilityNative;
+  for (const char* method : {"contextCommitView", "contextRevertView"}) {
+    CAPTURE(method);
+    Fixture fixture;
+    fixture.addNative(native, std::make_unique<Probe>());
+    addEvm(fixture, evmCaller, staticNativeCaller(native, method));
+    fixture.context.createAccount(journalAccount).setBalance(uint256_t(9));
+    REQUIRE(fixture.accounts.contains(journalAccount));
+
+    Gas staticGas(3'000'000);
+    const Bytes empty;
+    EncodedCallMessage invoke(sender, evmCaller, staticGas, uint256_t(0), empty);
+    {
+      ContractHost host(fixture.vm.get(), fixture.chain.testStorage(), Hash{}, fixture.context);
+      CHECK_THROWS(host.execute(invoke));
+      CHECK(fixture.accounts.contains(journalAccount));
+      if (fixture.accounts.contains(journalAccount)) {
+        CHECK(fixture.accounts.at(journalAccount)->balance == 9);
+      }
+    }
+    CHECK_FALSE(fixture.accounts.contains(journalAccount));
+  }
 }
 
 TEST_CASE("Native static SafeVariable swaps fail without terminating", "[integration][static-capability][static-capability-native]") {

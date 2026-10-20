@@ -83,7 +83,7 @@ class SafeBase {
      */
     SafeBase(const SafeBase&) : owner_(nullptr) {};
 
-    void enableRegister() { this->shouldRegister_ = true; } ///< Enable variable registration.
+    void enableRegister() { requireMutableAccess(); this->shouldRegister_ = true; } ///< Enable variable registration.
 
     /**
      * Commit a structure value. Should always be overridden by the child class.

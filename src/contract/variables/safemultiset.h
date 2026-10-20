@@ -284,12 +284,14 @@ n     */
 
     /// Commit function.
     void commit() override {
+      this->requireMutableAccess();
       this->copy_ = this->value_;
       this->registered_ = false;
     }
 
     /// Rollback function.
     void revert() override {
+      this->requireMutableAccess();
       this->value_ = this->copy_;
       this->registered_ = false;
     }

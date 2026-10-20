@@ -11,6 +11,39 @@ See the LICENSE.txt file in the project root for more information.
 
 #include "bytes/hex.h"
 
+TEST_CASE("Native capability binding rejects concurrent contexts and expires with its owner",
+          "[unit][static-capability][static-capability-binding]") {
+  ExecutionContext::Accounts accounts;
+  ExecutionContext::Storage storage;
+  ExecutionContext::Contracts contracts;
+  ExecutionContext::EVMContracts code;
+  const Address address = bytes::hex("0x9300000000000000000000000000000000000001");
+  auto contract = std::make_unique<BaseContract>("CapabilityProbe", address, Address{}, uint64_t(1));
+  BaseContract* contractPtr = contract.get();
+  contracts.emplace(address, std::move(contract));
+
+  auto first = ExecutionContext::Builder().accounts(accounts).storage(storage)
+    .contracts(contracts).evmContracts(code).buildPtr();
+  auto second = ExecutionContext::Builder().accounts(accounts).storage(storage)
+    .contracts(contracts).evmContracts(code).buildPtr();
+  REQUIRE(&first->getContract(address) == contractPtr);
+  {
+    ExecutionContext::ReadOnlyFrame outer(*first, true);
+    REQUIRE(first->isReadOnly());
+    {
+      ExecutionContext::ReadOnlyFrame nested(*first, false);
+      CHECK(first->isReadOnly());
+    }
+    CHECK(first->isReadOnly());
+    CHECK_FALSE(second->isReadOnly());
+    CHECK_THROWS(second->getContract(address));
+  }
+  CHECK_FALSE(first->isReadOnly());
+  first.reset();
+  CHECK_NOTHROW(second->getContract(address));
+  CHECK_FALSE(second->isReadOnly());
+}
+
 TEST_CASE("Nested account creation honors outer rollback order",
           "[unit][contract][account-presence][presence-edge]") {
   ExecutionContext::Accounts accounts;

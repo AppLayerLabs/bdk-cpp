@@ -1456,10 +1456,11 @@ class SafeString : public SafeBase {
     ///@}
 
     /// Commit the value.
-    inline void commit() override { this->copy_ = nullptr; this->registered_ = false; }
+    inline void commit() override { this->requireMutableAccess(); this->copy_ = nullptr; this->registered_ = false; }
 
     /// Revert the value.
     inline void revert() override {
+      this->requireMutableAccess();
       if (this->copy_ != nullptr) {
         // Copying a string doesn't copy its capacity, we have to do it manually.
         // Same goes for reserve() and shrink_to_fit().

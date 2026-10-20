@@ -49,6 +49,7 @@ BaseContract& ExecutionContext::getContract(View<Address> contractAddress) {
     throw DynamicException("not a C++ contract");
   }
 
+  it->second->bindExecutionCapability(capability_);
   return *it->second;
 }
 
@@ -63,6 +64,7 @@ const BaseContract& ExecutionContext::getContract(View<Address> contractAddress)
     throw DynamicException("not a C++ contract");
   }
 
+  it->second->bindExecutionCapability(capability_);
   return *it->second;
 }
 
@@ -99,6 +101,7 @@ void ExecutionContext::addContract(View<Address> address, std::unique_ptr<BaseCo
   }
 
   try {
+    iterator->second->bindExecutionCapability(capability_);
     notifyNewContract(iterator->first, iterator->second.get());
   } catch (...) {
     contracts_.erase(address);
@@ -152,7 +155,8 @@ Hash ExecutionContext::retrieve(View<Address> addr, View<Hash> slot) const {
   return (iterator == storage_.end()) ? Hash() : iterator->second;
 }
 
-void ExecutionContext::commit() {  
+void ExecutionContext::commit() {
+  requireMutable();
   while (!transactions_.empty()) {
     transactions_.top().commit();
     transactions_.pop();
@@ -161,6 +165,7 @@ void ExecutionContext::commit() {
 }
 
 void ExecutionContext::revert() {
+  requireMutable();
   while (!transactions_.empty()) {
     transactions_.pop(); // transactions revert on destructor (by default)
   }

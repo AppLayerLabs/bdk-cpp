@@ -110,6 +110,7 @@ class DynamicContract : public BaseContract {
 
   public:
     void requireMutableVariableUse() const {
+      requireMutableBoundContext();
       if (host_ != nullptr) host_->context().requireMutable();
     }
 

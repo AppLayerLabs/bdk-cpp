@@ -24,12 +24,12 @@ public:
   class ReadOnlyFrame {
   public:
     ReadOnlyFrame(ExecutionContext& context, bool requested) noexcept
-      : context_(context), previous_(context.readOnly_) {
-      context_.readOnly_ = previous_ || requested;
+      : context_(context), previous_(context.isReadOnly()) {
+      context_.capability_->readOnly.store(previous_ || requested, std::memory_order_relaxed);
     }
     ReadOnlyFrame(const ReadOnlyFrame&) = delete;
     ReadOnlyFrame& operator=(const ReadOnlyFrame&) = delete;
-    ~ReadOnlyFrame() { context_.readOnly_ = previous_; }
+    ~ReadOnlyFrame() { context_.capability_->readOnly.store(previous_, std::memory_order_relaxed); }
   private:
     ExecutionContext& context_;
     bool previous_;
@@ -111,10 +111,10 @@ public:
 
   const auto& getEvents() const { return events_; }
 
-  bool isReadOnly() const noexcept { return readOnly_; }
+  bool isReadOnly() const noexcept { return capability_->readOnly.load(std::memory_order_relaxed); }
 
   void requireMutable() const {
-    if (readOnly_) throw DynamicException("Read-only call cannot change state");
+    capability_->requireMutable();
   }
 
   void addContract(View<Address> address, std::unique_ptr<BaseContract> contract);
@@ -151,7 +151,7 @@ private:
   size_t eventIndex_ = 0;
   std::vector<Event> events_;
   std::stack<transactional::AnyTransactional> transactions_;
-  bool readOnly_ = false;
+  std::shared_ptr<ExecutionCapabilityState> capability_ = std::make_shared<ExecutionCapabilityState>();
 };
 
 class ExecutionContext::AccountView {

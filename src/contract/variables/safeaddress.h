@@ -60,10 +60,11 @@ class SafeAddress : public SafeBase {
     ///@}
 
     /// Commit the value.
-    inline void commit() override { this->copy_ = this->value_; this->registered_ = false; }
+    inline void commit() override { this->requireMutableAccess(); this->copy_ = this->value_; this->registered_ = false; }
 
     /// Revert the value.
     inline void revert() override {
+      this->requireMutableAccess();
       this->value_ = this->copy_;
       this->registered_ = false;
     }
