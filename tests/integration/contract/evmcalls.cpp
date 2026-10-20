@@ -1078,7 +1078,7 @@ TEST_CASE("Static delegate block replays from snapshot with identical state and 
   const std::string beforePath = SDKTestSuite::createTestDumpPath("staticReplayBefore");
   sdk.getState().saveSnapshot(beforePath);
   const DB before(beforePath);
-  const uint64_t beforeHeight = UintConv::bytesToUint64(before.get("height_", DBPrefix::snapshotMetadata));
+  const uint64_t beforeHeight = UintConv::bytesToUint64(before.get(std::string("height_"), DBPrefix::snapshotMetadata));
   const Bytes targetBefore = before.get(target, DBPrefix::nativeAccounts);
 
   const Hash txHash = minedCall(sdk, outer);
@@ -1092,7 +1092,7 @@ TEST_CASE("Static delegate block replays from snapshot with identical state and 
   const std::string afterPath = SDKTestSuite::createTestDumpPath("staticReplayAfter");
   sdk.getState().saveSnapshot(afterPath);
   const DB after(afterPath);
-  const uint64_t afterHeight = UintConv::bytesToUint64(after.get("height_", DBPrefix::snapshotMetadata));
+  const uint64_t afterHeight = UintConv::bytesToUint64(after.get(std::string("height_"), DBPrefix::snapshotMetadata));
   REQUIRE(afterHeight >= txInfo.blockHeight);
   CHECK(after.get(target, DBPrefix::nativeAccounts) == targetBefore);
 
