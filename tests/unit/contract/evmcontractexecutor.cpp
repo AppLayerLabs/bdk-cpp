@@ -393,6 +393,36 @@ TEST_CASE("EVM account callbacks preserve absent and present-empty membership",
 }
 
 
+TEST_CASE("EVM creation journals account, code, and object presence",
+          "[unit][contract][account-presence]") {
+  MockedEnvironment env;
+  env.accounts.emplace(ORIGIN_ADDRESS, Account(100, 3));
+  const Bytes creatorBefore = env.accounts.at(ORIGIN_ADDRESS)->serialize();
+  const Bytes initCode{0x60, 0x00, 0x60, 0x00, 0xf3};
+  const uint256_t value = 0;
+  Gas gas(1'000'000);
+  EncodedCreateMessage message(ORIGIN_ADDRESS, gas, value, initCode);
+  Address created;
+
+  {
+    auto checkpoint = env.context.checkpoint();
+    created = env.executor.execute(message);
+    REQUIRE(env.accounts.contains(created));
+    REQUIRE(env.accounts.at(created)->contractType == ContractType::EVM);
+    REQUIRE(env.accounts.at(created)->nonce == 1);
+    REQUIRE(env.contracts.contains(created));
+    REQUIRE(env.evmContracts.contains(env.accounts.at(created)->codeHash));
+    checkpoint.revert();
+  }
+
+  REQUIRE_FALSE(env.accounts.contains(created));
+  REQUIRE_FALSE(env.contracts.contains(created));
+  REQUIRE(env.evmContracts.empty());
+  REQUIRE(env.accounts.at(ORIGIN_ADDRESS)->serialize() == creatorBefore);
+  REQUIRE(env.storage.empty());
+  REQUIRE(env.context.getEvents().empty());
+}
+
 namespace TAccountPresenceHost {
   constexpr Address missingAddress = bytes::hex("0x1292837465564738291011121314151617181920");
 

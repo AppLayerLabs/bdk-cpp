@@ -18,6 +18,46 @@ See the LICENSE.txt file in the project root for more information.
 #include <limits>
 #include <tuple>
 
+TEST_CASE("Discarded account simulation preserves snapshot keys",
+          "[integration][core][account-presence]") {
+  const std::string path = SDKTestSuite::createTestDumpPath("accountPresenceSnapshot");
+  const Options options = SDKTestSuite::getOptionsForTest(path);
+  Blockchain blockchain(options, path);
+  State& state = blockchain.state();
+  const Address sender = bytes::hex("0x4200000000000000000000000000000000000001");
+  const Address absent = bytes::hex("0x4200000000000000000000000000000000000002");
+  const Address presentEmpty = bytes::hex("0x4200000000000000000000000000000000000003");
+  state.setBalance(sender, uint256_t(100));
+  state.setBalance(presentEmpty, uint256_t(0));
+  const Bytes input;
+
+  SECTION("zero value route") {
+    Gas gas(1'000'000);
+    EncodedCallMessage message(sender, absent, gas, uint256_t(0), input);
+    REQUIRE_NOTHROW(state.estimateGas(EncodedMessageVariant{message}));
+  }
+  SECTION("positive value route is discarded") {
+    Gas gas(1'000'000);
+    EncodedCallMessage message(sender, absent, gas, uint256_t(5), input);
+    REQUIRE_NOTHROW(state.estimateGas(EncodedMessageVariant{message}));
+  }
+  SECTION("insufficient transfer is discarded") {
+    Gas gas(1'000'000);
+    EncodedCallMessage message(sender, absent, gas, uint256_t(101), input);
+    REQUIRE_THROWS(state.estimateGas(EncodedMessageVariant{message}));
+  }
+
+  const std::string snapshotPath = path + "/account-presence-keys";
+  state.saveSnapshot(snapshotPath);
+  const DB snapshot(snapshotPath);
+  REQUIRE(snapshot.has(sender, DBPrefix::nativeAccounts));
+  REQUIRE(snapshot.has(presentEmpty, DBPrefix::nativeAccounts));
+  REQUIRE_FALSE(snapshot.has(absent, DBPrefix::nativeAccounts));
+  REQUIRE(state.getNativeBalance(sender) == uint256_t(100));
+  REQUIRE(state.getNativeBalance(presentEmpty) == uint256_t(0));
+  REQUIRE(state.getNativeBalance(absent) == uint256_t(0));
+}
+
 TEST_CASE("State admits only signed-representable type-2 gas [gas-width-edge]", "[gas-width-edge]") {
   // Use the local State admission path without starting Comet or RPC services.
   const std::string path = SDKTestSuite::createTestDumpPath("edgeGasWidth");

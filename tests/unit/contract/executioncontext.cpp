@@ -11,6 +11,96 @@ See the LICENSE.txt file in the project root for more information.
 
 #include "bytes/hex.h"
 
+TEST_CASE("Nested account creation honors outer rollback order",
+          "[unit][contract][account-presence][presence-edge]") {
+  ExecutionContext::Accounts accounts;
+  ExecutionContext::Storage storage;
+  ExecutionContext::Contracts contracts;
+  ExecutionContext::EVMContracts code;
+  const Address sender = bytes::hex("0x9100000000000000000000000000000000000001");
+  const Address first = bytes::hex("0x9100000000000000000000000000000000000002");
+  const Address second = bytes::hex("0x9100000000000000000000000000000000000003");
+  const Address presentEmpty = bytes::hex("0x9100000000000000000000000000000000000004");
+  const Hash slot = bytes::hex("0x0000000000000000000000000000000000000000000000000000000000000001");
+  const Hash data = bytes::hex("0x0000000000000000000000000000000000000000000000000000000000000002");
+  accounts.emplace(sender, Account(100, 7));
+  accounts.emplace(presentEmpty, Account{});
+  const Bytes presentBefore = accounts.at(presentEmpty)->serialize();
+  auto context = ExecutionContext::Builder().accounts(accounts).storage(storage)
+    .contracts(contracts).evmContracts(code).build();
+
+  {
+    auto outer = context.checkpoint();
+    context.transferBalance(sender, first, uint256_t(30));
+    REQUIRE(accounts.contains(first));
+    {
+      auto inner = context.checkpoint();
+      context.transferBalance(first, second, uint256_t(11));
+      context.transferBalance(first, presentEmpty, uint256_t(7));
+      context.store(first, slot, data);
+      REQUIRE(accounts.contains(second));
+      REQUIRE(accounts.at(second)->balance == uint256_t(11));
+      REQUIRE(accounts.at(presentEmpty)->balance == uint256_t(7));
+      inner.commit();
+    }
+    REQUIRE(accounts.at(first)->balance == uint256_t(12));
+    outer.revert();
+  }
+  REQUIRE_FALSE(accounts.contains(first));
+  REQUIRE_FALSE(accounts.contains(second));
+  REQUIRE(accounts.at(sender)->serialize() == Account(100, 7).serialize());
+  REQUIRE(accounts.contains(presentEmpty));
+  REQUIRE(accounts.at(presentEmpty)->serialize() == presentBefore);
+  REQUIRE(storage.empty());
+  REQUIRE(contracts.empty());
+  REQUIRE(code.empty());
+}
+
+TEST_CASE("Inner rollback preserves outer creation and prior empty account",
+          "[unit][contract][account-presence][presence-edge]") {
+  ExecutionContext::Accounts accounts;
+  ExecutionContext::Storage storage;
+  ExecutionContext::Contracts contracts;
+  ExecutionContext::EVMContracts code;
+  const Address sender = bytes::hex("0x9200000000000000000000000000000000000001");
+  const Address first = bytes::hex("0x9200000000000000000000000000000000000002");
+  const Address second = bytes::hex("0x9200000000000000000000000000000000000003");
+  const Address presentEmpty = bytes::hex("0x9200000000000000000000000000000000000004");
+  accounts.emplace(sender, Account(100, 7));
+  accounts.emplace(presentEmpty, Account{});
+  const Bytes presentBefore = accounts.at(presentEmpty)->serialize();
+  auto context = ExecutionContext::Builder().accounts(accounts).storage(storage)
+    .contracts(contracts).evmContracts(code).build();
+
+  {
+    auto outer = context.checkpoint();
+    context.transferBalance(sender, first, uint256_t(40));
+    {
+      auto inner = context.checkpoint();
+      context.transferBalance(first, second, uint256_t(10));
+      context.transferBalance(first, presentEmpty, uint256_t(5));
+      REQUIRE_THROWS(context.transferBalance(first, second, uint256_t(26)));
+      REQUIRE(accounts.at(first)->balance == uint256_t(25));
+      inner.revert();
+    }
+    REQUIRE(accounts.contains(first));
+    REQUIRE(accounts.at(first)->balance == uint256_t(40));
+    REQUIRE_FALSE(accounts.contains(second));
+    REQUIRE(accounts.at(presentEmpty)->serialize() == presentBefore);
+    outer.commit();
+  }
+  context.commit();
+  REQUIRE(accounts.contains(first));
+  REQUIRE(accounts.at(first)->balance == uint256_t(40));
+  REQUIRE(accounts.at(sender)->balance == uint256_t(60));
+  REQUIRE_FALSE(accounts.contains(second));
+  REQUIRE(accounts.at(presentEmpty)->serialize() == presentBefore);
+  REQUIRE(accounts.size() == 3);
+  REQUIRE(storage.empty());
+  REQUIRE(contracts.empty());
+  REQUIRE(code.empty());
+}
+
 TEST_CASE("Account observations preserve absence [account-presence]", "[unit][contract][account-presence]") {
   ExecutionContext::Accounts accounts;
   ExecutionContext::Storage storage;
@@ -105,6 +195,66 @@ TEST_CASE("Transfers journal account presence [account-presence]", "[unit][contr
     REQUIRE(accounts.at(sender)->balance == uint256_t(100));
     REQUIRE(accounts.size() == 2);
   }
+  SECTION("zero transfer from an absent sender preserves both absences") {
+    context.transferBalance(absent, sender, uint256_t(0));
+    REQUIRE_FALSE(accounts.contains(absent));
+    REQUIRE(accounts.at(sender)->balance == uint256_t(100));
+  }
+  SECTION("insufficient transfer from an absent sender preserves both absences") {
+    REQUIRE_THROWS(context.transferBalance(absent, sender, uint256_t(1)));
+    REQUIRE_FALSE(accounts.contains(absent));
+    REQUIRE(accounts.at(sender)->balance == uint256_t(100));
+  }
+}
+
+TEST_CASE("Native creation journals account and object presence",
+          "[unit][contract][account-presence]") {
+  ExecutionContext::Accounts accounts;
+  ExecutionContext::Storage storage;
+  ExecutionContext::Contracts contracts;
+  ExecutionContext::EVMContracts code;
+  const Address creator = bytes::hex("0x3100000000000000000000000000000000000001");
+  const Address created = bytes::hex("0x3100000000000000000000000000000000000002");
+  accounts.emplace(creator, Account(100, 7));
+  auto context = ExecutionContext::Builder().accounts(accounts).storage(storage)
+    .contracts(contracts).evmContracts(code).build();
+
+  SECTION("new account and object roll back together") {
+    {
+      auto checkpoint = context.checkpoint();
+      context.addContract(created, std::make_unique<BaseContract>("Presence", created, creator, 1));
+      REQUIRE(accounts.contains(created));
+      REQUIRE(accounts.at(created)->nonce == 1);
+      REQUIRE(accounts.at(created)->contractType == ContractType::CPP);
+      REQUIRE(contracts.contains(created));
+      checkpoint.revert();
+    }
+    REQUIRE_FALSE(accounts.contains(created));
+    REQUIRE_FALSE(contracts.contains(created));
+  }
+  SECTION("previously present empty account remains after object rollback") {
+    accounts.emplace(created, Account{});
+    const Bytes before = accounts.at(created)->serialize();
+    auto checkpoint = context.checkpoint();
+    context.addContract(created, std::make_unique<BaseContract>("Presence", created, creator, 1));
+    REQUIRE(contracts.contains(created));
+    checkpoint.revert();
+    REQUIRE(accounts.contains(created));
+    REQUIRE(accounts.at(created)->serialize() == before);
+    REQUIRE_FALSE(contracts.contains(created));
+  }
+  SECTION("creation survives commit") {
+    context.addContract(created, std::make_unique<BaseContract>("Presence", created, creator, 1));
+    context.commit();
+    REQUIRE(accounts.contains(created));
+    REQUIRE(accounts.at(created)->contractType == ContractType::CPP);
+    REQUIRE(contracts.contains(created));
+  }
+  REQUIRE(accounts.at(creator)->balance == uint256_t(100));
+  REQUIRE(accounts.at(creator)->nonce == 7);
+  REQUIRE(storage.empty());
+  REQUIRE(code.empty());
+  REQUIRE(context.getEvents().empty());
 }
 
 static inline void addAccount(ExecutionContext& context, View<Address> address, const Account& account) {
