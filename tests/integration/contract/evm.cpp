@@ -9,6 +9,8 @@
 #include "../../src/contract/templates/erc20wrapper.h" // erc20.h
 
 #include "../../sdktestsuite.hpp"
+#include "contract/evmcontractexecutor.h"
+#include "bytes/cast.h"
 
 namespace TEVM {
   /*
@@ -386,4 +388,42 @@ namespace TEVM {
       REQUIRE(eventBlockTimestamp == txBlockTimestamp);
     }
   }
+}
+
+TEST_CASE("Prague empty-account code hash follows EIP-161",
+          "[integration][contract][code-parity]") {
+  ExecutionContext::Storage storage;
+  ExecutionContext::Accounts accounts;
+  ExecutionContext::Contracts contracts;
+  ExecutionContext::EVMContracts evmContracts;
+  auto context = ExecutionContext::Builder().storage(storage).accounts(accounts)
+    .contracts(contracts).evmContracts(evmContracts).build();
+  EvmContractExecutor executor(context, nullptr, IndexingMode::RPC_TRACE);
+  const Address absent = bytes::hex("0x94000000000000000000000000000000000000f0");
+  const Address empty = bytes::hex("0x94000000000000000000000000000000000000f1");
+  const Address funded = bytes::hex("0x94000000000000000000000000000000000000f2");
+  const Address nonceOnly = bytes::hex("0x94000000000000000000000000000000000000f3");
+  const Hash emptyCodeHash = bytes::hex("0xc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470");
+  accounts.emplace(empty, Account{});
+  accounts.emplace(funded, Account(17, 0));
+  accounts.emplace(nonceOnly, Account(0, 1));
+  const Bytes emptyBefore = accounts.at(empty)->serialize();
+  const Bytes fundedBefore = accounts.at(funded)->serialize();
+  const Bytes nonceBefore = accounts.at(nonceOnly)->serialize();
+  const auto hashAt = [&](const Address& address) {
+    return executor.get_code_hash(bytes::cast<evmc_address>(address));
+  };
+  REQUIRE(hashAt(absent) == evmc::bytes32{});
+  REQUIRE(hashAt(empty) == evmc::bytes32{});
+  REQUIRE(hashAt(funded) == bytes::cast<evmc::bytes32>(emptyCodeHash));
+  REQUIRE(hashAt(nonceOnly) == bytes::cast<evmc::bytes32>(emptyCodeHash));
+  REQUIRE(accounts.size() == 3);
+  REQUIRE_FALSE(accounts.contains(absent));
+  REQUIRE(accounts.at(empty)->serialize() == emptyBefore);
+  REQUIRE(accounts.at(funded)->serialize() == fundedBefore);
+  REQUIRE(accounts.at(nonceOnly)->serialize() == nonceBefore);
+  REQUIRE(storage.empty());
+  REQUIRE(contracts.empty());
+  REQUIRE(evmContracts.empty());
+  REQUIRE(context.getEvents().empty());
 }

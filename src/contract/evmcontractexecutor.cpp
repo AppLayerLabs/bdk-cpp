@@ -52,7 +52,8 @@ size_t AccountCodeIdentity::copy(size_t offset, uint8_t* buffer, size_t bufferSi
 Bytes AccountCodeIdentity::bytes() const {
   if (!exists_) return {};
   if (account_.getContractType() == ContractType::CPP) return nativeCode();
-  return Bytes(account_.getCode());
+  const auto code = account_.getCode();
+  return code.empty() ? Bytes{} : Bytes(code);
 }
 
 constexpr decltype(auto) getAndThen(auto&& map, const auto& key, auto&& andThen, auto&& orElse) {
