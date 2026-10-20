@@ -9,6 +9,7 @@ See the LICENSE.txt file in the project root for more information.
 
 #include "contract/abi.h" // utils.h -> strings.h, libs/json.hpp -> vector
 
+#include <cerrno>
 #include <chrono>
 #include <csignal>
 #include <sys/resource.h>
@@ -2473,11 +2474,24 @@ template <typename Probe> void requireBudgetRejectionWithinWatchdog(Probe probe)
   int status = 0;
   struct rusage usage {};
   bool timedOut = false;
-  while (wait4(child, &status, WNOHANG, &usage) == 0) {
+  int waitError = 0;
+  for (;;) {
+    const pid_t waited = wait4(child, &status, WNOHANG, &usage);
+    if (waited == child) break;
+    if (waited < 0) {
+      if (errno == EINTR) continue;
+      waitError = errno;
+      kill(child, SIGKILL);
+      while (wait4(child, &status, 0, &usage) < 0 && errno == EINTR) {}
+      break;
+    }
     if (std::chrono::steady_clock::now() - begin >= std::chrono::seconds(8)) {
       timedOut = true;
       kill(child, SIGKILL);
-      wait4(child, &status, 0, &usage);
+      pid_t reaped;
+      do { reaped = wait4(child, &status, 0, &usage); }
+      while (reaped < 0 && errno == EINTR);
+      if (reaped < 0) waitError = errno;
       break;
     }
     usleep(10000);
@@ -2485,7 +2499,8 @@ template <typename Probe> void requireBudgetRejectionWithinWatchdog(Probe probe)
   const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
     std::chrono::steady_clock::now() - begin).count();
   INFO("child elapsed_ms=" << elapsed << " peak_rss_kib=" << usage.ru_maxrss
-       << " status=" << status);
+       << " status=" << status << " wait_error=" << waitError);
+  REQUIRE(waitError == 0);
   REQUIRE_FALSE(timedOut);
   REQUIRE(WIFEXITED(status));
   REQUIRE(WEXITSTATUS(status) == 0);
