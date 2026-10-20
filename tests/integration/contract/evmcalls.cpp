@@ -9,8 +9,10 @@
 #include "evmone/evmone.h"
 
 #include <chrono>
+#include <atomic>
 #include <cerrno>
 #include <filesystem>
+#include <thread>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -991,6 +993,35 @@ namespace TStaticCapabilityChain {
     }
     return true;
   }
+
+  struct ReplayWitnessChain : Blockchain {
+    Hash watchedTx;
+    std::atomic<unsigned> replayed{0};
+
+    ReplayWitnessChain(const Options& options, const Hash& tx)
+      : Blockchain(options, ""), watchedTx(tx) {}
+
+    void incomingBlock(std::unique_ptr<CometBlock> block, Bytes& appHash,
+                       std::vector<CometExecTxResult>& txResults,
+                       std::vector<CometValidatorUpdate>& validators) override {
+      bool sawTx = false;
+      for (const auto& rawTx : block->txs) {
+        if (Utils::sha3(rawTx) == watchedTx) sawTx = true;
+      }
+      Blockchain::incomingBlock(std::move(block), appHash, txResults, validators);
+      if (sawTx) replayed.fetch_add(1, std::memory_order_release);
+    }
+  };
+
+  uint256_t slotZero(Blockchain& chain, const Address& target) {
+    Gas gas(1'000'000);
+    const Address owner = SDKTestSuite::chainOwnerAccount().address;
+    const Bytes readInput{0x01};
+    EncodedStaticCallMessage read(owner, target, gas, readInput);
+    const Bytes output = chain.state().ethCall(read);
+    REQUIRE(output.size() == 32);
+    return UintConv::bytesToUint256(output);
+  }
 }
 
 TEST_CASE("On-chain STATICCALL retains read-only through DELEGATECALL SSTORE", "[integration][static-capability][static-capability-chain]") {
@@ -1077,9 +1108,13 @@ TEST_CASE("Static delegate block replays from snapshot with identical state and 
 
   const std::string beforePath = SDKTestSuite::createTestDumpPath("staticReplayBefore");
   sdk.getState().saveSnapshot(beforePath);
-  const DB before(beforePath);
-  const uint64_t beforeHeight = UintConv::bytesToUint64(before.get(std::string("height_"), DBPrefix::snapshotMetadata));
-  const Bytes targetBefore = before.get(target, DBPrefix::nativeAccounts);
+  uint64_t beforeHeight;
+  Bytes targetBefore;
+  {
+    const DB before(beforePath);
+    beforeHeight = UintConv::bytesToUint64(before.get(std::string("height_"), DBPrefix::snapshotMetadata));
+    targetBefore = before.get(target, DBPrefix::nativeAccounts);
+  }
 
   const Hash txHash = minedCall(sdk, outer);
   const auto txInfo = sdk.getTx(txHash);
@@ -1136,6 +1171,82 @@ TEST_CASE("Static delegate block replays from snapshot with identical state and 
     CAPTURE(Hex::fromBytes(prefix).get());
     CHECK(sameSnapshotPrefix(after, replayed, prefix));
   }
+}
+
+TEST_CASE("Static delegate survives Comet replay from pre-attack snapshot", "[integration][static-capability][static-capability-chain]") {
+  using namespace TStaticCapabilityChain;
+  std::unique_ptr<Options> options;
+  Hash attackHash;
+  Address target;
+  Address outer;
+  uint64_t snapshotHeight = 0;
+  uint64_t attackHeight = 0;
+  std::string expectedPath;
+  {
+    SDKTestSuite sdk = SDKTestSuite::createNewEnvironment("staticCapabilityCometReplay");
+    const Bytes increment{0x60, 0x00, 0x54, 0x60, 0x01, 0x01, 0x60, 0x00, 0x55, 0x00};
+    const Address library = sdk.deployBytecode(deployCode(increment));
+    target = sdk.deployBytecode(deployCode(delegateTarget(library)));
+    outer = sdk.deployBytecode(deployCode(staticProbe(target)));
+    REQUIRE(slotZero(sdk, target) == 0);
+    options = std::make_unique<Options>(sdk.getOptions());
+    sdk.saveSnapshot();
+    const auto savedRoot = std::filesystem::path(options->getRootPath()) / "snapshots";
+    REQUIRE(std::filesystem::is_directory(savedRoot));
+    for (const auto& entry : std::filesystem::directory_iterator(savedRoot)) {
+      if (entry.is_directory()) snapshotHeight = std::stoull(entry.path().filename().string());
+    }
+    REQUIRE(snapshotHeight > 0);
+    REQUIRE(snapshotHeight < 1000); // Default test snapshot trigger cannot supersede the pre-attack snapshot.
+
+    attackHash = minedCall(sdk, outer);
+    attackHeight = sdk.getTx(attackHash).blockHeight;
+    REQUIRE(attackHeight > snapshotHeight);
+    CHECK(slotZero(sdk, outer) == 0);
+    CHECK(slotZero(sdk, target) == 0);
+    CHECK(sdk.getEvents(attackHash).empty());
+    expectedPath = SDKTestSuite::createTestDumpPath("staticCometExpected");
+    sdk.getState().saveSnapshot(expectedPath);
+  }
+
+  // Startup only loads snapshots below Comet's retained head. Prove the
+  // snapshot containing the attack was not present before restarting.
+  const auto snapshotsRoot = std::filesystem::path(options->getRootPath()) / "snapshots";
+  REQUIRE(std::filesystem::is_directory(snapshotsRoot));
+  for (const auto& entry : std::filesystem::directory_iterator(snapshotsRoot)) {
+    if (!entry.is_directory()) continue;
+    const auto height = std::stoull(entry.path().filename().string());
+    CHECK(height <= snapshotHeight);
+  }
+
+  ReplayWitnessChain replay(*options, attackHash);
+  replay.start();
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(8);
+  while (replay.replayed.load(std::memory_order_acquire) == 0 &&
+         std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
+  REQUIRE(replay.replayed.load(std::memory_order_acquire) == 1);
+  REQUIRE(replay.state().getHeight() >= attackHeight);
+  CHECK(slotZero(replay, outer) == 0);
+  CHECK(slotZero(replay, target) == 0);
+  const auto receipt = replay.storage().getTxAdditionalData(attackHash);
+  REQUIRE(receipt.has_value());
+  CHECK(receipt->succeeded);
+  CHECK(replay.storage().events().getEvents({.fromBlock = attackHeight, .toBlock = attackHeight},
+                                             options->getEventLogCap()).empty());
+
+  const std::string replayPath = SDKTestSuite::createTestDumpPath("staticCometReplayed");
+  replay.state().saveSnapshot(replayPath);
+  const DB expected(expectedPath);
+  const DB actual(replayPath);
+  for (const Bytes& prefix : {DBPrefix::nativeAccounts, DBPrefix::contracts,
+                              DBPrefix::contractManager, DBPrefix::vmStorage,
+                              DBPrefix::evmContracts}) {
+    CAPTURE(Hex::fromBytes(prefix).get());
+    CHECK(sameSnapshotPrefix(expected, actual, prefix));
+  }
+  replay.stop();
 }
 
 namespace TStaticCapabilityNative {
