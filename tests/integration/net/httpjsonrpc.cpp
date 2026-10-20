@@ -107,10 +107,12 @@ template <typename T> json requestMethod(std::string method, T params) {
 
 TEST_CASE("HTTP gas estimation bounds native ABI alias decoding", "[integration][net][abi-budget]") {
   auto sdk = SDKTestSuite::createNewEnvironment("testABIBudgetHTTP");
+  const Address owner = sdk.getChainOwnerAccount().address;
+  const uint64_t nonceBeforeCreation = sdk.getNativeNonce(owner);
   const Address simple = sdk.deployContract<SimpleContract>(
     std::string("before"), uint256_t(7),
     std::make_tuple(std::string("tuple"), uint256_t(11)));
-  const Address owner = sdk.getChainOwnerAccount().address;
+  REQUIRE(sdk.getNativeNonce(owner) == nonceBeforeCreation + 1);
   const uint64_t nonceBefore = sdk.getNativeNonce(owner);
   const uint256_t balanceBefore = sdk.getNativeBalance(owner);
   REQUIRE(sdk.callViewFunction(simple, &SimpleContract::getName) == "before");

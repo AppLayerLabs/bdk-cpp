@@ -8,6 +8,8 @@ See the LICENSE.txt file in the project root for more information.
 #include "libs/catch2/catch_amalgamated.hpp"
 
 #include "contract/templates/randomnesstest.h"
+#include "contract/templates/systemcontract.h"
+#include "contract/contractfactory.h"
 
 #include "../../sdktestsuite.hpp"
 
@@ -82,6 +84,48 @@ class SolCreateContract {
       );
     }
 };
+
+TEST_CASE("Native constructor decoder bounds aliased vector tails", "[integration][contract][abi-budget]") {
+  // SystemContract is a protocol singleton excluded from transaction
+  // ContractTypes. Its vector<string> constructor is still a direct fixture
+  // for the shared native constructor argument decoder.
+  const auto makeMessage = [](const Bytes& args) {
+    Bytes input{0, 0, 0, 0}; // EVMCConv strips the four-byte create selector.
+    input.insert(input.end(), args.begin(), args.end());
+    return input;
+  };
+  const auto decode = [](const Bytes& input) {
+    evmc_message message{};
+    message.input_data = input.data();
+    message.input_size = input.size();
+    return ContractFactory::setupNewContractArgs<SystemContract>(message);
+  };
+  const Bytes valid = makeMessage(ABI::Encoder::encodeData<
+    std::vector<std::string>, uint64_t, uint64_t>(
+      std::vector<std::string>{"validator"}, uint64_t(12), uint64_t(34)));
+  const auto accepted = decode(valid);
+  REQUIRE(std::get<0>(accepted) == std::vector<std::string>{"validator"});
+  REQUIRE(std::get<1>(accepted) == 12);
+  REQUIRE(std::get<2>(accepted) == 34);
+
+  const auto appendWord = [](Bytes& bytes, uint64_t value) {
+    const Bytes word = ABI::Encoder::encodeUint(uint256_t(value));
+    bytes.insert(bytes.end(), word.begin(), word.end());
+  };
+  Bytes args;
+  constexpr uint64_t elementCount = 128;
+  constexpr uint64_t stringLength = 512;
+  appendWord(args, 96); // The vector follows three argument head words.
+  appendWord(args, 12);
+  appendWord(args, 34);
+  appendWord(args, elementCount);
+  for (uint64_t i = 0; i < elementCount; ++i)
+    appendWord(args, elementCount * 32); // Every element names one tail.
+  appendWord(args, stringLength);
+  args.insert(args.end(), stringLength, 0x41);
+  REQUIRE(args.size() == 4768);
+  REQUIRE_THROWS_AS(decode(makeMessage(args)), std::length_error);
+}
 
 namespace TContractRandomness {
   TEST_CASE("Contract Create Another Contract", "[integration][contract][createcontract]") {
