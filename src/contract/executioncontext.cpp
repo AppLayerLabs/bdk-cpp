@@ -1,6 +1,7 @@
 #include "executioncontext.h"
 
 void ExecutionContext::addEvent(Event event) {
+  requireMutable();
   transactional::AnyTransactional emplaceTransaction(transactional::emplaceBack(events_, std::move(event)));
   transactions_.push(std::move(emplaceTransaction));
 }
@@ -16,6 +17,7 @@ ExecutionContext::AccountView ExecutionContext::getAccount(View<Address> account
 }
 
 ExecutionContext::AccountPointer ExecutionContext::createAccount(View<Address> accountAddress) {
+  requireMutable();
   const Address address(accountAddress);
   const auto [it, inserted] = accounts_.try_emplace(address);
   if (inserted) {
@@ -33,7 +35,7 @@ ExecutionContext::AccountPointer ExecutionContext::createAccount(View<Address> a
       throw;
     }
   }
-  return AccountPointer(*it->second, transactions_);
+  return AccountPointer(*it->second, *this);
 }
 
 BaseContract& ExecutionContext::getContract(View<Address> contractAddress) {
@@ -65,6 +67,7 @@ const BaseContract& ExecutionContext::getContract(View<Address> contractAddress)
 }
 
 std::shared_ptr<Bytes> ExecutionContext::checkEVMContract(const Hash& codeHash, View<Bytes> code) {
+  requireMutable();
   const auto itContract = evmContracts_.find(codeHash);
   if (itContract == evmContracts_.end()) {
     auto itInsert = this->evmContracts_.emplace(codeHash, std::make_shared<Bytes>(code));
@@ -83,6 +86,7 @@ bool ExecutionContext::accountExists(View<Address> accountAddress) const {
 }
 
 void ExecutionContext::addContract(View<Address> address, std::unique_ptr<BaseContract> contract) {
+  requireMutable();
   auto checkpoint = this->checkpoint();
   if (contract == nullptr) {
     throw DynamicException("attempt to insert null contract");
@@ -108,6 +112,7 @@ void ExecutionContext::addContract(View<Address> address, std::unique_ptr<BaseCo
 }
 
 void ExecutionContext::notifyNewContract(View<Address> address, BaseContract* contract) {
+  requireMutable();
   using ContractsTuple = std::tuple<ExecutionContext::Contracts&, std::vector<std::pair<Address, BaseContract*>>&>;
 
   transactions_.push(transactional::AnyTransactional(transactional::BasicTransactional(contracts_, [contractAddress = Address(address)] (auto& contracts) {
@@ -116,6 +121,7 @@ void ExecutionContext::notifyNewContract(View<Address> address, BaseContract* co
 }
 
 void ExecutionContext::transferBalance(View<Address> fromAddress, View<Address> toAddress, const uint256_t& amount) {
+  if (amount != 0) requireMutable();
   // The caller may pass a reference to an account's balance. Preserve the
   // requested value before changing that balance or constructing a recipient.
   const uint256_t value = amount;
@@ -136,6 +142,7 @@ void ExecutionContext::transferBalance(View<Address> fromAddress, View<Address> 
 }
 
 void ExecutionContext::store(View<Address> addr, View<Hash> slot, View<Hash> data) {
+  requireMutable();
   transactional::AnyTransactional transaction(transactional::emplaceOrAssign(storage_, StorageKeyView(addr, slot), data));
   transactions_.push(std::move(transaction));
 }
@@ -190,8 +197,8 @@ ContractType ExecutionContext::AccountView::getContractType() const {
   return account().contractType;
 }
 
-ExecutionContext::AccountPointer::AccountPointer(Account& account, std::stack<transactional::AnyTransactional>& transactions)
-  : account_(account), transactions_(transactions) {}
+ExecutionContext::AccountPointer::AccountPointer(Account& account, ExecutionContext& context)
+  : account_(account), context_(context) {}
 
 const uint256_t& ExecutionContext::AccountPointer::getBalance() const{
   return account_.balance;
@@ -217,24 +224,28 @@ ContractType ExecutionContext::AccountPointer::getContractType() const {
 }
 
 void ExecutionContext::AccountPointer::setBalance(const uint256_t& amount) {
-  transactions_.push(transactional::AnyTransactional(transactional::copy(account_.balance)));
+  context_.requireMutable();
+  context_.transactions_.push(transactional::AnyTransactional(transactional::copy(account_.balance)));
   account_.balance = amount;
 }
 
 void ExecutionContext::AccountPointer::setNonce(uint64_t nonce) {
-  transactions_.push(transactional::AnyTransactional(transactional::copy(account_.nonce)));
+  context_.requireMutable();
+  context_.transactions_.push(transactional::AnyTransactional(transactional::copy(account_.nonce)));
   account_.nonce = nonce;
 }
 
 void ExecutionContext::AccountPointer::setCode(std::shared_ptr<Bytes> code, const Hash& codeHash) {
-  transactions_.push(transactional::AnyTransactional(transactional::copy(account_.codeHash)));
-  transactions_.push(transactional::AnyTransactional(transactional::copy(account_.code)));
+  context_.requireMutable();
+  context_.transactions_.push(transactional::AnyTransactional(transactional::copy(account_.codeHash)));
+  context_.transactions_.push(transactional::AnyTransactional(transactional::copy(account_.code)));
   account_.codeHash = codeHash;
   account_.code = std::move(code);
 }
 
 void ExecutionContext::AccountPointer::setContractType(ContractType type) {
-  transactions_.push(transactional::AnyTransactional(transactional::copy(account_.contractType)));
+  context_.requireMutable();
+  context_.transactions_.push(transactional::AnyTransactional(transactional::copy(account_.contractType)));
   account_.contractType = type;
 }
 

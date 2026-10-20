@@ -88,8 +88,8 @@ constexpr evmc_call_kind getEvmcKind(const M& msg) {
 }
 
 template<concepts::Message M>
-constexpr evmc_flags getEvmcFlags(const M& msg) {
-  if constexpr (concepts::StaticCallMessage<M>) {
+constexpr evmc_flags getEvmcFlags(const M& msg, bool inheritedReadOnly) {
+  if (inheritedReadOnly || concepts::StaticCallMessage<M>) {
     return EVMC_STATIC;
   } else {
     return evmc_flags{};
@@ -97,10 +97,10 @@ constexpr evmc_flags getEvmcFlags(const M& msg) {
 }
 
 template<concepts::CallMessage M>
-constexpr evmc_message makeEvmcMessage(const M& msg, uint64_t depth) {
+constexpr evmc_message makeEvmcMessage(const M& msg, uint64_t depth, bool readOnly) {
   return evmc_message{
     .kind = getEvmcKind(msg),
-    .flags = getEvmcFlags(msg),
+    .flags = getEvmcFlags(msg, readOnly),
     .depth = int32_t(depth),
     .gas = int64_t(msg.gas()),
     .recipient = bytes::cast<evmc_address>(messageRecipientOrDefault(msg)),
@@ -131,6 +131,7 @@ constexpr evmc_message makeEvmcMessage(const M& msg, uint64_t depth, View<Addres
 }
 
 Bytes EvmContractExecutor::executeEvmcMessage(evmc_vm* vm, const evmc_host_interface* host, evmc_host_context* context, const evmc_message& msg, Gas& gas, View<Bytes> code) {
+  StaticViolationFrame violation(*this);
   evmc::Result result(::evmc_execute(
     vm,
     host,
@@ -141,6 +142,10 @@ Bytes EvmContractExecutor::executeEvmcMessage(evmc_vm* vm, const evmc_host_inter
     code.size()));
 
   gas = Gas(result.gas_left);
+
+  if (violation.violated) {
+    throw DynamicException("Read-only EVM frame attempted a state change");
+  }
 
   if (result.status_code == EVMC_SUCCESS) {
     return Bytes(result.output_data, result.output_data + result.output_size);
@@ -207,7 +212,7 @@ Bytes EvmContractExecutor::execute(EncodedCallMessage& msg) {
   ++depth_;
 
   const Bytes output = executeEvmcMessage(this->vm_, &this->get_interface(), this->to_context(),
-    makeEvmcMessage(msg, depth_), msg.gas(), context_.getAccount(msg.to()).getCode());
+    makeEvmcMessage(msg, depth_, context_.isReadOnly()), msg.gas(), context_.getAccount(msg.to()).getCode());
 
   return output;
 }
@@ -221,7 +226,7 @@ Bytes EvmContractExecutor::execute(EncodedStaticCallMessage& msg) {
   ++depth_;
 
   return executeEvmcMessage(this->vm_, &this->get_interface(), this->to_context(),
-    makeEvmcMessage(msg, depth_), msg.gas(), code);
+    makeEvmcMessage(msg, depth_, context_.isReadOnly()), msg.gas(), code);
 }
 
 Bytes EvmContractExecutor::execute(EncodedDelegateCallMessage& msg) {
@@ -231,7 +236,7 @@ Bytes EvmContractExecutor::execute(EncodedDelegateCallMessage& msg) {
   ++depth_;
 
   const Bytes output = executeEvmcMessage(this->vm_, &this->get_interface(), this->to_context(),
-    makeEvmcMessage(msg, depth_), msg.gas(), context_.getAccount(msg.codeAddress()).getCode());
+    makeEvmcMessage(msg, depth_, context_.isReadOnly()), msg.gas(), context_.getAccount(msg.codeAddress()).getCode());
 
   return output;
 }
@@ -265,8 +270,17 @@ evmc::bytes32 EvmContractExecutor::get_storage(const evmc::address& addr, const 
 }
 
 evmc_storage_status EvmContractExecutor::set_storage(const evmc::address& addr, const evmc::bytes32& key, const evmc::bytes32& value) noexcept {
-  context_.store(addr, key, value);
-  return EVMC_STORAGE_MODIFIED;
+  if (context_.isReadOnly()) {
+    latchStaticViolation();
+    return EVMC_STORAGE_UNCHANGED;
+  }
+  try {
+    context_.store(addr, key, value);
+    return EVMC_STORAGE_MODIFIED;
+  } catch (...) {
+    latchStaticViolation();
+    return EVMC_STORAGE_UNCHANGED;
+  }
 }
 
 evmc::uint256be EvmContractExecutor::get_balance(const evmc::address& addr) const noexcept {
@@ -312,6 +326,7 @@ AccountCodeIdentity EvmContractExecutor::codeIdentity(const evmc::address& addr)
 }
 
 bool EvmContractExecutor::selfdestruct(const evmc::address& addr, const evmc::address& beneficiary) noexcept {
+  if (context_.isReadOnly()) latchStaticViolation();
   // SELFDESTRUCT is not allowed in the current implementation
   return false;
 }
@@ -340,6 +355,10 @@ evmc::bytes32 EvmContractExecutor::get_block_hash(int64_t number) const noexcept
 }
 
 void EvmContractExecutor::emit_log(const evmc::address& addr, const uint8_t* data, size_t dataSize, const evmc::bytes32 topics[], size_t topicsCount) noexcept {
+  if (context_.isReadOnly()) {
+    latchStaticViolation();
+    return;
+  }
   if (indexingMode_ != IndexingMode::RPC_TRACE) {
     return;
   }
@@ -363,8 +382,8 @@ void EvmContractExecutor::emit_log(const evmc::address& addr, const uint8_t* dat
 
     context_.addEvent(addr, View<Bytes>(data, dataSize), std::move(topicsVec));
 
-  } catch (const std::exception& ignored) {
-    // TODO: log errors
+  } catch (...) {
+    latchStaticViolation();
   }
 }
 
@@ -381,11 +400,21 @@ evmc::bytes32 EvmContractExecutor::get_transient_storage(const evmc::address &ad
 }
 
 void EvmContractExecutor::set_transient_storage(const evmc::address &addr, const evmc::bytes32 &key, const evmc::bytes32 &value) noexcept {
+  if (context_.isReadOnly()) {
+    latchStaticViolation();
+    return;
+  }
   // TODO: This also must be controlled by transactions
-  transientStorage_.emplace(StorageKeyView{addr, key}, value);
+  try {
+    transientStorage_.emplace(StorageKeyView{addr, key}, value);
+  } catch (...) {
+    latchStaticViolation();
+  }
 }
 
 evmc::Result EvmContractExecutor::call(const evmc_message& msg) noexcept {
+  try {
+  ExecutionContext::ReadOnlyFrame readOnlyFrame(context_, (msg.flags & EVMC_STATIC) != 0);
   // Reject kinds without a supported message mapping before constructing a
   // message or invoking the handler. EVMC_FAILURE consumes the supplied gas.
   switch (msg.kind) {
@@ -431,7 +460,7 @@ evmc::Result EvmContractExecutor::call(const evmc_message& msg) noexcept {
   if (msg.kind == EVMC_DELEGATECALL) {
     EncodedDelegateCallMessage encodedMessage(msg.sender, msg.recipient, gas, value, View<Bytes>(msg.input_data, msg.input_size), msg.code_address);
     return process(encodedMessage);
-  } else if (msg.kind == EVMC_CALL && msg.flags == EVMC_STATIC) {
+  } else if (msg.kind == EVMC_CALL && (msg.flags & EVMC_STATIC) != 0) {
     EncodedStaticCallMessage encodedMessage(msg.sender, msg.recipient, gas, View<Bytes>(msg.input_data, msg.input_size));
     return process(encodedMessage);
   } else if (msg.kind == EVMC_CALL) {
@@ -446,4 +475,9 @@ evmc::Result EvmContractExecutor::call(const evmc_message& msg) noexcept {
   }
 
   return evmc::Result(EVMC_FAILURE);
+  } catch (...) {
+    // This EVMC callback is noexcept, including message construction and
+    // failure encoding paths. A failure status lets the VM unwind its frame.
+    return evmc::Result(EVMC_FAILURE);
+  }
 }

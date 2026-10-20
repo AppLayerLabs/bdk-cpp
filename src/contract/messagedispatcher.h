@@ -17,6 +17,8 @@ public:
 
   template<concepts::Message M, typename R = traits::MessageResult<M>>
   R onMessage(M&& msg) {
+    ExecutionContext::ReadOnlyFrame readOnlyFrame(context_, concepts::StaticCallMessage<M>);
+    if constexpr (concepts::CreateMessage<M>) context_.requireMutable();
     auto checkpoint = context_.checkpoint();
 
     if constexpr (std::same_as<R, void>) {

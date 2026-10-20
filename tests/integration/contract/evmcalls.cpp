@@ -908,3 +908,62 @@ TEST_CASE("Native receive and fallback retain their distinct value-bearing route
   REQUIRE(fixture.balance(specialAddress) == largeValue + 17);
   REQUIRE(fixture.context.getEvents().empty());
 }
+
+namespace TStaticCapabilityChain {
+  // The 12-byte init program copies a short runtime into the deployed account.
+  Bytes deployCode(const Bytes& runtime) {
+    REQUIRE(runtime.size() <= 255);
+    Bytes init{0x60, uint8_t(runtime.size()), 0x60, 0x0c, 0x60, 0x00,
+               0x39, 0x60, uint8_t(runtime.size()), 0x60, 0x00, 0xf3};
+    init.insert(init.end(), runtime.begin(), runtime.end());
+    return init;
+  }
+
+  // Empty input delegates into the library and returns DELEGATECALL's status.
+  // Nonempty input reads slot zero, allowing an independent state oracle.
+  Bytes delegateTarget(const Address& library) {
+    Bytes code{0x36, 0x15, 0x60, 0x10, 0x57,
+               0x60, 0x00, 0x54, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3,
+               0x5b, 0x60, 0x20, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x73};
+    code.insert(code.end(), library.begin(), library.end());
+    code.insert(code.end(), {0x5a, 0xf4, 0x60, 0x00, 0x52,
+                             0x60, 0x20, 0x60, 0x00, 0xf3});
+    return code;
+  }
+
+  Bytes staticProbe(const Address& target) {
+    Bytes code{0x60, 0x20, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x73};
+    code.insert(code.end(), target.begin(), target.end());
+    code.insert(code.end(), {0x5a, 0xfa, 0x50, 0x60, 0x20, 0x60, 0x00, 0xf3});
+    return code;
+  }
+
+  uint256_t slotZero(SDKTestSuite& sdk, const Address& target) {
+    Gas gas(1'000'000);
+    const Bytes readInput{0x01};
+    EncodedStaticCallMessage read(sdk.getChainOwnerAccount().address, target, gas, readInput);
+    const Bytes output = sdk.getState().ethCall(read);
+    REQUIRE(output.size() == 32);
+    return UintConv::bytesToUint256(output);
+  }
+}
+
+TEST_CASE("On-chain STATICCALL retains read-only through DELEGATECALL SSTORE", "[integration][static-capability-chain]") {
+  using namespace TStaticCapabilityChain;
+  SDKTestSuite sdk = SDKTestSuite::createNewEnvironment("staticCapabilityDelegateStorage");
+  // SLOAD(0), ADD(1), SSTORE(0), STOP. This distinguishes a forbidden second
+  // write from a harmless repeated write of the same value.
+  const Bytes increment{0x60, 0x00, 0x54, 0x60, 0x01, 0x01, 0x60, 0x00, 0x55, 0x00};
+  const Address library = sdk.deployBytecode(deployCode(increment));
+  const Address target = sdk.deployBytecode(deployCode(delegateTarget(library)));
+  const Address probe = sdk.deployBytecode(deployCode(staticProbe(target)));
+  REQUIRE(slotZero(sdk, target) == uint256_t(0));
+
+  // A real transaction proves the same delegate path works when mutable.
+  sdk.advanceChain({sdk.createNewTx(sdk.getChainOwnerAccount(), target, 0)});
+  REQUIRE(slotZero(sdk, target) == uint256_t(1));
+
+  // This is also a real transaction. Only the inner call is STATICCALL.
+  sdk.advanceChain({sdk.createNewTx(sdk.getChainOwnerAccount(), probe, 0)});
+  REQUIRE(slotZero(sdk, target) == uint256_t(1));
+}

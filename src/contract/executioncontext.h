@@ -18,6 +18,23 @@ public:
 
   class Checkpoint;
 
+  // A call frame may add read-only authority restrictions, never remove them.
+  // The previous capability is restored when the frame leaves, including on
+  // exceptions, so a failed static child cannot constrain a mutable sibling.
+  class ReadOnlyFrame {
+  public:
+    ReadOnlyFrame(ExecutionContext& context, bool requested) noexcept
+      : context_(context), previous_(context.readOnly_) {
+      context_.readOnly_ = previous_ || requested;
+    }
+    ReadOnlyFrame(const ReadOnlyFrame&) = delete;
+    ReadOnlyFrame& operator=(const ReadOnlyFrame&) = delete;
+    ~ReadOnlyFrame() { context_.readOnly_ = previous_; }
+  private:
+    ExecutionContext& context_;
+    bool previous_;
+  };
+
   class Builder;
 
   class AccountPointer;
@@ -71,6 +88,7 @@ public:
   void addEvent(Event event);
 
   void addEvent(std::string_view name, View<Address> address, const auto& args, bool anonymous) {
+    requireMutable();
     Event event(std::string(name), events_.size(), Hash(this->getTxHash()), this->getTxIndex(), Hash(this->getBlockHash()),
       this->getBlockNumber(), Address(address), args, anonymous);
 
@@ -92,6 +110,12 @@ public:
   std::shared_ptr<Bytes> checkEVMContract(const Hash& codeHash, View<Bytes> code);
 
   const auto& getEvents() const { return events_; }
+
+  bool isReadOnly() const noexcept { return readOnly_; }
+
+  void requireMutable() const {
+    if (readOnly_) throw DynamicException("Read-only call cannot change state");
+  }
 
   void addContract(View<Address> address, std::unique_ptr<BaseContract> contract);
 
@@ -127,6 +151,7 @@ private:
   size_t eventIndex_ = 0;
   std::vector<Event> events_;
   std::stack<transactional::AnyTransactional> transactions_;
+  bool readOnly_ = false;
 };
 
 class ExecutionContext::AccountView {
@@ -151,7 +176,7 @@ private:
 
 class ExecutionContext::AccountPointer {
 public:
-  AccountPointer(Account& account, std::stack<transactional::AnyTransactional>& transactions);
+  AccountPointer(Account& account, ExecutionContext& context);
 
   const uint256_t& getBalance() const;
 
@@ -173,7 +198,7 @@ public:
 
 private:
   Account& account_;
-  std::stack<transactional::AnyTransactional>& transactions_;
+  ExecutionContext& context_;
 };
 
 class ExecutionContext::Checkpoint {

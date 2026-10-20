@@ -53,7 +53,9 @@ private:
 
     return std::apply([&] (auto&&... args) {
       if constexpr (concepts::StaticCallMessage<decltype(msg)>) {
-        return std::invoke(msg.method(), contract, std::forward<decltype(args)>(args)...);
+        return contract.withHost(&host_, [&]() -> decltype(auto) {
+          return std::invoke(msg.method(), contract, std::forward<decltype(args)>(args)...);
+        });
       } else {
         return contract.callContractFunction(&host_, msg.method(), std::forward<decltype(args)>(args)...);
       }
@@ -72,7 +74,7 @@ private:
 
     const evmc_message evmcMsg{
       .kind = EVMC_CALL,
-      .flags = (concepts::StaticCallMessage<decltype(msg)> ? EVMC_STATIC : evmc_flags(0)),
+      .flags = context_.isReadOnly() ? EVMC_STATIC : evmc_flags(0),
       .depth = 0,
       .gas = int64_t(msg.gas()),
       .recipient = bytes::cast<evmc_address>(msg.to()),

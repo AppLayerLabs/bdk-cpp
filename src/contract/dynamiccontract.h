@@ -20,7 +20,7 @@ class DynamicContract : public BaseContract {
     /**
      * Boolean that accompany a PointerNullifier to identify if it has been registered already
      */
-    bool nullifiable_ = true;
+    mutable bool nullifiable_ = true;
 
    /**
     * Set of non-payable functions that can be called by the contract.
@@ -104,8 +104,22 @@ class DynamicContract : public BaseContract {
       if (this->host_ == nullptr) {
         throw DynamicException("Contracts going haywire! trying to register variable use without a host_!");
       }
+      host_->context().requireMutable();
       host_->registerVariableUse(variable);
     }
+
+  public:
+    void requireMutableVariableUse() const {
+      if (host_ != nullptr) host_->context().requireMutable();
+    }
+
+    template<typename F> decltype(auto) withHost(ContractHost* host, F&& call) const {
+      PointerNullifier nullifier(this->host_, this->nullifiable_);
+      if (this->host_ == nullptr) this->host_ = host;
+      return std::forward<F>(call)();
+    }
+
+  private:
 
     /**
      * Template for registering a const member function with no arguments.
@@ -315,7 +329,7 @@ class DynamicContract : public BaseContract {
       // Check if functor exists
       auto funcIt = this->evmFunctions_.find(funcName);
       if (funcIt == this->evmFunctions_.end()) {
-        if (callInfo.flags == EVMC_STATIC) {
+        if ((callInfo.flags & EVMC_STATIC) != 0 || host_->context().isReadOnly()) {
           throw DynamicException("Function not found for evmEthCall, cannot call fallback or receive in static context");
         }
         if (callInfo.input_size == 0) {
@@ -326,7 +340,7 @@ class DynamicContract : public BaseContract {
         return this->fallback(callInfo); // DynamicContract::fallback will throw an exception if not overridden
       }
       // Now we filter view, payable and non-payable functions
-      if (callInfo.flags == EVMC_STATIC) {
+      if ((callInfo.flags & EVMC_STATIC) != 0 || host_->context().isReadOnly()) {
         if (!this->viewFunctions_.contains(funcName)) {
           throw DynamicException("Function not found for evmEthCall, cannot call non-view function in static context");
         }
@@ -631,5 +645,9 @@ class DynamicContract : public BaseContract {
      */
     friend void registerVariableUse(DynamicContract& contract, SafeBase& variable);
 };
+
+inline void requireMutableVariableUse(DynamicContract& contract) {
+  contract.requireMutableVariableUse();
+}
 
 #endif // DYNAMICCONTRACT_H

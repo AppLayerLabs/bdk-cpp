@@ -14,6 +14,7 @@ See the LICENSE.txt file in the project root for more information.
 class DynamicContract;
 class SafeBase;
 void registerVariableUse(DynamicContract &contract, SafeBase &variable);
+void requireMutableVariableUse(DynamicContract &contract);
 
 /**
  * Base class for all safe variables. Used to safely store a variable within a contract.
@@ -47,6 +48,9 @@ class SafeBase {
 
     /// Register the use of the variable within the contract.
     void  markAsUsed() {
+      if (this->owner_ != nullptr && this->shouldRegister_) {
+        requireMutableVariableUse(*owner_);
+      }
       if (this->owner_ != nullptr && !this->registered_ && this->shouldRegister_) {
         registerVariableUse(*owner_, *this);
         this->registered_ = true;

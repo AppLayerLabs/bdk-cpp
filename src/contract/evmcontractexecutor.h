@@ -112,6 +112,22 @@ public:
   evmc::Result call(const evmc_message& msg) noexcept override final;
 
 private:
+  struct StaticViolationFrame {
+    EvmContractExecutor& executor;
+    bool violated = false;
+    bool* previous;
+    explicit StaticViolationFrame(EvmContractExecutor& executor) noexcept
+      : executor(executor), previous(executor.staticViolation_) {
+      executor.staticViolation_ = &violated;
+    }
+    StaticViolationFrame(const StaticViolationFrame&) = delete;
+    ~StaticViolationFrame() { executor.staticViolation_ = previous; }
+  };
+
+  void latchStaticViolation() noexcept {
+    if (staticViolation_ != nullptr) *staticViolation_ = true;
+  }
+
   AccountCodeIdentity codeIdentity(const evmc::address& addr) const;
   AnyEncodedMessageHandler messageHandler_;
   ExecutionContext& context_;
@@ -120,6 +136,7 @@ private:
   IndexingMode indexingMode_;
   uint64_t depth_;
   std::unique_ptr<VMExecutionError> deepestError_;
+  bool* staticViolation_ = nullptr;
   Bytes executeEvmcMessage(evmc_vm* vm, const evmc_host_interface* host, evmc_host_context* context, const evmc_message& msg, Gas& gas, View<Bytes> code);
   void createContractImpl(auto& msg, ExecutionContext& context, View<Address> contractAddress, evmc_vm *vm, evmc::Host& host, uint64_t depth);
 };

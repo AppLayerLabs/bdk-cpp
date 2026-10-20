@@ -72,7 +72,7 @@ void ContractManager::ethCall(const evmc_message& callInfo, ContractHost* host) 
   if (it == this->createContractFuncs_.end()) {
     throw DynamicException("ContractManager: Invalid function call");
   }
-  if (callInfo.flags == EVMC_STATIC) {
+  if ((callInfo.flags & EVMC_STATIC) != 0 || host_->context().isReadOnly()) {
     throw DynamicException("ContractManager: Static calls trying to create a contract?!");
   }
   it->second(callInfo,

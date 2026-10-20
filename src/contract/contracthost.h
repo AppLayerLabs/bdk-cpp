@@ -211,6 +211,7 @@ class ContractHost {
       const std::tuple<EventParam<Args, Flags>...>& args,
       bool anonymous
     ) {
+      context_.requireMutable();
       if (storage_.getIndexingMode() == IndexingMode::RPC_TRACE) {
         context_.addEvent(name, contract, args, anonymous);
       }

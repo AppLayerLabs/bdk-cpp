@@ -427,3 +427,113 @@ TEST_CASE("Prague empty-account code hash follows EIP-161",
   REQUIRE(evmContracts.empty());
   REQUIRE(context.getEvents().empty());
 }
+
+namespace TStaticCapabilityEdge {
+  // This ABI stub is only a storage observer. Every STATICCALL under test below
+  // is issued by bytecode in a mined, ordinary outer transaction.
+  struct SlotReader {
+    uint256_t read() const { return 0; }
+    static void registerContract() {
+      ContractReflectionInterface::registerContractMethods<SlotReader>(
+        std::vector<std::string>{},
+        std::make_tuple("read", &SlotReader::read, FunctionTypes::View,
+                        std::vector<std::string>{}));
+    }
+  };
+
+  // Creation code: CODECOPY the literal runtime from byte 12 and RETURN it.
+  Bytes creationCode(const Bytes& runtime) {
+    REQUIRE(runtime.size() < 256);
+    Bytes code{0x60, static_cast<uint8_t>(runtime.size()), 0x60, 0x0c,
+               0x60, 0x00, 0x39, 0x60, static_cast<uint8_t>(runtime.size()),
+               0x60, 0x00, 0xf3};
+    code.insert(code.end(), runtime.begin(), runtime.end());
+    return code;
+  }
+
+  // Nonempty calldata reads slot zero. Empty calldata delegates to the literal
+  // library. The write variant returns DELEGATECALL's success word; the read
+  // variant forwards its 32-byte output. JUMPDEST is byte 13 in both variants.
+  Bytes delegateTarget(const Address& library, bool forwardOutput = false) {
+    Bytes code{0x36, 0x15, 0x60, 0x0d, 0x57,
+               0x5f, 0x54, 0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3,
+               0x5b, 0x60, 0x20, 0x5f, 0x5f, 0x5f, 0x73};
+    code.insert(code.end(), library.begin(), library.end());
+    code.insert(code.end(), {0x5a, 0xf4});
+    if (forwardOutput) code.push_back(0x50);  // POP success, keep returned word.
+    else code.insert(code.end(), {0x5f, 0x52}); // MSTORE success at offset zero.
+    code.insert(code.end(), {0x60, 0x20, 0x5f, 0xf3});
+    return code;
+  }
+
+  // Ordinary outer transaction: STATICCALL or CALL with no calldata, then
+  // persist the child's returned word in the outer contract's slot zero.
+  Bytes outerCaller(const Address& target, bool staticCall) {
+    Bytes code{0x36, 0x15, 0x60, 0x0d, 0x57,
+               0x5f, 0x54, 0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3,
+               0x5b, 0x60, 0x20, 0x5f, 0x5f, 0x5f};
+    if (!staticCall) code.push_back(0x5f); // CALL's zero value argument.
+    code.push_back(0x73);
+    code.insert(code.end(), target.begin(), target.end());
+    code.insert(code.end(), {0x5a, static_cast<uint8_t>(staticCall ? 0xfa : 0xf1),
+                             0x50, 0x5f, 0x51, 0x5f, 0x55, 0x00});
+    return code;
+  }
+
+  Hash minedCall(SDKTestSuite& sdk, const Address& outer) {
+    const auto& owner = sdk.getChainOwnerAccount();
+    // Construct directly so estimateGas cannot perform an extra simulated call.
+    TxBlock tx(outer, owner.address, Bytes{}, sdk.getOptions().getChainID(),
+               sdk.getNativeNonce(owner.address), 0, 1'000'000'000,
+               1'000'000'000, 2'000'000, owner.privKey);
+    const Hash hash = tx.hash();
+    sdk.advanceChain({tx});
+    const auto receipt = sdk.getStorage().getTxAdditionalData(hash);
+    REQUIRE(receipt.has_value());
+    REQUIRE(receipt->succeeded);
+    return hash;
+  }
+
+  uint256_t slotZero(SDKTestSuite& sdk, const Address& address) {
+    return sdk.callViewFunction(address, &SlotReader::read);
+  }
+}
+
+TEST_CASE("On-chain STATICCALL preserves read-only through EVM DELEGATECALL",
+          "[integration][contract][static-capability]") {
+  using namespace TStaticCapabilityEdge;
+  SDKTestSuite sdk = SDKTestSuite::createNewEnvironment("staticDelegateEdge");
+
+  // SSTORE(slot 0, 42), LOG0(empty), and pure RETURN(42), respectively.
+  // The expected status words below come from EIP-214, not from a codec or VM.
+  for (const Bytes libraryRuntime : {Bytes{0x60, 0x2a, 0x5f, 0x55, 0x00},
+                                     Bytes{0x5f, 0x5f, 0xa0, 0x00}}) {
+    const bool writesStorage = libraryRuntime[0] == 0x60;
+    CAPTURE(writesStorage);
+    const Address library = sdk.deployBytecode(creationCode(libraryRuntime));
+    const Address staticTarget = sdk.deployBytecode(creationCode(delegateTarget(library)));
+    const Address staticOuter = sdk.deployBytecode(creationCode(outerCaller(staticTarget, true)));
+    REQUIRE(slotZero(sdk, staticTarget) == 0);
+    const Hash staticTx = minedCall(sdk, staticOuter);
+    CHECK(slotZero(sdk, staticOuter) == 0); // Child DELEGATECALL failed.
+    CHECK(slotZero(sdk, staticTarget) == 0); // No delegated SSTORE residue.
+    CHECK(sdk.getEvents(staticTx).empty()); // No delegated LOG0 index residue.
+
+    const Address mutableTarget = sdk.deployBytecode(creationCode(delegateTarget(library)));
+    const Address mutableOuter = sdk.deployBytecode(creationCode(outerCaller(mutableTarget, false)));
+    REQUIRE(slotZero(sdk, mutableTarget) == 0);
+    const Hash mutableTx = minedCall(sdk, mutableOuter);
+    CHECK(slotZero(sdk, mutableOuter) == 1); // Ordinary CALL -> DELEGATECALL works.
+    CHECK(slotZero(sdk, mutableTarget) == (writesStorage ? 42 : 0));
+    CHECK(sdk.getEvents(mutableTx).size() == (writesStorage ? 0 : 1));
+  }
+
+  const Address readLibrary = sdk.deployBytecode(creationCode(
+    Bytes{0x60, 0x2a, 0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3}));
+  const Address readTarget = sdk.deployBytecode(creationCode(delegateTarget(readLibrary, true)));
+  const Address readOuter = sdk.deployBytecode(creationCode(outerCaller(readTarget, true)));
+  const Hash readTx = minedCall(sdk, readOuter);
+  CHECK(slotZero(sdk, readOuter) == 42);
+  CHECK(slotZero(sdk, readTarget) == 0);
+  CHECK(sdk.getEvents(readTx).empty());
+}
