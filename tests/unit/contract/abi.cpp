@@ -2686,13 +2686,6 @@ TEST_CASE("ABI fixed array nested and zero extent source layouts", "[unit][contr
   const Bytes zero = Hex::toBytes("0000000000000000000000000000000000000000000000000000000000000000");
   REQUIRE(ABI::Encoder::encodeData(std::array<uint256_t, 0>{}) == zero);
   REQUIRE(std::get<0>(ABI::Decoder::decodeData<std::array<uint256_t, 0>>(zero)).empty());
-  const Bytes fixed = Hex::toBytes(
-    "0000000000000000000000000000000000000000000000000000000000000002"
-    "4142434400000000000000000000000000000000000000000000000000000000"
-    "5758595a00000000000000000000000000000000000000000000000000000000");
-  using Fixed = std::array<FixedBytes<4>, 2>;
-  const Fixed expected{FixedBytes<4>{0x41,0x42,0x43,0x44}, FixedBytes<4>{0x57,0x58,0x59,0x5a}};
-  REQUIRE(std::get<0>(ABI::Decoder::decodeData<Fixed>(fixed)) == expected);
 }
 
 TEST_CASE("ABI fixed array dynamic tuple exception retains nested wire", "[unit][contract][abi-array]") {

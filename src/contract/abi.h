@@ -980,6 +980,12 @@ namespace ABI {
       return std::max<size_t>(32, ((length + 31) / 32) * 32);
     }
 
+    inline size_t checkedSum(size_t left, size_t right) {
+      if (right > std::numeric_limits<size_t>::max() - left)
+        throw std::length_error("ABI span size overflow");
+      return left + right;
+    }
+
     template<typename T> constexpr size_t minimumHeadBytes();
     template<typename T, size_t... I> constexpr size_t tupleMinimumHeadBytes(std::index_sequence<I...>) {
       return (size_t(0) + ... + minimumHeadBytes<std::tuple_element_t<I, T>>());
@@ -1059,7 +1065,7 @@ namespace ABI {
         const size_t bytesLength = readSizeWord(bytes, bytesStart, context);
         const size_t dataStart = bytesStart + 32;
         requireRange(bytes, dataStart, bytesLength);
-        context.noteEnd(bytes, dataStart + paddedDynamicBytes(bytesLength));
+        context.noteEnd(bytes, checkedSum(dataStart, paddedDynamicBytes(bytesLength)));
         context.chargeBytes(bytesLength);
         context.chargeCopiedWords(bytesLength);
         return Bytes(bytes.begin() + dataStart, bytes.begin() + dataStart + bytesLength);
@@ -1075,7 +1081,6 @@ namespace ABI {
         context.chargeWork();
         FixedBytes<N> result;
         std::ranges::copy(bytes.subspan(index, N), result.begin());
-        index += 32;
         return result;
       }
     };
@@ -1086,7 +1091,7 @@ namespace ABI {
         const size_t bytesLength = readSizeWord(bytes, bytesStart, context);
         const size_t dataStart = bytesStart + 32;
         requireRange(bytes, dataStart, bytesLength);
-        context.noteEnd(bytes, dataStart + paddedDynamicBytes(bytesLength));
+        context.noteEnd(bytes, checkedSum(dataStart, paddedDynamicBytes(bytesLength)));
         context.chargeBytes(bytesLength);
         context.chargeCopiedWords(bytesLength);
         return std::string(bytes.begin() + dataStart, bytes.begin() + dataStart + bytesLength);
@@ -1270,8 +1275,8 @@ namespace ABI {
       if constexpr (!isDynamic<std::array<ElementType, N>>()) {
         const size_t frameBegin = context.rootOffset(bytes);
         const size_t reached = context.currentEnd() - frameBegin;
-        const size_t used = std::max(elementBase + static_cast<size_t>(newIndex), reached) - arrayStart;
-        const size_t bodyBytes = checkedProduct((used + 31) / 32, 32);
+        const size_t used = std::max(checkedSum(elementBase, static_cast<size_t>(newIndex)), reached) - arrayStart;
+        const size_t bodyBytes = checkedProduct(checkedSum(used, 31) / 32, 32);
         requireRange(bytes, arrayStart, bodyBytes);
         index = arrayStart + bodyBytes;
       }

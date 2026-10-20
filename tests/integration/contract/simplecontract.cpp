@@ -81,7 +81,8 @@ namespace TSimpleContract {
       return {succeeded, result};
     };
     const auto calldata = [](const auto& selector, const Bytes& args) {
-      Bytes input = UintConv::uint32ToBytes(selector.value);
+      Bytes input;
+      Utils::appendBytes(input, UintConv::uint32ToBytes(selector.value));
       input.insert(input.end(), args.begin(), args.end());
       return input;
     };
