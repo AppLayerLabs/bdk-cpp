@@ -1260,8 +1260,15 @@ namespace TStaticCapabilityNative {
   constexpr Address journalAccount = bytes::hex("0x000000000000000000000000000000000000c107");
 
   struct Probe : DynamicContract {
-    SafeUint256_t enrolled_{this};
-    SafeUint256_t disabled_{this};
+    struct InspectedUint : SafeUint256_t {
+      using SafeUint256_t::SafeUint256_t;
+      using SafeUint256_t::operator=;
+      bool registrationEnabled() const { return shouldRegister_; }
+      bool registered() const { return registered_; }
+    };
+
+    InspectedUint enrolled_{this};
+    InspectedUint disabled_{this};
     SafeString label_{this};
     SafeTuple<uint256_t> tuple_{this};
 
@@ -1280,9 +1287,16 @@ namespace TStaticCapabilityNative {
       : DynamicContract(self, db) {
       enrolled_ = UintConv::bytesToUint256(db.get(std::string("enrolled_"), getDBPrefix()));
       disabled_ = UintConv::bytesToUint256(db.get(std::string("disabled_"), getDBPrefix()));
+      label_ = StrConv::bytesToString(db.get(std::string("label_"), getDBPrefix()));
+      tuple_ = std::make_tuple(UintConv::bytesToUint256(
+        db.get(std::string("tuple_"), getDBPrefix())));
       enrolled_.commit();
       enrolled_.enableRegister();
       disabled_.commit();
+      label_.commit();
+      label_.enableRegister();
+      tuple_.commit();
+      tuple_.enableRegister();
       registerContractFunctions();
     }
 
@@ -1292,11 +1306,17 @@ namespace TStaticCapabilityNative {
                       UintConv::uint256ToBytes(enrolled_.get()), getDBPrefix());
       batch.push_back(StrConv::stringToBytes("disabled_"),
                       UintConv::uint256ToBytes(disabled_.get()), getDBPrefix());
+      batch.push_back(StrConv::stringToBytes("label_"),
+                      StrConv::stringToBytes(label_.get()), getDBPrefix());
+      batch.push_back(StrConv::stringToBytes("tuple_"),
+                      UintConv::uint256ToBytes(std::get<0>(tuple_.raw())), getDBPrefix());
       return batch;
     }
 
     uint256_t enrolled() const { return enrolled_.get(); }
     uint256_t disabled() const { return disabled_.get(); }
+    bool enrolledRegistered() const { return enrolled_.registered(); }
+    bool disabledRegistrationEnabled() const { return disabled_.registrationEnabled(); }
     bool hasTransientHost() const { return host_ != nullptr; }
     const std::string& label() const { return label_.get(); }
     uint256_t tupleValue() const { return std::get<0>(tuple_.raw()); }
@@ -1355,6 +1375,16 @@ namespace TStaticCapabilityNative {
       other->enrolled_.commit();
       return other->enrolled();
     }
+    uint256_t crossRevertView() const {
+      auto* other = host_->getContract<Probe>(otherNative);
+      other->enrolled_.revert();
+      return other->enrolled();
+    }
+    uint256_t crossEnableView() const {
+      auto* other = host_->getContract<Probe>(otherNative);
+      other->disabled_.enableRegister();
+      return other->disabled();
+    }
     void abort() { throw DynamicException("StaticCapabilityForcedOuterFailure"); }
     uint256_t commitView() const {
       const_cast<SafeUint256_t&>(enrolled_).commit();
@@ -1392,6 +1422,8 @@ namespace TStaticCapabilityNative {
         std::make_tuple("crossWriteView", &Probe::crossWriteView, FunctionTypes::View, this),
         std::make_tuple("crossDisabledView", &Probe::crossDisabledView, FunctionTypes::View, this),
         std::make_tuple("crossCommitView", &Probe::crossCommitView, FunctionTypes::View, this),
+        std::make_tuple("crossRevertView", &Probe::crossRevertView, FunctionTypes::View, this),
+        std::make_tuple("crossEnableView", &Probe::crossEnableView, FunctionTypes::View, this),
         std::make_tuple("abort", &Probe::abort, FunctionTypes::NonPayable, this),
         std::make_tuple("commitView", &Probe::commitView, FunctionTypes::View, this),
         std::make_tuple("revertView", &Probe::revertView, FunctionTypes::View, this),
@@ -1519,6 +1551,49 @@ TEST_CASE("Native static view cannot mutate another registration-disabled contra
   CHECK(otherPtr->disabled() == 0);
 }
 
+TEST_CASE("Cross-owner static lifecycle cannot revert or enable another variable", "[integration][static-capability][static-capability-native-cross-owner]") {
+  using namespace TStaticCapabilityNative;
+  for (const char* method : {"crossRevertView", "crossEnableView"}) {
+    CAPTURE(method);
+    Fixture fixture;
+    fixture.addNative(native, std::make_unique<Probe>());
+    auto target = std::make_unique<Probe>(otherNative);
+    Probe* targetPtr = target.get();
+    fixture.addNative(otherNative, std::move(target));
+    addEvm(fixture, evmCaller, staticNativeCaller(native, method));
+
+    Gas enrollGas(3'000'000);
+    const Bytes enrollInput = selectorInput("enroll");
+    EncodedCallMessage enroll(sender, otherNative, enrollGas, uint256_t(0), enrollInput);
+    Gas staticGas(3'000'000);
+    const Bytes empty;
+    EncodedCallMessage invoke(sender, evmCaller, staticGas, uint256_t(0), empty);
+    Gas abortGas(3'000'000);
+    const Bytes abortInput = selectorInput("abort");
+    EncodedCallMessage abort(sender, native, abortGas, uint256_t(0), abortInput);
+    bool childRejected = false;
+    bool outerFailed = false;
+    {
+      ContractHost host(fixture.vm.get(), fixture.chain.testStorage(), Hash{}, fixture.context);
+      REQUIRE_NOTHROW(host.execute(enroll));
+      REQUIRE(targetPtr->enrolled() == 1);
+      REQUIRE(targetPtr->enrolledRegistered());
+      REQUIRE_FALSE(targetPtr->disabledRegistrationEnabled());
+      CHECK_FALSE(targetPtr->hasTransientHost());
+      try { host.execute(invoke); } catch (const std::exception&) { childRejected = true; }
+      CHECK(childRejected);
+      CHECK(targetPtr->enrolled() == 1);
+      CHECK(targetPtr->enrolledRegistered());
+      CHECK_FALSE(targetPtr->disabledRegistrationEnabled());
+      try { host.execute(abort); } catch (const std::exception&) { outerFailed = true; }
+    }
+    CHECK(outerFailed);
+    CHECK(targetPtr->enrolled() == 0);
+    CHECK_FALSE(targetPtr->disabledRegistrationEnabled());
+    CHECK(fixture.context.getEvents().empty());
+  }
+}
+
 TEST_CASE("Cross-owner static lifecycle preserves native dump reload and replay", "[integration][static-capability][static-capability-native-cross-owner]") {
   using namespace TStaticCapabilityNative;
 
@@ -1530,7 +1605,7 @@ TEST_CASE("Cross-owner static lifecycle preserves native dump reload and replay"
     return pointer;
   };
 
-  // The outer mutable call enrolls B's undo copy, then A's on-chain STATICCALL
+  // The outer mutable call enrolls B's undo copy, then an EVM STATICCALL
   // reaches B through getContract after B's transient host pointer has cleared.
   // A final native exception forces a full rollback in both old and fixed code.
   auto attack = [](Fixture& fixture, Probe* target) {
@@ -1578,10 +1653,12 @@ TEST_CASE("Cross-owner static lifecycle preserves native dump reload and replay"
   {
     const DB before(beforePath);
     const DB after(afterPath);
-    CHECK(sameSnapshotPrefix(before, after, target->getDBPrefix()));
+    CHECK(TStaticCapabilityChain::sameSnapshotPrefix(before, after, target->getDBPrefix()));
     Probe reloaded(otherNative, after);
     CHECK(reloaded.enrolled() == 0);
     CHECK(reloaded.disabled() == 0);
+    CHECK(reloaded.label().empty());
+    CHECK(reloaded.tupleValue() == 0);
   }
 
   // Load the pre-attack native dump into fresh contracts and replay the same
@@ -1602,8 +1679,8 @@ TEST_CASE("Cross-owner static lifecycle preserves native dump reload and replay"
     const DB before(beforePath);
     const DB after(afterPath);
     const DB replayed(replayPath);
-    CHECK(sameSnapshotPrefix(before, replayed, replayTarget->getDBPrefix()));
-    CHECK(sameSnapshotPrefix(after, replayed, replayTarget->getDBPrefix()));
+    CHECK(TStaticCapabilityChain::sameSnapshotPrefix(before, replayed, replayTarget->getDBPrefix()));
+    CHECK(TStaticCapabilityChain::sameSnapshotPrefix(after, replayed, replayTarget->getDBPrefix()));
   }
 
   // A later mutable sibling may still emit, and its first log index is zero.
