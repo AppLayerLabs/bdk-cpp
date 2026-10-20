@@ -2688,6 +2688,24 @@ TEST_CASE("ABI fixed array nested and zero extent source layouts", "[unit][contr
   REQUIRE(std::get<0>(ABI::Decoder::decodeData<std::array<uint256_t, 0>>(zero)).empty());
 }
 
+TEST_CASE("ABI fixed array advances past inline body for static sibling", "[unit][contract][abi-array]") {
+  using Strings = std::array<std::string, 2>;
+  const Strings expected{"A", "BC"};
+  const Bytes wire = Hex::toBytes(
+    "0000000000000000000000000000000000000000000000000000000000000002"
+    "0000000000000000000000000000000000000000000000000000000000000040"
+    "0000000000000000000000000000000000000000000000000000000000000080"
+    "0000000000000000000000000000000000000000000000000000000000000001"
+    "4100000000000000000000000000000000000000000000000000000000000000"
+    "0000000000000000000000000000000000000000000000000000000000000002"
+    "4243000000000000000000000000000000000000000000000000000000000000"
+    "0000000000000000000000000000000000000000000000000000000000000007");
+  REQUIRE(ABI::Encoder::encodeData(expected, uint256_t(7)) == wire);
+  const auto decoded = ABI::Decoder::decodeData<Strings, uint256_t>(wire);
+  REQUIRE(std::get<0>(decoded) == expected);
+  REQUIRE(std::get<1>(decoded) == uint256_t(7));
+}
+
 TEST_CASE("ABI fixed array dynamic tuple exception retains nested wire", "[unit][contract][abi-array]") {
   using Elements = std::array<std::tuple<std::string, uint256_t>, 2>;
   const Elements expected{{{"A", uint256_t(7)}, {"BC", uint256_t(9)}}};
