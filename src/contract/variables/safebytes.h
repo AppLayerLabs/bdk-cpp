@@ -133,6 +133,7 @@ class SafeBytes : public SafeBase {
      * @param value The value to copy.
      */
     inline void assign(std::size_t count, const uint8_t& value) {
+      requireMutableAccess();
       if (this->copy_ == nullptr) this->copy_ = std::make_unique<std::vector<uint8_t>>(this->value_);
       markAsUsed(); this->value_.assign(count, value);
     }
@@ -144,6 +145,7 @@ class SafeBytes : public SafeBase {
      * @param last An iterator to the last element.
      */
     template<class InputIt> inline void assign(InputIt first, InputIt last) {
+      requireMutableAccess();
       if (this->copy_ == nullptr) this->copy_ = std::make_unique<std::vector<uint8_t>>(this->value_);
       markAsUsed(); this->value_.assign(first, last);
     }
@@ -153,6 +155,7 @@ class SafeBytes : public SafeBase {
      * @param ilist The initializer list to use.
      */
     inline void assign(const std::initializer_list<uint8_t>& ilist) {
+      requireMutableAccess();
       if (this->copy_ == nullptr) this->copy_ = std::make_unique<std::vector<uint8_t>>(this->value_);
       markAsUsed(); this->value_.assign(ilist);
     }
@@ -167,6 +170,7 @@ class SafeBytes : public SafeBase {
     inline uint8_t& at(std::size_t pos) {
       requireMutableAccess();
       uint8_t& ret = this->value_.at(pos);
+      requireMutableAccess();
       if (this->copy_ == nullptr) {
         if (this->undo_ == nullptr) this->undo_ = std::make_unique<std::stack<UndoOp, std::vector<UndoOp>>>();
         this->undo_->emplace(BytesOp::AT, pos, 1, std::vector<uint8_t>{this->value_.at(pos)});
@@ -264,6 +268,7 @@ class SafeBytes : public SafeBase {
 
     /// Clear the bytes.
     inline void clear() {
+      requireMutableAccess();
       if (this->copy_ == nullptr) this->copy_ = std::make_unique<std::vector<uint8_t>>(this->value_);
       markAsUsed(); this->value_.clear();
     }
@@ -275,6 +280,7 @@ class SafeBytes : public SafeBase {
      * @return An iterator to the element that was inserted.
      */
     typename std::vector<uint8_t>::const_iterator insert(typename std::vector<uint8_t>::const_iterator pos, const uint8_t& value) {
+      requireMutableAccess();
       if (this->copy_ == nullptr) {
         if (this->undo_ == nullptr) this->undo_ = std::make_unique<std::stack<UndoOp, std::vector<UndoOp>>>();
         std::size_t index = std::distance(this->value_.cbegin(), pos);
@@ -290,6 +296,7 @@ class SafeBytes : public SafeBase {
      * @return An iterator to the element that was inserted.
      */
     typename std::vector<uint8_t>::const_iterator insert(typename std::vector<uint8_t>::const_iterator pos, uint8_t&& value) {
+      requireMutableAccess();
       if (this->copy_ == nullptr) {
         if (this->undo_ == nullptr) this->undo_ = std::make_unique<std::stack<UndoOp, std::vector<UndoOp>>>();
         std::size_t index = std::distance(this->value_.cbegin(), pos);
@@ -306,6 +313,7 @@ class SafeBytes : public SafeBase {
      * @return An iterator to the first element that was inserted.
      */
     typename std::vector<uint8_t>::const_iterator insert(typename std::vector<uint8_t>::const_iterator pos, std::size_t count, const uint8_t& value) {
+      requireMutableAccess();
       if (this->copy_ == nullptr) {
         if (this->undo_ == nullptr) this->undo_ = std::make_unique<std::stack<UndoOp, std::vector<UndoOp>>>();
         std::size_t index = std::distance(this->value_.cbegin(), pos);
@@ -324,6 +332,7 @@ class SafeBytes : public SafeBase {
     template<class InputIt> requires std::input_iterator<InputIt> typename std::vector<uint8_t>::const_iterator insert(
       typename std::vector<uint8_t>::const_iterator pos, InputIt first, InputIt last
     ) {
+      requireMutableAccess();
       if (this->copy_ == nullptr) {
         if (this->undo_ == nullptr) this->undo_ = std::make_unique<std::stack<UndoOp, std::vector<UndoOp>>>();
         std::size_t index = std::distance(this->value_.cbegin(), pos);
@@ -340,6 +349,7 @@ class SafeBytes : public SafeBase {
      * @return An iterator to the first element that was inserted.
      */
     typename std::vector<uint8_t>::const_iterator insert(typename std::vector<uint8_t>::const_iterator pos, std::initializer_list<uint8_t> ilist) {
+      requireMutableAccess();
       if (this->copy_ == nullptr) {
         if (this->undo_ == nullptr) this->undo_ = std::make_unique<std::stack<UndoOp, std::vector<UndoOp>>>();
         std::size_t index = std::distance(this->value_.cbegin(), pos);
@@ -355,6 +365,7 @@ class SafeBytes : public SafeBase {
      * @return An iterator to the element that was emplaced.
      */
     template <class... Args> typename std::vector<uint8_t>::const_iterator emplace(typename std::vector<uint8_t>::const_iterator pos, Args&&... args) {
+      requireMutableAccess();
       if (this->copy_ == nullptr) {
         if (this->undo_ == nullptr) this->undo_ = std::make_unique<std::stack<UndoOp, std::vector<UndoOp>>>();
         this->undo_->emplace(BytesOp::EMPLACE, std::distance(this->value_.cbegin(), pos), 1, std::vector<uint8_t>());
@@ -368,6 +379,7 @@ class SafeBytes : public SafeBase {
      * @return An iterator to the element after the removed one.
      */
     typename std::vector<uint8_t>::const_iterator erase(typename std::vector<uint8_t>::const_iterator pos) {
+      requireMutableAccess();
       if (this->copy_ == nullptr) {
         if (this->undo_ == nullptr) this->undo_ = std::make_unique<std::stack<UndoOp, std::vector<UndoOp>>>();
         std::size_t index = std::distance(this->value_.cbegin(), pos);
@@ -385,6 +397,7 @@ class SafeBytes : public SafeBase {
     typename std::vector<uint8_t>::const_iterator erase(
       typename std::vector<uint8_t>::const_iterator first, typename std::vector<uint8_t>::const_iterator last
     ) {
+      requireMutableAccess();
       if (this->copy_ == nullptr) {
         if (this->undo_ == nullptr) this->undo_ = std::make_unique<std::stack<UndoOp, std::vector<UndoOp>>>();
         std::size_t index = std::distance(this->value_.cbegin(), first);
@@ -400,6 +413,7 @@ class SafeBytes : public SafeBase {
      * @param value The value to append.
      */
     void push_back(const uint8_t& value) {
+      requireMutableAccess();
       if (this->copy_ == nullptr) {
         if (this->undo_ == nullptr) this->undo_ = std::make_unique<std::stack<UndoOp, std::vector<UndoOp>>>();
         this->undo_->emplace(BytesOp::PUSH_BACK, 0, 0, std::vector<uint8_t>());
@@ -412,6 +426,7 @@ class SafeBytes : public SafeBase {
      * @param value The value to append.
      */
     void push_back(uint8_t&& value) {
+      requireMutableAccess();
       if (this->copy_ == nullptr) {
         if (this->undo_ == nullptr) this->undo_ = std::make_unique<std::stack<UndoOp, std::vector<UndoOp>>>();
         this->undo_->emplace(BytesOp::PUSH_BACK, 0, 0, std::vector<uint8_t>());
@@ -424,6 +439,7 @@ class SafeBytes : public SafeBase {
      * @param value The value to emplace.
      */
     uint8_t& emplace_back(uint8_t&& value) {
+      requireMutableAccess();
       if (this->copy_ == nullptr) {
         if (this->undo_ == nullptr) this->undo_ = std::make_unique<std::stack<UndoOp, std::vector<UndoOp>>>();
         this->undo_->emplace(BytesOp::EMPLACE_BACK, 0, 0, std::vector<uint8_t>());
@@ -433,6 +449,7 @@ class SafeBytes : public SafeBase {
 
     /// Erase the element at the end of the bytes.
     void pop_back() {
+      requireMutableAccess();
       if (this->copy_ == nullptr) {
         if (this->undo_ == nullptr) this->undo_ = std::make_unique<std::stack<UndoOp, std::vector<UndoOp>>>();
         this->undo_->emplace(BytesOp::POP_BACK, 0, 0, std::vector<uint8_t>{this->value_.back()});
@@ -446,6 +463,7 @@ class SafeBytes : public SafeBase {
      * @param count The number of items for the new size.
      */
     void resize(std::size_t count) {
+      requireMutableAccess();
       if (this->copy_ == nullptr) {
         if (count == 0) { // Treat as full operation if resize(0), otherwise treat as partial
           this->copy_ = std::make_unique<std::vector<uint8_t>>(this->value_);
@@ -475,6 +493,7 @@ class SafeBytes : public SafeBase {
      * @param value The value to append and initialize.
      */
     void resize(std::size_t count, const uint8_t& value) {
+      requireMutableAccess();
       if (this->copy_ == nullptr) {
         if (count == 0) { // Treat as full operation if resize(0), otherwise treat as partial
           this->copy_ = std::make_unique<std::vector<uint8_t>>(this->value_);

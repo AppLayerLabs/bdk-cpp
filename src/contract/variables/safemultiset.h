@@ -180,7 +180,8 @@ n     */
      * @param other The set to swap with.
      */
     void swap(SafeMultiSet& other) {
-      this->markAsUsed(); this->value_.swap(other.value_);
+      this->requireMutableAccess(); other.requireMutableAccess();
+      this->markAsUsed(); other.markAsUsed(); this->value_.swap(other.value_);
     }
 
     /**

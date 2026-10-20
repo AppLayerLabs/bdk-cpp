@@ -1061,7 +1061,7 @@ namespace TStaticCapabilityNative {
       return variable.get();
     }
     uint256_t eventView() const {
-      emitEvent("StaticCapabilityNativeEvent");
+      emitEvent("StaticCapabilityNativeEvent", std::make_tuple(uint256_t(1)));
       return 1;
     }
     uint256_t valueView() const {
@@ -1109,7 +1109,8 @@ namespace TStaticCapabilityNative {
   }
 
   Bytes selectorInput(const char* function) {
-    return UintConv::uint32ToBytes(ABI::FunctorEncoder::encode<>(function).value);
+    const auto selector = UintConv::uint32ToBytes(ABI::FunctorEncoder::encode<>(function).value);
+    return Bytes(selector.begin(), selector.end());
   }
 }
 
