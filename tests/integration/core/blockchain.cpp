@@ -46,6 +46,11 @@ TEST_CASE("Discarded account simulation preserves snapshot keys",
     EncodedCallMessage message(sender, absent, gas, uint256_t(101), input);
     REQUIRE_THROWS(state.estimateGas(EncodedMessageVariant{message}));
   }
+  SECTION("static call to missing destination is noninserting") {
+    Gas gas(1'000'000);
+    EncodedStaticCallMessage message(sender, absent, gas, input);
+    REQUIRE(state.ethCall(message).empty());
+  }
 
   const std::string snapshotPath = path + "/account-presence-keys";
   state.saveSnapshot(snapshotPath);

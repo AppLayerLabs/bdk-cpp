@@ -258,7 +258,13 @@ TEST_CASE("Native creation journals account and object presence",
 }
 
 static inline void addAccount(ExecutionContext& context, View<Address> address, const Account& account) {
-  auto pointer = context.createAccount(address);
+  auto pointer = [&]<typename Context>(Context& actual) {
+    if constexpr (requires { actual.createAccount(address); }) {
+      return actual.createAccount(address);
+    } else {
+      return actual.getAccount(address);
+    }
+  }(context);
   pointer.setBalance(account.balance);
   pointer.setNonce(account.nonce);
   pointer.setCode(account.code, account.codeHash);

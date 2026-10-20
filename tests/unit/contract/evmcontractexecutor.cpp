@@ -410,13 +410,13 @@ TEST_CASE("EVM creation journals account, code, and object presence",
     REQUIRE(env.accounts.contains(created));
     REQUIRE(env.accounts.at(created)->contractType == ContractType::EVM);
     REQUIRE(env.accounts.at(created)->nonce == 1);
-    REQUIRE(env.contracts.contains(created));
+    REQUIRE(env.contracts.empty());
     REQUIRE(env.evmContracts.contains(env.accounts.at(created)->codeHash));
     checkpoint.revert();
   }
 
   REQUIRE_FALSE(env.accounts.contains(created));
-  REQUIRE_FALSE(env.contracts.contains(created));
+  REQUIRE(env.contracts.empty());
   REQUIRE(env.evmContracts.empty());
   REQUIRE(env.accounts.at(ORIGIN_ADDRESS)->serialize() == creatorBefore);
   REQUIRE(env.storage.empty());
@@ -519,6 +519,42 @@ TEST_CASE(
   REQUIRE(env.accounts.at(ORIGIN_ADDRESS)->nonce == 3);
   REQUIRE(env.storage.empty());
   REQUIRE(env.evmContracts.empty());
+  REQUIRE(env.context.getEvents().empty());
+}
+
+TEST_CASE("EVM balance and code opcodes leave observed account absent",
+          "[unit][contract][account-presence]") {
+  MockedEnvironment env;
+  const Address contract = bytes::hex("0x4300000000000000000000000000000000000001");
+  const Address observed = bytes::hex("0x4300000000000000000000000000000000000002");
+  Bytes runtime;
+  for (const uint8_t opcode : {uint8_t(0x31), uint8_t(0x3b), uint8_t(0x3f)}) {
+    runtime.push_back(0x73); // PUSH20 observed address
+    runtime.insert(runtime.end(), observed.begin(), observed.end());
+    runtime.push_back(opcode); // BALANCE, EXTCODESIZE, EXTCODEHASH
+    runtime.push_back(0x50); // POP
+  }
+  runtime.push_back(0x00); // STOP
+  auto code = std::make_shared<Bytes>(runtime);
+  Account deployed;
+  deployed.contractType = ContractType::EVM;
+  deployed.code = code;
+  deployed.codeHash = Utils::sha3(runtime);
+  env.accounts.emplace(contract, std::move(deployed));
+  env.evmContracts.emplace(Utils::sha3(runtime), code);
+  const Bytes contractBefore = env.accounts.at(contract)->serialize();
+  Gas gas(1'000'000);
+  const Bytes input;
+  EncodedStaticCallMessage message(ORIGIN_ADDRESS, contract, gas, input);
+
+  REQUIRE_FALSE(env.accounts.contains(observed));
+  REQUIRE(env.executor.execute(message).empty());
+  REQUIRE_FALSE(env.accounts.contains(observed));
+  REQUIRE(env.accounts.size() == 1);
+  REQUIRE(env.accounts.at(contract)->serialize() == contractBefore);
+  REQUIRE(env.storage.empty());
+  REQUIRE(env.contracts.empty());
+  REQUIRE(env.evmContracts.size() == 1);
   REQUIRE(env.context.getEvents().empty());
 }
 
