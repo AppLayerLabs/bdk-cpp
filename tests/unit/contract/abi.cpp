@@ -2695,22 +2695,141 @@ TEST_CASE("ABI fixed array nested and zero extent source layouts", "[unit][contr
   REQUIRE(std::get<0>(ABI::Decoder::decodeData<Fixed>(fixed)) == expected);
 }
 
+TEST_CASE("ABI fixed array dynamic tuple exception retains nested wire", "[unit][contract][abi-array]") {
+  using Elements = std::array<std::tuple<std::string, uint256_t>, 2>;
+  const Elements expected{{{"A", uint256_t(7)}, {"BC", uint256_t(9)}}};
+  const Bytes wire = Hex::toBytes(
+    "0000000000000000000000000000000000000000000000000000000000000020"
+    "0000000000000000000000000000000000000000000000000000000000000002"
+    "0000000000000000000000000000000000000000000000000000000000000040"
+    "00000000000000000000000000000000000000000000000000000000000000c0"
+    "0000000000000000000000000000000000000000000000000000000000000040"
+    "0000000000000000000000000000000000000000000000000000000000000007"
+    "0000000000000000000000000000000000000000000000000000000000000001"
+    "4100000000000000000000000000000000000000000000000000000000000000"
+    "0000000000000000000000000000000000000000000000000000000000000040"
+    "0000000000000000000000000000000000000000000000000000000000000009"
+    "0000000000000000000000000000000000000000000000000000000000000002"
+    "4243000000000000000000000000000000000000000000000000000000000000");
+  REQUIRE(ABI::Encoder::encodeData(expected) == wire);
+  REQUIRE(std::get<0>(ABI::Decoder::decodeData<Elements>(wire)) == expected);
+}
+
+TEST_CASE("ABI fixed array charges repeated nested aliased tails", "[unit][contract][abi-array]") {
+  Bytes input;
+  appendBudgetWord(input, 64);
+  for (size_t i = 0; i < 64; ++i) appendBudgetWord(input, 64 * 32);
+  appendBudgetWord(input, 64);
+  for (size_t i = 0; i < 64; ++i) appendBudgetWord(input, 64 * 32);
+  appendBudgetWord(input, 512);
+  input.insert(input.end(), 512, 0x41);
+  REQUIRE(input.size() < 5 * 1024);
+  requireBudgetRejectionWithinWatchdog([&] {
+    (void)ABI::Decoder::decodeData<std::array<std::vector<Bytes>, 64>>(input);
+  });
+}
+
 TEST_CASE("ABI fixed array mixed sibling offsets reject in every position", "[unit][contract][abi-array]") {
   using Strings = std::array<std::string, 2>;
   const Strings array{"A", "BC"};
   const Bytes first = ABI::Encoder::encodeData(array, std::string("Z"));
   const Bytes last = ABI::Encoder::encodeData(std::string("Z"), array);
   const Bytes middle = ABI::Encoder::encodeData(std::string("Q"), array, std::string("Z"));
-  REQUIRE(first.size() == 10 * 32);
-  REQUIRE(last.size() == 10 * 32);
-  REQUIRE(middle.size() == 13 * 32);
-  REQUIRE(first[7 * 32 + 31] == 0x40);
-  REQUIRE(last[31] == 0x40);
-  REQUIRE(middle[31] == 0x60);
-  REQUIRE(middle[8 * 32 + 31] == 0xa0);
+  // Each expected stream is assembled from literal words, independently of
+  // the encoder under test. The nominal pointers address words in arrayBody.
+  const Bytes arrayBody = Hex::toBytes(
+    "0000000000000000000000000000000000000000000000000000000000000002"
+    "0000000000000000000000000000000000000000000000000000000000000040"
+    "0000000000000000000000000000000000000000000000000000000000000080"
+    "0000000000000000000000000000000000000000000000000000000000000001"
+    "4100000000000000000000000000000000000000000000000000000000000000"
+    "0000000000000000000000000000000000000000000000000000000000000002"
+    "4243000000000000000000000000000000000000000000000000000000000000");
+  const auto appendCharWord = [](Bytes& bytes, uint8_t c) {
+    bytes.push_back(c);
+    bytes.resize(bytes.size() + 31, 0);
+  };
+  Bytes expectedFirst = arrayBody;
+  appendBudgetWord(expectedFirst, 64);
+  appendBudgetWord(expectedFirst, 1);
+  appendCharWord(expectedFirst, 'Z');
+  Bytes expectedLast;
+  appendBudgetWord(expectedLast, 64);
+  expectedLast.insert(expectedLast.end(), arrayBody.begin(), arrayBody.end());
+  appendBudgetWord(expectedLast, 1);
+  appendCharWord(expectedLast, 'Z');
+  Bytes expectedMiddle;
+  appendBudgetWord(expectedMiddle, 96);
+  expectedMiddle.insert(expectedMiddle.end(), arrayBody.begin(), arrayBody.end());
+  appendBudgetWord(expectedMiddle, 160);
+  appendBudgetWord(expectedMiddle, 1);
+  appendCharWord(expectedMiddle, 'Q');
+  appendBudgetWord(expectedMiddle, 1);
+  appendCharWord(expectedMiddle, 'Z');
+  REQUIRE(first == expectedFirst);
+  REQUIRE(last == expectedLast);
+  REQUIRE(middle == expectedMiddle);
   REQUIRE_THROWS_AS((ABI::Decoder::decodeData<Strings, std::string>(first)), std::length_error);
   REQUIRE_THROWS_AS((ABI::Decoder::decodeData<std::string, Strings>(last)), std::length_error);
   REQUIRE_THROWS_AS((ABI::Decoder::decodeData<std::string, Strings, std::string>(middle)), std::length_error);
 }
 
+TEST_CASE("ABI array decoding retains inline scalar words and rejects sibling overlap", "[unit][contract][abi-array-edge]") {
+  using Pair = std::array<uint256_t, 2>;
+  const Pair values{uint256_t(7), uint256_t(9)};
+  const Bytes standalone = Hex::toBytes(
+    "0000000000000000000000000000000000000000000000000000000000000002"
+    "0000000000000000000000000000000000000000000000000000000000000007"
+    "0000000000000000000000000000000000000000000000000000000000000009");
+  REQUIRE(ABI::Encoder::encodeData(values) == standalone);
+  SECTION("standalone scalar values") {
+    REQUIRE(std::get<0>(ABI::Decoder::decodeData<Pair>(standalone)) == values);
+  }
+  SECTION("full-width count") {
+    Bytes highCount = standalone;
+    highCount[23] = 1; // 2^64 + 2, with the original low word untouched.
+    REQUIRE_THROWS_AS(ABI::Decoder::decodeData<Pair>(highCount), std::length_error);
+  }
+
+  // The current encoder appends a 0x40 sibling pointer after all three inline
+  // array words. That pointer addresses the array's value 9, not the Z tail.
+  const Bytes mixed = Hex::toBytes(
+    "0000000000000000000000000000000000000000000000000000000000000002"
+    "0000000000000000000000000000000000000000000000000000000000000007"
+    "0000000000000000000000000000000000000000000000000000000000000009"
+    "0000000000000000000000000000000000000000000000000000000000000040"
+    "0000000000000000000000000000000000000000000000000000000000000001"
+    "5a00000000000000000000000000000000000000000000000000000000000000");
+  REQUIRE(ABI::Encoder::encodeData(values, std::string("Z")) == mixed);
+  SECTION("dynamic sibling points into inline array") {
+    REQUIRE_THROWS_AS((ABI::Decoder::decodeData<Pair, std::string>(mixed)), std::length_error);
+  }
+}
+
+TEST_CASE("ABI array decoding charges aliased dynamic elements and full-width offsets", "[unit][contract][abi-array-edge]") {
+  using Pair = std::array<std::string, 2>;
+  const Pair values{"A", "A"};
+  const Bytes emitted = Hex::toBytes(
+    "0000000000000000000000000000000000000000000000000000000000000002"
+    "0000000000000000000000000000000000000000000000000000000000000040"
+    "0000000000000000000000000000000000000000000000000000000000000080"
+    "0000000000000000000000000000000000000000000000000000000000000001"
+    "4100000000000000000000000000000000000000000000000000000000000000"
+    "0000000000000000000000000000000000000000000000000000000000000001"
+    "4100000000000000000000000000000000000000000000000000000000000000");
+  REQUIRE(ABI::Encoder::encodeData(values) == emitted);
+  SECTION("distinct emitted tails") {
+    REQUIRE(std::get<0>(ABI::Decoder::decodeData<Pair>(emitted)) == values);
+  }
+  SECTION("shared bounded tail") {
+    Bytes sharedTail = emitted;
+    sharedTail[2 * 32 + 31] = 0x40; // Both element offsets select the same bounded tail.
+    REQUIRE(std::get<0>(ABI::Decoder::decodeData<Pair>(sharedTail)) == values);
+  }
+  SECTION("full-width element offset") {
+    Bytes highOffset = emitted;
+    highOffset[2 * 32 + 23] = 1; // High bits in a used offset may not be truncated.
+    REQUIRE_THROWS_AS(ABI::Decoder::decodeData<Pair>(highOffset), std::length_error);
+  }
+}
 } // namespace TABI
