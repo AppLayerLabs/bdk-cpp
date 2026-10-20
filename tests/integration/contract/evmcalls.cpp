@@ -981,6 +981,16 @@ namespace TStaticCapabilityChain {
     REQUIRE(output.size() == 32);
     return UintConv::bytesToUint256(output);
   }
+
+  bool sameSnapshotPrefix(const DB& expected, const DB& actual, const Bytes& prefix) {
+    const auto lhs = expected.getBatch(prefix);
+    const auto rhs = actual.getBatch(prefix);
+    if (lhs.size() != rhs.size()) return false;
+    for (size_t i = 0; i < lhs.size(); ++i) {
+      if (lhs[i].key != rhs[i].key || lhs[i].value != rhs[i].value) return false;
+    }
+    return true;
+  }
 }
 
 TEST_CASE("On-chain STATICCALL retains read-only through DELEGATECALL SSTORE", "[integration][static-capability][static-capability-chain]") {
@@ -1054,6 +1064,78 @@ TEST_CASE("On-chain mutable sibling runs after failed static child", "[integrati
   REQUIRE(slotZero(sdk, target) == 0);
   minedCall(sdk, outer);
   CHECK(slotZero(sdk, target) == 1);
+}
+
+TEST_CASE("Static delegate block replays from snapshot with identical state and indexes", "[integration][static-capability][static-capability-chain]") {
+  using namespace TStaticCapabilityChain;
+  SDKTestSuite sdk = SDKTestSuite::createNewEnvironment("staticCapabilityReplay");
+  const Bytes increment{0x60, 0x00, 0x54, 0x60, 0x01, 0x01, 0x60, 0x00, 0x55, 0x00};
+  const Address library = sdk.deployBytecode(deployCode(increment));
+  const Address target = sdk.deployBytecode(deployCode(delegateTarget(library)));
+  const Address outer = sdk.deployBytecode(deployCode(staticProbe(target)));
+  REQUIRE(slotZero(sdk, target) == 0);
+
+  const std::string beforePath = SDKTestSuite::createTestDumpPath("staticReplayBefore");
+  sdk.getState().saveSnapshot(beforePath);
+  const DB before(beforePath);
+  const uint64_t beforeHeight = UintConv::bytesToUint64(before.get("height_", DBPrefix::snapshotMetadata));
+  const Bytes targetBefore = before.get(target, DBPrefix::nativeAccounts);
+
+  const Hash txHash = minedCall(sdk, outer);
+  const auto txInfo = sdk.getTx(txHash);
+  REQUIRE(txInfo.txBlockPtr != nullptr);
+  REQUIRE(txInfo.blockHeight > beforeHeight);
+  CHECK(slotZero(sdk, outer) == 0);
+  CHECK(slotZero(sdk, target) == 0);
+  CHECK(sdk.getEvents(txHash).empty());
+
+  const std::string afterPath = SDKTestSuite::createTestDumpPath("staticReplayAfter");
+  sdk.getState().saveSnapshot(afterPath);
+  const DB after(afterPath);
+  const uint64_t afterHeight = UintConv::bytesToUint64(after.get("height_", DBPrefix::snapshotMetadata));
+  REQUIRE(afterHeight >= txInfo.blockHeight);
+  CHECK(after.get(target, DBPrefix::nativeAccounts) == targetBefore);
+
+  std::vector<std::shared_ptr<const FinalizedBlock>> blocks;
+  for (uint64_t height = beforeHeight + 1; height <= afterHeight; ++height) {
+    auto block = sdk.getBlock(height);
+    REQUIRE(block != nullptr);
+    blocks.push_back(std::move(block));
+  }
+
+  const std::string replayRoot = SDKTestSuite::createTestDumpPath("staticReplayChain");
+  const Options replayOptions = SDKTestSuite::getOptionsForTest(replayRoot);
+  Blockchain replay(replayOptions, replayRoot);
+  replay.state().loadSnapshot(beforePath);
+  for (const auto& block : blocks) {
+    std::vector<bool> succeeded;
+    std::vector<uint64_t> gasUsed;
+    std::vector<CometValidatorUpdate> validators;
+    replay.state().processBlock(*block, succeeded, gasUsed, validators);
+    if (block->getNHeight() == txInfo.blockHeight) {
+      REQUIRE(txInfo.blockIndex < succeeded.size());
+      CHECK(succeeded[txInfo.blockIndex]);
+    }
+  }
+  const auto originalReceipt = sdk.getStorage().getTxAdditionalData(txHash);
+  const auto replayReceipt = replay.storage().getTxAdditionalData(txHash);
+  REQUIRE(originalReceipt.has_value());
+  REQUIRE(replayReceipt.has_value());
+  CHECK(replayReceipt->succeeded == originalReceipt->succeeded);
+  CHECK(replayReceipt->gasUsed == originalReceipt->gasUsed);
+  CHECK(replay.storage().events().getEvents({.blockHash = blocks[txInfo.blockHeight - beforeHeight - 1]->getHash()},
+                                             replayOptions.getEventLogCap()).empty());
+
+  const std::string replayPath = SDKTestSuite::createTestDumpPath("staticReplaySnapshot");
+  replay.state().saveSnapshot(replayPath);
+  const DB replayed(replayPath);
+  for (const Bytes& prefix : {DBPrefix::nativeAccounts, DBPrefix::contracts,
+                              DBPrefix::contractManager, DBPrefix::vmStorage,
+                              DBPrefix::evmContracts, DBPrefix::validatorSets,
+                              DBPrefix::snapshotMetadata}) {
+    CAPTURE(Hex::fromBytes(prefix).get());
+    CHECK(sameSnapshotPrefix(after, replayed, prefix));
+  }
 }
 
 namespace TStaticCapabilityNative {
