@@ -872,6 +872,7 @@ namespace ABI {
       size_t logicalBytes = 0;
       size_t work = 0;
       size_t depth = 0;
+      size_t peakDepth = 0;
       size_t visitLimit;
       size_t byteLimit;
       size_t workLimit;
@@ -905,6 +906,7 @@ namespace ABI {
         charge(visits, 1, visitLimit);
         chargeWork();
         ++depth;
+        peakDepth = std::max(peakDepth, depth);
       }
       void leave() { --depth; }
       void checkFrame(const View<Bytes>& bytes) const {
