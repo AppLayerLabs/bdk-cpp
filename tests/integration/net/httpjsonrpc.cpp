@@ -11,6 +11,7 @@ See the LICENSE.txt file in the project root for more information.
 #include "utils/dynamicexception.h"
 #include "utils/tx.h"
 #include "contract/templates/randomnesstest.h"
+#include "contract/templates/simplecontract.h"
 
 #include "../../sdktestsuite.hpp"
 
@@ -102,6 +103,63 @@ template <typename T> json requestMethod(std::string method, T params) {
     "POST",
     "application/json"
   ));
+}
+
+TEST_CASE("HTTP gas estimation bounds native ABI alias decoding", "[integration][net][abi-budget]") {
+  auto sdk = SDKTestSuite::createNewEnvironment("testABIBudgetHTTP");
+  const Address simple = sdk.deployContract<SimpleContract>(
+    std::string("before"), uint256_t(7),
+    std::make_tuple(std::string("tuple"), uint256_t(11)));
+  const Address owner = sdk.getChainOwnerAccount().address;
+  const uint64_t nonceBefore = sdk.getNativeNonce(owner);
+  const uint256_t balanceBefore = sdk.getNativeBalance(owner);
+  REQUIRE(sdk.callViewFunction(simple, &SimpleContract::getName) == "before");
+
+  const auto appendWord = [](Bytes& bytes, uint64_t value) {
+    const Bytes word = ABI::Encoder::encodeUint(uint256_t(value));
+    bytes.insert(bytes.end(), word.begin(), word.end());
+  };
+  const auto selector = ABI::FunctorEncoder::encode<std::vector<std::string>>(
+    ContractReflectionInterface::getFunctionName(&SimpleContract::setNames));
+  auto withSelector = [&](const Bytes& args) {
+    Bytes data;
+    Utils::appendBytes(data, UintConv::uint32ToBytes(selector.value));
+    Utils::appendBytes(data, args);
+    return data;
+  };
+  Bytes aliases;
+  constexpr uint64_t elementCount = 128;
+  constexpr uint64_t stringLength = 512;
+  appendWord(aliases, 32);
+  appendWord(aliases, elementCount);
+  for (uint64_t i = 0; i < elementCount; ++i)
+    appendWord(aliases, elementCount * 32);
+  appendWord(aliases, stringLength);
+  aliases.insert(aliases.end(), stringLength, 0x41);
+  REQUIRE(aliases.size() == 4704);
+  REQUIRE_THROWS_AS(ABI::Decoder::decodeData<std::vector<std::string>>(aliases), std::length_error);
+
+  sdkPortRPC = sdk.getOptions().getHttpPort();
+  sdk.getHttp().start();
+  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  const auto estimate = [&](const Bytes& data) {
+    return requestMethod("eth_estimateGas", json::array({json::object({
+      {"from", owner.hex(true).get()},
+      {"to", simple.hex(true).get()},
+      {"data", Hex::fromBytes(data, true).get()}
+    })}));
+  };
+  const auto validArgs = ABI::Encoder::encodeData<std::vector<std::string>>(
+    std::vector<std::string>{"okay"});
+  const json valid = estimate(withSelector(validArgs));
+  REQUIRE(valid.contains("result"));
+  const json rejected = estimate(withSelector(aliases));
+  REQUIRE(rejected.contains("error"));
+  REQUIRE(rejected["error"]["message"].get<std::string>().find(
+    "ABI cumulative decode budget exceeded") != std::string::npos);
+  REQUIRE(sdk.getNativeNonce(owner) == nonceBefore);
+  REQUIRE(sdk.getNativeBalance(owner) == balanceBefore);
+  REQUIRE(sdk.callViewFunction(simple, &SimpleContract::getName) == "before");
 }
 
 TEST_CASE("Code RPC exposes the same native and EVM bytes as state",
