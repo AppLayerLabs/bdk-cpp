@@ -15,6 +15,96 @@ See the LICENSE.txt file in the project root for more information.
 #include "../../sdktestsuite.hpp"
 
 namespace TSimpleContract {
+  class ArrayDispatchProbe final : public DynamicContract {
+  public:
+    using Strings = std::array<std::string, 2>;
+    unsigned calls = 0;
+    ArrayDispatchProbe(const Address& address, const Address& creator)
+      : DynamicContract("ArrayDispatchProbe", address, creator, uint64_t(8080)) {
+      registerContractFunctions();
+    }
+    Strings echo(const Strings& value) { ++calls; return value; }
+    Strings first(const Strings& value, const std::string&) { ++calls; return value; }
+    Strings middle(const std::string&, const Strings& value, const std::string&) { ++calls; return value; }
+    Strings last(const std::string&, const Strings& value) { ++calls; return value; }
+  private:
+    void registerContractFunctions() override {
+      registerMemberFunctions(
+        std::make_tuple("echo", &ArrayDispatchProbe::echo, FunctionTypes::NonPayable, this),
+        std::make_tuple("first", &ArrayDispatchProbe::first, FunctionTypes::NonPayable, this),
+        std::make_tuple("middle", &ArrayDispatchProbe::middle, FunctionTypes::NonPayable, this),
+        std::make_tuple("last", &ArrayDispatchProbe::last, FunctionTypes::NonPayable, this));
+    }
+  };
+
+  TEST_CASE("Native registered array member rejects ambiguous calldata before invocation", "[integration][contract][abi-array]") {
+    struct OfflineChain final : Blockchain {
+      using Blockchain::Blockchain;
+      Storage& storage() { return storage_; }
+    };
+    const std::string root = Utils::getTestDumpPath() + "/nativeArrayDispatchOffline";
+    std::filesystem::remove_all(root);
+    OfflineChain chain(SDKTestSuite::getOptionsForTest(root), "native-array-dispatch-offline");
+    std::unique_ptr<evmc_vm, void(*)(evmc_vm*)> vm(evmc_create_evmone(), evmc_destroy);
+    REQUIRE(vm != nullptr);
+    const Address owner = SDKTestSuite::chainOwnerAccount().address;
+    const Address address = Address(Hex::toBytes("0x0000000000000000000000000000000000000191"));
+    ExecutionContext::Storage slots;
+    ExecutionContext::Accounts accounts;
+    ExecutionContext::Contracts contracts;
+    ExecutionContext::EVMContracts evmContracts;
+    accounts.emplace(owner, NonNullUniquePtr<Account>(uint256_t(1000000), uint64_t(0)));
+    accounts.emplace(address, NonNullUniquePtr<Account>(uint256_t(0), uint64_t(1)));
+    accounts.at(address)->contractType = ContractType::CPP;
+    auto probe = std::make_unique<ArrayDispatchProbe>(address, owner);
+    auto* probePtr = probe.get();
+    contracts.emplace(address, std::move(probe));
+    const auto dispatch = [&](const Bytes& input) -> std::pair<bool, Bytes> {
+      ExecutionContext context = ExecutionContext::Builder()
+        .storage(slots).accounts(accounts).contracts(contracts).evmContracts(evmContracts)
+        .blockGasLimit(1'000'000).blockNumber(1).blockTimestamp(1).txIndex(0)
+        .blockCoinbase(Address{}).txOrigin(owner).blockHash(Hash{}).txHash(Hash{})
+        .chainId(uint256_t(8080)).txGasPrice(uint256_t(0)).build();
+      Gas gas(1'000'000);
+      Bytes result;
+      bool succeeded = false;
+      {
+        ContractHost host(vm.get(), chain.storage(), Hash{}, context);
+        try {
+          EncodedCallMessage msg(owner, address, gas, uint256_t(0), View<Bytes>(input));
+          result = host.execute(msg);
+          succeeded = true;
+        } catch (const std::exception&) {
+          // Failed decode marks this frame for rollback before the member runs.
+        }
+      }
+      return {succeeded, result};
+    };
+    const auto calldata = [](const auto& selector, const Bytes& args) {
+      Bytes input = UintConv::uint32ToBytes(selector.value);
+      input.insert(input.end(), args.begin(), args.end());
+      return input;
+    };
+    const ArrayDispatchProbe::Strings value{"A", "BC"};
+    const Bytes standalone = ABI::Encoder::encodeData(value);
+    const auto echo = ABI::FunctorEncoder::encode<ArrayDispatchProbe::Strings>("echo");
+    const auto [accepted, returned] = dispatch(calldata(echo, standalone));
+    REQUIRE(accepted);
+    REQUIRE(probePtr->calls == 1);
+    REQUIRE(returned == standalone); // Native return retains the inline seven-word body.
+
+    Bytes badCount = standalone;
+    badCount[23] = 1;
+    CHECK_FALSE(dispatch(calldata(echo, badCount)).first);
+    CHECK(probePtr->calls == 1);
+    const auto first = ABI::FunctorEncoder::encode<ArrayDispatchProbe::Strings, std::string>("first");
+    const auto middle = ABI::FunctorEncoder::encode<std::string, ArrayDispatchProbe::Strings, std::string>("middle");
+    const auto last = ABI::FunctorEncoder::encode<std::string, ArrayDispatchProbe::Strings>("last");
+    CHECK_FALSE(dispatch(calldata(first, ABI::Encoder::encodeData(value, std::string("Z")))).first);
+    CHECK_FALSE(dispatch(calldata(middle, ABI::Encoder::encodeData(std::string("Q"), value, std::string("Z")))).first);
+    CHECK_FALSE(dispatch(calldata(last, ABI::Encoder::encodeData(std::string("Z"), value))).first);
+    CHECK(probePtr->calls == 1);
+  }
   TEST_CASE("Direct encoded native value admission and rollback", "[integration][contract][native-value][abi-budget]") {
     // Construct only local storage. Blockchain::start(), which launches Comet
     // and RPC, is deliberately absent from this direct ContractHost fixture.

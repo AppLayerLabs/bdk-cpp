@@ -85,6 +85,48 @@ class SolCreateContract {
     }
 };
 
+TEST_CASE("Native constructor array arguments reject before construction", "[integration][contract][abi-array]") {
+  using Strings = std::array<std::string, 2>;
+  struct ConstructorProbe {
+    using ConstructorArguments = std::tuple<const Strings&>;
+    Strings value;
+    ConstructorProbe(const Strings& decoded, unsigned& constructions)
+      : value(decoded) { ++constructions; }
+  };
+  const auto calldata = [](const Bytes& args) {
+    Bytes input{0, 0, 0, 0}; // EVMCConv strips the four-byte create selector.
+    input.insert(input.end(), args.begin(), args.end());
+    return input;
+  };
+  const auto decode = [](const Bytes& input) {
+    evmc_message message{};
+    message.input_data = input.data();
+    message.input_size = input.size();
+    return ContractFactory::setupNewContractArgs<ConstructorProbe>(message);
+  };
+  const Strings expected{"A", "BC"};
+  const Bytes emitted = ABI::Encoder::encodeData(expected);
+  unsigned constructions = 0;
+  SECTION("valid source layout reaches construction") {
+    const auto decoded = decode(calldata(emitted));
+    const auto created = std::apply([&](const auto& value) { return ConstructorProbe(value, constructions); }, decoded);
+    REQUIRE(created.value == expected);
+    REQUIRE(constructions == 1);
+  }
+  SECTION("high structural count prevents construction") {
+    Bytes malformed = emitted;
+    malformed[23] = 1;
+    REQUIRE_THROWS_AS(decode(calldata(malformed)), std::length_error);
+    REQUIRE(constructions == 0);
+  }
+  SECTION("truncated element prevents construction") {
+    Bytes malformed = emitted;
+    malformed.resize(6 * 32 + 1);
+    REQUIRE_THROWS_AS(decode(calldata(malformed)), std::length_error);
+    REQUIRE(constructions == 0);
+  }
+}
+
 TEST_CASE("Native constructor decoder bounds aliased vector tails", "[integration][contract][abi-budget]") {
   // SystemContract is a protocol singleton excluded from transaction
   // ContractTypes. Its vector<string> constructor is still a direct fixture
