@@ -10,6 +10,7 @@ See the LICENSE.txt file in the project root for more information.
 #include "net/http/jsonrpc/call.h"
 #include "utils/dynamicexception.h"
 #include "utils/tx.h"
+#include "contract/templates/randomnesstest.h"
 
 #include "../../sdktestsuite.hpp"
 
@@ -101,6 +102,68 @@ template <typename T> json requestMethod(std::string method, T params) {
     "POST",
     "application/json"
   ));
+}
+
+TEST_CASE("Code RPC exposes the same native and EVM bytes as state",
+          "[integration][net][code-parity]") {
+  auto sdk = SDKTestSuite::createNewEnvironment("testCodeParityRPC");
+  const Address native = sdk.deployContract<RandomnessTest>();
+  auto copyInit = [&](uint8_t ending) {
+    Bytes runtime{0x60, 0x08, 0x60, 0x00, 0x60, 0x00, 0x73};
+    runtime.insert(runtime.end(), native.begin(), native.end());
+    runtime.insert(runtime.end(), {0x3c, 0x60, 0x20, 0x60, 0x00, ending});
+    Bytes init{0x60, uint8_t(runtime.size()), 0x60, 0x0c, 0x60, 0x00,
+               0x39, 0x60, uint8_t(runtime.size()), 0x60, 0x00, 0xf3};
+    init.insert(init.end(), runtime.begin(), runtime.end());
+    return std::pair(init, runtime);
+  };
+  const auto [init, evmBytes] = copyInit(0xf3);
+  const Address evm = sdk.deployBytecode(init);
+  const auto [failingInit, failingBytes] = copyInit(0xfd);
+  const Address failing = sdk.deployBytecode(failingInit);
+  const Address missing = bytes::hex("0x94000000000000000000000000000000000000ee");
+  const std::string nativeLiteral = "PrecompileContract-RandomnessTest";
+  const Bytes nativeBytes(nativeLiteral.begin(), nativeLiteral.end());
+
+  REQUIRE(sdk.getState().getContractCode(native) == nativeBytes);
+  REQUIRE(sdk.getState().getContractCode(evm) == evmBytes);
+  REQUIRE(sdk.getState().getContractCode(failing) == failingBytes);
+  REQUIRE(sdk.getState().getContractCode(missing).empty());
+
+  const auto cppBefore = sdk.getState().getCppContracts();
+  const auto evmBefore = sdk.getState().getEvmContracts();
+  Gas successGas(1'000'000);
+  const Bytes input;
+  EncodedStaticCallMessage success(sdk.getChainOwnerAccount().address, evm, successGas, input);
+  Bytes expected(32, 0);
+  std::copy_n(nativeBytes.begin(), 8, expected.begin());
+  REQUIRE(sdk.getState().ethCall(success) == expected);
+  Gas failureGas(1'000'000);
+  EncodedStaticCallMessage failure(sdk.getChainOwnerAccount().address, failing, failureGas, input);
+  REQUIRE_THROWS(sdk.getState().ethCall(failure));
+  REQUIRE(sdk.getState().getCppContracts() == cppBefore);
+  REQUIRE(sdk.getState().getEvmContracts() == evmBefore);
+  REQUIRE(sdk.getState().getContractCode(native) == nativeBytes);
+  REQUIRE(sdk.getState().getContractCode(evm) == evmBytes);
+  REQUIRE(sdk.getState().getContractCode(failing) == failingBytes);
+  REQUIRE(sdk.getState().getContractCode(missing).empty());
+
+  sdkPortRPC = sdk.getOptions().getHttpPort();
+  sdk.getHttp().start();
+  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  auto codeAt = [](const Address& address) {
+    return requestMethod("eth_getCode", json::array({address.hex(true).get(), "latest"}))["result"];
+  };
+  REQUIRE(codeAt(native) == Hex::fromBytes(nativeBytes, true).get());
+  REQUIRE(codeAt(evm) == Hex::fromBytes(evmBytes, true).get());
+  REQUIRE(codeAt(failing) == Hex::fromBytes(failingBytes, true).get());
+  REQUIRE(codeAt(missing) == "0x");
+  REQUIRE(sdk.getState().getContractCode(native) == nativeBytes);
+  REQUIRE(sdk.getState().getContractCode(evm) == evmBytes);
+  REQUIRE(sdk.getState().getContractCode(failing) == failingBytes);
+  REQUIRE(sdk.getState().getContractCode(missing).empty());
+  REQUIRE(sdk.getState().getCppContracts() == cppBefore);
+  REQUIRE(sdk.getState().getEvmContracts() == evmBefore);
 }
 
 class TxRlpAdmissionBlockchain final : public Blockchain {
