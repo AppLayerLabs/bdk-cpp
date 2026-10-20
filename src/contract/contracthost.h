@@ -151,6 +151,7 @@ class ContractHost {
      */
     template<typename ContractType, typename... Args>
     Address callCreateContract(BaseContract& caller, Args&&... args) {
+      context_.requireMutable();
       const uint256_t value = 0;
       PackedCreateMessage<ContractType, Args...> msg(
         caller.getContractAddress(),

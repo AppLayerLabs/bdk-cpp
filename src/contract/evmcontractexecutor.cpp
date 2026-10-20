@@ -218,6 +218,7 @@ Bytes EvmContractExecutor::execute(EncodedCallMessage& msg) {
 }
 
 Bytes EvmContractExecutor::execute(EncodedStaticCallMessage& msg) {
+  ExecutionContext::ReadOnlyFrame readOnlyFrame(context_, true);
   // msg.gas().use(EVM_CONTRACT_CALL_COST); When executing a EVM contract
   // We let the VM handle the gas usage
   View<Bytes> code = context_.getAccount(msg.to()).getCode();
@@ -242,6 +243,7 @@ Bytes EvmContractExecutor::execute(EncodedDelegateCallMessage& msg) {
 }
 
 Address EvmContractExecutor::execute(EncodedCreateMessage& msg) {
+  context_.requireMutable();
   msg.gas().use(EVM_CONTRACT_CREATION_COST);
   auto depthGuard = transactional::copy(depth_);
   auto account = context_.getAccount(msg.from());
@@ -254,6 +256,7 @@ Address EvmContractExecutor::execute(EncodedCreateMessage& msg) {
 }
 
 Address EvmContractExecutor::execute(EncodedSaltCreateMessage& msg) {
+  context_.requireMutable();
   msg.gas().use(EVM_CONTRACT_CREATION_COST);
   auto depthGuard = transactional::copy(depth_);
   const Address contractAddress = generateContractAddress(msg.from(), msg.salt(), msg.code());
@@ -272,14 +275,14 @@ evmc::bytes32 EvmContractExecutor::get_storage(const evmc::address& addr, const 
 evmc_storage_status EvmContractExecutor::set_storage(const evmc::address& addr, const evmc::bytes32& key, const evmc::bytes32& value) noexcept {
   if (context_.isReadOnly()) {
     latchStaticViolation();
-    return EVMC_STORAGE_UNCHANGED;
+    return EVMC_STORAGE_ASSIGNED;
   }
   try {
     context_.store(addr, key, value);
     return EVMC_STORAGE_MODIFIED;
   } catch (...) {
     latchStaticViolation();
-    return EVMC_STORAGE_UNCHANGED;
+    return EVMC_STORAGE_ASSIGNED;
   }
 }
 

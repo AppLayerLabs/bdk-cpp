@@ -19,6 +19,7 @@ public:
 
   template<concepts::Message M>
   auto execute(M&& msg) -> traits::MessageResult<M> {
+    if constexpr (concepts::CreateMessage<M>) context_.requireMutable();
     if constexpr (concepts::DelegateCallMessage<M>) {
       throw DynamicException("Delegate call not supported for C++ contracts");
     }    

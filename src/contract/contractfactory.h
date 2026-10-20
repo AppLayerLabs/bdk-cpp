@@ -119,6 +119,7 @@ namespace ContractFactory {
                                                          boost::unordered_flat_map<Address, std::unique_ptr<BaseContract>, SafeHash, SafeCompare>& contracts,
                                                          const uint64_t& chainId,
                                                          ContractHost* host) {
+      host->context().requireMutable();
       using ConstructorArguments = typename TContract::ConstructorArguments;
       auto decodedData = setupNewContractArgs<TContract>(callInfo);
       if (!ContractReflectionInterface::isContractFunctionsRegistered<TContract>()) {

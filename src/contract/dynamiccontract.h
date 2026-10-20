@@ -646,8 +646,4 @@ class DynamicContract : public BaseContract {
     friend void registerVariableUse(DynamicContract& contract, SafeBase& variable);
 };
 
-inline void requireMutableVariableUse(DynamicContract& contract) {
-  contract.requireMutableVariableUse();
-}
-
 #endif // DYNAMICCONTRACT_H

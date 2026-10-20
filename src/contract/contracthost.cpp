@@ -10,6 +10,11 @@ See the LICENSE.txt file in the project root for more information.
 #include "../core/storage.h"
 
 #include "contracthost.h"
+#include "dynamiccontract.h"
+
+void requireMutableVariableUse(DynamicContract& contract) {
+  contract.requireMutableVariableUse();
+}
 
 uint256_t ContractHost::getRandomValue() {
   return std::invoke(messageHandler_.handler().precompiledExecutor().randomGenerator());
