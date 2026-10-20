@@ -967,7 +967,7 @@ namespace TStaticCapabilityChain {
   }
 }
 
-TEST_CASE("On-chain STATICCALL retains read-only through DELEGATECALL SSTORE", "[integration][static-capability-chain]") {
+TEST_CASE("On-chain STATICCALL retains read-only through DELEGATECALL SSTORE", "[integration][static-capability][static-capability-chain]") {
   using namespace TStaticCapabilityChain;
   SDKTestSuite sdk = SDKTestSuite::createNewEnvironment("staticCapabilityDelegateStorage");
   // SLOAD(0), ADD(1), SSTORE(0), STOP. This distinguishes a forbidden second
@@ -988,7 +988,7 @@ TEST_CASE("On-chain STATICCALL retains read-only through DELEGATECALL SSTORE", "
   REQUIRE(slotZero(sdk, target) == uint256_t(1));
 }
 
-TEST_CASE("On-chain STATICCALL rejects delegated EVM CREATE and CREATE2", "[integration][static-capability-create]") {
+TEST_CASE("On-chain STATICCALL rejects delegated EVM CREATE and CREATE2", "[integration][static-capability][static-capability-create]") {
   using namespace TStaticCapabilityChain;
   SDKTestSuite sdk = SDKTestSuite::createNewEnvironment("staticCapabilityDelegatedCreate");
 
@@ -1026,4 +1026,136 @@ TEST_CASE("On-chain STATICCALL rejects delegated EVM CREATE and CREATE2", "[inte
     CHECK_FALSE(after.has(child, DBPrefix::nativeAccounts));
     CHECK(after.get(target, DBPrefix::nativeAccounts) == targetBefore);
   }
+}
+
+namespace TStaticCapabilityNative {
+  using namespace TNativeValueEvmCall;
+  constexpr Address native = bytes::hex("0x000000000000000000000000000000000000c101");
+  constexpr Address evmCaller = bytes::hex("0x000000000000000000000000000000000000c102");
+  constexpr Address recipient = bytes::hex("0x000000000000000000000000000000000000c103");
+  constexpr Address created = bytes::hex("0x000000000000000000000000000000000000c104");
+
+  struct Probe : DynamicContract {
+    SafeUint256_t enrolled_{this};
+    SafeUint256_t disabled_{this};
+
+    Probe() : DynamicContract("StaticCapabilityProbe", native, sender, 1) {
+      enrolled_.commit();
+      enrolled_.enableRegister();
+      disabled_.commit(); // Deliberately leave shouldRegister_ false.
+      registerContractFunctions();
+    }
+
+    uint256_t enrolled() const { return enrolled_.get(); }
+    uint256_t disabled() const { return disabled_.get(); }
+    void enroll() { enrolled_ += uint256_t(1); }
+
+    uint256_t writeView() const {
+      auto& variable = const_cast<SafeUint256_t&>(enrolled_);
+      variable += uint256_t(1);
+      return variable.get();
+    }
+    uint256_t disabledView() const {
+      auto& variable = const_cast<SafeUint256_t&>(disabled_);
+      variable += uint256_t(1);
+      return variable.get();
+    }
+    uint256_t eventView() const {
+      emitEvent("StaticCapabilityNativeEvent");
+      return 1;
+    }
+    uint256_t valueView() const {
+      const_cast<Probe*>(this)->sendTokens(recipient, uint256_t(1));
+      return 1;
+    }
+    uint256_t createView() const {
+      host_->context().addContract(created, std::make_unique<SimpleContract>(
+        std::string("static"), uint256_t(1), std::make_tuple(std::string("static"), uint256_t(1)),
+        created, native, uint64_t(1)));
+      return 1;
+    }
+
+  protected:
+    void registerContractFunctions() override {
+      registerMemberFunctions(
+        std::make_tuple("enroll", &Probe::enroll, FunctionTypes::NonPayable, this),
+        std::make_tuple("writeView", &Probe::writeView, FunctionTypes::View, this),
+        std::make_tuple("disabledView", &Probe::disabledView, FunctionTypes::View, this),
+        std::make_tuple("eventView", &Probe::eventView, FunctionTypes::View, this),
+        std::make_tuple("valueView", &Probe::valueView, FunctionTypes::View, this),
+        std::make_tuple("createView", &Probe::createView, FunctionTypes::View, this));
+    }
+  };
+
+  Bytes staticNativeCaller(const Address& target, const char* function) {
+    const auto selector = UintConv::uint32ToBytes(ABI::FunctorEncoder::encode<>(function).value);
+    Bytes code{0x63};
+    code.insert(code.end(), selector.begin(), selector.end());
+    code.insert(code.end(), {0x60, 0xe0, 0x1b, 0x5f, 0x52,
+                             0x5f, 0x5f, 0x60, 0x04, 0x5f, 0x73});
+    code.insert(code.end(), target.begin(), target.end());
+    code.insert(code.end(), {0x5a, 0xfa, 0x00});
+    return code;
+  }
+
+  void addEvm(Fixture& fixture, const Address& address, const Bytes& code) {
+    auto sharedCode = std::make_shared<Bytes>(code);
+    auto account = NonNullUniquePtr<Account>(uint256_t(0), uint64_t(1));
+    account->contractType = ContractType::EVM;
+    account->code = sharedCode;
+    account->codeHash = Utils::sha3(code);
+    fixture.accounts.emplace(address, std::move(account));
+    fixture.evmContracts.emplace(Utils::sha3(code), std::move(sharedCode));
+  }
+
+  Bytes selectorInput(const char* function) {
+    return UintConv::uint32ToBytes(ABI::FunctorEncoder::encode<>(function).value);
+  }
+}
+
+TEST_CASE("EVM STATICCALL rejects native view mutations and creation", "[integration][static-capability][static-capability-native]") {
+  using namespace TStaticCapabilityNative;
+  for (const char* method : {"disabledView", "eventView", "valueView", "createView"}) {
+    CAPTURE(method);
+    Fixture fixture;
+    auto probe = std::make_unique<Probe>();
+    Probe* probePtr = probe.get();
+    fixture.addNative(native, std::move(probe));
+    fixture.accounts.at(native)->balance = 5;
+    addEvm(fixture, evmCaller, staticNativeCaller(native, method));
+
+    const auto result = fixture.call(evmCaller, 0);
+    CHECK_FALSE(result.succeeded);
+    CHECK(probePtr->enrolled() == 0);
+    CHECK(probePtr->disabled() == 0);
+    CHECK(fixture.balance(native) == 5);
+    CHECK_FALSE(fixture.accounts.contains(recipient));
+    CHECK_FALSE(fixture.accounts.contains(created));
+    CHECK_FALSE(fixture.contracts.contains(created));
+    CHECK(fixture.context.getEvents().empty());
+  }
+}
+
+TEST_CASE("Native variable enrolled in a mutable frame stays guarded in a static descendant", "[integration][static-capability][static-capability-native]") {
+  using namespace TStaticCapabilityNative;
+  Fixture fixture;
+  auto probe = std::make_unique<Probe>();
+  Probe* probePtr = probe.get();
+  fixture.addNative(native, std::move(probe));
+  addEvm(fixture, evmCaller, staticNativeCaller(native, "writeView"));
+
+  Gas mutableGas(3'000'000);
+  const Bytes enrollInput = selectorInput("enroll");
+  EncodedCallMessage enroll(sender, native, mutableGas, uint256_t(0), enrollInput);
+  Gas staticGas(3'000'000);
+  const Bytes empty;
+  EncodedCallMessage invoke(sender, evmCaller, staticGas, uint256_t(0), empty);
+  {
+    ContractHost host(fixture.vm.get(), fixture.chain.testStorage(), Hash{}, fixture.context);
+    REQUIRE_NOTHROW(host.execute(enroll));
+    REQUIRE(probePtr->enrolled() == 1);
+    CHECK_THROWS(host.execute(invoke));
+    CHECK(probePtr->enrolled() == 1);
+  }
+  CHECK(probePtr->enrolled() == 0); // The failure reverts the earlier native write.
 }

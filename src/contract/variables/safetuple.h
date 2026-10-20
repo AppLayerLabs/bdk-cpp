@@ -146,7 +146,7 @@ template<typename... Types> class SafeTuple : public SafeBase {
 
     /// Friend swap declaration for access to private members.
     template<typename... SwapTypes>
-    friend void swap(SafeTuple<SwapTypes...>& lhs, SafeTuple<SwapTypes...>& rhs) noexcept;
+    friend void swap(SafeTuple<SwapTypes...>& lhs, SafeTuple<SwapTypes...>& rhs);
 
     /// Friend equality operator declaration for access to private members.
     template<typename... LTypes, typename... RTypes>
@@ -216,6 +216,7 @@ template<typename... Types> class SafeTuple : public SafeBase {
      * @tparam I The index to get.
      */
     template<std::size_t I> decltype(auto) get() {
+      requireMutableAccess();
       copyIndex<I>(this->value_, this->copy_); markAsUsed(); return std::get<I>(this->value_);
     }
 
@@ -227,6 +228,7 @@ template<typename... Types> class SafeTuple : public SafeBase {
      * @param other The SafeTuple to copy.
      */
     SafeTuple& operator=(const SafeTuple& other) {
+      requireMutableAccess();
       copyAll(this->value_, this->copy_); markAsUsed();
       this->value_ = other.value_; return *this;
     }
@@ -235,7 +237,9 @@ template<typename... Types> class SafeTuple : public SafeBase {
      * Move assignment operator.
      * @param other The SafeTuple to move.
      */
-    SafeTuple& operator=(SafeTuple&& other) noexcept {
+    SafeTuple& operator=(SafeTuple&& other) {
+      requireMutableAccess();
+      other.requireMutableAccess();
       copyAll(this->value_, this->copy_); markAsUsed(); other.markAsUsed();
       this->value_ = std::move(other.value_); return *this;
     }
@@ -247,6 +251,7 @@ template<typename... Types> class SafeTuple : public SafeBase {
      * @return The SafeTuple as a tuple.
      */
     template<typename... OtherTypes> SafeTuple& operator=(const SafeTuple<OtherTypes...>& other) {
+      requireMutableAccess();
       copyAll(this->value_, this->copy_); markAsUsed();
       this->value_ = other.value_; return *this;
     }
@@ -259,6 +264,7 @@ template<typename... Types> class SafeTuple : public SafeBase {
      */
     template<typename U, typename V> SafeTuple& operator=(const std::pair<U, V>& pair) {
       static_assert(sizeof...(Types) == 2, "Tuple must have 2 elements to be assigned from a pair");
+      requireMutableAccess();
       copyAll(this->value_, this->copy_); markAsUsed();
       this->value_ = pair; return *this;
     }
@@ -268,6 +274,7 @@ template<typename... Types> class SafeTuple : public SafeBase {
      * @param tpl The tuple to assign.
      */
     SafeTuple& operator=(const std::tuple<Types...>& tpl) {
+      requireMutableAccess();
       copyAll(this->value_, this->copy_); markAsUsed();
       this->value_ = tpl; return *this;
     }
@@ -276,7 +283,9 @@ template<typename... Types> class SafeTuple : public SafeBase {
      * Swap the contents of two SafeTuples. Swaps only the CURRENT value.
      * @param other The other SafeTuple to swap with.
      */
-    void swap(SafeTuple& other) noexcept {
+    void swap(SafeTuple& other) {
+      requireMutableAccess();
+      other.requireMutableAccess();
       copyAll(this->value_, this->copy_); markAsUsed();
       copyAll(other.value_, other.copy_); other.markAsUsed();
       std::swap(this->value_, other.value_);
@@ -300,7 +309,7 @@ template<std::size_t I, typename... Types> decltype(auto) get(SafeTuple<Types...
 }
 
 /// Non-member swap function for SafeTuple.
-template<typename... Types> void swap(SafeTuple<Types...>& lhs, SafeTuple<Types...>& rhs) noexcept {
+template<typename... Types> void swap(SafeTuple<Types...>& lhs, SafeTuple<Types...>& rhs) {
   lhs.markAsUsed(); rhs.markAsUsed(); lhs.swap(rhs);
 }
 

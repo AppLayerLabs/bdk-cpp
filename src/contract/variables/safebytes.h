@@ -165,6 +165,7 @@ class SafeBytes : public SafeBase {
      * @throws std::out_of_range if pos is bigger than the bytes' size.
      */
     inline uint8_t& at(std::size_t pos) {
+      requireMutableAccess();
       uint8_t& ret = this->value_.at(pos);
       if (this->copy_ == nullptr) {
         if (this->undo_ == nullptr) this->undo_ = std::make_unique<std::stack<UndoOp, std::vector<UndoOp>>>();
@@ -182,6 +183,7 @@ class SafeBytes : public SafeBase {
      * @return The element at the given index.
      */
     inline uint8_t& operator[](std::size_t pos) {
+      requireMutableAccess();
       if (this->copy_ == nullptr) {
         if (this->undo_ == nullptr) this->undo_ = std::make_unique<std::stack<UndoOp, std::vector<UndoOp>>>();
         this->undo_->emplace(BytesOp::OPERATOR_BRACKETS, pos, 1, std::vector<uint8_t>{this->value_[pos]});
@@ -194,6 +196,7 @@ class SafeBytes : public SafeBase {
     ///@{
     /** Access the first element of the vector. */
     inline uint8_t& front() {
+      requireMutableAccess();
       if (this->copy_ == nullptr) {
         if (this->undo_ == nullptr) this->undo_ = std::make_unique<std::stack<UndoOp, std::vector<UndoOp>>>();
         this->undo_->emplace(BytesOp::FRONT, 0, 1, std::vector<uint8_t>{this->value_.at(0)});
@@ -206,6 +209,7 @@ class SafeBytes : public SafeBase {
     ///@{
     /** Access the last element of the vector. */
     inline uint8_t& back() {
+      requireMutableAccess();
       if (this->copy_ == nullptr) {
         if (this->undo_ == nullptr) this->undo_ = std::make_unique<std::stack<UndoOp, std::vector<UndoOp>>>();
         this->undo_->emplace(BytesOp::BACK, this->value_.size() - 1, 1, std::vector<uint8_t>{this->value_.at(this->value_.size() - 1)});

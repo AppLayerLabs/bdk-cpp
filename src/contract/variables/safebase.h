@@ -46,11 +46,13 @@ class SafeBase {
      */
     inline bool isRegistered() const { return this->registered_; }
 
+    void requireMutableAccess() const {
+      if (owner_ != nullptr) requireMutableVariableUse(*owner_);
+    }
+
     /// Register the use of the variable within the contract.
     void  markAsUsed() {
-      if (this->owner_ != nullptr && this->shouldRegister_) {
-        requireMutableVariableUse(*owner_);
-      }
+      requireMutableAccess();
       if (this->owner_ != nullptr && !this->registered_ && this->shouldRegister_) {
         registerVariableUse(*owner_, *this);
         this->registered_ = true;

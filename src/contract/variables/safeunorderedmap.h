@@ -147,6 +147,7 @@ template <typename Key, typename T> class SafeUnorderedMap : public SafeBase {
 
     /// Clear the map.
     inline void clear() {
+      requireMutableAccess();
       for (const auto& [key, value] : this->value_) {
         // try_emplace will only insert if the key doesn't exist.
         this->copy_.try_emplace(key, std::in_place, value);
@@ -163,6 +164,7 @@ template <typename Key, typename T> class SafeUnorderedMap : public SafeBase {
     std::pair<typename boost::unordered_flat_map<Key, T, SafeHash>::const_iterator, bool> insert(
       const typename boost::unordered_flat_map<Key, T, SafeHash>::value_type& value
     ) {
+      requireMutableAccess();
       auto ret = this->value_.insert(value);
       // Only register as changed if insert was successful.
       if (ret.second) journalInserted(ret.first);
@@ -179,6 +181,7 @@ template <typename Key, typename T> class SafeUnorderedMap : public SafeBase {
     std::pair<typename boost::unordered_flat_map<Key, T, SafeHash>::const_iterator, bool> insert(
       typename boost::unordered_flat_map<Key, T, SafeHash>::value_type&& value
     ) {
+      requireMutableAccess();
       auto ret = this->value_.insert(std::move(value));
       // Only register as changed if insert was successful.
       if (ret.second) journalInserted(ret.first);
@@ -187,6 +190,7 @@ template <typename Key, typename T> class SafeUnorderedMap : public SafeBase {
 
     template <typename P> requires std::is_same_v<P, std::pair<Key, T>>
     std::pair<typename boost::unordered_flat_map<Key, T, SafeHash>::const_iterator, bool> insert(P&& value) {
+      requireMutableAccess();
       auto ret = this->value_.insert(std::move(value));
       // Only register as changed if insert was successful.
       if (ret.second) journalInserted(ret.first);
@@ -204,6 +208,7 @@ template <typename Key, typename T> class SafeUnorderedMap : public SafeBase {
       typename boost::unordered_flat_map<Key, T, SafeHash>::const_iterator hint,
       const typename boost::unordered_flat_map<Key, T, SafeHash>::value_type& value
     ) {
+      requireMutableAccess();
       const auto sizeBefore = this->value_.size();
       auto ret = this->value_.insert(hint, value);
       if (this->value_.size() != sizeBefore) journalInserted(ret);
@@ -221,6 +226,7 @@ template <typename Key, typename T> class SafeUnorderedMap : public SafeBase {
       typename boost::unordered_flat_map<Key, T, SafeHash>::const_iterator hint,
       typename boost::unordered_flat_map<Key, T, SafeHash>::value_type&& value
     ) {
+      requireMutableAccess();
       const auto sizeBefore = this->value_.size();
       auto ret = this->value_.insert(hint, std::move(value));
       if (this->value_.size() != sizeBefore) journalInserted(ret);
@@ -229,6 +235,7 @@ template <typename Key, typename T> class SafeUnorderedMap : public SafeBase {
     template <class P> typename boost::unordered_flat_map<Key, T, SafeHash>::const_iterator insert(
       typename boost::unordered_flat_map<Key, T, SafeHash>::const_iterator hint, P&& value
     ) {
+      requireMutableAccess();
       const auto sizeBefore = this->value_.size();
       auto ret = this->value_.insert(hint, std::forward<decltype(value)>(value));
       if (this->value_.size() != sizeBefore) journalInserted(ret);
@@ -243,6 +250,7 @@ template <typename Key, typename T> class SafeUnorderedMap : public SafeBase {
      * @param last An iterator to the last value of the range.
      */
     template <class InputIt> void insert(InputIt first, InputIt last) {
+      requireMutableAccess();
       // On this insert, we copy everything because we cannot check the insert
       // return to see what keys were inserted.
       for (auto it = first; it != last; ++it) {
@@ -263,6 +271,7 @@ template <typename Key, typename T> class SafeUnorderedMap : public SafeBase {
     void insert(std::initializer_list<
       typename boost::unordered_flat_map<Key, T, SafeHash>::value_type
     > ilist) {
+      requireMutableAccess();
       for (const std::pair<Key, T>& item : ilist) {
         auto valueIt = this->value_.find(item.first);
         if (valueIt != this->value_.end()) {
@@ -299,6 +308,7 @@ template <typename Key, typename T> class SafeUnorderedMap : public SafeBase {
       typename boost::unordered_flat_map<Key, T, SafeHash>::const_iterator hint,
       typename boost::unordered_flat_map<Key, T, SafeHash>::init_type&& nh
     ) {
+      requireMutableAccess();
       // Since node will be moved we can't rely on insert return as it'll be empty,
       // so we have to predict if insert will fail or not
       if (!this->value_.contains(nh.first)) { markAsUsed(); this->copy_.try_emplace(nh.first, std::nullopt); }
@@ -314,6 +324,7 @@ template <typename Key, typename T> class SafeUnorderedMap : public SafeBase {
      */
     std::pair<typename boost::unordered_flat_map<Key, T, SafeHash>::const_iterator, bool>
     insert_or_assign(const Key& k, const T& obj) {
+      requireMutableAccess();
       if (auto valueIt = this->value_.find(k); valueIt != this->value_.end()) {
         this->copy_.try_emplace(k, std::in_place, (*valueIt).second);
       } else {
@@ -330,6 +341,7 @@ template <typename Key, typename T> class SafeUnorderedMap : public SafeBase {
      *         boolean indicating whether the insertion was successful.
      */
     std::pair<typename boost::unordered_flat_map<Key, T, SafeHash>::const_iterator, bool> insert_or_assign(Key&& k, T&& obj) {
+      requireMutableAccess();
       if (auto valueIt = this->value_.find(k); valueIt != this->value_.end()) {
         this->copy_.try_emplace(k, std::in_place, valueIt->second);
       } else {
@@ -350,6 +362,7 @@ template <typename Key, typename T> class SafeUnorderedMap : public SafeBase {
       typename boost::unordered_flat_map<Key, T, SafeHash>::const_iterator hint,
       const Key& k, const T& obj
     ) {
+      requireMutableAccess();
       if (auto valueIt = this->value_.find(k); valueIt != this->value_.end()) {
         this->copy_.try_emplace(k, std::in_place, valueIt->second);
       } else {
@@ -370,6 +383,7 @@ template <typename Key, typename T> class SafeUnorderedMap : public SafeBase {
       typename boost::unordered_flat_map<Key, T, SafeHash>::const_iterator hint,
       Key&& k, T&& obj
     ) {
+      requireMutableAccess();
       if (auto valueIt = this->value_.find(k); valueIt != this->value_.end()) {
         this->copy_.try_emplace(k, std::in_place, valueIt->second);
       } else {
@@ -387,6 +401,7 @@ template <typename Key, typename T> class SafeUnorderedMap : public SafeBase {
     template <typename... Args> std::pair<
       typename boost::unordered_flat_map<Key, T, SafeHash>::const_iterator, bool
     > emplace(Args&&... args) {
+      requireMutableAccess();
       // emplace is the same as insert, it doesn`t replace the value if it already exists.
       // So as there is no "copy" is the
       auto ret = this->value_.emplace(std::forward<Args>(args)...);
@@ -403,6 +418,7 @@ template <typename Key, typename T> class SafeUnorderedMap : public SafeBase {
     template <typename... Args> typename boost::unordered_flat_map<Key, T, SafeHash>::const_iterator emplace_hint(
       typename boost::unordered_flat_map<Key, T, SafeHash>::const_iterator hint, Args&&... args
     ) {
+      requireMutableAccess();
       const auto sizeBefore = this->value_.size();
       auto ret = this->value_.emplace_hint(hint, std::forward<Args>(args)...);
       if (this->value_.size() != sizeBefore) journalInserted(ret);
@@ -418,6 +434,7 @@ template <typename Key, typename T> class SafeUnorderedMap : public SafeBase {
      */
     template <typename... Args> std::pair<typename boost::unordered_flat_map<Key, T, SafeHash>::const_iterator, bool>
     try_emplace(const Key& key, Args&&... args) {
+      requireMutableAccess();
       auto ret = this->value_.try_emplace(key, std::forward<Args>(args)...);
       if (ret.second) journalInserted(ret.first);
       return ret;
@@ -432,6 +449,7 @@ template <typename Key, typename T> class SafeUnorderedMap : public SafeBase {
      */
     template <typename... Args> std::pair<typename boost::unordered_flat_map<Key, T, SafeHash>::const_iterator, bool>
     try_emplace(Key&& key, Args&&... args) {
+      requireMutableAccess();
       if (!this->value_.contains(key)) {
         this->copy_.try_emplace(key, std::nullopt);
         markAsUsed();
@@ -448,6 +466,7 @@ template <typename Key, typename T> class SafeUnorderedMap : public SafeBase {
      */
     template <typename... Args> typename boost::unordered_flat_map<Key, T, SafeHash>::const_iterator
     try_emplace(typename boost::unordered_flat_map<Key, T, SafeHash>::const_iterator hint, const Key& key, Args&&... args) {
+      requireMutableAccess();
       // Only copy the value if key already exists (this overload doesn't return
       // a pair so we don't know if insertion was successful)
       if (!this->value_.contains(key)) { markAsUsed(); this->copy_.try_emplace(key, std::nullopt); }
@@ -463,6 +482,7 @@ template <typename Key, typename T> class SafeUnorderedMap : public SafeBase {
      */
     template <typename... Args> typename boost::unordered_flat_map<Key, T, SafeHash>::const_iterator
     try_emplace(typename boost::unordered_flat_map<Key, T, SafeHash>::const_iterator hint, Key&& key, Args&&... args) {
+      requireMutableAccess();
       // Only copy the value if key already exists (this overload doesn't return
       // a pair so we don't know if insertion was successful)
       if (!this->value_.contains(key)) { markAsUsed(); this->copy_.try_emplace(key, std::nullopt); }
@@ -477,6 +497,7 @@ template <typename Key, typename T> class SafeUnorderedMap : public SafeBase {
     typename boost::unordered_flat_map<Key, T, SafeHash>::const_iterator erase(
       typename boost::unordered_flat_map<Key, T, SafeHash>::const_iterator pos
     ) {
+      requireMutableAccess();
       if (auto itValue = this->value_.find((*pos).first); itValue != this->value_.end()) {
         this->copy_.try_emplace((*itValue).first, std::in_place, (*itValue).second);
       }
@@ -493,6 +514,7 @@ template <typename Key, typename T> class SafeUnorderedMap : public SafeBase {
       typename boost::unordered_flat_map<Key, T, SafeHash>::const_iterator first,
       typename boost::unordered_flat_map<Key, T, SafeHash>::const_iterator last
     ) {
+      requireMutableAccess();
       for (auto it = first; it != last; ++it) {
         if (auto itValue = this->value_.find((*it).first); itValue != this->value_.end()) {
           this->copy_.try_emplace((*itValue).first, std::in_place, (*itValue).second);
@@ -507,6 +529,7 @@ template <typename Key, typename T> class SafeUnorderedMap : public SafeBase {
      * @return The number of values erased.
      */
     typename boost::unordered_flat_map<Key, T, SafeHash>::size_type erase(const Key& key) {
+      requireMutableAccess();
       if (auto itValue = this->value_.find(key); itValue != this->value_.end()) {
         this->copy_.try_emplace((*itValue).first, std::in_place, (*itValue).second);
       }
@@ -521,6 +544,7 @@ template <typename Key, typename T> class SafeUnorderedMap : public SafeBase {
      * @throws std::out_of_range if key does not exist in the map.
      */
     inline T& at(const Key& key) {
+      requireMutableAccess();
       if (auto valueIt = this->value_.find(key); valueIt != this->value_.end()) {
         this->copy_.try_emplace(key, std::in_place, (*valueIt).second);
       } else {
@@ -534,6 +558,7 @@ template <typename Key, typename T> class SafeUnorderedMap : public SafeBase {
     ///@{
     /** Subscript/indexing operator. Creates the key if it doesn't exist. */
     T& operator[](const Key& key) {
+      requireMutableAccess();
       if (auto valueIt = this->value_.find(key); valueIt != this->value_.end()) {
         this->copy_.try_emplace(key, std::in_place, valueIt->second);
       } else {
@@ -542,6 +567,7 @@ template <typename Key, typename T> class SafeUnorderedMap : public SafeBase {
       markAsUsed(); return this->value_[key];
     }
     T& operator[](Key&& key) {
+      requireMutableAccess();
       if (auto valueIt = this->value_.find(key); valueIt != this->value_.end()) {
         this->copy_.try_emplace(key, std::in_place, valueIt->second);
       } else {

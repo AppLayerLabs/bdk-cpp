@@ -997,7 +997,9 @@ class SafeString : public SafeBase {
      * Swap the contents of this string with another SafeString.
      * @param other The string to swap with.
      */
-    inline void swap(SafeString& other) noexcept {
+    inline void swap(SafeString& other) {
+      requireMutableAccess();
+      other.requireMutableAccess();
       if (this->copy_ == nullptr) this->copy_ = std::make_unique<std::string>(this->value_);
       if (other.copy_ == nullptr) other.copy_ = std::make_unique<std::string>(other.value_);
       markAsUsed(); other.markAsUsed(); this->value_.swap(other.value_);

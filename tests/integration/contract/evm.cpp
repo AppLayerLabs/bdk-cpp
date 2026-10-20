@@ -480,11 +480,12 @@ namespace TStaticCapabilityEdge {
     return code;
   }
 
-  Hash minedCall(SDKTestSuite& sdk, const Address& outer) {
+  Hash minedCall(SDKTestSuite& sdk, const Address& outer,
+                 const uint256_t& value = 0, const Bytes& data = Bytes{}) {
     const auto& owner = sdk.getChainOwnerAccount();
     // Construct directly so estimateGas cannot perform an extra simulated call.
-    TxBlock tx(outer, owner.address, Bytes{}, sdk.getOptions().getChainID(),
-               sdk.getNativeNonce(owner.address), 0, 1'000'000'000,
+    TxBlock tx(outer, owner.address, data, sdk.getOptions().getChainID(),
+               sdk.getNativeNonce(owner.address), value, 1'000'000'000,
                1'000'000'000, 2'000'000, owner.privKey);
     const Hash hash = tx.hash();
     sdk.advanceChain({tx});
@@ -536,4 +537,66 @@ TEST_CASE("On-chain STATICCALL preserves read-only through EVM DELEGATECALL",
   CHECK(slotZero(sdk, readOuter) == 42);
   CHECK(slotZero(sdk, readTarget) == 0);
   CHECK(sdk.getEvents(readTx).empty());
+}
+
+TEST_CASE("On-chain static delegation rejects transient write and value transfer",
+          "[integration][contract][static-capability]") {
+  using namespace TStaticCapabilityEdge;
+  SDKTestSuite sdk = SDKTestSuite::createNewEnvironment("staticDelegateEdgeTransientValue");
+
+  // TSTORE(slot 0, 42) must fail in static mode under EIP-1153/EIP-214.
+  const Address transientLibrary = sdk.deployBytecode(creationCode(
+    Bytes{0x60, 0x2a, 0x5f, 0x5d, 0x00}));
+  const Address staticTransientTarget = sdk.deployBytecode(creationCode(delegateTarget(transientLibrary)));
+  const Address staticTransientOuter = sdk.deployBytecode(creationCode(outerCaller(staticTransientTarget, true)));
+  const Hash staticTransientTx = minedCall(sdk, staticTransientOuter);
+  CHECK(slotZero(sdk, staticTransientOuter) == 0);
+  CHECK(slotZero(sdk, staticTransientTarget) == 0);
+  CHECK(sdk.getEvents(staticTransientTx).empty());
+
+  const Address mutableTransientTarget = sdk.deployBytecode(creationCode(delegateTarget(transientLibrary)));
+  const Address mutableTransientOuter = sdk.deployBytecode(creationCode(outerCaller(mutableTransientTarget, false)));
+  const Hash mutableTransientTx = minedCall(sdk, mutableTransientOuter);
+  CHECK(slotZero(sdk, mutableTransientOuter) == 1);
+  CHECK(slotZero(sdk, mutableTransientTarget) == 0); // TSTORE never persists to SLOAD.
+  CHECK(sdk.getEvents(mutableTransientTx).empty());
+
+  // CALL(gas(), recipient, 1, 0, 0, 0, 0); STOP. The only ordinary value
+  // change outside gas is one unit from the delegate target to the recipient.
+  const Address recipient = bytes::hex("0x9300000000000000000000000000000000000001");
+  Bytes valueLibraryRuntime{0x5f, 0x5f, 0x5f, 0x5f, 0x60, 0x01, 0x73};
+  valueLibraryRuntime.insert(valueLibraryRuntime.end(), recipient.begin(), recipient.end());
+  valueLibraryRuntime.insert(valueLibraryRuntime.end(), {0x5a, 0xf1, 0x00});
+  const Address valueLibrary = sdk.deployBytecode(creationCode(valueLibraryRuntime));
+  const Address staticValueTarget = sdk.deployBytecode(creationCode(delegateTarget(valueLibrary)));
+  const Address staticValueOuter = sdk.deployBytecode(creationCode(outerCaller(staticValueTarget, true)));
+  // Nonempty calldata takes the target's pure read branch while funding it.
+  minedCall(sdk, staticValueTarget, 7, Bytes{0x01});
+  REQUIRE(sdk.getNativeBalance(staticValueTarget) == 7);
+  REQUIRE(sdk.getNativeBalance(recipient) == 0);
+  const Hash staticValueTx = minedCall(sdk, staticValueOuter);
+  CHECK(slotZero(sdk, staticValueOuter) == 0);
+  CHECK(sdk.getNativeBalance(staticValueTarget) == 7);
+  CHECK(sdk.getNativeBalance(recipient) == 0);
+  CHECK(sdk.getEvents(staticValueTx).empty());
+
+  const Address mutableValueTarget = sdk.deployBytecode(creationCode(delegateTarget(valueLibrary)));
+  const Address mutableValueOuter = sdk.deployBytecode(creationCode(outerCaller(mutableValueTarget, false)));
+  minedCall(sdk, mutableValueTarget, 7, Bytes{0x01});
+  REQUIRE(sdk.getNativeBalance(mutableValueTarget) == 7);
+  const uint256_t recipientBeforeMutable = sdk.getNativeBalance(recipient);
+  const Hash mutableValueTx = minedCall(sdk, mutableValueOuter);
+  CHECK(slotZero(sdk, mutableValueOuter) == 1);
+  CHECK(sdk.getNativeBalance(mutableValueTarget) == 6);
+  CHECK(sdk.getNativeBalance(recipient) == recipientBeforeMutable + 1);
+  CHECK(sdk.getEvents(mutableValueTx).empty());
+
+  // A later pure static delegate proves the forbidden child did not leak a
+  // read-only violation into an unrelated sibling transaction.
+  const Address readLibrary = sdk.deployBytecode(creationCode(
+    Bytes{0x60, 0x2a, 0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3}));
+  const Address readTarget = sdk.deployBytecode(creationCode(delegateTarget(readLibrary, true)));
+  const Address readOuter = sdk.deployBytecode(creationCode(outerCaller(readTarget, true)));
+  minedCall(sdk, readOuter);
+  CHECK(slotZero(sdk, readOuter) == 42);
 }
