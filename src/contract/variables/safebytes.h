@@ -170,7 +170,6 @@ class SafeBytes : public SafeBase {
     inline uint8_t& at(std::size_t pos) {
       requireMutableAccess();
       uint8_t& ret = this->value_.at(pos);
-      requireMutableAccess();
       if (this->copy_ == nullptr) {
         if (this->undo_ == nullptr) this->undo_ = std::make_unique<std::stack<UndoOp, std::vector<UndoOp>>>();
         this->undo_->emplace(BytesOp::AT, pos, 1, std::vector<uint8_t>{this->value_.at(pos)});

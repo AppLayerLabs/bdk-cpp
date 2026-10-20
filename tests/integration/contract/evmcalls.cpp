@@ -9,7 +9,10 @@
 #include "evmone/evmone.h"
 
 #include <chrono>
+#include <cerrno>
 #include <filesystem>
+#include <sys/wait.h>
+#include <unistd.h>
 
 namespace TEVMCALL {
 
@@ -942,6 +945,19 @@ namespace TStaticCapabilityChain {
     return code;
   }
 
+  Bytes staticThenMutableProbe(const Address& target) {
+    // The first child must fail. A later ordinary CALL in the same parent
+    // must still be able to mutate the target after the read-only frame exits.
+    Bytes code{0x5f, 0x5f, 0x5f, 0x5f, 0x73};
+    code.insert(code.end(), target.begin(), target.end());
+    code.insert(code.end(), {0x5a, 0xfa, 0x50,
+                             0x5f, 0x5f, 0x5f, 0x5f, 0x5f, 0x73});
+    code.insert(code.end(), target.begin(), target.end());
+    code.insert(code.end(), {0x5a, 0xf1, 0x5f, 0x52,
+                             0x60, 0x20, 0x5f, 0xf3});
+    return code;
+  }
+
   Hash minedCall(SDKTestSuite& sdk, const Address& target) {
     const auto& owner = sdk.getChainOwnerAccount();
     // Construct directly: estimating gas would add an unrelated simulation.
@@ -1028,6 +1044,18 @@ TEST_CASE("On-chain STATICCALL rejects delegated EVM CREATE and CREATE2", "[inte
   }
 }
 
+TEST_CASE("On-chain mutable sibling runs after failed static child", "[integration][static-capability][static-capability-chain]") {
+  using namespace TStaticCapabilityChain;
+  SDKTestSuite sdk = SDKTestSuite::createNewEnvironment("staticCapabilityMutableSibling");
+  const Bytes increment{0x60, 0x00, 0x54, 0x60, 0x01, 0x01, 0x60, 0x00, 0x55, 0x00};
+  const Address library = sdk.deployBytecode(deployCode(increment));
+  const Address target = sdk.deployBytecode(deployCode(delegateTarget(library)));
+  const Address outer = sdk.deployBytecode(deployCode(staticThenMutableProbe(target)));
+  REQUIRE(slotZero(sdk, target) == 0);
+  minedCall(sdk, outer);
+  CHECK(slotZero(sdk, target) == 1);
+}
+
 namespace TStaticCapabilityNative {
   using namespace TNativeValueEvmCall;
   constexpr Address native = bytes::hex("0x000000000000000000000000000000000000c101");
@@ -1038,16 +1066,24 @@ namespace TStaticCapabilityNative {
   struct Probe : DynamicContract {
     SafeUint256_t enrolled_{this};
     SafeUint256_t disabled_{this};
+    SafeString label_{this};
+    SafeTuple<uint256_t> tuple_{this};
 
     Probe() : DynamicContract("StaticCapabilityProbe", native, sender, 1) {
       enrolled_.commit();
       enrolled_.enableRegister();
       disabled_.commit(); // Deliberately leave shouldRegister_ false.
+      label_.commit();
+      label_.enableRegister();
+      tuple_.commit();
+      tuple_.enableRegister();
       registerContractFunctions();
     }
 
     uint256_t enrolled() const { return enrolled_.get(); }
     uint256_t disabled() const { return disabled_.get(); }
+    const std::string& label() const { return label_.get(); }
+    uint256_t tupleValue() const { return std::get<0>(tuple_.raw()); }
     void enroll() { enrolled_ += uint256_t(1); }
 
     uint256_t writeView() const {
@@ -1061,7 +1097,8 @@ namespace TStaticCapabilityNative {
       return variable.get();
     }
     uint256_t eventView() const {
-      emitEvent("StaticCapabilityNativeEvent", std::make_tuple(uint256_t(1)));
+      const uint256_t value(1);
+      emitEvent("StaticCapabilityNativeEvent", std::make_tuple(EventParam<uint256_t, false>(value)));
       return 1;
     }
     uint256_t valueView() const {
@@ -1074,6 +1111,16 @@ namespace TStaticCapabilityNative {
         created, native, uint64_t(1)));
       return 1;
     }
+    uint256_t stringSwapView() const {
+      SafeString replacement(std::string("mutated"));
+      const_cast<SafeString&>(label_).swap(replacement);
+      return 1;
+    }
+    uint256_t tupleMoveView() const {
+      SafeTuple<uint256_t> replacement(std::make_tuple(uint256_t(2)));
+      const_cast<SafeTuple<uint256_t>&>(tuple_) = std::move(replacement);
+      return 1;
+    }
 
   protected:
     void registerContractFunctions() override {
@@ -1083,7 +1130,9 @@ namespace TStaticCapabilityNative {
         std::make_tuple("disabledView", &Probe::disabledView, FunctionTypes::View, this),
         std::make_tuple("eventView", &Probe::eventView, FunctionTypes::View, this),
         std::make_tuple("valueView", &Probe::valueView, FunctionTypes::View, this),
-        std::make_tuple("createView", &Probe::createView, FunctionTypes::View, this));
+        std::make_tuple("createView", &Probe::createView, FunctionTypes::View, this),
+        std::make_tuple("stringSwapView", &Probe::stringSwapView, FunctionTypes::View, this),
+        std::make_tuple("tupleMoveView", &Probe::tupleMoveView, FunctionTypes::View, this));
     }
   };
 
@@ -1159,4 +1208,33 @@ TEST_CASE("Native variable enrolled in a mutable frame stays guarded in a static
     CHECK(probePtr->enrolled() == 1);
   }
   CHECK(probePtr->enrolled() == 0); // The failure reverts the earlier native write.
+}
+
+TEST_CASE("Native static SafeVariable swaps fail without terminating", "[integration][static-capability][static-capability-native]") {
+  using namespace TStaticCapabilityNative;
+  for (const char* method : {"stringSwapView", "tupleMoveView"}) {
+    CAPTURE(method);
+    const pid_t child = fork();
+    REQUIRE(child >= 0);
+    if (child == 0) {
+      alarm(8);
+      try {
+        Fixture fixture;
+        auto probe = std::make_unique<Probe>();
+        Probe* probePtr = probe.get();
+        fixture.addNative(native, std::move(probe));
+        addEvm(fixture, evmCaller, staticNativeCaller(native, method));
+        const auto result = fixture.call(evmCaller, 0);
+        _exit(!result.succeeded && probePtr->label().empty() && probePtr->tupleValue() == 0 ? 0 : 42);
+      } catch (...) {
+        _exit(43);
+      }
+    }
+    int status = 0;
+    pid_t waited;
+    do { waited = waitpid(child, &status, 0); } while (waited == -1 && errno == EINTR);
+    REQUIRE(waited == child);
+    REQUIRE(WIFEXITED(status));
+    CHECK(WEXITSTATUS(status) == 0);
+  }
 }
