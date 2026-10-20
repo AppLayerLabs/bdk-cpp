@@ -1276,8 +1276,28 @@ namespace TStaticCapabilityNative {
       registerContractFunctions();
     }
 
+    Probe(const Address& self, const DB& db)
+      : DynamicContract(self, db) {
+      enrolled_ = UintConv::bytesToUint256(db.get(std::string("enrolled_"), getDBPrefix()));
+      disabled_ = UintConv::bytesToUint256(db.get(std::string("disabled_"), getDBPrefix()));
+      enrolled_.commit();
+      enrolled_.enableRegister();
+      disabled_.commit();
+      registerContractFunctions();
+    }
+
+    DBBatch dump() const override {
+      DBBatch batch = BaseContract::dump();
+      batch.push_back(StrConv::stringToBytes("enrolled_"),
+                      UintConv::uint256ToBytes(enrolled_.get()), getDBPrefix());
+      batch.push_back(StrConv::stringToBytes("disabled_"),
+                      UintConv::uint256ToBytes(disabled_.get()), getDBPrefix());
+      return batch;
+    }
+
     uint256_t enrolled() const { return enrolled_.get(); }
     uint256_t disabled() const { return disabled_.get(); }
+    bool hasTransientHost() const { return host_ != nullptr; }
     const std::string& label() const { return label_.get(); }
     uint256_t tupleValue() const { return std::get<0>(tuple_.raw()); }
     void enroll() { enrolled_ += uint256_t(1); }
@@ -1330,6 +1350,12 @@ namespace TStaticCapabilityNative {
       other->disabled_ += uint256_t(1);
       return other->disabled();
     }
+    uint256_t crossCommitView() const {
+      auto* other = host_->getContract<Probe>(otherNative);
+      other->enrolled_.commit();
+      return other->enrolled();
+    }
+    void abort() { throw DynamicException("StaticCapabilityForcedOuterFailure"); }
     uint256_t commitView() const {
       const_cast<SafeUint256_t&>(enrolled_).commit();
       return 1;
@@ -1365,6 +1391,8 @@ namespace TStaticCapabilityNative {
         std::make_tuple("crossReadView", &Probe::crossReadView, FunctionTypes::View, this),
         std::make_tuple("crossWriteView", &Probe::crossWriteView, FunctionTypes::View, this),
         std::make_tuple("crossDisabledView", &Probe::crossDisabledView, FunctionTypes::View, this),
+        std::make_tuple("crossCommitView", &Probe::crossCommitView, FunctionTypes::View, this),
+        std::make_tuple("abort", &Probe::abort, FunctionTypes::NonPayable, this),
         std::make_tuple("commitView", &Probe::commitView, FunctionTypes::View, this),
         std::make_tuple("revertView", &Probe::revertView, FunctionTypes::View, this),
         std::make_tuple("enableView", &Probe::enableView, FunctionTypes::View, this),
@@ -1489,6 +1517,104 @@ TEST_CASE("Native static view cannot mutate another registration-disabled contra
   const auto result = fixture.call(evmCaller, 0);
   CHECK_FALSE(result.succeeded);
   CHECK(otherPtr->disabled() == 0);
+}
+
+TEST_CASE("Cross-owner static lifecycle preserves native dump reload and replay", "[integration][static-capability][static-capability-native-cross-owner]") {
+  using namespace TStaticCapabilityNative;
+
+  auto attach = [](Fixture& fixture, std::unique_ptr<Probe> target) {
+    Probe* pointer = target.get();
+    fixture.addNative(native, std::make_unique<Probe>());
+    fixture.addNative(otherNative, std::move(target));
+    addEvm(fixture, evmCaller, staticNativeCaller(native, "crossCommitView"));
+    return pointer;
+  };
+
+  // The outer mutable call enrolls B's undo copy, then A's on-chain STATICCALL
+  // reaches B through getContract after B's transient host pointer has cleared.
+  // A final native exception forces a full rollback in both old and fixed code.
+  auto attack = [](Fixture& fixture, Probe* target) {
+    Gas enrollGas(3'000'000);
+    const Bytes enrollInput = selectorInput("enroll");
+    EncodedCallMessage enroll(sender, otherNative, enrollGas, uint256_t(0), enrollInput);
+    Gas staticGas(3'000'000);
+    const Bytes empty;
+    EncodedCallMessage invoke(sender, evmCaller, staticGas, uint256_t(0), empty);
+    Gas abortGas(3'000'000);
+    const Bytes abortInput = selectorInput("abort");
+    EncodedCallMessage abort(sender, native, abortGas, uint256_t(0), abortInput);
+    bool childRejected = false;
+    bool outerFailed = false;
+    {
+      ContractHost host(fixture.vm.get(), fixture.chain.testStorage(), Hash{}, fixture.context);
+      REQUIRE_NOTHROW(host.execute(enroll));
+      REQUIRE(target->enrolled() == 1);
+      CHECK_FALSE(target->hasTransientHost());
+      try { host.execute(invoke); } catch (const std::exception&) { childRejected = true; }
+      try { host.execute(abort); } catch (const std::exception&) { outerFailed = true; }
+    }
+    CHECK(outerFailed);
+    CHECK(childRejected);
+    CHECK(target->enrolled() == 0);
+    CHECK(fixture.context.getEvents().empty());
+    CHECK(fixture.chain.testStorage().events().getEvents(
+      {.fromBlock = 1, .toBlock = 1}, 100).empty());
+  };
+
+  Fixture fixture;
+  Probe* target = attach(fixture, std::make_unique<Probe>(otherNative));
+  const auto beforePath = fixture.root.path / "native-lifecycle-before";
+  const auto afterPath = fixture.root.path / "native-lifecycle-after";
+  {
+    DB before(beforePath);
+    REQUIRE(before.putBatch(target->dump()));
+  }
+
+  attack(fixture, target);
+  {
+    DB after(afterPath);
+    REQUIRE(after.putBatch(target->dump()));
+  }
+  {
+    const DB before(beforePath);
+    const DB after(afterPath);
+    CHECK(sameSnapshotPrefix(before, after, target->getDBPrefix()));
+    Probe reloaded(otherNative, after);
+    CHECK(reloaded.enrolled() == 0);
+    CHECK(reloaded.disabled() == 0);
+  }
+
+  // Load the pre-attack native dump into fresh contracts and replay the same
+  // calls. This is a native test-fixture dump/load replay, not a State restart.
+  Fixture replay;
+  Probe* replayTarget = nullptr;
+  {
+    const DB before(beforePath);
+    replayTarget = attach(replay, std::make_unique<Probe>(otherNative, before));
+  }
+  attack(replay, replayTarget);
+  const auto replayPath = replay.root.path / "native-lifecycle-replayed";
+  {
+    DB replayed(replayPath);
+    REQUIRE(replayed.putBatch(replayTarget->dump()));
+  }
+  {
+    const DB before(beforePath);
+    const DB after(afterPath);
+    const DB replayed(replayPath);
+    CHECK(sameSnapshotPrefix(before, replayed, replayTarget->getDBPrefix()));
+    CHECK(sameSnapshotPrefix(after, replayed, replayTarget->getDBPrefix()));
+  }
+
+  // A later mutable sibling may still emit, and its first log index is zero.
+  for (Fixture* sibling : {&fixture, &replay}) {
+    const auto emitted = sibling->callNative(native, 0, selectorInput("eventView"));
+    CHECK(emitted.succeeded);
+    const auto events = sibling->chain.testStorage().events().getEvents(
+      {.fromBlock = 1, .toBlock = 1}, 100);
+    REQUIRE(events.size() == 1);
+    CHECK(events.front().getLogIndex() == 0);
+  }
 }
 
 TEST_CASE("Native static view cannot change SafeVariable lifecycle", "[integration][static-capability][static-capability-native-lifecycle]") {
