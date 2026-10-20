@@ -5,6 +5,7 @@
 #include "../../sdktestsuite.hpp"
 #include "contract/templates/simplecontract.h"
 #include "contract/variables/safeuint.h"
+#include "contract/variables/safevector.h"
 #include "core/blockchain.h"
 #include "evmone/evmone.h"
 
@@ -1774,5 +1775,119 @@ TEST_CASE("Native static SafeVariable swaps fail without terminating", "[integra
     REQUIRE(waited == child);
     REQUIRE(WIFEXITED(status));
     CHECK(WEXITSTATUS(status) == 0);
+  }
+}
+
+namespace TStaticVectorLifecycleEdge {
+  using namespace TNativeValueEvmCall;
+  constexpr Address native = bytes::hex("0x000000000000000000000000000000000000c201");
+  constexpr Address evmCaller = bytes::hex("0x000000000000000000000000000000000000c202");
+  constexpr Address evmReader = bytes::hex("0x000000000000000000000000000000000000c203");
+
+  struct Probe : DynamicContract {
+    SafeVector<uint256_t> values_{this};
+
+    Probe() : DynamicContract("StaticVectorLifecycleProbe", native, sender, 1) {
+      values_.commit();
+      values_.enableRegister();
+      registerContractFunctions();
+    }
+
+    std::size_t size() const { return values_.get().size(); }
+    uint256_t first() const { return values_.get().at(0); }
+    void appendFirst() { values_.push_back(uint256_t(11)); }
+    void appendSibling() { values_.push_back(uint256_t(22)); }
+    uint256_t sizeView() const { return values_.get().size(); }
+    uint256_t commitView() const {
+      const_cast<SafeVector<uint256_t>&>(values_).commit();
+      return 1;
+    }
+    uint256_t revertView() const {
+      const_cast<SafeVector<uint256_t>&>(values_).revert();
+      return 1;
+    }
+
+  protected:
+    void registerContractFunctions() override {
+      registerMemberFunctions(
+        std::make_tuple("appendFirst", &Probe::appendFirst, FunctionTypes::NonPayable, this),
+        std::make_tuple("appendSibling", &Probe::appendSibling, FunctionTypes::NonPayable, this),
+        std::make_tuple("sizeView", &Probe::sizeView, FunctionTypes::View, this),
+        std::make_tuple("commitView", &Probe::commitView, FunctionTypes::View, this),
+        std::make_tuple("revertView", &Probe::revertView, FunctionTypes::View, this));
+    }
+  };
+
+  Bytes selectorInput(const char* function) {
+    const auto selector = UintConv::uint32ToBytes(ABI::FunctorEncoder::encode<>(function).value);
+    return Bytes(selector.begin(), selector.end());
+  }
+
+  Bytes staticNativeCaller(const char* function) {
+    const auto selector = selectorInput(function);
+    Bytes code{0x63};
+    code.insert(code.end(), selector.begin(), selector.end());
+    code.insert(code.end(), {0x60, 0xe0, 0x1b, 0x5f, 0x52,
+                             0x5f, 0x5f, 0x60, 0x04, 0x5f, 0x73});
+    code.insert(code.end(), native.begin(), native.end());
+    code.insert(code.end(), {0x5a, 0xfa, 0x00});
+    return code;
+  }
+
+  void addStaticEvm(Fixture& fixture, const Address& address, const char* function) {
+    const Bytes code = staticNativeCaller(function);
+    auto sharedCode = std::make_shared<Bytes>(code);
+    auto account = NonNullUniquePtr<Account>(uint256_t(0), uint64_t(1));
+    account->contractType = ContractType::EVM;
+    account->code = sharedCode;
+    account->codeHash = Utils::sha3(code);
+    fixture.accounts.emplace(address, std::move(account));
+    fixture.evmContracts.emplace(Utils::sha3(code), std::move(sharedCode));
+  }
+}
+
+TEST_CASE("Offline EVM STATICCALL native SafeVector lifecycle preserves outer undo and later mutable sibling",
+          "[integration][static-capability][static-capability-vector-edge]") {
+  using namespace TStaticVectorLifecycleEdge;
+  for (const char* method : {"commitView", "revertView"}) {
+    CAPTURE(method);
+    Fixture fixture;
+    auto probe = std::make_unique<Probe>();
+    Probe* probePtr = probe.get();
+    fixture.addNative(native, std::move(probe));
+    addStaticEvm(fixture, evmCaller, method);
+    addStaticEvm(fixture, evmReader, "sizeView");
+
+    Gas firstGas(3'000'000);
+    const Bytes firstInput = selectorInput("appendFirst");
+    EncodedCallMessage first(sender, native, firstGas, uint256_t(0), firstInput);
+    Gas readGas(3'000'000);
+    const Bytes empty;
+    EncodedCallMessage read(sender, evmReader, readGas, uint256_t(0), empty);
+    Gas staticGas(3'000'000);
+    EncodedCallMessage invoke(sender, evmCaller, staticGas, uint256_t(0), empty);
+    {
+      ContractHost host(fixture.vm.get(), fixture.chain.testStorage(), Hash{}, fixture.context);
+      REQUIRE_NOTHROW(host.execute(first));
+      REQUIRE(probePtr->size() == 1);
+      CHECK(probePtr->first() == 11);
+      CHECK_NOTHROW(host.execute(read)); // A static read is still permitted.
+      CHECK(probePtr->size() == 1);
+      CHECK_THROWS(host.execute(invoke)); // The failure poisons the whole native transaction.
+      CHECK(probePtr->size() == 1); // Lifecycle guard must act before undo is drained.
+      if (probePtr->size() == 1) CHECK(probePtr->first() == 11);
+    }
+    CHECK(probePtr->size() == 0); // The prior mutable append must roll back.
+    CHECK(fixture.context.getEvents().empty());
+
+    Gas siblingGas(3'000'000);
+    const Bytes siblingInput = selectorInput("appendSibling");
+    EncodedCallMessage sibling(sender, native, siblingGas, uint256_t(0), siblingInput);
+    {
+      ContractHost host(fixture.vm.get(), fixture.chain.testStorage(), Hash{}, fixture.context);
+      REQUIRE_NOTHROW(host.execute(sibling));
+    }
+    CHECK(probePtr->size() == 1); // No capability or registration state leaked.
+    if (probePtr->size() == 1) CHECK(probePtr->first() == 22);
   }
 }
