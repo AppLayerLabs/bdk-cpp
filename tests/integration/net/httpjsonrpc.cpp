@@ -132,14 +132,15 @@ TEST_CASE("Code RPC exposes the same native and EVM bytes as state",
 
   const auto cppBefore = sdk.getState().getCppContracts();
   const auto evmBefore = sdk.getState().getEvmContracts();
+  const Address owner = sdk.getChainOwnerAccount().address;
   Gas successGas(1'000'000);
   const Bytes input;
-  EncodedStaticCallMessage success(sdk.getChainOwnerAccount().address, evm, successGas, input);
+  EncodedStaticCallMessage success(owner, evm, successGas, input);
   Bytes expected(32, 0);
   std::copy_n(nativeBytes.begin(), 8, expected.begin());
   REQUIRE(sdk.getState().ethCall(success) == expected);
   Gas failureGas(1'000'000);
-  EncodedStaticCallMessage failure(sdk.getChainOwnerAccount().address, failing, failureGas, input);
+  EncodedStaticCallMessage failure(owner, failing, failureGas, input);
   REQUIRE_THROWS(sdk.getState().ethCall(failure));
   REQUIRE(sdk.getState().getCppContracts() == cppBefore);
   REQUIRE(sdk.getState().getEvmContracts() == evmBefore);
