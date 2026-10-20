@@ -11,8 +11,104 @@ See the LICENSE.txt file in the project root for more information.
 
 #include "bytes/hex.h"
 
+TEST_CASE("Account observations preserve absence [account-presence]", "[unit][contract][account-presence]") {
+  ExecutionContext::Accounts accounts;
+  ExecutionContext::Storage storage;
+  ExecutionContext::Contracts contracts;
+  ExecutionContext::EVMContracts code;
+  const Address absent = bytes::hex("0x1000000000000000000000000000000000000001");
+  const Address present = bytes::hex("0x1000000000000000000000000000000000000002");
+  accounts.emplace(present, Account{});
+  const Bytes original = accounts.at(present)->serialize();
+  auto context = ExecutionContext::Builder().accounts(accounts).storage(storage)
+    .contracts(contracts).evmContracts(code).build();
+
+  REQUIRE_FALSE(context.accountExists(absent));
+  REQUIRE(context.getAccount(absent).getBalance() == uint256_t(0));
+  REQUIRE(context.getAccount(absent).getNonce() == 0);
+  REQUIRE(context.getAccount(absent).getCodeHash() == Hash{});
+  REQUIRE(context.getAccount(absent).getCode().empty());
+  REQUIRE(context.getAccount(absent).getContractType() == ContractType::NOT_A_CONTRACT);
+  REQUIRE_FALSE(context.accountExists(absent));
+  REQUIRE(accounts.size() == 1);
+  REQUIRE(accounts.at(present)->serialize() == original);
+  context.commit();
+  REQUIRE_FALSE(accounts.contains(absent));
+  REQUIRE(accounts.contains(present));
+  REQUIRE(storage.empty());
+  REQUIRE(contracts.empty());
+  REQUIRE(code.empty());
+}
+
+TEST_CASE("Transfers journal account presence [account-presence]", "[unit][contract][account-presence]") {
+  ExecutionContext::Accounts accounts;
+  ExecutionContext::Storage storage;
+  ExecutionContext::Contracts contracts;
+  ExecutionContext::EVMContracts code;
+  const Address sender = bytes::hex("0x2000000000000000000000000000000000000001");
+  const Address absent = bytes::hex("0x2000000000000000000000000000000000000002");
+  const Address empty = bytes::hex("0x2000000000000000000000000000000000000003");
+  accounts.emplace(sender, Account(100, 7));
+  accounts.emplace(empty, Account{});
+  const Bytes emptyBefore = accounts.at(empty)->serialize();
+  auto context = ExecutionContext::Builder().accounts(accounts).storage(storage)
+    .contracts(contracts).evmContracts(code).build();
+
+  SECTION("zero and insufficient amounts do not create a recipient") {
+    context.transferBalance(sender, absent, uint256_t(0));
+    REQUIRE_FALSE(accounts.contains(absent));
+    REQUIRE_THROWS(context.transferBalance(sender, absent, uint256_t(101)));
+    REQUIRE_FALSE(accounts.contains(absent));
+    REQUIRE(accounts.at(sender)->balance == uint256_t(100));
+    context.transferBalance(sender, sender, uint256_t(20));
+    REQUIRE(accounts.at(sender)->balance == uint256_t(100));
+  }
+  SECTION("new recipient is visible and removed on checkpoint rollback") {
+    {
+      auto checkpoint = context.checkpoint();
+      context.transferBalance(sender, absent, uint256_t(20));
+      REQUIRE(accounts.contains(absent));
+      REQUIRE(accounts.at(absent)->balance == uint256_t(20));
+      REQUIRE(accounts.at(sender)->balance == uint256_t(80));
+      checkpoint.revert();
+    }
+    REQUIRE_FALSE(accounts.contains(absent));
+    REQUIRE(accounts.at(sender)->balance == uint256_t(100));
+    REQUIRE(accounts.at(empty)->serialize() == emptyBefore);
+    REQUIRE(storage.empty());
+    REQUIRE(contracts.empty());
+    REQUIRE(code.empty());
+  }
+  SECTION("existing empty recipient remains after rollback") {
+    auto checkpoint = context.checkpoint();
+    context.transferBalance(sender, empty, uint256_t(20));
+    REQUIRE(accounts.at(empty)->balance == uint256_t(20));
+    checkpoint.revert();
+    REQUIRE(accounts.contains(empty));
+    REQUIRE(accounts.at(empty)->serialize() == emptyBefore);
+    REQUIRE(accounts.at(sender)->balance == uint256_t(100));
+  }
+  SECTION("creation survives commit") {
+    context.transferBalance(sender, absent, uint256_t(20));
+    context.commit();
+    REQUIRE(accounts.contains(absent));
+    REQUIRE(accounts.at(absent)->balance == uint256_t(20));
+    REQUIRE(accounts.at(sender)->balance == uint256_t(80));
+  }
+  SECTION("amount aliased to sender balance is transferred exactly") {
+    context.transferBalance(sender, absent, context.getAccount(sender).getBalance());
+    REQUIRE(accounts.at(sender)->balance == uint256_t(0));
+    REQUIRE(accounts.at(absent)->balance == uint256_t(100));
+  }
+  SECTION("self transfer with aliased amount conserves balance") {
+    context.transferBalance(sender, sender, context.getAccount(sender).getBalance());
+    REQUIRE(accounts.at(sender)->balance == uint256_t(100));
+    REQUIRE(accounts.size() == 2);
+  }
+}
+
 static inline void addAccount(ExecutionContext& context, View<Address> address, const Account& account) {
-  auto pointer = context.getAccount(address);
+  auto pointer = context.createAccount(address);
   pointer.setBalance(account.balance);
   pointer.setNonce(account.nonce);
   pointer.setCode(account.code, account.codeHash);

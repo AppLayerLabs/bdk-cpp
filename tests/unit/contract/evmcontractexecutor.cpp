@@ -49,8 +49,8 @@ struct NoOpObserver {
 template<typename Observer>
 struct MockedEnvironment {
   MockedEnvironment(Observer observer)
-    : vm(evmc_create_evmone(), evmc_destroy), storage(), accounts(), context(ExecutionContext::Builder().storage(storage).accounts(accounts).evmContracts(evmContracts).build()),
-      executor(AnyEncodedMessageHandler::from(*this), context, vm.get()) {}
+    : vm(evmc_create_evmone(), evmc_destroy), storage(), accounts(), context(ExecutionContext::Builder().storage(storage).accounts(accounts).contracts(contracts).evmContracts(evmContracts).build()),
+      executor(AnyEncodedMessageHandler::from(*this), context, vm.get(), IndexingMode::RPC_TRACE) {}
 
   MockedEnvironment() : MockedEnvironment(NoOpObserver{}) {}
 
@@ -73,6 +73,7 @@ struct MockedEnvironment {
   std::unique_ptr<evmc_vm, void(*)(evmc_vm*)> vm;
   ExecutionContext::Storage storage;
   ExecutionContext::Accounts accounts;
+  ExecutionContext::Contracts contracts;
   ExecutionContext::EVMContracts evmContracts;
   ExecutionContext context;
   EvmContractExecutor executor;
@@ -362,5 +363,132 @@ TEST_CASE(
     REQUIRE(result.output_data != nullptr);
     REQUIRE(result.output_data[0] == 0x5a);
   }
+}
+
+TEST_CASE("EVM account callbacks preserve absent and present-empty membership",
+          "[unit][contract][account-presence]") {
+  TEvmCallKindTotality::Fixture fixture;
+  const Address absent = bytes::hex("0x3000000000000000000000000000000000000001");
+  const Address empty = bytes::hex("0x3000000000000000000000000000000000000002");
+  fixture.accounts.emplace(empty, Account{});
+  const Bytes emptyBefore = fixture.accounts.at(empty)->serialize();
+  const auto evmcAbsent = bytes::cast<evmc_address>(absent);
+  const auto evmcEmpty = bytes::cast<evmc_address>(empty);
+  uint8_t buffer[1]{};
+
+  REQUIRE_FALSE(fixture.executor.account_exists(evmcAbsent));
+  REQUIRE(fixture.executor.account_exists(evmcEmpty));
+  REQUIRE(fixture.executor.get_balance(evmcAbsent) == evmc::uint256be{});
+  REQUIRE(fixture.executor.get_code_size(evmcAbsent) == 0);
+  REQUIRE(fixture.executor.get_code_hash(evmcAbsent) == evmc::bytes32{});
+  REQUIRE(fixture.executor.copy_code(evmcAbsent, 0, buffer, sizeof(buffer)) == 0);
+  REQUIRE(fixture.executor.get_code_hash(evmcEmpty) == evmc::bytes32{});
+  REQUIRE_FALSE(fixture.executor.account_exists(evmcAbsent));
+  REQUIRE(fixture.executor.account_exists(evmcEmpty));
+  REQUIRE_FALSE(fixture.accounts.contains(absent));
+  REQUIRE(fixture.accounts.at(empty)->serialize() == emptyBefore);
+  REQUIRE(fixture.storage.size() == 1);
+  REQUIRE(fixture.evmContracts.empty());
+  REQUIRE(fixture.context.getEvents().empty());
+}
+
+
+namespace TAccountPresenceHost {
+  constexpr Address missingAddress = bytes::hex("0x1292837465564738291011121314151617181920");
+
+  struct Fixture {
+    ExecutionContext::Storage storage;
+    ExecutionContext::Accounts accounts;
+    ExecutionContext::Contracts contracts;
+    ExecutionContext::EVMContracts evmContracts;
+    ExecutionContext context;
+    EvmContractExecutor executor;
+
+    Fixture()
+      : context(ExecutionContext::Builder()
+          .storage(storage).accounts(accounts).contracts(contracts).evmContracts(evmContracts)
+          .blockGasLimit(1000000).blockNumber(1).blockTimestamp(1).txIndex(0)
+          .blockCoinbase(Address{}).txOrigin(ORIGIN_ADDRESS)
+          .blockHash(Hash{}).txHash(Hash{}).chainId(uint256_t(1)).txGasPrice(uint256_t(0))
+          .build()),
+        executor(context, nullptr, IndexingMode::RPC_TRACE) {}
+  };
+}
+
+TEST_CASE(
+  "EVM host account observations preserve missing membership",
+  "[unit][contract][account-presence]"
+) {
+  using namespace TAccountPresenceHost;
+  Fixture fixture;
+  const auto address = bytes::cast<evmc::address>(missingAddress);
+  REQUIRE_FALSE(fixture.accounts.contains(missingAddress));
+  REQUIRE_FALSE(fixture.executor.account_exists(address));
+
+  SECTION("balance") {
+    REQUIRE(fixture.executor.get_balance(address) == evmc::uint256be{});
+  }
+  SECTION("code size") {
+    REQUIRE(fixture.executor.get_code_size(address) == 0);
+  }
+  SECTION("code hash") {
+    REQUIRE(fixture.executor.get_code_hash(address) == evmc::bytes32{});
+  }
+  SECTION("code copy") {
+    uint8_t buffer[3]{0x91, 0x92, 0x93};
+    REQUIRE(fixture.executor.copy_code(address, 0, buffer, sizeof(buffer)) == 0);
+    REQUIRE(buffer[0] == 0x91);
+    REQUIRE(buffer[1] == 0x92);
+    REQUIRE(buffer[2] == 0x93);
+  }
+
+  REQUIRE_FALSE(fixture.accounts.contains(missingAddress));
+  REQUIRE(fixture.accounts.empty());
+  REQUIRE(fixture.storage.empty());
+  REQUIRE(fixture.contracts.empty());
+  REQUIRE(fixture.evmContracts.empty());
+  REQUIRE(fixture.context.getEvents().empty());
+}
+
+TEST_CASE(
+  "EVM host account observations preserve existing empty membership",
+  "[unit][contract][account-presence]"
+) {
+  using namespace TAccountPresenceHost;
+  Fixture fixture;
+  fixture.accounts.emplace(missingAddress, NonNullUniquePtr<Account>());
+  const auto address = bytes::cast<evmc::address>(missingAddress);
+  REQUIRE(fixture.executor.account_exists(address));
+  REQUIRE(fixture.executor.get_balance(address) == evmc::uint256be{});
+  REQUIRE(fixture.executor.get_code_size(address) == 0);
+  REQUIRE(fixture.executor.get_code_hash(address) == evmc::bytes32{});
+  REQUIRE(fixture.accounts.contains(missingAddress));
+  REQUIRE(fixture.accounts.size() == 1);
+  const auto& account = *fixture.accounts.at(missingAddress);
+  REQUIRE(account.balance == uint256_t(0));
+  REQUIRE(account.nonce == 0);
+  REQUIRE(account.codeHash == Hash{});
+  REQUIRE(account.code == nullptr);
+  REQUIRE(account.contractType == ContractType::NOT_A_CONTRACT);
+}
+
+TEST_CASE(
+  "EVM static call to missing code leaves destination absent",
+  "[unit][contract][account-presence]"
+) {
+  MockedEnvironment env;
+  env.accounts.emplace(ORIGIN_ADDRESS, NonNullUniquePtr<Account>(uint256_t(17), uint64_t(3)));
+  REQUIRE_FALSE(env.accounts.contains(TAccountPresenceHost::missingAddress));
+  Gas gas(100000);
+  EncodedStaticCallMessage message(ORIGIN_ADDRESS, TAccountPresenceHost::missingAddress, gas, Bytes{});
+  const Bytes output = env.executor.execute(message);
+  REQUIRE(output.empty());
+  REQUIRE_FALSE(env.accounts.contains(TAccountPresenceHost::missingAddress));
+  REQUIRE(env.accounts.size() == 1);
+  REQUIRE(env.accounts.at(ORIGIN_ADDRESS)->balance == uint256_t(17));
+  REQUIRE(env.accounts.at(ORIGIN_ADDRESS)->nonce == 3);
+  REQUIRE(env.storage.empty());
+  REQUIRE(env.evmContracts.empty());
+  REQUIRE(env.context.getEvents().empty());
 }
 

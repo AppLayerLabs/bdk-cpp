@@ -138,7 +138,7 @@ void EvmContractExecutor::createContractImpl(auto& msg, ExecutionContext& contex
   Bytes code = executeEvmcMessage(vm, &evmc::Host::get_interface(), host.to_context(),
     makeEvmcMessage(msg, depth, contractAddress), msg.gas(), msg.code());
 
-  auto account = context.getAccount(contractAddress);
+  auto account = context.createAccount(contractAddress);
   auto codeHash = Utils::sha3(code);
   auto contract = this->context_.checkEVMContract(codeHash, code);
   if (contract == nullptr) {
@@ -194,7 +194,7 @@ Address EvmContractExecutor::execute(EncodedCreateMessage& msg) {
   const Address contractAddress = generateContractAddress(account.getNonce(), msg.from());
   createContractImpl(msg, context_, contractAddress, vm_, *this, ++depth_);
   if (account.getContractType() != ContractType::NOT_A_CONTRACT) {
-    account.setNonce(account.getNonce() + 1);
+    context_.createAccount(msg.from()).setNonce(account.getNonce() + 1);
   }
   return contractAddress;
 }

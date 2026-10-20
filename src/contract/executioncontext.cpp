@@ -10,8 +10,30 @@ void ExecutionContext::addEvent(View<Address> address, View<Bytes> data, std::ve
 }
 
 
-ExecutionContext::AccountPointer ExecutionContext::getAccount(View<Address> accountAddress) {
-  return ExecutionContext::AccountPointer(*accounts_[accountAddress], transactions_);
+ExecutionContext::AccountView ExecutionContext::getAccount(View<Address> accountAddress) const {
+  const auto it = accounts_.find(accountAddress);
+  return AccountView(it == accounts_.end() ? nullptr : it->second.get());
+}
+
+ExecutionContext::AccountPointer ExecutionContext::createAccount(View<Address> accountAddress) {
+  const Address address(accountAddress);
+  const auto [it, inserted] = accounts_.try_emplace(address);
+  if (inserted) {
+    try {
+      // Field undo records are pushed afterwards, so rollback restores fields
+      // before removing a newly created account.
+      auto undo = transactional::BasicTransactional(accounts_, [address](auto& accounts) {
+        accounts.erase(address);
+      });
+      transactions_.push(transactional::AnyTransactional(std::move(undo)));
+    } catch (...) {
+      // Constructing or pushing the undo record can allocate. Its temporary
+      // may already have erased the entry; erase is safe in either case.
+      accounts_.erase(address);
+      throw;
+    }
+  }
+  return AccountPointer(*it->second, transactions_);
 }
 
 BaseContract& ExecutionContext::getContract(View<Address> contractAddress) {
@@ -56,21 +78,12 @@ std::shared_ptr<Bytes> ExecutionContext::checkEVMContract(const Hash& codeHash, 
   return itContract->second;
 }
 
-Account& ExecutionContext::getMutableAccount(View<Address> accountAddress) {
-  const auto iterator = accounts_.find(accountAddress);
-
-  if (iterator == accounts_.end()) {
-    throw DynamicException("account not found");
-  }
-
-  return *iterator->second;
-}
-
 bool ExecutionContext::accountExists(View<Address> accountAddress) const {
   return accounts_.contains(accountAddress);
 }
 
 void ExecutionContext::addContract(View<Address> address, std::unique_ptr<BaseContract> contract) {
+  auto checkpoint = this->checkpoint();
   if (contract == nullptr) {
     throw DynamicException("attempt to insert null contract");
   }
@@ -81,11 +94,17 @@ void ExecutionContext::addContract(View<Address> address, std::unique_ptr<BaseCo
     throw DynamicException("contract already exists");
   }
 
-  auto account = getAccount(address);
+  try {
+    notifyNewContract(iterator->first, iterator->second.get());
+  } catch (...) {
+    contracts_.erase(address);
+    throw;
+  }
+
+  auto account = createAccount(address);
   account.setNonce(1);
   account.setContractType(ContractType::CPP);
-
-  notifyNewContract(iterator->first, iterator->second.get());
+  checkpoint.commit();
 }
 
 void ExecutionContext::notifyNewContract(View<Address> address, BaseContract* contract) {
@@ -97,15 +116,23 @@ void ExecutionContext::notifyNewContract(View<Address> address, BaseContract* co
 }
 
 void ExecutionContext::transferBalance(View<Address> fromAddress, View<Address> toAddress, const uint256_t& amount) {
-  auto sender = getAccount(fromAddress);
-  auto recipient = getAccount(toAddress);
+  // The caller may pass a reference to an account's balance. Preserve the
+  // requested value before changing that balance or constructing a recipient.
+  const uint256_t value = amount;
+  const uint256_t senderBalance = getAccount(fromAddress).getBalance();
 
-  if (sender.getBalance() < amount) {
+  if (senderBalance < value) {
     throw DynamicException("ExecutionContext::transferBalance(): insufficient funds");
   }
 
-  sender.setBalance(sender.getBalance() - amount);
-  recipient.setBalance(recipient.getBalance() + amount);
+  if (value == 0 || fromAddress == toAddress) {
+    return;
+  }
+
+  auto sender = createAccount(fromAddress);
+  auto recipient = createAccount(toAddress);
+  sender.setBalance(senderBalance - value);
+  recipient.setBalance(recipient.getBalance() + value);
 }
 
 void ExecutionContext::store(View<Address> addr, View<Hash> slot, View<Hash> data) {
@@ -135,6 +162,32 @@ void ExecutionContext::revert() {
 
 ExecutionContext::Checkpoint ExecutionContext::checkpoint() {
   return ExecutionContext::Checkpoint(transactions_);
+}
+
+const Account& ExecutionContext::AccountView::account() const {
+  static const Account empty;
+  return account_ == nullptr ? empty : *account_;
+}
+
+const uint256_t& ExecutionContext::AccountView::getBalance() const {
+  return account().balance;
+}
+
+uint64_t ExecutionContext::AccountView::getNonce() const {
+  return account().nonce;
+}
+
+View<Hash> ExecutionContext::AccountView::getCodeHash() const {
+  return account().codeHash;
+}
+
+View<Bytes> ExecutionContext::AccountView::getCode() const {
+  const auto& code = account().code;
+  return code == nullptr ? ExecutionContext::emptyBytes : *code;
+}
+
+ContractType ExecutionContext::AccountView::getContractType() const {
+  return account().contractType;
 }
 
 ExecutionContext::AccountPointer::AccountPointer(Account& account, std::stack<transactional::AnyTransactional>& transactions)

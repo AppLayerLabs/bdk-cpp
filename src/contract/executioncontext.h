@@ -22,6 +22,8 @@ public:
 
   class AccountPointer;
 
+  class AccountView;
+
   using EVMContracts = boost::unordered_flat_map<Hash, std::shared_ptr<Bytes>, SafeHash, SafeCompare>;
 
   static constexpr Bytes emptyBytes = {};
@@ -79,7 +81,9 @@ public:
 
   bool accountExists(View<Address> accountAddress) const;
 
-  AccountPointer getAccount(View<Address> accountAddress);
+  AccountView getAccount(View<Address> accountAddress) const;
+
+  AccountPointer createAccount(View<Address> accountAddress);
 
   BaseContract& getContract(View<Address> contractAddress);
 
@@ -106,8 +110,6 @@ public:
   Checkpoint checkpoint();
 
 private:
-  Account& getMutableAccount(View<Address> accountAddress);
-
   Accounts& accounts_;
   Storage& storage_;
   Contracts& contracts_;
@@ -125,6 +127,26 @@ private:
   size_t eventIndex_ = 0;
   std::vector<Event> events_;
   std::stack<transactional::AnyTransactional> transactions_;
+};
+
+class ExecutionContext::AccountView {
+public:
+  explicit AccountView(const Account* account) : account_(account) {}
+
+  const uint256_t& getBalance() const;
+
+  uint64_t getNonce() const;
+
+  View<Hash> getCodeHash() const;
+
+  View<Bytes> getCode() const;
+
+  ContractType getContractType() const;
+
+private:
+  const Account& account() const;
+
+  const Account* account_;
 };
 
 class ExecutionContext::AccountPointer {

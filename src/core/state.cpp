@@ -1224,7 +1224,11 @@ void State::processTransaction(
   const TxBlock& tx, const uint64_t& txIndex, const Hash& blockHash, const Hash& randomnessHash,
   bool& succeeded, uint64_t& gasUsed
 ) {
-  Account& accountFrom = *this->accounts_[tx.getFrom()];
+  const auto accountIt = this->accounts_.find(tx.getFrom());
+  if (accountIt == this->accounts_.end()) {
+    throw DynamicException("Transaction sender account not found");
+  }
+  Account& accountFrom = *accountIt->second;
   auto& fromNonce = accountFrom.nonce;
   auto& fromBalance = accountFrom.balance;
   if (fromBalance < (tx.getValue() + tx.getGasLimit() * tx.getMaxFeePerGas())) {

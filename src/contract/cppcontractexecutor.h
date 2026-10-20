@@ -187,7 +187,7 @@ private:
       });
     }
     if (account.getContractType() != ContractType::NOT_A_CONTRACT) {
-      account.setNonce(account.getNonce() + 1);
+      context_.createAccount(msg.from()).setNonce(account.getNonce() + 1);
     }
 
     return contractAddress;
