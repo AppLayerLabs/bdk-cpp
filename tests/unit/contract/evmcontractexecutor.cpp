@@ -634,6 +634,48 @@ TEST_CASE("EVM callback copies exact code slices and preserves state",
   CHECK(env.context.getEvents().empty());
 }
 
+TEST_CASE("EVMC static host callbacks reject mutation and restore the caller frame", "[unit][static-capability]") {
+  MockedEnvironment env;
+  const auto address = bytes::cast<evmc::address>(ORIGIN_ADDRESS);
+  evmc::bytes32 slot{};
+  evmc::bytes32 value{};
+  value.bytes[31] = 1;
+  {
+    ExecutionContext::ReadOnlyFrame frame(env.context, true);
+    CHECK(env.executor.set_storage(address, slot, value) == EVMC_STORAGE_ASSIGNED);
+    CHECK_NOTHROW(env.executor.set_transient_storage(address, slot, value));
+    CHECK_NOTHROW(env.executor.emit_log(address, nullptr, 0, nullptr, 0));
+    CHECK(env.storage.empty());
+    CHECK(env.executor.get_transient_storage(address, slot) == evmc::bytes32{});
+    CHECK(env.context.getEvents().empty());
+  }
+  CHECK_FALSE(env.context.isReadOnly());
+  CHECK(env.executor.set_storage(address, slot, value) == EVMC_STORAGE_MODIFIED);
+  CHECK(env.context.retrieve(ORIGIN_ADDRESS, bytes::cast<Hash>(slot)) == bytes::cast<Hash>(value));
+}
+
+TEST_CASE("EVMC log callback faults remain inside noexcept boundary", "[unit][static-capability]") {
+  const pid_t child = fork();
+  REQUIRE(child >= 0);
+  if (child == 0) {
+    alarm(8);
+    try {
+      MockedEnvironment env;
+      const auto address = bytes::cast<evmc::address>(ORIGIN_ADDRESS);
+      env.executor.emit_log(address, nullptr, 0, nullptr, std::numeric_limits<size_t>::max());
+      _exit(env.context.getEvents().empty() ? 0 : 42);
+    } catch (...) {
+      _exit(43);
+    }
+  }
+  int status = 0;
+  pid_t waited;
+  do { waited = waitpid(child, &status, 0); } while (waited == -1 && errno == EINTR);
+  REQUIRE(waited == child);
+  REQUIRE(WIFEXITED(status));
+  CHECK(WEXITSTATUS(status) == 0);
+}
+
 TEST_CASE("Native callback copies literal synthetic code slices",
           "[unit][contract][code-parity-edge]") {
   using namespace TCodeParityEdge;
