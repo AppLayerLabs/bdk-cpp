@@ -864,13 +864,58 @@ namespace ABI {
 
   /// Namespace for ABI-decoding functions.
   namespace Decoder {
-    // One context follows every view derived from the root ABI payload.
+    // One context follows every view derived from the root ABI payload. Charges
+    // use ABI bytes and words, not host object sizes or allocator capacity.
     struct DecodeContext {
       size_t rootSize;
-      explicit DecodeContext(size_t size) : rootSize(size) {}
+      size_t visits = 0;
+      size_t logicalBytes = 0;
+      size_t work = 0;
+      size_t depth = 0;
+      size_t visitLimit;
+      size_t byteLimit;
+      size_t workLimit;
+      static constexpr size_t depthLimit = 128;
+
+      static size_t scaled(size_t input, size_t factor, size_t allowance) {
+        if (input > (std::numeric_limits<size_t>::max() - allowance) / factor)
+          return std::numeric_limits<size_t>::max();
+        return input * factor + allowance;
+      }
+
+      explicit DecodeContext(size_t size)
+        : rootSize(size), visitLimit(scaled(size / 32, 64, 4096)),
+          byteLimit(scaled(size, 8, 16384)),
+          workLimit(scaled(size / 32, 64, 4096)) {}
+
+      static void requireCharge(size_t used, size_t amount, size_t limit) {
+        if (used > limit || amount > limit - used)
+          throw std::length_error("ABI cumulative decode budget exceeded");
+      }
+      static void charge(size_t& used, size_t amount, size_t limit) {
+        requireCharge(used, amount, limit);
+        used += amount;
+      }
+      void checkVisits(size_t amount) const { requireCharge(visits, amount, visitLimit); }
+      void chargeBytes(size_t amount) { charge(logicalBytes, amount, byteLimit); }
+      void chargeWork(size_t amount = 1) { charge(work, amount, workLimit); }
+      void chargeCopiedWords(size_t bytes) { chargeWork(bytes / 32 + (bytes % 32 != 0)); }
+      void enter() {
+        if (depth >= depthLimit) throw std::length_error("ABI nesting budget exceeded");
+        charge(visits, 1, visitLimit);
+        chargeWork();
+        ++depth;
+      }
+      void leave() { --depth; }
       void checkFrame(const View<Bytes>& bytes) const {
         if (bytes.size() > rootSize) throw std::length_error("ABI frame exceeds root payload");
       }
+    };
+
+    struct DecodeVisit {
+      DecodeContext& context;
+      explicit DecodeVisit(DecodeContext& context) : context(context) { context.enter(); }
+      ~DecodeVisit() { context.leave(); }
     };
 
     inline void requireRange(const View<Bytes>& bytes, uint64_t start, size_t length) {
@@ -881,6 +926,7 @@ namespace ABI {
     inline size_t readSizeWord(const View<Bytes>& bytes, uint64_t start, DecodeContext& context) {
       context.checkFrame(bytes);
       requireRange(bytes, start, 32);
+      context.chargeWork();
       size_t value = 0;
       for (size_t i = 0; i < 32; ++i) {
         const size_t digit = bytes[static_cast<size_t>(start) + i];
@@ -940,10 +986,15 @@ namespace ABI {
       }
     };
 
+    template<typename T>
+    T decodeValue(const View<Bytes>& bytes, uint64_t& index, DecodeContext& context);
+
     // Specialization for default solidity types
     template <> struct TypeDecoder<Address> {
       static Address decode(const View<Bytes>& bytes, uint64_t& index, DecodeContext& context) {
         requireRange(bytes, index, 32);
+        context.chargeBytes(32);
+        context.chargeWork();
         auto result = Address(bytes.subspan(index + 12, 20));
         index += 32;
         return result;
@@ -953,6 +1004,8 @@ namespace ABI {
     template <> struct TypeDecoder<Hash> {
       static Hash decode(const View<Bytes>& bytes, uint64_t& index, DecodeContext& context) {
         requireRange(bytes, index, 32);
+        context.chargeBytes(32);
+        context.chargeWork();
         auto result = Hash(bytes.subspan(index, 32));
         index += 32;
         return result;
@@ -962,6 +1015,8 @@ namespace ABI {
     template <> struct TypeDecoder<bool> {
       static bool decode(const View<Bytes>& bytes, uint64_t& index, DecodeContext& context) {
         requireRange(bytes, index, 32);
+        context.chargeBytes(32);
+        context.chargeWork();
         bool result = (bytes[index + 31] == 0x01);
         index += 32;
         return result;
@@ -974,6 +1029,8 @@ namespace ABI {
         const size_t bytesLength = readSizeWord(bytes, bytesStart, context);
         const size_t dataStart = bytesStart + 32;
         requireRange(bytes, dataStart, bytesLength);
+        context.chargeBytes(bytesLength);
+        context.chargeCopiedWords(bytesLength);
         return Bytes(bytes.begin() + dataStart, bytes.begin() + dataStart + bytesLength);
       }
     };
@@ -983,6 +1040,8 @@ namespace ABI {
 
       static FixedBytes<N> decode(const View<Bytes>& bytes, uint64_t& index, DecodeContext& context) {
         requireRange(bytes, index, 32);
+        context.chargeBytes(32);
+        context.chargeWork();
         FixedBytes<N> result;
         std::ranges::copy(bytes.subspan(index, N), result.begin());
         return result;
@@ -995,6 +1054,8 @@ namespace ABI {
         const size_t bytesLength = readSizeWord(bytes, bytesStart, context);
         const size_t dataStart = bytesStart + 32;
         requireRange(bytes, dataStart, bytesLength);
+        context.chargeBytes(bytesLength);
+        context.chargeCopiedWords(bytesLength);
         return std::string(bytes.begin() + dataStart, bytes.begin() + dataStart + bytesLength);
       }
     };
@@ -1015,6 +1076,8 @@ namespace ABI {
       std::is_same_v<T, int248_t> || std::is_same_v<T, int256_t>
     struct TypeDecoder<T> {
       static T decode(const View<Bytes>& bytes, uint64_t& index, DecodeContext& context) {
+        context.chargeBytes(32);
+        context.chargeWork();
         return static_cast<T>(decodeInt(bytes, index));
       }
     };
@@ -1035,6 +1098,8 @@ namespace ABI {
       std::is_same_v<T, uint248_t> || std::is_same_v<T, uint256_t>
     struct TypeDecoder<T> {
         static T decode(const View<Bytes>& bytes, uint64_t& index, DecodeContext& context) {
+          context.chargeBytes(32);
+          context.chargeWork();
           return static_cast<T>(decodeUint(bytes, index));
         }
     };
@@ -1042,6 +1107,8 @@ namespace ABI {
     // Specialization for enum types
     template <typename T> requires std::is_enum_v<T> struct TypeDecoder<T> {
       static T decode(const View<Bytes>& bytes, uint64_t& index, DecodeContext& context) {
+        context.chargeBytes(32);
+        context.chargeWork();
         return static_cast<T>(decodeUint(bytes, index));
       }
     };
@@ -1068,7 +1135,7 @@ namespace ABI {
     template<typename TupleLike, size_t I = 0> void decodeTuple(const View<Bytes>& bytes, uint64_t& index, TupleLike& ret, DecodeContext& context) {
       if constexpr (I < std::tuple_size_v<TupleLike>) {
         using SelectedType = typename std::tuple_element<I, TupleLike>::type;
-        std::get<I>(ret) = TypeDecoder<SelectedType>::decode(bytes, index, context);
+        std::get<I>(ret) = decodeValue<SelectedType>(bytes, index, context);
         decodeTuple<TupleLike, I + 1>(bytes, index, ret, context);
       }
     }
@@ -1102,10 +1169,14 @@ namespace ABI {
       uint64_t newIndex = 0;
       auto view = bytes.subspan(elementBase);
       requireRange(view, 0, checkedProduct(arrayLength, minimumHeadBytes<ElementType>()));
+      // Check the lower bound on work before constructing even an empty element.
+      context.checkVisits(arrayLength);
+      DecodeContext::requireCharge(context.work, arrayLength, context.workLimit);
+      context.chargeBytes(checkedProduct(arrayLength, 32));
       std::vector<ElementType> retVector;
       if (arrayLength > retVector.max_size()) throw std::length_error("ABI vector too large");
       for (size_t i = 0; i < arrayLength; ++i) {
-        retVector.emplace_back(TypeDecoder<ElementType>::decode(view, newIndex, context));
+        retVector.emplace_back(decodeValue<ElementType>(view, newIndex, context));
       }
       return retVector;
     };
@@ -1138,6 +1209,13 @@ namespace ABI {
       }
       return retArray;
     };
+
+    template<typename T>
+    T decodeValue(const View<Bytes>& bytes, uint64_t& index, DecodeContext& context) {
+      context.checkFrame(bytes);
+      DecodeVisit visit(context);
+      return TypeDecoder<T>::decode(bytes, index, context);
+    }
     ///@endcond
 
     /// Specialization of decodeTupleHelper() for when tuple index is the last one
@@ -1160,7 +1238,7 @@ namespace ABI {
     void decodeTupleHelper(const View<Bytes>& encodedData, uint64_t& index, std::tuple<Args...>& tuple, DecodeContext& context) {
       // TODO: Technically, we could pass std::get<Index>(tuple) as a reference to decode<>().
       // But, it is worth to reduce code readability for a few nanoseconds? Need to benchmark.
-      std::get<Index>(tuple) = TypeDecoder<std::tuple_element_t<Index, std::tuple<Args...>>>::decode(encodedData, index, context);
+      std::get<Index>(tuple) = decodeValue<std::tuple_element_t<Index, std::tuple<Args...>>>(encodedData, index, context);
       decodeTupleHelper<Index + 1, Args...>(encodedData, index, tuple, context);
     }
 

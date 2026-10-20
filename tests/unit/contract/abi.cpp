@@ -9,6 +9,12 @@ See the LICENSE.txt file in the project root for more information.
 
 #include "contract/abi.h" // utils.h -> strings.h, libs/json.hpp -> vector
 
+#include <chrono>
+#include <csignal>
+#include <sys/resource.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
 using Catch::Matchers::Equals;
 
 namespace TABI {
@@ -2422,5 +2428,108 @@ TEST_CASE("ABI decoding checks the cursor of an empty public decode", "[unit][co
   const Bytes empty;
   REQUIRE(ABI::Decoder::decodeData<>(empty, 0) == std::tuple<>{});
   REQUIRE_THROWS_AS(ABI::Decoder::decodeData<>(empty, UINT64_MAX), std::length_error);
+}
+
+namespace {
+void appendBudgetWord(Bytes& data, size_t value) {
+  const size_t start = data.size();
+  data.resize(start + 32, 0);
+  for (size_t i = 0; i < sizeof(value); ++i) {
+    data[start + 31 - i] = static_cast<uint8_t>(value & 0xff);
+    value >>= 8;
+  }
+}
+
+// Each offset is relative to the element frame of its containing dynamic vector.
+// The two vector levels share a single Bytes tail, so the wire size grows with
+// outer + inner while decoded copies grow with outer * inner * payload size.
+Bytes repeatedBudgetTail(size_t outer, size_t inner, size_t payloadSize) {
+  Bytes data;
+  appendBudgetWord(data, 32);
+  appendBudgetWord(data, outer);
+  for (size_t i = 0; i < outer; ++i) appendBudgetWord(data, outer * 32);
+  appendBudgetWord(data, inner);
+  for (size_t i = 0; i < inner; ++i) appendBudgetWord(data, inner * 32);
+  appendBudgetWord(data, payloadSize);
+  data.insert(data.end(), payloadSize, 0x41);
+  data.resize((data.size() + 31) / 32 * 32, 0);
+  return data;
+}
+
+template <typename Probe> void requireBudgetRejectionWithinWatchdog(Probe probe) {
+  const auto begin = std::chrono::steady_clock::now();
+  const pid_t child = fork();
+  REQUIRE(child >= 0);
+  if (child == 0) {
+    try {
+      probe();
+      _exit(42); // Completed an amplified decode: a behavioral failure.
+    } catch (const std::length_error&) {
+      _exit(0);
+    } catch (...) {
+      _exit(43); // An unrelated exception does not establish budget rejection.
+    }
+  }
+  int status = 0;
+  struct rusage usage {};
+  bool timedOut = false;
+  while (wait4(child, &status, WNOHANG, &usage) == 0) {
+    if (std::chrono::steady_clock::now() - begin >= std::chrono::seconds(8)) {
+      timedOut = true;
+      kill(child, SIGKILL);
+      wait4(child, &status, 0, &usage);
+      break;
+    }
+    usleep(10000);
+  }
+  const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+    std::chrono::steady_clock::now() - begin).count();
+  INFO("child elapsed_ms=" << elapsed << " peak_rss_kib=" << usage.ru_maxrss
+       << " status=" << status);
+  REQUIRE_FALSE(timedOut);
+  REQUIRE(WIFEXITED(status));
+  REQUIRE(WEXITSTATUS(status) == 0);
+}
+} // namespace
+
+TEST_CASE("ABI cumulative budget retains small shared and independent tails", "[unit][contract][abi-budget-edge]") {
+  using Nested = std::vector<std::vector<Bytes>>;
+  const Bytes shared = repeatedBudgetTail(2, 2, 2);
+  const auto sharedResult = std::get<0>(ABI::Decoder::decodeData<Nested>(shared));
+  REQUIRE(sharedResult == Nested(2, std::vector<Bytes>(2, Bytes{0x41, 0x41})));
+
+  // Two independent vector tails, each with its own Bytes payload. The second
+  // outer offset accounts for all words in the first vector tail.
+  Bytes distinct;
+  appendBudgetWord(distinct, 32);
+  appendBudgetWord(distinct, 2);
+  appendBudgetWord(distinct, 64);
+  appendBudgetWord(distinct, 192);
+  for (const uint8_t value : {uint8_t(0x41), uint8_t(0x42)}) {
+    appendBudgetWord(distinct, 1);
+    appendBudgetWord(distinct, 32);
+    appendBudgetWord(distinct, 1);
+    distinct.push_back(value);
+    distinct.resize((distinct.size() + 31) / 32 * 32, 0);
+  }
+  const auto distinctResult = std::get<0>(ABI::Decoder::decodeData<Nested>(distinct));
+  REQUIRE(distinctResult == Nested{{Bytes{0x41}}, {Bytes{0x42}}});
+}
+
+TEST_CASE("ABI cumulative budget rejects repeated nested tail amplification", "[unit][contract][abi-budget-edge]") {
+  using Nested = std::vector<std::vector<Bytes>>;
+  const Bytes input = repeatedBudgetTail(64, 64, 512); // < 5 KiB wire, 2 MiB copied output.
+  REQUIRE(input.size() < 5 * 1024);
+  requireBudgetRejectionWithinWatchdog([&] { (void)ABI::Decoder::decodeData<Nested>(input); });
+}
+
+TEST_CASE("ABI cumulative budget rejects zero-width element visits", "[unit][contract][abi-budget-edge]") {
+  Bytes input;
+  appendBudgetWord(input, 32);
+  appendBudgetWord(input, 1000000); // No element head or tail bytes follow this count.
+  REQUIRE(input.size() == 64);
+  requireBudgetRejectionWithinWatchdog([&] {
+    (void)ABI::Decoder::decodeData<std::vector<std::tuple<>>>(input);
+  });
 }
 } // namespace TABI
