@@ -19,6 +19,8 @@ See the LICENSE.txt file in the project root for more information.
 
 #include <cerrno>
 #include <csignal>
+#include <array>
+#include <limits>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -558,5 +560,230 @@ TEST_CASE("EVM balance and code opcodes leave observed account absent",
   REQUIRE(env.contracts.empty());
   REQUIRE(env.evmContracts.size() == 1);
   REQUIRE(env.context.getEvents().empty());
+}
+
+namespace TCodeParityEdge {
+  using Env = MockedEnvironment<NoOpObserver>;
+
+  void deployEvm(Env& env, const Address& address, const Bytes& runtime) {
+    auto code = std::make_shared<Bytes>(runtime);
+    Account account;
+    account.contractType = ContractType::EVM;
+    account.code = code;
+    account.codeHash = Utils::sha3(runtime);
+    env.accounts.emplace(address, std::move(account));
+    env.evmContracts.emplace(Utils::sha3(runtime), code);
+  }
+
+  void expectCopy(EvmContractExecutor& executor, const Address& address,
+                  const Bytes& expected, size_t offset, size_t requested) {
+    std::array<uint8_t, 64> buffer;
+    buffer.fill(0xa5);
+    const size_t count = executor.copy_code(bytes::cast<evmc_address>(address),
+                                            offset, buffer.data(), requested);
+    const size_t wanted = offset < expected.size()
+      ? std::min(requested, expected.size() - offset) : 0;
+    INFO("offset=" << offset << " requested=" << requested);
+    CHECK(count == wanted);
+    for (size_t i = 0; i < wanted; ++i) {
+      CHECK(buffer[i] == expected[offset + i]);
+    }
+    for (size_t i = wanted; i < buffer.size(); ++i) {
+      CHECK(buffer[i] == 0xa5);
+    }
+  }
+
+  Bytes copyProgram(const Address& target, uint8_t offset, uint8_t count) {
+    Bytes runtime{0x60, count, 0x60, offset, 0x60, 0x00, 0x73};
+    runtime.insert(runtime.end(), target.begin(), target.end());
+    runtime.insert(runtime.end(), {0x3c, 0x60, 0x20, 0x60, 0x00, 0xf3});
+    return runtime;
+  }
+
+  Bytes codeHashProgram(const Address& target) {
+    Bytes runtime{0x73};
+    runtime.insert(runtime.end(), target.begin(), target.end());
+    runtime.insert(runtime.end(), {0x3f, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3});
+    return runtime;
+  }
+}
+
+TEST_CASE("EVM callback copies exact code slices and preserves state",
+          "[unit][contract][code-parity-edge]") {
+  using namespace TCodeParityEdge;
+  Env env;
+  const Address target = bytes::hex("0x9400000000000000000000000000000000000001");
+  const Bytes runtime{0x60, 0x7e, 0x60, 0x2a, 0x01, 0x00};
+  deployEvm(env, target, runtime);
+  const Bytes before = env.accounts.at(target)->serialize();
+  const auto evmcTarget = bytes::cast<evmc_address>(target);
+  CHECK(env.executor.account_exists(evmcTarget));
+  CHECK(env.executor.get_code_size(evmcTarget) == runtime.size());
+  CHECK(env.executor.get_code_hash(evmcTarget) == bytes::cast<evmc::bytes32>(Utils::sha3(runtime)));
+  expectCopy(env.executor, target, runtime, 0, 32);
+  expectCopy(env.executor, target, runtime, 2, 3);
+  expectCopy(env.executor, target, runtime, runtime.size() - 1, 8);
+  expectCopy(env.executor, target, runtime, runtime.size(), 8);
+  expectCopy(env.executor, target, runtime, std::numeric_limits<size_t>::max(), 8);
+  CHECK(env.executor.copy_code(evmcTarget, 0, nullptr, 0) == 0);
+  CHECK(env.accounts.size() == 1);
+  CHECK(env.accounts.at(target)->serialize() == before);
+  CHECK(env.storage.empty());
+  CHECK(env.contracts.empty());
+  CHECK(env.evmContracts.size() == 1);
+  CHECK(env.context.getEvents().empty());
+}
+
+TEST_CASE("Native callback copies literal synthetic code slices",
+          "[unit][contract][code-parity-edge]") {
+  using namespace TCodeParityEdge;
+  Env env;
+  const Address target = bytes::hex("0x9400000000000000000000000000000000000002");
+  env.context.addContract(target, std::make_unique<BaseContract>("ProofNative", target, ORIGIN_ADDRESS, 1));
+  env.context.commit();
+  const std::string literal = "PrecompileContract-ProofNative";
+  const Bytes expected(literal.begin(), literal.end());
+  const Bytes before = env.accounts.at(target)->serialize();
+  const auto evmcTarget = bytes::cast<evmc_address>(target);
+  CHECK(env.executor.account_exists(evmcTarget));
+  CHECK(env.executor.get_code_size(evmcTarget) == expected.size());
+  CHECK(env.executor.get_code_hash(evmcTarget) == bytes::cast<evmc::bytes32>(Utils::sha3(expected)));
+  expectCopy(env.executor, target, expected, 0, 64);
+  expectCopy(env.executor, target, expected, 5, 8);
+  expectCopy(env.executor, target, expected, expected.size() - 1, 8);
+  expectCopy(env.executor, target, expected, expected.size(), 8);
+  expectCopy(env.executor, target, expected, std::numeric_limits<size_t>::max(), 8);
+  CHECK(env.executor.copy_code(evmcTarget, 0, nullptr, 0) == 0);
+  CHECK(env.accounts.size() == 1);
+  CHECK(env.accounts.at(target)->serialize() == before);
+  CHECK(env.contracts.size() == 1);
+  CHECK(env.storage.empty());
+  CHECK(env.evmContracts.empty());
+  CHECK(env.context.getEvents().empty());
+}
+
+TEST_CASE("Absent empty and funded EOA code queries keep membership",
+          "[unit][contract][code-parity-edge]") {
+  using namespace TCodeParityEdge;
+  Env env;
+  const Address absent = bytes::hex("0x9400000000000000000000000000000000000003");
+  const Address empty = bytes::hex("0x9400000000000000000000000000000000000004");
+  const Address funded = bytes::hex("0x9400000000000000000000000000000000000005");
+  const Hash emptyCodeHash = bytes::hex("0xc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470");
+  env.accounts.emplace(empty, Account{});
+  env.accounts.emplace(funded, Account(17, 0));
+  const Bytes emptyBefore = env.accounts.at(empty)->serialize();
+  const Bytes fundedBefore = env.accounts.at(funded)->serialize();
+  const auto evmcAbsent = bytes::cast<evmc_address>(absent);
+  const auto evmcEmpty = bytes::cast<evmc_address>(empty);
+  const auto evmcFunded = bytes::cast<evmc_address>(funded);
+  CHECK_FALSE(env.executor.account_exists(evmcAbsent));
+  CHECK(env.executor.get_code_size(evmcAbsent) == 0);
+  CHECK(env.executor.get_code_hash(evmcAbsent) == evmc::bytes32{});
+  expectCopy(env.executor, absent, Bytes{}, 0, 8);
+  CHECK(env.executor.account_exists(evmcEmpty));
+  CHECK(env.executor.get_code_size(evmcEmpty) == 0);
+  expectCopy(env.executor, empty, Bytes{}, 0, 8);
+  CHECK(env.executor.account_exists(evmcFunded));
+  CHECK(env.executor.get_code_size(evmcFunded) == 0);
+  CHECK(env.executor.get_code_hash(evmcFunded) == bytes::cast<evmc::bytes32>(emptyCodeHash));
+  expectCopy(env.executor, funded, Bytes{}, 0, 8);
+  CHECK(env.accounts.size() == 2);
+  CHECK_FALSE(env.accounts.contains(absent));
+  CHECK(env.accounts.at(empty)->serialize() == emptyBefore);
+  CHECK(env.accounts.at(funded)->serialize() == fundedBefore);
+  CHECK(env.storage.empty());
+  CHECK(env.contracts.empty());
+  CHECK(env.evmContracts.empty());
+  CHECK(env.context.getEvents().empty());
+}
+
+TEST_CASE("EVM opcode code copy returns partial bytes with zero tail",
+          "[unit][contract][code-parity-edge]") {
+  using namespace TCodeParityEdge;
+  Env env;
+  const Address target = bytes::hex("0x9400000000000000000000000000000000000006");
+  const Address caller = bytes::hex("0x9400000000000000000000000000000000000007");
+  const Bytes targetCode{0x60, 0x7e, 0x60, 0x2a, 0x01, 0x00};
+  deployEvm(env, target, targetCode);
+  deployEvm(env, caller, copyProgram(target, 2, 8));
+  const Bytes targetBefore = env.accounts.at(target)->serialize();
+  const Bytes callerBefore = env.accounts.at(caller)->serialize();
+  Gas gas(1'000'000);
+  const Bytes input;
+  EncodedStaticCallMessage message(ORIGIN_ADDRESS, caller, gas, input);
+  const Bytes output = env.executor.execute(message);
+  Bytes expected(32, 0);
+  std::copy(targetCode.begin() + 2, targetCode.end(), expected.begin());
+  CHECK(output == expected);
+  CHECK(env.accounts.size() == 2);
+  CHECK(env.accounts.at(target)->serialize() == targetBefore);
+  CHECK(env.accounts.at(caller)->serialize() == callerBefore);
+  CHECK(env.storage.empty());
+  CHECK(env.contracts.empty());
+  CHECK(env.evmContracts.size() == 2);
+  CHECK(env.context.getEvents().empty());
+}
+
+TEST_CASE("Native opcode code copy preserves literal ABI bytes",
+          "[unit][contract][code-parity-edge]") {
+  using namespace TCodeParityEdge;
+  Env env;
+  const Address target = bytes::hex("0x9400000000000000000000000000000000000008");
+  const Address caller = bytes::hex("0x9400000000000000000000000000000000000009");
+  env.context.addContract(target, std::make_unique<BaseContract>("ProofNative", target, ORIGIN_ADDRESS, 1));
+  env.context.commit();
+  const std::string literal = "PrecompileContract-ProofNative";
+  const Bytes synthetic(literal.begin(), literal.end());
+  deployEvm(env, caller, copyProgram(target, 5, 8));
+  const Bytes targetBefore = env.accounts.at(target)->serialize();
+  const Bytes callerBefore = env.accounts.at(caller)->serialize();
+  Gas gas(1'000'000);
+  const Bytes input;
+  EncodedStaticCallMessage message(ORIGIN_ADDRESS, caller, gas, input);
+  const Bytes output = env.executor.execute(message);
+  Bytes expected(32, 0);
+  std::copy_n(synthetic.begin() + 5, 8, expected.begin());
+  CHECK(output == expected);
+  CHECK(env.accounts.size() == 2);
+  CHECK(env.accounts.at(target)->serialize() == targetBefore);
+  CHECK(env.accounts.at(caller)->serialize() == callerBefore);
+  CHECK(env.contracts.size() == 1);
+  CHECK(env.storage.empty());
+  CHECK(env.evmContracts.size() == 1);
+  CHECK(env.context.getEvents().empty());
+}
+
+TEST_CASE("Prague EXTCODEHASH separates funded EOA and absence",
+          "[unit][contract][code-parity-edge]") {
+  using namespace TCodeParityEdge;
+  Env env;
+  const Address funded = bytes::hex("0x940000000000000000000000000000000000000a");
+  const Address absent = bytes::hex("0x940000000000000000000000000000000000000b");
+  const Address fundedProbe = bytes::hex("0x940000000000000000000000000000000000000c");
+  const Address absentProbe = bytes::hex("0x940000000000000000000000000000000000000d");
+  const Hash emptyCodeHash = bytes::hex("0xc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470");
+  env.accounts.emplace(funded, Account(17, 0));
+  deployEvm(env, fundedProbe, codeHashProgram(funded));
+  deployEvm(env, absentProbe, codeHashProgram(absent));
+  const Bytes fundedBefore = env.accounts.at(funded)->serialize();
+  const Bytes fundedProbeBefore = env.accounts.at(fundedProbe)->serialize();
+  const Bytes absentProbeBefore = env.accounts.at(absentProbe)->serialize();
+  const Bytes input;
+  Gas firstGas(1'000'000);
+  EncodedStaticCallMessage first(ORIGIN_ADDRESS, fundedProbe, firstGas, input);
+  CHECK(env.executor.execute(first) == Bytes(emptyCodeHash.begin(), emptyCodeHash.end()));
+  Gas secondGas(1'000'000);
+  EncodedStaticCallMessage second(ORIGIN_ADDRESS, absentProbe, secondGas, input);
+  CHECK(env.executor.execute(second) == Bytes(32, 0));
+  CHECK_FALSE(env.accounts.contains(absent));
+  CHECK(env.accounts.size() == 3);
+  CHECK(env.accounts.at(funded)->serialize() == fundedBefore);
+  CHECK(env.accounts.at(fundedProbe)->serialize() == fundedProbeBefore);
+  CHECK(env.accounts.at(absentProbe)->serialize() == absentProbeBefore);
+  CHECK(env.storage.empty());
+  CHECK(env.contracts.empty());
+  CHECK(env.evmContracts.size() == 2);
+  CHECK(env.context.getEvents().empty());
 }
 

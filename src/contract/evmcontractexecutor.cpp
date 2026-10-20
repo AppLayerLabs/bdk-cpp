@@ -7,6 +7,54 @@
 #include "utils/evmcconv.h"
 #include "contract/costs.h"
 
+#include <algorithm>
+
+Bytes AccountCodeIdentity::nativeCode() const {
+  std::string code(nativePrefix_);
+  code.append(nativeContract_->getContractName());
+  return Bytes(code.begin(), code.end());
+}
+
+size_t AccountCodeIdentity::size() const {
+  if (!exists_) return 0;
+  if (account_.getContractType() == ContractType::CPP) {
+    return nativePrefix_.size() + nativeContract_->getContractName().size();
+  }
+  return account_.getCode().size();
+}
+
+Hash AccountCodeIdentity::hash() const {
+  if (!exists_) return {};
+  if (account_.getContractType() == ContractType::CPP) return Utils::sha3(nativeCode());
+  const auto code = account_.getCode();
+  if (!code.empty()) return Hash(account_.getCodeHash());
+  // EIP-161 empty accounts have the same EXTCODEHASH result as absent ones.
+  if (account_.getNonce() == 0 && account_.getBalance() == 0) return {};
+  return Utils::sha3(Bytes{});
+}
+
+size_t AccountCodeIdentity::copy(size_t offset, uint8_t* buffer, size_t bufferSize) const {
+  if (!exists_ || bufferSize == 0 || buffer == nullptr) return 0;
+  if (account_.getContractType() == ContractType::CPP) {
+    const auto code = nativeCode();
+    if (offset >= code.size()) return 0;
+    const auto count = std::min(bufferSize, code.size() - offset);
+    std::copy_n(code.data() + offset, count, buffer);
+    return count;
+  }
+  const auto code = account_.getCode();
+  if (offset >= code.size()) return 0;
+  const auto count = std::min(bufferSize, code.size() - offset);
+  std::copy_n(code.data() + offset, count, buffer);
+  return count;
+}
+
+Bytes AccountCodeIdentity::bytes() const {
+  if (!exists_) return {};
+  if (account_.getContractType() == ContractType::CPP) return nativeCode();
+  return Bytes(account_.getCode());
+}
+
 constexpr decltype(auto) getAndThen(auto&& map, const auto& key, auto&& andThen, auto&& orElse) {
   const auto it = map.find(key);
 
@@ -230,12 +278,7 @@ evmc::uint256be EvmContractExecutor::get_balance(const evmc::address& addr) cons
 
 size_t EvmContractExecutor::get_code_size(const evmc::address& addr) const noexcept {
   try {
-    auto account = context_.getAccount(addr);
-    if (account.getContractType() == ContractType::CPP) {
-      auto contract = context_.getContract(addr);
-      return (19 + contract.getContractName().size());
-    }
-    return account.getCode().size();
+    return codeIdentity(addr).size();
   } catch (const std::exception&) {
     return 0;
   }
@@ -243,16 +286,7 @@ size_t EvmContractExecutor::get_code_size(const evmc::address& addr) const noexc
 
 evmc::bytes32 EvmContractExecutor::get_code_hash(const evmc::address& addr) const noexcept {
   try {
-    auto account = context_.getAccount(addr);
-    if (account.getContractType() == ContractType::CPP) {
-      auto contract = context_.getContract(addr);
-      std::string precompileContract = "PrecompileContract-";
-      precompileContract.append(contract.getContractName());
-      Bytes code(precompileContract.begin(), precompileContract.end());
-      Hash codeHash = Utils::sha3(code);
-      return bytes::cast<evmc::bytes32>(codeHash);
-    }
-    return bytes::cast<evmc::bytes32>(account.getCodeHash());
+    return bytes::cast<evmc::bytes32>(codeIdentity(addr).hash());
   } catch (const std::exception&) {
     return evmc::bytes32{};
   }
@@ -260,31 +294,20 @@ evmc::bytes32 EvmContractExecutor::get_code_hash(const evmc::address& addr) cons
 
 size_t EvmContractExecutor::copy_code(const evmc::address& addr, size_t code_offset, uint8_t* buffer_data, size_t buffer_size) const noexcept {
   try {
-    auto account = context_.getAccount(addr);
-    if (account.getContractType() == ContractType::EVM) {
-      // Insert up to 19 bytes of the "PrecompileContract-" string and the contract name
-      std::string precompileContract = "PrecompileContract-";
-      auto contract = context_.getContract(addr);
-      precompileContract.append(contract.getContractName());
-      Bytes code(precompileContract.begin(), precompileContract.end());
-      if (code_offset < code.size()) {
-        const auto n = std::min(buffer_size, code.size() - code_offset);
-        if (n > 0)
-          std::copy_n(&code[code_offset], n, buffer_data);
-        return n;
-      }
-    }
-    View<Bytes> code = context_.getAccount(addr).getCode();
-    if (code_offset < code.size()) {
-      const auto n = std::min(buffer_size, code.size() - code_offset);
-      if (n > 0)
-        std::copy_n(&code[code_offset], n, buffer_data);
-      return n;
-    }
+    return codeIdentity(addr).copy(code_offset, buffer_data, buffer_size);
   } catch (const std::exception&) {
-    // TODO: makes sense to just ignore?
+    return 0;
   }
-  return 0;
+}
+
+AccountCodeIdentity EvmContractExecutor::codeIdentity(const evmc::address& addr) const {
+  const auto exists = context_.accountExists(addr);
+  const auto account = context_.getAccount(addr);
+  const BaseContract* native = nullptr;
+  if (exists && account.getContractType() == ContractType::CPP) {
+    native = &context_.getContract(addr);
+  }
+  return AccountCodeIdentity(account, exists, native);
 }
 
 bool EvmContractExecutor::selfdestruct(const evmc::address& addr, const evmc::address& beneficiary) noexcept {

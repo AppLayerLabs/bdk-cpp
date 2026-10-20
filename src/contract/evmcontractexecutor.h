@@ -2,6 +2,7 @@
 #define BDK_MESSAGES_EVMCONTRACTEXECUTOR_H
 
 #include <evmc/evmc.hpp>
+#include <string_view>
 #include "utils/hash.h"
 #include "utils/contractreflectioninterface.h"
 #include "contract/contractstack.h"
@@ -9,6 +10,27 @@
 #include "executioncontext.h"
 #include "traits.h"
 #include "utils/options.h"
+
+// One read-only view of the bytes exposed to EVM code introspection and RPC.
+// A native contract keeps its historical synthetic byte representation.
+class AccountCodeIdentity {
+public:
+  AccountCodeIdentity(ExecutionContext::AccountView account, bool exists, const BaseContract* nativeContract)
+    : account_(account), exists_(exists), nativeContract_(nativeContract) {}
+
+  size_t size() const;
+  Hash hash() const;
+  size_t copy(size_t offset, uint8_t* buffer, size_t bufferSize) const;
+  Bytes bytes() const;
+
+private:
+  Bytes nativeCode() const;
+
+  ExecutionContext::AccountView account_;
+  bool exists_;
+  const BaseContract* nativeContract_;
+  static constexpr std::string_view nativePrefix_ = "PrecompileContract-";
+};
 
 class EvmContractExecutor : public evmc::Host {
 public:
@@ -90,6 +112,7 @@ public:
   evmc::Result call(const evmc_message& msg) noexcept override final;
 
 private:
+  AccountCodeIdentity codeIdentity(const evmc::address& addr) const;
   AnyEncodedMessageHandler messageHandler_;
   ExecutionContext& context_;
   evmc_vm *vm_;

@@ -13,6 +13,7 @@ See the LICENSE.txt file in the project root for more information.
 #include "blockchain.h"
 
 #include "../contract/contracthost.h" // contractmanager.h
+#include "../contract/evmcontractexecutor.h"
 #include "../contract/contractfactory.h" // ContractFactory
 #include "../contract/customcontracts.h" // ContractTypes
 
@@ -746,21 +747,15 @@ Bytes State::getContractCode(const Address &addr) const {
   if (it == this->accounts_.end()) {
     return {};
   }
-  // If its a PRECOMPILE contract, we need to return "PrecompileContract-CONTRACTNAME"
-  // yes, inside a Bytes object, not a string object.
+  const BaseContract* native = nullptr;
   if (it->second->contractType == ContractType::CPP) {
     auto contractIt = this->contracts_.find(addr);
-    if (contractIt == this->contracts_.end()) {
+    if (contractIt == this->contracts_.end() || contractIt->second == nullptr) {
       return {};
     }
-    std::string precompileContract = "PrecompileContract-";
-    precompileContract.append(contractIt->second->getContractName());
-    return {precompileContract.begin(), precompileContract.end()};
+    native = contractIt->second.get();
   }
-  if (it->second->code == nullptr) {
-    return {};
-  }
-  return *it->second->code;
+  return AccountCodeIdentity(ExecutionContext::AccountView(it->second.get()), true, native).bytes();
 }
 
 bool State::validateTransaction(const TxBlock& tx, bool affectsMempool, MempoolModel *mm) {
