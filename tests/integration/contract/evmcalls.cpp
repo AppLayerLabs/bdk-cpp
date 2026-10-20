@@ -932,16 +932,35 @@ namespace TStaticCapabilityChain {
   }
 
   Bytes staticProbe(const Address& target) {
-    Bytes code{0x60, 0x20, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x73};
+    // Nonempty calldata reads the probe's own slot zero. Empty calldata
+    // performs a real STATICCALL and persists the target's returned status.
+    Bytes code{0x36, 0x15, 0x60, 0x0d, 0x57,
+               0x5f, 0x54, 0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3,
+               0x5b, 0x60, 0x20, 0x5f, 0x5f, 0x5f, 0x73};
     code.insert(code.end(), target.begin(), target.end());
-    code.insert(code.end(), {0x5a, 0xfa, 0x50, 0x60, 0x20, 0x60, 0x00, 0xf3});
+    code.insert(code.end(), {0x5a, 0xfa, 0x50, 0x5f, 0x51, 0x5f, 0x55, 0x00});
     return code;
+  }
+
+  Hash minedCall(SDKTestSuite& sdk, const Address& target) {
+    const auto& owner = sdk.getChainOwnerAccount();
+    // Construct directly: estimating gas would add an unrelated simulation.
+    TxBlock tx(target, owner.address, Bytes{}, sdk.getOptions().getChainID(),
+               sdk.getNativeNonce(owner.address), 0, 1'000'000'000,
+               1'000'000'000, 2'000'000, owner.privKey);
+    const Hash hash = tx.hash();
+    sdk.advanceChain({tx});
+    const auto receipt = sdk.getStorage().getTxAdditionalData(hash);
+    REQUIRE(receipt.has_value());
+    REQUIRE(receipt->succeeded);
+    return hash;
   }
 
   uint256_t slotZero(SDKTestSuite& sdk, const Address& target) {
     Gas gas(1'000'000);
+    const Address owner = sdk.getChainOwnerAccount().address;
     const Bytes readInput{0x01};
-    EncodedStaticCallMessage read(sdk.getChainOwnerAccount().address, target, gas, readInput);
+    EncodedStaticCallMessage read(owner, target, gas, readInput);
     const Bytes output = sdk.getState().ethCall(read);
     REQUIRE(output.size() == 32);
     return UintConv::bytesToUint256(output);
@@ -960,10 +979,51 @@ TEST_CASE("On-chain STATICCALL retains read-only through DELEGATECALL SSTORE", "
   REQUIRE(slotZero(sdk, target) == uint256_t(0));
 
   // A real transaction proves the same delegate path works when mutable.
-  sdk.advanceChain({sdk.createNewTx(sdk.getChainOwnerAccount(), target, 0)});
+  minedCall(sdk, target);
   REQUIRE(slotZero(sdk, target) == uint256_t(1));
 
   // This is also a real transaction. Only the inner call is STATICCALL.
-  sdk.advanceChain({sdk.createNewTx(sdk.getChainOwnerAccount(), probe, 0)});
+  minedCall(sdk, probe);
+  CHECK(slotZero(sdk, probe) == uint256_t(0));
   REQUIRE(slotZero(sdk, target) == uint256_t(1));
+}
+
+TEST_CASE("On-chain STATICCALL rejects delegated EVM CREATE and CREATE2", "[integration][static-capability-create]") {
+  using namespace TStaticCapabilityChain;
+  SDKTestSuite sdk = SDKTestSuite::createNewEnvironment("staticCapabilityDelegatedCreate");
+
+  // CREATE(value 0, offset 0, size 0), then STOP. CREATE2 adds salt 1.
+  // Empty init code is a valid creation request, so an ordinary call can
+  // create a nonce-bearing account even though the deployed code is empty.
+  for (const auto& [create2, runtime] : {
+    std::pair{false, Bytes{0x5f, 0x5f, 0x5f, 0xf0, 0x00}},
+    std::pair{true, Bytes{0x60, 0x01, 0x5f, 0x5f, 0x5f, 0xf5, 0x00}}
+  }) {
+    CAPTURE(create2);
+    const Address library = sdk.deployBytecode(deployCode(runtime));
+    const Address target = sdk.deployBytecode(deployCode(delegateTarget(library)));
+    const Address outer = sdk.deployBytecode(deployCode(staticProbe(target)));
+    const uint64_t nonceBefore = sdk.getNativeNonce(target);
+    REQUIRE(nonceBefore == 1);
+
+    const Address child = create2
+      ? generateContractAddress(target, Hash(bytes::hex("0x0000000000000000000000000000000000000000000000000000000000000001")), Bytes{})
+      : generateContractAddress(nonceBefore, target);
+    const std::string beforePath = SDKTestSuite::createTestDumpPath("staticCreateBefore");
+    sdk.getState().saveSnapshot(beforePath);
+    const DB before(beforePath);
+    REQUIRE_FALSE(before.has(child, DBPrefix::nativeAccounts));
+    const Bytes targetBefore = before.get(target, DBPrefix::nativeAccounts);
+
+    const Hash txHash = minedCall(sdk, outer);
+    CHECK(slotZero(sdk, outer) == uint256_t(0));
+    CHECK(sdk.getNativeNonce(target) == nonceBefore);
+    CHECK(sdk.getEvents(txHash).empty());
+
+    const std::string afterPath = SDKTestSuite::createTestDumpPath("staticCreateAfter");
+    sdk.getState().saveSnapshot(afterPath);
+    const DB after(afterPath);
+    CHECK_FALSE(after.has(child, DBPrefix::nativeAccounts));
+    CHECK(after.get(target, DBPrefix::nativeAccounts) == targetBefore);
+  }
 }
