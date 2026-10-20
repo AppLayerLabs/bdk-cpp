@@ -1323,12 +1323,12 @@ namespace TStaticCapabilityNative {
     void enroll() { enrolled_ += uint256_t(1); }
 
     uint256_t writeView() const {
-      auto& variable = const_cast<SafeUint256_t&>(enrolled_);
+      auto& variable = const_cast<InspectedUint&>(enrolled_);
       variable += uint256_t(1);
       return variable.get();
     }
     uint256_t disabledView() const {
-      auto& variable = const_cast<SafeUint256_t&>(disabled_);
+      auto& variable = const_cast<InspectedUint&>(disabled_);
       variable += uint256_t(1);
       return variable.get();
     }
@@ -1387,15 +1387,15 @@ namespace TStaticCapabilityNative {
     }
     void abort() { throw DynamicException("StaticCapabilityForcedOuterFailure"); }
     uint256_t commitView() const {
-      const_cast<SafeUint256_t&>(enrolled_).commit();
+      const_cast<InspectedUint&>(enrolled_).commit();
       return 1;
     }
     uint256_t revertView() const {
-      const_cast<SafeUint256_t&>(enrolled_).revert();
+      const_cast<InspectedUint&>(enrolled_).revert();
       return 1;
     }
     uint256_t enableView() const {
-      const_cast<SafeUint256_t&>(disabled_).enableRegister();
+      const_cast<InspectedUint&>(disabled_).enableRegister();
       return 1;
     }
     uint256_t contextCommitView() const {
