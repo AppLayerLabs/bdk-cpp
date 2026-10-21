@@ -1167,15 +1167,23 @@ namespace ABI {
     struct SiblingLayout {
       std::vector<std::pair<size_t, size_t>> inlineArrays;
       std::vector<size_t> dynamicTargets;
+      std::vector<size_t> dynamicArrayTargets;
 
       template<typename T> void before(const View<Bytes>& bytes, uint64_t index, DecodeContext& context) {
-        if constexpr (isDynamic<T>()) dynamicTargets.push_back(readSizeWord(bytes, index, context));
+        if constexpr (isDynamic<T>()) {
+          const size_t target = readSizeWord(bytes, index, context);
+          dynamicTargets.push_back(target);
+          if constexpr (isDecodedArray<T>::value) dynamicArrayTargets.push_back(target);
+        }
       }
       template<typename T> void after(size_t begin, uint64_t end) {
         if constexpr (isDecodedArray<T>::value && !isDynamic<T>())
           inlineArrays.emplace_back(begin, static_cast<size_t>(end));
       }
-      void validate() const {
+      void validate(size_t headEnd) const {
+        for (const size_t target : dynamicArrayTargets)
+          if (target < headEnd)
+            throw std::length_error("ABI array tail overlaps argument head");
         for (const auto& [begin, end] : inlineArrays)
           for (const size_t target : dynamicTargets)
             if (begin <= target && target < end)
@@ -1214,12 +1222,12 @@ namespace ABI {
           uint64_t newIndex = 0;
           auto view = bytes.subspan(offset);
           decodeTuple<T>(view, newIndex, ret, context, layout);
-          layout.validate();
+          layout.validate(static_cast<size_t>(newIndex));
           return ret;
         }
         requireRange(bytes, index, minimumHeadBytes<T>());
         decodeTuple<T>(bytes, index, ret, context, layout);
-        layout.validate();
+        layout.validate(static_cast<size_t>(index));
         return ret;
       }
     };
@@ -1259,14 +1267,27 @@ namespace ABI {
         requireRange(bytes, index, 0);
         arrayStart = static_cast<size_t>(index);
       }
+      if (arrayStart % 32 != 0 ||
+          (isDynamic<std::array<ElementType, N>>() && arrayStart < 32))
+        throw std::length_error("ABI array body is unaligned or overlaps its head");
       const size_t arrayLength = readSizeWord(bytes, arrayStart, context);
       if (arrayLength != N) throw std::length_error("Array length does not match the expected size");
       const size_t elementBase = arrayStart + 32;
       uint64_t newIndex = 0;
       auto view = bytes.subspan(elementBase);
-      requireRange(view, 0, checkedProduct(N, minimumHeadBytes<ElementType>()));
+      const size_t minimumElements = checkedProduct(N, minimumHeadBytes<ElementType>());
+      requireRange(view, 0, minimumElements);
       context.checkVisits(N);
       DecodeContext::requireCharge(context.work, N, context.workLimit);
+      if constexpr (isDynamic<ElementType>()) {
+        const size_t offsetHead = checkedProduct(N, 32);
+        for (size_t i = 0; i < N; ++i) {
+          const size_t tail = readSizeWord(view, checkedProduct(i, 32), context);
+          if (tail % 32 != 0 || tail < offsetHead)
+            throw std::length_error("ABI array element offset overlaps head or is unaligned");
+          requireRange(view, tail, 32);
+        }
+      }
       context.chargeBytes(checkedProduct(N, 32));
       std::array<ElementType, N> retArray{};
       for (size_t i = 0; i < N; ++i) {
@@ -1338,7 +1359,7 @@ namespace ABI {
         std::tuple<Args...> ret;
         SiblingLayout layout;
         decodeTupleHelper<0, Args...>(encodedData, index, ret, context, layout);
-        layout.validate();
+        layout.validate(static_cast<size_t>(index));
         return ret;
       }
     }

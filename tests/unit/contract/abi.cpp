@@ -2657,6 +2657,16 @@ TEST_CASE("ABI fixed array rejects malformed source layout", "[unit][contract][a
       REQUIRE_THROWS_AS(ABI::Decoder::decodeData<Strings>(malformed), std::length_error);
     }
   }
+  SECTION("unaligned element offset") {
+    Bytes malformed = valid;
+    malformed[1 * 32 + 31] = 0x41;
+    REQUIRE_THROWS_AS(ABI::Decoder::decodeData<Strings>(malformed), std::length_error);
+  }
+  SECTION("element offset overlaps array head") {
+    Bytes malformed = valid;
+    malformed[1 * 32 + 31] = 0x20;
+    REQUIRE_THROWS_AS(ABI::Decoder::decodeData<Strings>(malformed), std::length_error);
+  }
   SECTION("truncated array tail") {
     Bytes malformed = valid;
     malformed.resize(6 * 32 + 1);
