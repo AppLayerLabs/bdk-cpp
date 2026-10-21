@@ -2855,4 +2855,148 @@ TEST_CASE("ABI array decoding charges aliased dynamic elements and full-width of
     REQUIRE_THROWS_AS(ABI::Decoder::decodeData<Pair>(highOffset), std::length_error);
   }
 }
+
+TEST_CASE("ABI array rejects the historical vector wire instead of reinterpreting it", "[unit][contract][abi-array]") {
+  using Strings = std::array<std::string, 2>;
+  // Independent literal for the historical vector<string> wire: a 0x20 body
+  // pointer, the count, two element offsets and both padded tails. These bytes
+  // may not be silently reinterpreted as the current inline array layout.
+  const Bytes historical = Hex::toBytes(
+    "0000000000000000000000000000000000000000000000000000000000000020"
+    "0000000000000000000000000000000000000000000000000000000000000002"
+    "0000000000000000000000000000000000000000000000000000000000000040"
+    "0000000000000000000000000000000000000000000000000000000000000080"
+    "0000000000000000000000000000000000000000000000000000000000000001"
+    "4100000000000000000000000000000000000000000000000000000000000000"
+    "0000000000000000000000000000000000000000000000000000000000000002"
+    "4243000000000000000000000000000000000000000000000000000000000000");
+  REQUIRE(ABI::Encoder::encodeData(std::vector<std::string>{"A", "BC"}) == historical);
+  REQUIRE(historical.size() == 8 * 32);
+
+  SECTION("historical vector pointer is not an array count") {
+    REQUIRE_THROWS_AS(ABI::Decoder::decodeData<Strings>(historical), std::length_error);
+  }
+
+  const Strings value{"A", "BC"};
+  const Bytes inlineWire = Hex::toBytes(
+    "0000000000000000000000000000000000000000000000000000000000000002"
+    "0000000000000000000000000000000000000000000000000000000000000040"
+    "0000000000000000000000000000000000000000000000000000000000000080"
+    "0000000000000000000000000000000000000000000000000000000000000001"
+    "4100000000000000000000000000000000000000000000000000000000000000"
+    "0000000000000000000000000000000000000000000000000000000000000002"
+    "4243000000000000000000000000000000000000000000000000000000000000");
+  SECTION("current array wire stays inline and decodes") {
+    REQUIRE(ABI::Encoder::encodeData(value) == inlineWire);
+    REQUIRE(std::get<0>(ABI::Decoder::decodeData<Strings>(inlineWire)) == value);
+  }
+}
+
+TEST_CASE("ABI nested static arrays decode inline bodies and reject extent damage", "[unit][contract][abi-array]") {
+  using Inner = std::array<uint256_t, 2>;
+  using Outer = std::array<Inner, 2>;
+  const Outer values{Inner{uint256_t(7), uint256_t(9)}, Inner{uint256_t(11), uint256_t(13)}};
+  // Outer count, then two inline inner bodies of count + two values each.
+  const Bytes wire = Hex::toBytes(
+    "0000000000000000000000000000000000000000000000000000000000000002"
+    "0000000000000000000000000000000000000000000000000000000000000002"
+    "0000000000000000000000000000000000000000000000000000000000000007"
+    "0000000000000000000000000000000000000000000000000000000000000009"
+    "0000000000000000000000000000000000000000000000000000000000000002"
+    "000000000000000000000000000000000000000000000000000000000000000b"
+    "000000000000000000000000000000000000000000000000000000000000000d");
+  REQUIRE(ABI::Encoder::encodeData(values) == wire);
+  SECTION("nested inline bodies") {
+    REQUIRE(std::get<0>(ABI::Decoder::decodeData<Outer>(wire)) == values);
+  }
+  SECTION("malformed inner extent rejects") {
+    Bytes damaged = wire;
+    damaged[32 + 31] = 3; // Inner count no longer matches the fixed extent.
+    REQUIRE_THROWS_AS(ABI::Decoder::decodeData<Outer>(damaged), std::length_error);
+  }
+  SECTION("truncated inner body rejects") {
+    const Bytes truncated(wire.begin(), wire.begin() + 6 * 32 + 1);
+    REQUIRE_THROWS(ABI::Decoder::decodeData<Outer>(truncated));
+  }
+}
+
+TEST_CASE("ABI array accepts a non-overlapping dynamic sibling tail", "[unit][contract][abi-array]") {
+  using Strings = std::array<std::string, 2>;
+  // The seven-word array body is inline at words 0..6. Word 7 is the sibling
+  // string head, which must point past the body to the tail at word 8.
+  const Bytes wire = Hex::toBytes(
+    "0000000000000000000000000000000000000000000000000000000000000002"
+    "0000000000000000000000000000000000000000000000000000000000000040"
+    "0000000000000000000000000000000000000000000000000000000000000080"
+    "0000000000000000000000000000000000000000000000000000000000000001"
+    "4100000000000000000000000000000000000000000000000000000000000000"
+    "0000000000000000000000000000000000000000000000000000000000000002"
+    "4243000000000000000000000000000000000000000000000000000000000000"
+    "0000000000000000000000000000000000000000000000000000000000000100"
+    "0000000000000000000000000000000000000000000000000000000000000001"
+    "5a00000000000000000000000000000000000000000000000000000000000000");
+  SECTION("tail strictly after the inline body decodes") {
+    const auto decoded = ABI::Decoder::decodeData<Strings, std::string>(wire);
+    REQUIRE(std::get<0>(decoded) == Strings{"A", "BC"});
+    REQUIRE(std::get<1>(decoded) == "Z");
+  }
+  SECTION("sibling pointer into the inline body rejects") {
+    Bytes overlapping = wire;
+    overlapping[7 * 32 + 31] = 0x40;
+    REQUIRE_THROWS_AS((ABI::Decoder::decodeData<Strings, std::string>(overlapping)), std::length_error);
+  }
+}
+
+TEST_CASE("ABI array cumulative budget survives aliased repeated tails", "[unit][contract][abi-array]") {
+  using Frame = std::array<std::vector<Bytes>, 2>;
+  const auto build = [](size_t tailLength) {
+    Bytes frame;
+    appendBudgetWord(frame, 2);    // Fixed outer array length.
+    appendBudgetWord(frame, 64);   // Both outer elements share one inner vector.
+    appendBudgetWord(frame, 64);
+    appendBudgetWord(frame, 64);   // Inner vector length.
+    for (size_t i = 0; i < 64; ++i) appendBudgetWord(frame, 2048); // Every element aliases one tail.
+    appendBudgetWord(frame, tailLength);
+    frame.insert(frame.end(), tailLength, 0x41);
+    frame.resize((frame.size() + 31) / 32 * 32, 0);
+    return frame;
+  };
+
+  SECTION("small shared tail stays within the per-root budget") {
+    const Bytes frame = build(1);
+    const auto decoded = std::get<0>(ABI::Decoder::decodeData<Frame>(frame));
+    REQUIRE(decoded.size() == 2u);
+    REQUIRE(decoded[0].size() == 64u);
+    REQUIRE(decoded[1].size() == 64u);
+    REQUIRE(decoded[0].front() == Bytes{0x41});
+    REQUIRE(decoded[1].back() == Bytes{0x41});
+  }
+
+  SECTION("amplified shared tail exhausts the cumulative byte budget") {
+    const Bytes frame = build(1024);
+    bool rejected = false;
+    try {
+      (void)ABI::Decoder::decodeData<Frame>(frame);
+    } catch (const std::exception& error) {
+      rejected = true;
+      REQUIRE(std::string(error.what()).find("cumulative decode budget") != std::string::npos);
+    }
+    REQUIRE(rejected);
+  }
+}
+
+TEST_CASE("ABI zero-extent dynamic array stays empty", "[unit][contract][abi-array]") {
+  using Empty = std::array<std::string, 0>;
+  const Bytes wire = Hex::toBytes(
+    "0000000000000000000000000000000000000000000000000000000000000000");
+  SECTION("zero count decodes to an empty array") {
+    const auto decoded = std::get<0>(ABI::Decoder::decodeData<Empty>(wire));
+    REQUIRE(decoded.empty());
+  }
+  SECTION("non-zero count rejects") {
+    Bytes damaged = wire;
+    damaged[31] = 1;
+    REQUIRE_THROWS_AS(ABI::Decoder::decodeData<Empty>(damaged), std::length_error);
+  }
+}
 } // namespace TABI
