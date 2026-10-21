@@ -574,5 +574,258 @@ namespace TDEXV2 {
       REQUIRE(nativeBalance > uint256_t("900000000000000000000"));
     }
   }
+
+  namespace {
+
+    struct OutputGuardContext {
+      Address token0;
+      Address token1;
+      Address pair;
+      Address recipient;
+    };
+
+    OutputGuardContext deployOutputGuardPair(SDKTestSuite& sdk, const std::string& label) {
+      OutputGuardContext context;
+      context.token0 = sdk.deployContract<ERC20>(
+        label + "Token0", std::string("OGT0"), uint8_t(18), uint256_t("1000000000000000000000000")
+      );
+      context.token1 = sdk.deployContract<ERC20>(
+        label + "Token1", std::string("OGT1"), uint8_t(18), uint256_t("1000000000000000000000000")
+      );
+      context.pair = sdk.deployContract<DEXV2Pair>();
+      sdk.callFunction(context.pair, &DEXV2Pair::initialize, context.token0, context.token1);
+      context.token0 = sdk.callViewFunction(context.pair, &DEXV2Pair::token0);
+      context.token1 = sdk.callViewFunction(context.pair, &DEXV2Pair::token1);
+      context.recipient = Address(bytes::hex("0x00000000000000000000000000000000000000aa"));
+      return context;
+    }
+
+    void seedOutputGuardReserves(
+      SDKTestSuite& sdk, const OutputGuardContext& context,
+      const uint256_t& reserve0, const uint256_t& reserve1
+    ) {
+      if (reserve0 > uint256_t(0)) sdk.callFunction(context.token0, &ERC20::transfer, context.pair, reserve0);
+      if (reserve1 > uint256_t(0)) sdk.callFunction(context.token1, &ERC20::transfer, context.pair, reserve1);
+      sdk.callFunction(context.pair, &DEXV2Pair::sync);
+    }
+
+    void donateOutputGuardToken(SDKTestSuite& sdk, const Address& token, const Address& pair, const uint256_t& amount) {
+      sdk.callFunction(token, &ERC20::transfer, pair, amount);
+    }
+
+    struct OutputGuardSwapOutcome {
+      Hash hash;
+      bool succeeded;
+      uint64_t gasUsed;
+    };
+
+    OutputGuardSwapOutcome executeOutputGuardSwap(
+      SDKTestSuite& sdk, const Address& pair,
+      const uint256_t& amount0Out, const uint256_t& amount1Out, const Address& to
+    ) {
+      OutputGuardSwapOutcome outcome;
+      outcome.hash = sdk.callFunction(pair, &DEXV2Pair::swap, amount0Out, amount1Out, to);
+      auto txData = sdk.getStorage().getTxAdditionalData(outcome.hash);
+      REQUIRE(txData.has_value());
+      outcome.succeeded = txData->succeeded;
+      outcome.gasUsed = txData->gasUsed;
+      return outcome;
+    }
+
+    std::tuple<uint256_t, uint256_t, uint256_t> outputGuardReserves(SDKTestSuite& sdk, const Address& pair) {
+      return sdk.callViewFunction(pair, &DEXV2Pair::getReserves);
+    }
+
+    void requireOutputGuardRejection(
+      SDKTestSuite& sdk, const OutputGuardContext& context,
+      const uint256_t& amount0Out, const uint256_t& amount1Out,
+      const uint256_t& expectedBalance0, const uint256_t& expectedBalance1,
+      const uint256_t& expectedReserve0, const uint256_t& expectedReserve1
+    ) {
+      Address owner = sdk.getChainOwnerAccount().address;
+      uint256_t recipient0Before = sdk.callViewFunction(context.token0, &ERC20::balanceOf, context.recipient);
+      uint256_t recipient1Before = sdk.callViewFunction(context.token1, &ERC20::balanceOf, context.recipient);
+      uint64_t nonceBefore = sdk.getNativeNonce(owner);
+      uint256_t nativeBefore = sdk.getNativeBalance(owner);
+      OutputGuardSwapOutcome outcome = executeOutputGuardSwap(
+        sdk, context.pair, amount0Out, amount1Out, context.recipient
+      );
+      // The guard must fail the included transaction, not abort block inclusion.
+      REQUIRE_FALSE(outcome.succeeded);
+      // Only the outer nonce/fee move; pair and token state remain untouched.
+      REQUIRE(sdk.getNativeNonce(owner) == nonceBefore + 1);
+      auto txInfo = sdk.getTx(outcome.hash);
+      auto tx = *txInfo.txBlockPtr;
+      REQUIRE(sdk.getNativeBalance(owner) == nativeBefore - uint256_t(outcome.gasUsed) * tx.getMaxFeePerGas());
+      REQUIRE(sdk.callViewFunction(context.token0, &ERC20::balanceOf, context.pair) == expectedBalance0);
+      REQUIRE(sdk.callViewFunction(context.token1, &ERC20::balanceOf, context.pair) == expectedBalance1);
+      REQUIRE(sdk.callViewFunction(context.token0, &ERC20::balanceOf, context.recipient) == recipient0Before);
+      REQUIRE(sdk.callViewFunction(context.token1, &ERC20::balanceOf, context.recipient) == recipient1Before);
+      std::tuple<uint256_t, uint256_t, uint256_t> reserves = outputGuardReserves(sdk, context.pair);
+      REQUIRE(std::get<0>(reserves) == expectedReserve0);
+      REQUIRE(std::get<1>(reserves) == expectedReserve1);
+    }
+  }
+
+  TEST_CASE("DEXV2 Pair independent output reserve guards", "[integration][contract][dexv2][dexv2pair][output-reserve-guard]") {
+    const uint256_t reserves("2000");
+    const uint256_t hugeOutput("5192296858534827628530496329220096");
+
+    SECTION("Equality on token0 with donated input rejects before transfer") {
+      SDKTestSuite sdk = SDKTestSuite::createNewEnvironment("testOutputGuardEquality0");
+      OutputGuardContext context = deployOutputGuardPair(sdk, "OutputGuardEquality0");
+      seedOutputGuardReserves(sdk, context, reserves, reserves);
+      donateOutputGuardToken(sdk, context.token0, context.pair, uint256_t("2007"));
+      requireOutputGuardRejection(sdk, context, reserves, uint256_t(0), uint256_t("4007"), reserves, reserves, reserves);
+    }
+
+    SECTION("Equality on token1 with donated input rejects before transfer") {
+      SDKTestSuite sdk = SDKTestSuite::createNewEnvironment("testOutputGuardEquality1");
+      OutputGuardContext context = deployOutputGuardPair(sdk, "OutputGuardEquality1");
+      seedOutputGuardReserves(sdk, context, reserves, reserves);
+      donateOutputGuardToken(sdk, context.token1, context.pair, uint256_t("2007"));
+      requireOutputGuardRejection(sdk, context, uint256_t(0), reserves, reserves, uint256_t("4007"), reserves, reserves);
+    }
+
+    SECTION("Greater-than token0 output rejects before transfer") {
+      SDKTestSuite sdk = SDKTestSuite::createNewEnvironment("testOutputGuardGreater0");
+      OutputGuardContext context = deployOutputGuardPair(sdk, "OutputGuardGreater0");
+      seedOutputGuardReserves(sdk, context, reserves, reserves);
+      requireOutputGuardRejection(sdk, context, uint256_t("2001"), uint256_t(0), reserves, reserves, reserves, reserves);
+    }
+
+    SECTION("Greater-than token1 output rejects before transfer") {
+      SDKTestSuite sdk = SDKTestSuite::createNewEnvironment("testOutputGuardGreater1");
+      OutputGuardContext context = deployOutputGuardPair(sdk, "OutputGuardGreater1");
+      seedOutputGuardReserves(sdk, context, reserves, reserves);
+      requireOutputGuardRejection(sdk, context, uint256_t(0), uint256_t("2001"), reserves, reserves, reserves, reserves);
+    }
+
+    SECTION("Huge-width token0 output is not narrowed past the guard") {
+      SDKTestSuite sdk = SDKTestSuite::createNewEnvironment("testOutputGuardHuge0");
+      OutputGuardContext context = deployOutputGuardPair(sdk, "OutputGuardHuge0");
+      seedOutputGuardReserves(sdk, context, reserves, reserves);
+      requireOutputGuardRejection(sdk, context, hugeOutput, uint256_t(0), reserves, reserves, reserves, reserves);
+    }
+
+    SECTION("Huge-width token1 output is not narrowed past the guard") {
+      SDKTestSuite sdk = SDKTestSuite::createNewEnvironment("testOutputGuardHuge1");
+      OutputGuardContext context = deployOutputGuardPair(sdk, "OutputGuardHuge1");
+      seedOutputGuardReserves(sdk, context, reserves, reserves);
+      requireOutputGuardRejection(sdk, context, uint256_t(0), hugeOutput, reserves, reserves, reserves, reserves);
+    }
+
+    SECTION("Both outputs at reserve are rejected") {
+      SDKTestSuite sdk = SDKTestSuite::createNewEnvironment("testOutputGuardBothInvalid");
+      OutputGuardContext context = deployOutputGuardPair(sdk, "OutputGuardBothInvalid");
+      seedOutputGuardReserves(sdk, context, reserves, reserves);
+      requireOutputGuardRejection(sdk, context, reserves, reserves, reserves, reserves, reserves, reserves);
+    }
+
+    SECTION("Zero token0 reserve rejects even a zero token0 output") {
+      SDKTestSuite sdk = SDKTestSuite::createNewEnvironment("testOutputGuardZeroReserve0");
+      OutputGuardContext context = deployOutputGuardPair(sdk, "OutputGuardZeroReserve0");
+      seedOutputGuardReserves(sdk, context, uint256_t(0), reserves);
+      requireOutputGuardRejection(sdk, context, uint256_t(0), uint256_t("1"), uint256_t(0), reserves, uint256_t(0), reserves);
+    }
+
+    SECTION("Zero token1 reserve rejects even a zero token1 output") {
+      SDKTestSuite sdk = SDKTestSuite::createNewEnvironment("testOutputGuardZeroReserve1");
+      OutputGuardContext context = deployOutputGuardPair(sdk, "OutputGuardZeroReserve1");
+      seedOutputGuardReserves(sdk, context, reserves, uint256_t(0));
+      requireOutputGuardRejection(sdk, context, uint256_t("1"), uint256_t(0), reserves, uint256_t(0), reserves, uint256_t(0));
+    }
+
+    SECTION("Valid direct swap below reserves settles exactly") {
+      SDKTestSuite sdk = SDKTestSuite::createNewEnvironment("testOutputGuardDirectPositive");
+      OutputGuardContext context = deployOutputGuardPair(sdk, "OutputGuardDirectPositive");
+      seedOutputGuardReserves(sdk, context, reserves, reserves);
+      donateOutputGuardToken(sdk, context.token0, context.pair, uint256_t("1000"));
+      Address owner = sdk.getChainOwnerAccount().address;
+      uint256_t nativeBefore = sdk.getNativeBalance(owner);
+      Hash swapTx = sdk.callFunction(context.pair, &DEXV2Pair::swap, uint256_t(0), uint256_t("500"), context.recipient);
+      auto txInfo = sdk.getTx(swapTx);
+      auto tx = *txInfo.txBlockPtr;
+      auto txExtraData = sdk.getStorage().getTxAdditionalData(swapTx);
+      REQUIRE(txExtraData.has_value());
+      REQUIRE(txExtraData->succeeded);
+      uint256_t gasUsed = txExtraData->gasUsed * tx.getMaxFeePerGas();
+      REQUIRE(sdk.getNativeBalance(owner) == nativeBefore - gasUsed);
+      REQUIRE(sdk.callViewFunction(context.token0, &ERC20::balanceOf, context.pair) == uint256_t("3000"));
+      REQUIRE(sdk.callViewFunction(context.token1, &ERC20::balanceOf, context.pair) == uint256_t("1500"));
+      REQUIRE(sdk.callViewFunction(context.token1, &ERC20::balanceOf, context.recipient) == uint256_t("500"));
+      std::tuple<uint256_t, uint256_t, uint256_t> post = outputGuardReserves(sdk, context.pair);
+      REQUIRE(std::get<0>(post) == uint256_t("3000"));
+      REQUIRE(std::get<1>(post) == uint256_t("1500"));
+      REQUIRE(std::get<0>(post) * std::get<1>(post) == uint256_t("4500000"));
+    }
+
+    SECTION("Ordinary router swap below reserves settles exactly") {
+      SDKTestSuite sdk = SDKTestSuite::createNewEnvironment("testOutputGuardRouterPositive");
+      Address tokenA = sdk.deployContract<ERC20>(
+        std::string("OutputGuardRouterA"), std::string("OGRA"), uint8_t(18), uint256_t("1000000")
+      );
+      Address tokenB = sdk.deployContract<ERC20>(
+        std::string("OutputGuardRouterB"), std::string("OGRB"), uint8_t(18), uint256_t("1000000")
+      );
+      Address wrapped = sdk.deployContract<NativeWrapper>(std::string("WSPARQ"), std::string("WSPARQ"), uint8_t(18));
+      Address factory = sdk.deployContract<DEXV2Factory>(Address());
+      Address router = sdk.deployContract<DEXV2Router02>(factory, wrapped);
+      Address owner = sdk.getChainOwnerAccount().address;
+      sdk.callFunction(factory, &DEXV2Factory::createPair, tokenA, tokenB);
+      Address pair = sdk.callViewFunction(factory, &DEXV2Factory::getPair, tokenA, tokenB);
+      Address pairToken0 = sdk.callViewFunction(pair, &DEXV2Pair::token0);
+      Address pairToken1 = sdk.callViewFunction(pair, &DEXV2Pair::token1);
+      sdk.callFunction(pairToken0, &ERC20::approve, router, uint256_t("1000000"));
+      sdk.callFunction(pairToken1, &ERC20::approve, router, uint256_t("1000000"));
+      uint256_t deadline = std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::system_clock::now().time_since_epoch()
+      ).count() + 60000000;
+      sdk.callFunction(router, &DEXV2Router02::addLiquidity,
+        pairToken0, pairToken1, uint256_t("1000"), uint256_t("1000"),
+        uint256_t(0), uint256_t(0), owner, deadline);
+      std::tuple<uint256_t, uint256_t, uint256_t> seeded = outputGuardReserves(sdk, pair);
+      REQUIRE(std::get<0>(seeded) == uint256_t("1000"));
+      REQUIRE(std::get<1>(seeded) == uint256_t("1000"));
+      std::vector<Address> path = {pairToken0, pairToken1};
+      uint256_t nativeBefore = sdk.getNativeBalance(owner);
+      Hash swapTx = sdk.callFunction(router, &DEXV2Router02::swapExactTokensForTokens,
+        uint256_t("100"), uint256_t(0), path, owner, deadline);
+      auto txInfo = sdk.getTx(swapTx);
+      auto tx = *txInfo.txBlockPtr;
+      auto txExtraData = sdk.getStorage().getTxAdditionalData(swapTx);
+      REQUIRE(txExtraData.has_value());
+      REQUIRE(txExtraData->succeeded);
+      uint256_t gasUsed = txExtraData->gasUsed * tx.getMaxFeePerGas();
+      REQUIRE(sdk.getNativeBalance(owner) == nativeBefore - gasUsed);
+      REQUIRE(sdk.callViewFunction(pairToken0, &ERC20::balanceOf, owner) == uint256_t("998900"));
+      REQUIRE(sdk.callViewFunction(pairToken1, &ERC20::balanceOf, owner) == uint256_t("999090"));
+      REQUIRE(sdk.callViewFunction(pairToken0, &ERC20::balanceOf, pair) == uint256_t("1100"));
+      REQUIRE(sdk.callViewFunction(pairToken1, &ERC20::balanceOf, pair) == uint256_t("910"));
+      std::tuple<uint256_t, uint256_t, uint256_t> post = outputGuardReserves(sdk, pair);
+      REQUIRE(std::get<0>(post) == uint256_t("1100"));
+      REQUIRE(std::get<1>(post) == uint256_t("910"));
+      REQUIRE(std::get<0>(post) * std::get<1>(post) == uint256_t("1001000"));
+    }
+
+    SECTION("Later K failure rolls back pair balances and reserves") {
+      SDKTestSuite sdk = SDKTestSuite::createNewEnvironment("testOutputGuardKFailure");
+      OutputGuardContext context = deployOutputGuardPair(sdk, "OutputGuardKFailure");
+      seedOutputGuardReserves(sdk, context, reserves, reserves);
+      donateOutputGuardToken(sdk, context.token0, context.pair, uint256_t("1"));
+      uint256_t recipientBefore = sdk.callViewFunction(context.token1, &ERC20::balanceOf, context.recipient);
+      OutputGuardSwapOutcome outcome = executeOutputGuardSwap(
+        sdk, context.pair, uint256_t(0), uint256_t("500"), context.recipient
+      );
+      // The later K invariant failure is an included-but-reverted transaction.
+      REQUIRE_FALSE(outcome.succeeded);
+      REQUIRE(sdk.callViewFunction(context.token0, &ERC20::balanceOf, context.pair) == uint256_t("2001"));
+      REQUIRE(sdk.callViewFunction(context.token1, &ERC20::balanceOf, context.pair) == uint256_t("2000"));
+      REQUIRE(sdk.callViewFunction(context.token1, &ERC20::balanceOf, context.recipient) == recipientBefore);
+      std::tuple<uint256_t, uint256_t, uint256_t> post = outputGuardReserves(sdk, context.pair);
+      REQUIRE(std::get<0>(post) == reserves);
+      REQUIRE(std::get<1>(post) == reserves);
+    }
+  }
 }
 

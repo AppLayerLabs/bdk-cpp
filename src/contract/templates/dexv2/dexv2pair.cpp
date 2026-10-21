@@ -222,7 +222,12 @@ std::tuple<uint256_t, uint256_t> DEXV2Pair::burn(const Address& to) {
 void DEXV2Pair::swap(const uint256_t& amount0Out, const uint256_t& amount1Out, const Address& to) {
   ReentrancyGuard reentrancyGuard(this->reentrancyLock_);
   if (amount0Out == 0 && amount1Out == 0) throw DynamicException("DEXV2Pair: INSUFFICIENT_OUTPUT_AMOUNT");
-  if (reserve0_ <= uint112_t(amount0Out) && reserve1_ <= uint112_t(amount1Out)) throw DynamicException("DEXV2Pair: INSUFFICIENT_LIQUIDITY");
+  // Each output must stay strictly below its own reserve. Compare the full-width
+  // caller input against a widened reserve so no uint112 truncation can smuggle
+  // an out-of-range output past this guard before either transfer is attempted.
+  if (uint256_t(this->reserve0_.get()) <= amount0Out || uint256_t(this->reserve1_.get()) <= amount1Out) {
+    throw DynamicException("DEXV2Pair: INSUFFICIENT_LIQUIDITY");
+  }
   if (token0_ == to || token1_ == to) throw DynamicException("DEXV2Pair: INVALID_TO");
   if (amount0Out > 0) this->_safeTransfer(this->token0_.get(), to, amount0Out);
   if (amount1Out > 0) this->_safeTransfer(this->token1_.get(), to, amount1Out);
