@@ -106,6 +106,7 @@ TEST_CASE("Native constructor array arguments reject before construction", "[int
   };
   const Strings expected{"A", "BC"};
   const Bytes emitted = ABI::Encoder::encodeData(expected);
+  REQUIRE(emitted.size() == 7 * 32);
   unsigned constructions = 0;
   SECTION("valid source layout reaches construction") {
     const auto decoded = decode(calldata(emitted));

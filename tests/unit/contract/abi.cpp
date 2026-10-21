@@ -2600,6 +2600,7 @@ TEST_CASE("ABI fixed array same-layout decoder oracle", "[unit][contract][abi-ar
   const Bytes wire = ABI::Encoder::encodeData(value);
   INFO("isArrayV=" << ABI::isArrayV<Strings> << ", bytes=" << wire.size()
        << ", selector=" << ABI::FunctorEncoder::encode<Strings>("arrayCase").value);
+  REQUIRE(wire == ABI::Encoder::encodeData(value));
 
   SECTION("current encoder roundtrip") {
     REQUIRE(std::get<0>(ABI::Decoder::decodeData<Strings>(wire)) == value);
@@ -2650,6 +2651,7 @@ TEST_CASE("ABI fixed array rejects malformed source layout", "[unit][contract][a
     "4100000000000000000000000000000000000000000000000000000000000000"
     "0000000000000000000000000000000000000000000000000000000000000002"
     "4243000000000000000000000000000000000000000000000000000000000000");
+  REQUIRE(valid.size() == 7 * 32);
   for (const size_t word : {size_t(0), size_t(1), size_t(2), size_t(3), size_t(5)}) {
     DYNAMIC_SECTION("high structural word " << word) {
       Bytes malformed = valid;
