@@ -17,6 +17,10 @@ See the LICENSE.txt file in the project root for more information.
 
 #include "../../sdktestsuite.hpp"
 
+#include <chrono>
+#include <stdexcept>
+#include <thread>
+
 #include <boost/asio.hpp>
 #include <boost/asio/ip/tcp.hpp>
 #include <boost/beast/core.hpp>
@@ -684,8 +688,10 @@ class DebugTraceRouteSpy final : public NodeRPCInterface {
   public:
     uint64_t traceCalls = 0;
     uint64_t uncleCalls = 0;
+    uint64_t traceBlockCalls = 0;
     json traceRequest = json::value_t::null;
     json uncleRequest = json::value_t::null;
+    json traceBlockRequest = json::value_t::null;
 
     json debug_traceTransaction(const json& request) override {
       ++traceCalls;
@@ -697,6 +703,12 @@ class DebugTraceRouteSpy final : public NodeRPCInterface {
       ++uncleCalls;
       uncleRequest = request;
       return "uncle-route-marker";
+    }
+
+    json debug_traceBlockByNumber(const json& request) override {
+      ++traceBlockCalls;
+      traceBlockRequest = request;
+      return "trace-block-marker";
     }
 
     json web3_clientVersion(const json&) override { return json::value_t::null; }
@@ -727,7 +739,7 @@ class DebugTraceRouteSpy final : public NodeRPCInterface {
     json eth_getTransactionByBlockNumberAndIndex(const json&) override { return json::value_t::null; }
     json eth_getTransactionReceipt(const json&) override { return json::value_t::null; }
     json eth_maxPriorityFeePerGas(const json&) override { return json::value_t::null; }
-    json debug_traceBlockByNumber(const json&) override { return json::value_t::null; }
+    // debug_traceBlockByNumber is routed to its own marker above.
     json txpool_content(const json&) override { return json::value_t::null; }
 };
 
@@ -747,50 +759,126 @@ Options withIndexingMode(const Options& base, IndexingMode mode) {
     base.getCometBFT()
   );
 }
-} // namespace
 
-TEST_CASE("Debug trace transaction dispatches only to its own handler",
-          "[integration][net][debug-trace-route]") {
-  const json traceRequest = json({
-    {"jsonrpc", "2.0"},
-    {"id", 7},
-    {"method", "debug_traceTransaction"},
-    {"params", json::array({"0x" + std::string(64, 'a'), json::object({{"tracer", "callTracer"}})})}
-  });
-  const json uncleRequest = json({
-    {"jsonrpc", "2.0"},
-    {"id", 8},
-    {"method", "eth_getUncleByBlockHashAndIndex"},
-    {"params", json::array({"0x" + std::string(64, 'b'), "0x0"})}
-  });
-
-  DebugTraceRouteSpy single;
-  const json traceResponse = jsonrpc::call(traceRequest, single);
-  REQUIRE(traceResponse["result"] == "trace-route-marker");
-  REQUIRE(single.traceCalls == 1);
-  REQUIRE(single.uncleCalls == 0);
-  REQUIRE(single.traceRequest == traceRequest);
-
-  const json uncleResponse = jsonrpc::call(uncleRequest, single);
-  REQUIRE(uncleResponse["result"] == "uncle-route-marker");
-  REQUIRE(single.traceCalls == 1);
-  REQUIRE(single.uncleCalls == 1);
-  REQUIRE(single.uncleRequest == uncleRequest);
-
-  DebugTraceRouteSpy batched;
-  const json batchResponse = json::parse(parseJsonRpcRequest(
-    json::array({traceRequest, uncleRequest}).dump(), batched));
-  REQUIRE(batchResponse.is_array());
-  REQUIRE(batchResponse.size() == 2);
-  REQUIRE(batchResponse[0]["result"] == "trace-route-marker");
-  REQUIRE(batchResponse[1]["result"] == "uncle-route-marker");
-  REQUIRE(batched.traceCalls == 1);
-  REQUIRE(batched.uncleCalls == 1);
-  REQUIRE(batched.traceRequest == traceRequest);
-  REQUIRE(batched.uncleRequest == uncleRequest);
+json makeRpcRequest(int64_t id, const std::string& method, const json& params) {
+  return json({{"jsonrpc", "2.0"}, {"id", id}, {"method", method}, {"params", params}});
 }
 
-TEST_CASE("Debug trace transaction HTTP route checks trace storage and indexing",
+// Poll the HTTP endpoint instead of relying on a fixed startup sleep.
+void waitForHttpServer(uint16_t port, std::chrono::milliseconds timeout = std::chrono::seconds(15)) {
+  const auto deadline = std::chrono::steady_clock::now() + timeout;
+  while (std::chrono::steady_clock::now() < deadline) {
+    try {
+      const json probe = json::parse(makeHTTPRequest(
+        makeRpcRequest(0, "web3_clientVersion", json::array()).dump(),
+        "127.0.0.1", std::to_string(port), "/", "POST", "application/json"));
+      if (probe.contains("jsonrpc") && probe["jsonrpc"] == "2.0") return;
+    } catch (...) {
+      // The listener is not accepting connections yet.
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
+  throw std::runtime_error("HTTP RPC server did not become ready on port " + std::to_string(port));
+}
+} // namespace
+
+TEST_CASE("Debug trace transaction dispatches trace route to trace handler",
+          "[integration][net][debug-trace-route]") {
+  const json traceRequest = makeRpcRequest(
+    7, "debug_traceTransaction",
+    json::array({"0x" + std::string(64, 'a'), json::object({{"tracer", "callTracer"}})}));
+
+  DebugTraceRouteSpy spy;
+  const json traceResponse = jsonrpc::call(traceRequest, spy);
+  REQUIRE(traceResponse["jsonrpc"] == "2.0");
+  REQUIRE(traceResponse["id"] == 7);
+  REQUIRE(traceResponse.contains("result"));
+  REQUIRE_FALSE(traceResponse.contains("error"));
+  REQUIRE(traceResponse["result"] == "trace-route-marker");
+  REQUIRE(spy.traceCalls == 1);
+  REQUIRE(spy.uncleCalls == 0);
+  REQUIRE(spy.traceBlockCalls == 0);
+  REQUIRE(spy.traceRequest == traceRequest);
+  REQUIRE(spy.uncleRequest.is_null());
+}
+
+// This half is independent so that the baseline (uncle route intact) can pass it.
+TEST_CASE("Debug trace transaction leaves uncle route on uncle handler",
+          "[integration][net][debug-trace-route]") {
+  const json uncleRequest = makeRpcRequest(
+    8, "eth_getUncleByBlockHashAndIndex",
+    json::array({"0x" + std::string(64, 'b'), "0x0"}));
+
+  DebugTraceRouteSpy spy;
+  const json uncleResponse = jsonrpc::call(uncleRequest, spy);
+  REQUIRE(uncleResponse["jsonrpc"] == "2.0");
+  REQUIRE(uncleResponse["id"] == 8);
+  REQUIRE(uncleResponse.contains("result"));
+  REQUIRE_FALSE(uncleResponse.contains("error"));
+  REQUIRE(uncleResponse["result"] == "uncle-route-marker");
+  REQUIRE(spy.traceCalls == 0);
+  REQUIRE(spy.uncleCalls == 1);
+  REQUIRE(spy.traceBlockCalls == 0);
+  REQUIRE(spy.uncleRequest == uncleRequest);
+}
+
+TEST_CASE("Debug trace block keeps its own handler route",
+          "[integration][net][debug-trace-route]") {
+  const json blockRequest = makeRpcRequest(
+    9, "debug_traceBlockByNumber",
+    json::array({"0x1", json::object({{"tracer", "callTracer"}})}));
+
+  DebugTraceRouteSpy spy;
+  const json blockResponse = jsonrpc::call(blockRequest, spy);
+  REQUIRE(blockResponse["jsonrpc"] == "2.0");
+  REQUIRE(blockResponse["id"] == 9);
+  REQUIRE(blockResponse.contains("result"));
+  REQUIRE_FALSE(blockResponse.contains("error"));
+  REQUIRE(blockResponse["result"] == "trace-block-marker");
+  REQUIRE(spy.traceCalls == 0);
+  REQUIRE(spy.uncleCalls == 0);
+  REQUIRE(spy.traceBlockCalls == 1);
+  REQUIRE(spy.traceBlockRequest == blockRequest);
+}
+
+TEST_CASE("Debug trace transaction batch envelope routes each member independently",
+          "[integration][net][debug-trace-route]") {
+  const json traceRequest = makeRpcRequest(
+    21, "debug_traceTransaction",
+    json::array({"0x" + std::string(64, 'a'), json::object({{"tracer", "callTracer"}})}));
+  const json uncleRequest = makeRpcRequest(
+    22, "eth_getUncleByBlockHashAndIndex",
+    json::array({"0x" + std::string(64, 'b'), "0x0"}));
+  const json blockRequest = makeRpcRequest(
+    23, "debug_traceBlockByNumber",
+    json::array({"0x1", json::object({{"tracer", "callTracer"}})}));
+
+  DebugTraceRouteSpy spy;
+  const json batchResponse = json::parse(parseJsonRpcRequest(
+    json::array({traceRequest, uncleRequest, blockRequest}).dump(), spy));
+  REQUIRE(batchResponse.is_array());
+  REQUIRE(batchResponse.size() == 3);
+  REQUIRE(batchResponse[0]["jsonrpc"] == "2.0");
+  REQUIRE(batchResponse[0]["id"] == 21);
+  REQUIRE(batchResponse[0]["result"] == "trace-route-marker");
+  REQUIRE_FALSE(batchResponse[0].contains("error"));
+  REQUIRE(batchResponse[1]["jsonrpc"] == "2.0");
+  REQUIRE(batchResponse[1]["id"] == 22);
+  REQUIRE(batchResponse[1]["result"] == "uncle-route-marker");
+  REQUIRE_FALSE(batchResponse[1].contains("error"));
+  REQUIRE(batchResponse[2]["jsonrpc"] == "2.0");
+  REQUIRE(batchResponse[2]["id"] == 23);
+  REQUIRE(batchResponse[2]["result"] == "trace-block-marker");
+  REQUIRE_FALSE(batchResponse[2].contains("error"));
+  REQUIRE(spy.traceCalls == 1);
+  REQUIRE(spy.uncleCalls == 1);
+  REQUIRE(spy.traceBlockCalls == 1);
+  REQUIRE(spy.traceRequest == traceRequest);
+  REQUIRE(spy.uncleRequest == uncleRequest);
+  REQUIRE(spy.traceBlockRequest == blockRequest);
+}
+
+TEST_CASE("Debug trace transaction HTTP route checks trace storage and exact errors",
           "[integration][net][debug-trace-route]") {
   const auto dumpPath = SDKTestSuite::createTestDumpPath("testDebugTraceRoute");
   const Options base = SDKTestSuite::getOptionsForTest(dumpPath);
@@ -816,7 +904,7 @@ TEST_CASE("Debug trace transaction HTTP route checks trace storage and indexing"
   blockchain.storage().putCallTrace(storedHash, storedTrace);
   sdkPortRPC = traceOptions.getHttpPort();
   blockchain.http().start();
-  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  waitForHttpServer(sdkPortRPC);
 
   const auto traceRequest = [&](const json& params) {
     return requestMethod("debug_traceTransaction", params);
@@ -824,20 +912,31 @@ TEST_CASE("Debug trace transaction HTTP route checks trace storage and indexing"
   const json callTracer = json::object({{"tracer", "callTracer"}});
 
   const json stored = traceRequest(json::array({storedHashHex, callTracer}));
+  REQUIRE(stored["jsonrpc"] == "2.0");
+  REQUIRE(stored["id"] == 1);
   REQUIRE(stored.contains("result"));
   REQUIRE_FALSE(stored.contains("error"));
   REQUIRE(stored["result"].is_object());
   REQUIRE(stored["result"]["type"] == "CALL");
   REQUIRE(stored["result"]["from"] == owner.hex(true));
   REQUIRE(stored["result"]["to"] == target.hex(true));
+  REQUIRE(stored["result"]["value"] == "0x0");
+  REQUIRE(stored["result"]["gas"] == "0x5208");
+  REQUIRE(stored["result"]["gasUsed"] == "0x5208");
   REQUIRE(stored["result"]["input"] == Hex::fromBytes(storedTrace.input, true));
   REQUIRE(stored["result"]["output"] == Hex::fromBytes(storedTrace.output, true));
+  REQUIRE_FALSE(stored["result"].contains("error"));
+  REQUIRE_FALSE(stored["result"].contains("calls"));
 
   const json unknown = traceRequest(json::array({unknownHash.hex(true).get(), callTracer}));
+  REQUIRE(unknown["jsonrpc"] == "2.0");
+  REQUIRE(unknown["id"] == 1);
   REQUIRE(unknown.contains("result"));
   REQUIRE(unknown["result"].is_null());
+  REQUIRE_FALSE(unknown.contains("error"));
 
   const json missingTracer = traceRequest(json::array({storedHashHex, json::object()}));
+  REQUIRE(missingTracer["jsonrpc"] == "2.0");
   REQUIRE(missingTracer.contains("error"));
   REQUIRE_FALSE(missingTracer.contains("result"));
   REQUIRE(missingTracer["error"]["code"] == -32000);
@@ -852,12 +951,41 @@ TEST_CASE("Debug trace transaction HTTP route checks trace storage and indexing"
   const json malformedHash = traceRequest(json::array({"0xnothex", callTracer}));
   REQUIRE(malformedHash.contains("error"));
   REQUIRE_FALSE(malformedHash.contains("result"));
+  REQUIRE(malformedHash["error"]["code"] == -32601);
+  REQUIRE(malformedHash["error"]["message"].get<std::string>().find("invalid format") != std::string::npos);
 
   const json malformedParams = traceRequest(json::array({json::array()}));
   REQUIRE(malformedParams.contains("error"));
   REQUIRE_FALSE(malformedParams.contains("result"));
+  REQUIRE(malformedParams["error"]["code"] == -32601);
+  REQUIRE(malformedParams["error"]["message"].get<std::string>().find("invalid type") != std::string::npos);
+
+  const json objectParams = traceRequest(json::object({{"hash", storedHashHex}}));
+  REQUIRE(objectParams.contains("error"));
+  REQUIRE_FALSE(objectParams.contains("result"));
+  REQUIRE(objectParams["error"]["code"] == -32601);
+  REQUIRE(objectParams["error"]["message"].get<std::string>().find("insufficient values") != std::string::npos);
+
+  const json emptyParams = traceRequest(json::array());
+  REQUIRE(emptyParams.contains("error"));
+  REQUIRE_FALSE(emptyParams.contains("result"));
+  REQUIRE(emptyParams["error"]["code"] == -32601);
+  REQUIRE(emptyParams["error"]["message"].get<std::string>().find("insufficient values") != std::string::npos);
+
+  // Pre-existing leak tracked separately: a non-string tracer reaches .get<std::string>()
+  // and currently surfaces as -32603. Only the error/no-result route is asserted here.
+  const json nonStringTracer = traceRequest(json::array({storedHashHex, json::object({{"tracer", 123}})}));
+  REQUIRE(nonStringTracer.contains("error"));
+  REQUIRE_FALSE(nonStringTracer.contains("result"));
 
   blockchain.http().stop();
+}
+
+TEST_CASE("Debug trace transaction HTTP rejects non-trace indexing modes",
+          "[integration][net][debug-trace-route]") {
+  const Hash storedHash = Utils::sha3(Hex::toBytes("0x03"));
+  const std::string storedHashHex = storedHash.hex(true).get();
+  const json callTracer = json::object({{"tracer", "callTracer"}});
 
   const auto expectIndexingRejected = [&](IndexingMode mode, const std::string& suffix) {
     const auto modePath = SDKTestSuite::createTestDumpPath("testDebugTraceRoute" + suffix);
@@ -866,9 +994,11 @@ TEST_CASE("Debug trace transaction HTTP route checks trace storage and indexing"
     TxRlpAdmissionBlockchain modeChain(modeOptions, modePath);
     sdkPortRPC = modeOptions.getHttpPort();
     modeChain.http().start();
-    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    waitForHttpServer(sdkPortRPC);
     const json response = requestMethod(
       "debug_traceTransaction", json::array({storedHashHex, callTracer}));
+    REQUIRE(response["jsonrpc"] == "2.0");
+    REQUIRE(response["id"] == 1);
     REQUIRE(response.contains("error"));
     REQUIRE_FALSE(response.contains("result"));
     REQUIRE(response["error"]["code"] == -32601);
@@ -877,5 +1007,80 @@ TEST_CASE("Debug trace transaction HTTP route checks trace storage and indexing"
   };
   expectIndexingRejected(IndexingMode::DISABLED, "Disabled");
   expectIndexingRejected(IndexingMode::RPC, "Rpc");
+}
+
+TEST_CASE("Debug trace transaction HTTP leaves uncle route unchanged",
+          "[integration][net][debug-trace-route]") {
+  const auto dumpPath = SDKTestSuite::createTestDumpPath("testDebugTraceUncleRoute");
+  const Options base = SDKTestSuite::getOptionsForTest(dumpPath);
+  const Options traceOptions = withIndexingMode(base, IndexingMode::RPC_TRACE);
+  TxRlpAdmissionBlockchain blockchain(traceOptions, dumpPath);
+  sdkPortRPC = traceOptions.getHttpPort();
+  blockchain.http().start();
+  waitForHttpServer(sdkPortRPC);
+
+  const json response = requestMethod(
+    "eth_getUncleByBlockHashAndIndex",
+    json::array({"0x" + std::string(64, 'b'), "0x0"}));
+  REQUIRE(response["jsonrpc"] == "2.0");
+  REQUIRE(response["id"] == 1);
+  REQUIRE(response.contains("result"));
+  REQUIRE(response["result"].is_null());
+  REQUIRE_FALSE(response.contains("error"));
+  blockchain.http().stop();
+}
+
+TEST_CASE("Debug trace transaction HTTP batch envelope routes per member",
+          "[integration][net][debug-trace-route]") {
+  const auto dumpPath = SDKTestSuite::createTestDumpPath("testDebugTraceBatch");
+  const Options base = SDKTestSuite::getOptionsForTest(dumpPath);
+  const Address owner = base.getChainOwner();
+  const Address target = Address(Hex::toBytes("0x27899fface558bde9f284ba5c8c91ec79ee60fd6"));
+  const Hash storedHash = Utils::sha3(Hex::toBytes("0x04"));
+  const Hash unknownHash = Utils::sha3(Hex::toBytes("0x05"));
+  const std::string storedHashHex = storedHash.hex(true).get();
+
+  trace::Call storedTrace;
+  storedTrace.type = trace::CallType::CALL;
+  storedTrace.status = trace::CallStatus::SUCCEEDED;
+  storedTrace.from = owner;
+  storedTrace.to = target;
+  storedTrace.value = FixedBytes<32>();
+  storedTrace.gas = 21000;
+  storedTrace.gasUsed = 21000;
+  storedTrace.input = Hex::toBytes("0xdeadbeef");
+  storedTrace.output = Hex::toBytes("0x1234");
+
+  const Options traceOptions = withIndexingMode(base, IndexingMode::RPC_TRACE);
+  TxRlpAdmissionBlockchain blockchain(traceOptions, dumpPath);
+  blockchain.storage().putCallTrace(storedHash, storedTrace);
+  sdkPortRPC = traceOptions.getHttpPort();
+  blockchain.http().start();
+  waitForHttpServer(sdkPortRPC);
+
+  const json callTracer = json::object({{"tracer", "callTracer"}});
+  const json batch = json::array({
+    makeRpcRequest(101, "debug_traceTransaction", json::array({storedHashHex, callTracer})),
+    makeRpcRequest(102, "debug_traceTransaction", json::array({unknownHash.hex(true).get(), callTracer})),
+    makeRpcRequest(103, "debug_traceTransaction", json::array({storedHashHex, json::object()}))
+  });
+  const json response = json::parse(makeHTTPRequest(
+    batch.dump(), "127.0.0.1", std::to_string(sdkPortRPC), "/", "POST", "application/json"));
+  REQUIRE(response.is_array());
+  REQUIRE(response.size() == 3);
+  REQUIRE(response[0]["jsonrpc"] == "2.0");
+  REQUIRE(response[0]["id"] == 101);
+  REQUIRE(response[0]["result"].is_object());
+  REQUIRE_FALSE(response[0].contains("error"));
+  REQUIRE(response[1]["jsonrpc"] == "2.0");
+  REQUIRE(response[1]["id"] == 102);
+  REQUIRE(response[1]["result"].is_null());
+  REQUIRE_FALSE(response[1].contains("error"));
+  REQUIRE(response[2]["jsonrpc"] == "2.0");
+  REQUIRE(response[2]["id"] == 103);
+  REQUIRE(response[2].contains("error"));
+  REQUIRE_FALSE(response[2].contains("result"));
+  REQUIRE(response[2]["error"]["code"] == -32000);
+  blockchain.http().stop();
 }
 
