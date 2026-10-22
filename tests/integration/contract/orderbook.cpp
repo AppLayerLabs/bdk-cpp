@@ -370,23 +370,69 @@ namespace TORDERBOOK {
       sdk.callFunction(tokenB, account, &ERC20::approve, orderBook, funding);
     }
 
-    // Two equivalent bids and two equivalent asks. Each pair is submitted in a
-    // single block so the pair shares one price/timestamp equivalence class.
+    // Two equivalent bids and two equivalent asks. Each pair must be committed
+    // in one block so the pair shares one price/timestamp equivalence class.
+    // The test chain commits with a zero consensus timeout, so two
+    // back-to-back transactions are not guaranteed to land in the same block.
+    // Retry the pair until both identities share one timestamp, cancelling any
+    // partial pair so the book is left with exactly the two equivalent orders.
+    auto cancelRestingAsks = [&]() {
+      for (const auto& order : sdk.callViewFunction(orderBook, &OrderBook::getAsks)) {
+        const Address owner = std::get<2>(order);
+        if (owner == askOwner1.address) {
+          sdk.callFunction(orderBook, 0, askOwner1, 0,
+                           &OrderBook::delAskLimitOrder, std::get<0>(order));
+        } else if (owner == askOwner2.address) {
+          sdk.callFunction(orderBook, 0, askOwner2, 0,
+                           &OrderBook::delAskLimitOrder, std::get<0>(order));
+        }
+      }
+    };
+    auto cancelRestingBids = [&]() {
+      for (const auto& order : sdk.callViewFunction(orderBook, &OrderBook::getBids)) {
+        const Address owner = std::get<2>(order);
+        if (owner == bidOwner1.address) {
+          sdk.callFunction(orderBook, 0, bidOwner1, 0,
+                           &OrderBook::delBidLimitOrder, std::get<0>(order));
+        } else if (owner == bidOwner2.address) {
+          sdk.callFunction(orderBook, 0, bidOwner2, 0,
+                           &OrderBook::delBidLimitOrder, std::get<0>(order));
+        }
+      }
+    };
+
     // Bids must be committed before asks: with the existing matcher semantics a
     // bid priced below the resting ask price is treated as a taker, fills at the
     // higher ask price and reverts because its escrow was computed at its own
     // price. That crossing behaviour is a separate defect and is deliberately
     // not changed here, so the setup simply avoids triggering it.
-    TxBlock bid1Tx = sdk.createNewTx(bidOwner1, orderBook, 0,
-      encodeCallData("addBidLimitOrder", uint256_t("100"), uint256_t("10")));
-    TxBlock bid2Tx = sdk.createNewTx(bidOwner2, orderBook, 0,
-      encodeCallData("addBidLimitOrder", uint256_t("100"), uint256_t("10")));
-    sdk.advanceChain({bid1Tx, bid2Tx});
-    TxBlock ask1Tx = sdk.createNewTx(askOwner1, orderBook, 0,
-      encodeCallData("addAskLimitOrder", uint256_t("100"), uint256_t("20")));
-    TxBlock ask2Tx = sdk.createNewTx(askOwner2, orderBook, 0,
-      encodeCallData("addAskLimitOrder", uint256_t("100"), uint256_t("20")));
-    sdk.advanceChain({ask1Tx, ask2Tx});
+    bool haveEquivalentBids = false;
+    for (int attempt = 0; attempt < 12 && !haveEquivalentBids; ++attempt) {
+      TxBlock bid1Tx = sdk.createNewTx(bidOwner1, orderBook, 0,
+        encodeCallData("addBidLimitOrder", uint256_t("100"), uint256_t("10")));
+      TxBlock bid2Tx = sdk.createNewTx(bidOwner2, orderBook, 0,
+        encodeCallData("addBidLimitOrder", uint256_t("100"), uint256_t("10")));
+      sdk.advanceChain({bid1Tx, bid2Tx});
+      auto currentBids = sdk.callViewFunction(orderBook, &OrderBook::getBids);
+      haveEquivalentBids = currentBids.size() == 2 &&
+        std::get<1>(currentBids[0]) == std::get<1>(currentBids[1]);
+      if (!haveEquivalentBids) cancelRestingBids();
+    }
+    REQUIRE(haveEquivalentBids);
+
+    bool haveEquivalentAsks = false;
+    for (int attempt = 0; attempt < 12 && !haveEquivalentAsks; ++attempt) {
+      TxBlock ask1Tx = sdk.createNewTx(askOwner1, orderBook, 0,
+        encodeCallData("addAskLimitOrder", uint256_t("100"), uint256_t("20")));
+      TxBlock ask2Tx = sdk.createNewTx(askOwner2, orderBook, 0,
+        encodeCallData("addAskLimitOrder", uint256_t("100"), uint256_t("20")));
+      sdk.advanceChain({ask1Tx, ask2Tx});
+      auto currentAsks = sdk.callViewFunction(orderBook, &OrderBook::getAsks);
+      haveEquivalentAsks = currentAsks.size() == 2 &&
+        std::get<1>(currentAsks[0]) == std::get<1>(currentAsks[1]);
+      if (!haveEquivalentAsks) cancelRestingAsks();
+    }
+    REQUIRE(haveEquivalentAsks);
 
     auto asks = sdk.callViewFunction(orderBook, &OrderBook::getAsks);
     auto bids = sdk.callViewFunction(orderBook, &OrderBook::getBids);
