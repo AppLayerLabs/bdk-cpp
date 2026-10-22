@@ -8,6 +8,8 @@ See the LICENSE.txt file in the project root for more information.
 #include "libs/catch2/catch_amalgamated.hpp"
 
 #include "net/http/jsonrpc/call.h"
+#include "net/http/httpparser.h"
+#include "contract/trace/call.h"
 #include "utils/dynamicexception.h"
 #include "utils/tx.h"
 #include "contract/templates/randomnesstest.h"
@@ -674,5 +676,206 @@ namespace THTTPJsonRPC {
       REQUIRE(methodErr["error"]["message"] == "Method \"lololol\" not found/available");
     }
   }
+}
+
+namespace {
+// A dispatch-only spy: every handler except the two routes under test is inert.
+class DebugTraceRouteSpy final : public NodeRPCInterface {
+  public:
+    uint64_t traceCalls = 0;
+    uint64_t uncleCalls = 0;
+    json traceRequest = json::value_t::null;
+    json uncleRequest = json::value_t::null;
+
+    json debug_traceTransaction(const json& request) override {
+      ++traceCalls;
+      traceRequest = request;
+      return "trace-route-marker";
+    }
+
+    json eth_getUncleByBlockHashAndIndex(const json& request) override {
+      ++uncleCalls;
+      uncleRequest = request;
+      return "uncle-route-marker";
+    }
+
+    json web3_clientVersion(const json&) override { return json::value_t::null; }
+    json web3_sha3(const json&) override { return json::value_t::null; }
+    json net_version(const json&) override { return json::value_t::null; }
+    json net_listening(const json&) override { return json::value_t::null; }
+    json eth_protocolVersion(const json&) override { return json::value_t::null; }
+    json net_peerCount(const json&) override { return json::value_t::null; }
+    json eth_getBlockByHash(const json&) override { return json::value_t::null; }
+    json eth_getBlockByNumber(const json&) override { return json::value_t::null; }
+    json eth_getBlockTransactionCountByHash(const json&) override { return json::value_t::null; }
+    json eth_getBlockTransactionCountByNumber(const json&) override { return json::value_t::null; }
+    json eth_chainId(const json&) override { return json::value_t::null; }
+    json eth_syncing(const json&) override { return json::value_t::null; }
+    json eth_coinbase(const json&) override { return json::value_t::null; }
+    json eth_blockNumber(const json&) override { return json::value_t::null; }
+    json eth_call(const json&) override { return json::value_t::null; }
+    json eth_estimateGas(const json&) override { return json::value_t::null; }
+    json eth_gasPrice(const json&) override { return json::value_t::null; }
+    json eth_feeHistory(const json&) override { return json::value_t::null; }
+    json eth_getLogs(const json&) override { return json::value_t::null; }
+    json eth_getBalance(const json&) override { return json::value_t::null; }
+    json eth_getTransactionCount(const json&) override { return json::value_t::null; }
+    json eth_getCode(const json&) override { return json::value_t::null; }
+    json eth_sendRawTransaction(const json&) override { return json::value_t::null; }
+    json eth_getTransactionByHash(const json&) override { return json::value_t::null; }
+    json eth_getTransactionByBlockHashAndIndex(const json&) override { return json::value_t::null; }
+    json eth_getTransactionByBlockNumberAndIndex(const json&) override { return json::value_t::null; }
+    json eth_getTransactionReceipt(const json&) override { return json::value_t::null; }
+    json eth_maxPriorityFeePerGas(const json&) override { return json::value_t::null; }
+    json debug_traceBlockByNumber(const json&) override { return json::value_t::null; }
+    json txpool_content(const json&) override { return json::value_t::null; }
+};
+
+Options withIndexingMode(const Options& base, IndexingMode mode) {
+  return Options(
+    base.getRootPath(),
+    base.getWeb3ClientVersion(),
+    base.getVersion(),
+    base.getChainID(),
+    base.getChainOwner(),
+    base.getChainOwnerInitialBalance(),
+    base.getHttpPort(),
+    base.getEventBlockCap(),
+    base.getEventLogCap(),
+    base.getStateDumpTrigger(),
+    mode,
+    base.getCometBFT()
+  );
+}
+} // namespace
+
+TEST_CASE("Debug trace transaction dispatches only to its own handler",
+          "[integration][net][debug-trace-route]") {
+  const json traceRequest = json({
+    {"jsonrpc", "2.0"},
+    {"id", 7},
+    {"method", "debug_traceTransaction"},
+    {"params", json::array({"0x" + std::string(64, 'a'), json::object({{"tracer", "callTracer"}})})}
+  });
+  const json uncleRequest = json({
+    {"jsonrpc", "2.0"},
+    {"id", 8},
+    {"method", "eth_getUncleByBlockHashAndIndex"},
+    {"params", json::array({"0x" + std::string(64, 'b'), "0x0"})}
+  });
+
+  DebugTraceRouteSpy single;
+  const json traceResponse = jsonrpc::call(traceRequest, single);
+  REQUIRE(traceResponse["result"] == "trace-route-marker");
+  REQUIRE(single.traceCalls == 1);
+  REQUIRE(single.uncleCalls == 0);
+  REQUIRE(single.traceRequest == traceRequest);
+
+  const json uncleResponse = jsonrpc::call(uncleRequest, single);
+  REQUIRE(uncleResponse["result"] == "uncle-route-marker");
+  REQUIRE(single.traceCalls == 1);
+  REQUIRE(single.uncleCalls == 1);
+  REQUIRE(single.uncleRequest == uncleRequest);
+
+  DebugTraceRouteSpy batched;
+  const json batchResponse = json::parse(parseJsonRpcRequest(
+    json::array({traceRequest, uncleRequest}).dump(), batched));
+  REQUIRE(batchResponse.is_array());
+  REQUIRE(batchResponse.size() == 2);
+  REQUIRE(batchResponse[0]["result"] == "trace-route-marker");
+  REQUIRE(batchResponse[1]["result"] == "uncle-route-marker");
+  REQUIRE(batched.traceCalls == 1);
+  REQUIRE(batched.uncleCalls == 1);
+  REQUIRE(batched.traceRequest == traceRequest);
+  REQUIRE(batched.uncleRequest == uncleRequest);
+}
+
+TEST_CASE("Debug trace transaction HTTP route checks trace storage and indexing",
+          "[integration][net][debug-trace-route]") {
+  const auto dumpPath = SDKTestSuite::createTestDumpPath("testDebugTraceRoute");
+  const Options base = SDKTestSuite::getOptionsForTest(dumpPath);
+  const Address owner = base.getChainOwner();
+  const Address target = Address(Hex::toBytes("0x27899fface558bde9f284ba5c8c91ec79ee60fd6"));
+  const Hash storedHash = Utils::sha3(Hex::toBytes("0x01"));
+  const Hash unknownHash = Utils::sha3(Hex::toBytes("0x02"));
+  const std::string storedHashHex = storedHash.hex(true).get();
+
+  trace::Call storedTrace;
+  storedTrace.type = trace::CallType::CALL;
+  storedTrace.status = trace::CallStatus::SUCCEEDED;
+  storedTrace.from = owner;
+  storedTrace.to = target;
+  storedTrace.value = FixedBytes<32>();
+  storedTrace.gas = 21000;
+  storedTrace.gasUsed = 21000;
+  storedTrace.input = Hex::toBytes("0xdeadbeef");
+  storedTrace.output = Hex::toBytes("0x1234");
+
+  const Options traceOptions = withIndexingMode(base, IndexingMode::RPC_TRACE);
+  TxRlpAdmissionBlockchain blockchain(traceOptions, dumpPath);
+  blockchain.storage().putCallTrace(storedHash, storedTrace);
+  sdkPortRPC = traceOptions.getHttpPort();
+  blockchain.http().start();
+  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+
+  const auto traceRequest = [&](const json& params) {
+    return requestMethod("debug_traceTransaction", params);
+  };
+  const json callTracer = json::object({{"tracer", "callTracer"}});
+
+  const json stored = traceRequest(json::array({storedHashHex, callTracer}));
+  REQUIRE(stored.contains("result"));
+  REQUIRE_FALSE(stored.contains("error"));
+  REQUIRE(stored["result"].is_object());
+  REQUIRE(stored["result"]["type"] == "CALL");
+  REQUIRE(stored["result"]["from"] == owner.hex(true));
+  REQUIRE(stored["result"]["to"] == target.hex(true));
+  REQUIRE(stored["result"]["input"] == Hex::fromBytes(storedTrace.input, true));
+  REQUIRE(stored["result"]["output"] == Hex::fromBytes(storedTrace.output, true));
+
+  const json unknown = traceRequest(json::array({unknownHash.hex(true).get(), callTracer}));
+  REQUIRE(unknown.contains("result"));
+  REQUIRE(unknown["result"].is_null());
+
+  const json missingTracer = traceRequest(json::array({storedHashHex, json::object()}));
+  REQUIRE(missingTracer.contains("error"));
+  REQUIRE_FALSE(missingTracer.contains("result"));
+  REQUIRE(missingTracer["error"]["code"] == -32000);
+  REQUIRE(missingTracer["error"]["message"] == "trace mode missing");
+
+  const json unsupported = traceRequest(json::array({storedHashHex, json::object({{"tracer", "noopTracer"}})}));
+  REQUIRE(unsupported.contains("error"));
+  REQUIRE_FALSE(unsupported.contains("result"));
+  REQUIRE(unsupported["error"]["code"] == -32000);
+  REQUIRE(unsupported["error"]["message"] == "trace mode \"noopTracer\" not supported");
+
+  const json malformedHash = traceRequest(json::array({"0xnothex", callTracer}));
+  REQUIRE(malformedHash.contains("error"));
+  REQUIRE_FALSE(malformedHash.contains("result"));
+
+  const json malformedParams = traceRequest(json::array({json::array()}));
+  REQUIRE(malformedParams.contains("error"));
+  REQUIRE_FALSE(malformedParams.contains("result"));
+
+  blockchain.http().stop();
+
+  const auto expectIndexingRejected = [&](IndexingMode mode, const std::string& suffix) {
+    const auto modePath = SDKTestSuite::createTestDumpPath("testDebugTraceRoute" + suffix);
+    const Options modeBase = SDKTestSuite::getOptionsForTest(modePath);
+    const Options modeOptions = withIndexingMode(modeBase, mode);
+    TxRlpAdmissionBlockchain modeChain(modeOptions, modePath);
+    sdkPortRPC = modeOptions.getHttpPort();
+    modeChain.http().start();
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    const json response = requestMethod(
+      "debug_traceTransaction", json::array({storedHashHex, callTracer}));
+    REQUIRE(response.contains("error"));
+    REQUIRE_FALSE(response.contains("result"));
+    REQUIRE(response["error"]["code"] == -32601);
+    REQUIRE(response["error"]["message"].get<std::string>().find("debug_traceTransaction") != std::string::npos);
+    modeChain.http().stop();
+  };
+  expectIndexingRejected(IndexingMode::DISABLED, "Disabled");
+  expectIndexingRejected(IndexingMode::RPC, "Rpc");
 }
 
