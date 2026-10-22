@@ -782,12 +782,15 @@ namespace TDEXV2 {
       uint256_t deadline = std::chrono::duration_cast<std::chrono::microseconds>(
         std::chrono::system_clock::now().time_since_epoch()
       ).count() + 60000000;
+      // MINIMUM_LIQUIDITY is permanently locked, so the seed must be large
+      // enough that sqrt(amount0 * amount1) > MINIMUM_LIQUIDITY. A 1000/1000
+      // seed mints zero liquidity and reverts in mint before any swap.
       sdk.callFunction(router, &DEXV2Router02::addLiquidity,
-        pairToken0, pairToken1, uint256_t("1000"), uint256_t("1000"),
+        pairToken0, pairToken1, uint256_t("10000"), uint256_t("10000"),
         uint256_t(0), uint256_t(0), owner, deadline);
       std::tuple<uint256_t, uint256_t, uint256_t> seeded = outputGuardReserves(sdk, pair);
-      REQUIRE(std::get<0>(seeded) == uint256_t("1000"));
-      REQUIRE(std::get<1>(seeded) == uint256_t("1000"));
+      REQUIRE(std::get<0>(seeded) == uint256_t("10000"));
+      REQUIRE(std::get<1>(seeded) == uint256_t("10000"));
       std::vector<Address> path = {pairToken0, pairToken1};
       uint64_t nonceBefore = sdk.getNativeNonce(owner);
       // An ordinary router swap must not throw; the exact pair/token/K state
@@ -795,14 +798,14 @@ namespace TDEXV2 {
       sdk.callFunction(router, &DEXV2Router02::swapExactTokensForTokens,
         uint256_t("100"), uint256_t(0), path, owner, deadline);
       REQUIRE(sdk.getNativeNonce(owner) == nonceBefore + 1);
-      REQUIRE(sdk.callViewFunction(pairToken0, &ERC20::balanceOf, owner) == uint256_t("998900"));
-      REQUIRE(sdk.callViewFunction(pairToken1, &ERC20::balanceOf, owner) == uint256_t("999090"));
-      REQUIRE(sdk.callViewFunction(pairToken0, &ERC20::balanceOf, pair) == uint256_t("1100"));
-      REQUIRE(sdk.callViewFunction(pairToken1, &ERC20::balanceOf, pair) == uint256_t("910"));
+      REQUIRE(sdk.callViewFunction(pairToken0, &ERC20::balanceOf, owner) == uint256_t("989900"));
+      REQUIRE(sdk.callViewFunction(pairToken1, &ERC20::balanceOf, owner) == uint256_t("990098"));
+      REQUIRE(sdk.callViewFunction(pairToken0, &ERC20::balanceOf, pair) == uint256_t("10100"));
+      REQUIRE(sdk.callViewFunction(pairToken1, &ERC20::balanceOf, pair) == uint256_t("9902"));
       std::tuple<uint256_t, uint256_t, uint256_t> post = outputGuardReserves(sdk, pair);
-      REQUIRE(std::get<0>(post) == uint256_t("1100"));
-      REQUIRE(std::get<1>(post) == uint256_t("910"));
-      REQUIRE(std::get<0>(post) * std::get<1>(post) == uint256_t("1001000"));
+      REQUIRE(std::get<0>(post) == uint256_t("10100"));
+      REQUIRE(std::get<1>(post) == uint256_t("9902"));
+      REQUIRE(std::get<0>(post) * std::get<1>(post) == uint256_t("100010200"));
     }
 
     SECTION("Later K failure rolls back pair balances and reserves") {
