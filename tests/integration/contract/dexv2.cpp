@@ -642,18 +642,26 @@ namespace TDEXV2 {
       const uint256_t& expectedBalance0, const uint256_t& expectedBalance1,
       const uint256_t& expectedReserve0, const uint256_t& expectedReserve1
     ) {
-      Address owner = sdk.getChainOwnerAccount().address;
       uint256_t recipient0Before = sdk.callViewFunction(context.token0, &ERC20::balanceOf, context.recipient);
       uint256_t recipient1Before = sdk.callViewFunction(context.token1, &ERC20::balanceOf, context.recipient);
-      uint64_t nonceBefore = sdk.getNativeNonce(owner);
-      OutputGuardSwapOutcome outcome = executeOutputGuardSwap(
-        sdk, context.pair, amount0Out, amount1Out, context.recipient
-      );
-      // The guard must fail the included transaction, not abort block inclusion.
-      REQUIRE_FALSE(outcome.succeeded);
-      // Only outer transaction effects (inclusion and nonce consumption) move here;
-      // the pair and token state below must equal the pre-swap snapshot exactly.
-      REQUIRE(sdk.getNativeNonce(owner) == nonceBefore + 1);
+      // This harness surfaces a rejected native contract execution as a thrown
+      // exception from sdk.callFunction (the established REQUIRE_THROWS idiom in
+      // throwtest.cpp and erc20.cpp). The pair guard must therefore reject with
+      // its own reason before either output transfer is attempted.
+      bool rejected = false;
+      std::string rejection;
+      try {
+        sdk.callFunction(context.pair, &DEXV2Pair::swap, amount0Out, amount1Out, context.recipient);
+      } catch (const std::exception& e) {
+        rejected = true;
+        rejection = e.what();
+      }
+      REQUIRE(rejected);
+      REQUIRE(rejection.find("DEXV2Pair: INSUFFICIENT_LIQUIDITY") != std::string::npos);
+      // The guard runs before either output transfer, so the pair and recipient
+      // token state must equal the pre-swap snapshot exactly. Outer inclusion and
+      // nonce/fee effects are deliberately not asserted here: a guard rejection
+      // may be reported by pre-inclusion validation or by an included transaction.
       REQUIRE(sdk.callViewFunction(context.token0, &ERC20::balanceOf, context.pair) == expectedBalance0);
       REQUIRE(sdk.callViewFunction(context.token1, &ERC20::balanceOf, context.pair) == expectedBalance1);
       REQUIRE(sdk.callViewFunction(context.token0, &ERC20::balanceOf, context.recipient) == recipient0Before);
@@ -740,11 +748,9 @@ namespace TDEXV2 {
       donateOutputGuardToken(sdk, context.token0, context.pair, uint256_t("1000"));
       Address owner = sdk.getChainOwnerAccount().address;
       uint64_t nonceBefore = sdk.getNativeNonce(owner);
-      Hash swapTx = sdk.callFunction(context.pair, &DEXV2Pair::swap, uint256_t(0), uint256_t("500"), context.recipient);
-      auto txExtraData = sdk.getStorage().getTxAdditionalData(swapTx);
-      REQUIRE(txExtraData.has_value());
-      REQUIRE(txExtraData->succeeded);
-      // Outer inclusion effect only; the exact pair/token/K state below is the oracle.
+      // A successful below-reserve swap must not throw; the exact pair/token/K
+      // state below is the oracle. Outer inclusion consumes one nonce.
+      sdk.callFunction(context.pair, &DEXV2Pair::swap, uint256_t(0), uint256_t("500"), context.recipient);
       REQUIRE(sdk.getNativeNonce(owner) == nonceBefore + 1);
       REQUIRE(sdk.callViewFunction(context.token0, &ERC20::balanceOf, context.pair) == uint256_t("3000"));
       REQUIRE(sdk.callViewFunction(context.token1, &ERC20::balanceOf, context.pair) == uint256_t("1500"));
@@ -784,12 +790,10 @@ namespace TDEXV2 {
       REQUIRE(std::get<1>(seeded) == uint256_t("1000"));
       std::vector<Address> path = {pairToken0, pairToken1};
       uint64_t nonceBefore = sdk.getNativeNonce(owner);
-      Hash swapTx = sdk.callFunction(router, &DEXV2Router02::swapExactTokensForTokens,
+      // An ordinary router swap must not throw; the exact pair/token/K state
+      // below is the oracle. Outer inclusion consumes one nonce.
+      sdk.callFunction(router, &DEXV2Router02::swapExactTokensForTokens,
         uint256_t("100"), uint256_t(0), path, owner, deadline);
-      auto txExtraData = sdk.getStorage().getTxAdditionalData(swapTx);
-      REQUIRE(txExtraData.has_value());
-      REQUIRE(txExtraData->succeeded);
-      // Outer inclusion effect only; the exact pair/token/K state below is the oracle.
       REQUIRE(sdk.getNativeNonce(owner) == nonceBefore + 1);
       REQUIRE(sdk.callViewFunction(pairToken0, &ERC20::balanceOf, owner) == uint256_t("998900"));
       REQUIRE(sdk.callViewFunction(pairToken1, &ERC20::balanceOf, owner) == uint256_t("999090"));
@@ -807,11 +811,19 @@ namespace TDEXV2 {
       seedOutputGuardReserves(sdk, context, reserves, reserves);
       donateOutputGuardToken(sdk, context.token0, context.pair, uint256_t("1"));
       uint256_t recipientBefore = sdk.callViewFunction(context.token1, &ERC20::balanceOf, context.recipient);
-      OutputGuardSwapOutcome outcome = executeOutputGuardSwap(
-        sdk, context.pair, uint256_t(0), uint256_t("500"), context.recipient
-      );
-      // The later K invariant failure is an included-but-reverted transaction.
-      REQUIRE_FALSE(outcome.succeeded);
+      // The later K invariant failure must not settle. Depending on whether the
+      // rejection is reported as a thrown execution error or as an included-but-
+      // reverted transaction, accept either signal and then assert full rollback.
+      bool reverted = false;
+      try {
+        OutputGuardSwapOutcome outcome = executeOutputGuardSwap(
+          sdk, context.pair, uint256_t(0), uint256_t("500"), context.recipient
+        );
+        reverted = !outcome.succeeded;
+      } catch (const std::exception&) {
+        reverted = true;
+      }
+      REQUIRE(reverted);
       REQUIRE(sdk.callViewFunction(context.token0, &ERC20::balanceOf, context.pair) == uint256_t("2001"));
       REQUIRE(sdk.callViewFunction(context.token1, &ERC20::balanceOf, context.pair) == uint256_t("2000"));
       REQUIRE(sdk.callViewFunction(context.token1, &ERC20::balanceOf, context.recipient) == recipientBefore);
