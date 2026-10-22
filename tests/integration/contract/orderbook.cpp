@@ -380,10 +380,10 @@ namespace TORDERBOOK {
       for (const auto& order : sdk.callViewFunction(orderBook, &OrderBook::getAsks)) {
         const Address owner = std::get<2>(order);
         if (owner == askOwner1.address) {
-          sdk.callFunction(orderBook, 0, askOwner1, 0,
+          sdk.callFunction(orderBook, 0, askOwner1,
                            &OrderBook::delAskLimitOrder, std::get<0>(order));
         } else if (owner == askOwner2.address) {
-          sdk.callFunction(orderBook, 0, askOwner2, 0,
+          sdk.callFunction(orderBook, 0, askOwner2,
                            &OrderBook::delAskLimitOrder, std::get<0>(order));
         }
       }
@@ -392,10 +392,10 @@ namespace TORDERBOOK {
       for (const auto& order : sdk.callViewFunction(orderBook, &OrderBook::getBids)) {
         const Address owner = std::get<2>(order);
         if (owner == bidOwner1.address) {
-          sdk.callFunction(orderBook, 0, bidOwner1, 0,
+          sdk.callFunction(orderBook, 0, bidOwner1,
                            &OrderBook::delBidLimitOrder, std::get<0>(order));
         } else if (owner == bidOwner2.address) {
-          sdk.callFunction(orderBook, 0, bidOwner2, 0,
+          sdk.callFunction(orderBook, 0, bidOwner2,
                            &OrderBook::delBidLimitOrder, std::get<0>(order));
         }
       }
@@ -482,11 +482,11 @@ namespace TORDERBOOK {
         const uint256_t ownerABefore =
           sdk.callViewFunction(tokenA, &ERC20::balanceOf, survivingAskOwner);
         if (survivingAskOwner == askOwner1.address) {
-          sdk.callFunction(orderBook, 0, askOwner1, 0,
+          sdk.callFunction(orderBook, 0, askOwner1,
                            &OrderBook::delAskLimitOrder, survivingAskId);
         } else {
           REQUIRE(survivingAskOwner == askOwner2.address);
-          sdk.callFunction(orderBook, 0, askOwner2, 0,
+          sdk.callFunction(orderBook, 0, askOwner2,
                            &OrderBook::delAskLimitOrder, survivingAskId);
         }
         REQUIRE(sdk.callViewFunction(orderBook, &OrderBook::getAsks).size() == 0);
@@ -655,10 +655,10 @@ namespace TORDERBOOK {
       const uint256_t ownerBBefore =
         sdk.callViewFunction(tokenB, &ERC20::balanceOf, ownerOfBidId1);
       if (ownerOfBidId1 == bidOwner1.address) {
-        sdk.callFunction(orderBook, 0, bidOwner1, 0, &OrderBook::delBidLimitOrder, bidId1);
+        sdk.callFunction(orderBook, 0, bidOwner1, &OrderBook::delBidLimitOrder, bidId1);
       } else {
         REQUIRE(ownerOfBidId1 == bidOwner2.address);
-        sdk.callFunction(orderBook, 0, bidOwner2, 0, &OrderBook::delBidLimitOrder, bidId1);
+        sdk.callFunction(orderBook, 0, bidOwner2, &OrderBook::delBidLimitOrder, bidId1);
       }
       bids = sdk.callViewFunction(orderBook, &OrderBook::getBids);
       REQUIRE(bids.size() == 1);
@@ -678,7 +678,7 @@ namespace TORDERBOOK {
       const uint256_t ownerABefore =
         sdk.callViewFunction(tokenA, &ERC20::balanceOf, askOwner1.address);
       // Negative control: a different account must not be able to cancel it.
-      REQUIRE_THROWS(sdk.callFunction(orderBook, 0, askOwner2, 0,
+      REQUIRE_THROWS(sdk.callFunction(orderBook, 0, askOwner2,
                                       &OrderBook::delAskLimitOrder, guardedAskId));
       asks = sdk.callViewFunction(orderBook, &OrderBook::getAsks);
       REQUIRE(asks.size() == 3);
@@ -706,7 +706,7 @@ namespace TORDERBOOK {
       const uint256_t bookBBefore = sdk.callViewFunction(tokenB, &ERC20::balanceOf, orderBook);
       const uint256_t wrongBBefore = sdk.callViewFunction(tokenB, &ERC20::balanceOf, wrongBidOwner);
       // Negative control: a non-owner must not be able to cancel the bid.
-      REQUIRE_THROWS(sdk.callFunction(orderBook, 0, wrongBidOwner, 0,
+      REQUIRE_THROWS(sdk.callFunction(orderBook, 0, wrongBidOwner,
                                       &OrderBook::delBidLimitOrder, bidId1));
       bids = sdk.callViewFunction(orderBook, &OrderBook::getBids);
       REQUIRE(bids.size() == 2);
@@ -723,10 +723,10 @@ namespace TORDERBOOK {
       const uint256_t ownerBBefore =
         sdk.callViewFunction(tokenB, &ERC20::balanceOf, guardedBidOwner);
       if (guardedBidOwner == bidOwner1.address) {
-        sdk.callFunction(orderBook, 0, bidOwner1, 0, &OrderBook::delBidLimitOrder, bidId1);
+        sdk.callFunction(orderBook, 0, bidOwner1, &OrderBook::delBidLimitOrder, bidId1);
       } else {
         REQUIRE(guardedBidOwner == bidOwner2.address);
-        sdk.callFunction(orderBook, 0, bidOwner2, 0, &OrderBook::delBidLimitOrder, bidId1);
+        sdk.callFunction(orderBook, 0, bidOwner2, &OrderBook::delBidLimitOrder, bidId1);
       }
       bids = sdk.callViewFunction(orderBook, &OrderBook::getBids);
       REQUIRE(bids.size() == 1);
@@ -739,7 +739,7 @@ namespace TORDERBOOK {
 
     SECTION("failed transfer rolls back with no leaked events") {
       // Keep one resting ask available for the market bid to match.
-      sdk.callFunction(orderBook, 0, askOwner1, 0,
+      sdk.callFunction(orderBook, 0, askOwner1,
                        &OrderBook::addAskLimitOrder, uint256_t("100"), uint256_t("20"));
       const uint256_t noApprovalBBefore =
         sdk.callViewFunction(tokenB, &ERC20::balanceOf, noApprovalOwner.address);
@@ -753,7 +753,7 @@ namespace TORDERBOOK {
       const size_t eventsBBefore = sdk.getEvents(0, 1000000, tokenB, {}).size();
       const size_t eventsOrderBookBefore = sdk.getEvents(0, 1000000, orderBook, {}).size();
       // Balance check passes, but the ERC20 transferFrom has no allowance.
-      REQUIRE_THROWS(sdk.callFunction(orderBook, 0, noApprovalOwner, 0,
+      REQUIRE_THROWS(sdk.callFunction(orderBook, 0, noApprovalOwner,
                                       &OrderBook::addBidMarketOrder,
                                       uint256_t("100"), uint256_t("20")));
       REQUIRE(sdk.callViewFunction(tokenB, &ERC20::balanceOf, noApprovalOwner.address) ==
@@ -784,7 +784,7 @@ namespace TORDERBOOK {
       const size_t eventsOrderBookBefore = sdk.getEvents(0, 1000000, orderBook, {}).size();
       // Two 100-unit asks rest at price 20; a 200-unit market bid attempts a
       // second match after the first ask has already been consumed.
-      REQUIRE_THROWS(sdk.callFunction(orderBook, 0, takerBidOwner, 0,
+      REQUIRE_THROWS(sdk.callFunction(orderBook, 0, takerBidOwner,
                                       &OrderBook::addBidMarketOrder,
                                       uint256_t("200"), uint256_t("20")));
       asks = sdk.callViewFunction(orderBook, &OrderBook::getAsks);
