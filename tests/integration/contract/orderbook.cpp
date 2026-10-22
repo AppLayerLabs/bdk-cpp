@@ -299,4 +299,383 @@ namespace TORDERBOOK {
       REQUIRE(bids.size() == 0);
     }
   }
+
+  namespace {
+    /// ABI-encode a contract call so several distinct accounts can be batched
+    /// into a single block through SDKTestSuite::createNewTx()/advanceChain().
+    template <typename... Args>
+    Bytes encodeCallData(const std::string& functionName, const Args&... args) {
+      Functor functor = ABI::FunctorEncoder::encode<Args...>(functionName);
+      Bytes data;
+      Utils::appendBytes(data, UintConv::uint32ToBytes(functor.value));
+      Utils::appendBytes(data, ABI::Encoder::encodeData<Args...>(args...));
+      return data;
+    }
+
+    /// Resolve the owner recorded for a specific order identity. Transactions
+    /// submitted in one block are not necessarily executed in argument order,
+    /// so an ID-to-owner mapping must be read back instead of assuming that the
+    /// first argument produced the lowest sequential ID.
+    Address ownerOfOrder(const std::vector<Order>& orders, const uint256_t& id) {
+      for (const auto& order : orders) {
+        if (std::get<0>(order) == id) return std::get<2>(order);
+      }
+      throw std::runtime_error("ownerOfOrder: unknown order id");
+    }
+  }
+
+  TEST_CASE("OrderBook single order erase", "[contract][orderbook][single-order-erase]") {
+    const std::string dumpPath = testDumpPath + "/testOrderBookSingleOrderErase";
+    TestAccount askOwner1 = TestAccount::newRandomAccount();
+    TestAccount askOwner2 = TestAccount::newRandomAccount();
+    TestAccount bidOwner1 = TestAccount::newRandomAccount();
+    TestAccount bidOwner2 = TestAccount::newRandomAccount();
+    TestAccount takerBidOwner = TestAccount::newRandomAccount();
+    TestAccount takerAskOwner = TestAccount::newRandomAccount();
+    TestAccount noApprovalOwner = TestAccount::newRandomAccount();
+    std::vector<TestAccount> participants = {
+      askOwner1, askOwner2, bidOwner1, bidOwner2,
+      takerBidOwner, takerAskOwner, noApprovalOwner
+    };
+    SDKTestSuite sdk = SDKTestSuite::createNewEnvironment(dumpPath, participants);
+
+    Address tokenA = sdk.deployContract<ERC20>(std::string("A_Token"), std::string("TKN_A"),
+                                               uint8_t(18), uint256_t("10000000000000000000000"));
+    Address tokenB = sdk.deployContract<ERC20>(std::string("B_Token"), std::string("TKN_B"),
+                                               uint8_t(18), uint256_t("10000000000000000000000"));
+    uint8_t decA = sdk.callViewFunction(tokenA, &ERC20::decimals);
+    uint8_t decB = sdk.callViewFunction(tokenB, &ERC20::decimals);
+    Address orderBook = sdk.deployContract<OrderBook>(tokenA, std::string("A_Token"), decA,
+                                                      tokenB, std::string("B_Token"), decB);
+
+    const uint256_t lotSize = sdk.callViewFunction(orderBook, &OrderBook::getLotSize);
+    const uint256_t askEscrow = lotSize * uint256_t("100");
+    const uint256_t bidEscrow = uint256_t("10000000000000"); // tokensToBePaid(100, 10)
+    const uint256_t funding = uint256_t("100000000000000000000");
+
+    // Fund every participant, but deliberately leave `noApprovalOwner` without
+    // an allowance so its market bid transfer fails.
+    for (const TestAccount& account : participants) {
+      sdk.callFunction(tokenA, &ERC20::transfer, account.address, funding);
+      sdk.callFunction(tokenB, &ERC20::transfer, account.address, funding);
+    }
+    // The chain owner also acts as a taker below, so it needs an allowance too.
+    sdk.callFunction(tokenA, &ERC20::approve, orderBook, funding);
+    sdk.callFunction(tokenB, &ERC20::approve, orderBook, funding);
+    std::vector<TestAccount> approved = {
+      askOwner1, askOwner2, bidOwner1, bidOwner2, takerBidOwner, takerAskOwner
+    };
+    for (const TestAccount& account : approved) {
+      sdk.callFunction(tokenA, account, &ERC20::approve, orderBook, funding);
+      sdk.callFunction(tokenB, account, &ERC20::approve, orderBook, funding);
+    }
+
+    // Two equivalent bids and two equivalent asks. Each pair is submitted in a
+    // single block so the pair shares one price/timestamp equivalence class.
+    // Bids must be committed before asks: with the existing matcher semantics a
+    // bid priced below the resting ask price is treated as a taker, fills at the
+    // higher ask price and reverts because its escrow was computed at its own
+    // price. That crossing behaviour is a separate defect and is deliberately
+    // not changed here, so the setup simply avoids triggering it.
+    TxBlock bid1Tx = sdk.createNewTx(bidOwner1, orderBook, 0,
+      encodeCallData("addBidLimitOrder", uint256_t("100"), uint256_t("10")));
+    TxBlock bid2Tx = sdk.createNewTx(bidOwner2, orderBook, 0,
+      encodeCallData("addBidLimitOrder", uint256_t("100"), uint256_t("10")));
+    sdk.advanceChain({bid1Tx, bid2Tx});
+    TxBlock ask1Tx = sdk.createNewTx(askOwner1, orderBook, 0,
+      encodeCallData("addAskLimitOrder", uint256_t("100"), uint256_t("20")));
+    TxBlock ask2Tx = sdk.createNewTx(askOwner2, orderBook, 0,
+      encodeCallData("addAskLimitOrder", uint256_t("100"), uint256_t("20")));
+    sdk.advanceChain({ask1Tx, ask2Tx});
+
+    auto asks = sdk.callViewFunction(orderBook, &OrderBook::getAsks);
+    auto bids = sdk.callViewFunction(orderBook, &OrderBook::getBids);
+    REQUIRE(asks.size() == 2);
+    REQUIRE(bids.size() == 2);
+    const uint256_t askId1 = std::get<0>(asks[0]);
+    const uint256_t askId2 = std::get<0>(asks[1]);
+    const uint256_t bidId1 = std::get<0>(bids[0]);
+    const uint256_t bidId2 = std::get<0>(bids[1]);
+    REQUIRE(askId1 != askId2);
+    REQUIRE(bidId1 != bidId2);
+    // Price/time priority with the sequential ID tie break: within each pair
+    // the earlier identity is ordered first.
+    REQUIRE(askId1 < askId2);
+    REQUIRE(bidId1 < bidId2);
+    // Each pair was created in one block, so each pair shares one timestamp.
+    REQUIRE(std::get<1>(asks[0]) == std::get<1>(asks[1]));
+    REQUIRE(std::get<1>(bids[0]) == std::get<1>(bids[1]));
+    // Record which owner each sequential ID received. Same-block transaction
+    // execution order is not the argument order, so the owner must be read
+    // back from the resting book rather than inferred from creation order.
+    const Address ownerOfAskId1 = ownerOfOrder(asks, askId1);
+    const Address ownerOfAskId2 = ownerOfOrder(asks, askId2);
+    const Address ownerOfBidId1 = ownerOfOrder(bids, bidId1);
+    const Address ownerOfBidId2 = ownerOfOrder(bids, bidId2);
+
+    SECTION("filling one ask erases exactly that ask identity") {
+      const uint256_t bookABefore = sdk.callViewFunction(tokenA, &ERC20::balanceOf, orderBook);
+      sdk.callFunction(orderBook, &OrderBook::addBidLimitOrder, uint256_t("100"), uint256_t("20"));
+      asks = sdk.callViewFunction(orderBook, &OrderBook::getAsks);
+      bids = sdk.callViewFunction(orderBook, &OrderBook::getBids);
+      // Baseline erases by equivalent key and removes BOTH asks here.
+      REQUIRE(asks.size() == 1);
+      REQUIRE(bids.size() == 2); // taker bid fully filled, nothing inserted
+      const uint256_t survivingAskId = std::get<0>(asks[0]);
+      // The earliest identity in price/time/ID order is filled first.
+      REQUIRE(survivingAskId == askId2);
+      // The survivor keeps its full stored remaining amount and owner.
+      REQUIRE(std::get<3>(asks[0]) == uint256_t("100"));
+      REQUIRE(std::get<2>(asks[0]) == ownerOfAskId2);
+      // Exactly one ask's escrow was consumed; the survivor's escrow remains.
+      REQUIRE(sdk.callViewFunction(tokenA, &ERC20::balanceOf, orderBook) ==
+              bookABefore - askEscrow);
+
+      SECTION("cancelling the surviving ask refunds exactly its escrow") {
+        const Address survivingAskOwner = std::get<2>(asks[0]);
+        const uint256_t ownerABefore =
+          sdk.callViewFunction(tokenA, &ERC20::balanceOf, survivingAskOwner);
+        if (survivingAskOwner == askOwner1.address) {
+          sdk.callFunction(orderBook, 0, askOwner1, 0,
+                           &OrderBook::delAskLimitOrder, survivingAskId);
+        } else {
+          REQUIRE(survivingAskOwner == askOwner2.address);
+          sdk.callFunction(orderBook, 0, askOwner2, 0,
+                           &OrderBook::delAskLimitOrder, survivingAskId);
+        }
+        REQUIRE(sdk.callViewFunction(orderBook, &OrderBook::getAsks).size() == 0);
+        REQUIRE(sdk.callViewFunction(tokenA, &ERC20::balanceOf, survivingAskOwner) ==
+                ownerABefore + askEscrow);
+      }
+    }
+
+    SECTION("filling one bid erases exactly that bid identity") {
+      // Consume one ask first so the book has one resting ask at price 20 and
+      // still has both equivalent bids at price 10.
+      sdk.callFunction(orderBook, &OrderBook::addBidLimitOrder, uint256_t("100"), uint256_t("20"));
+      const uint256_t bookBBefore = sdk.callViewFunction(tokenB, &ERC20::balanceOf, orderBook);
+      sdk.callFunction(orderBook, &OrderBook::addAskLimitOrder, uint256_t("100"), uint256_t("10"));
+      asks = sdk.callViewFunction(orderBook, &OrderBook::getAsks);
+      bids = sdk.callViewFunction(orderBook, &OrderBook::getBids);
+      // Baseline erases by equivalent key and removes BOTH bids here.
+      REQUIRE(bids.size() == 1);
+      REQUIRE(asks.size() == 1);
+      const uint256_t survivingBidId = std::get<0>(bids[0]);
+      // The earliest identity in price/time/ID order is filled first.
+      REQUIRE(survivingBidId == bidId2);
+      // The survivor keeps its full stored remaining amount and owner.
+      REQUIRE(std::get<3>(bids[0]) == uint256_t("100"));
+      REQUIRE(std::get<2>(bids[0]) == ownerOfBidId2);
+      // Exactly one bid's escrow was consumed; the survivor's escrow remains.
+      REQUIRE(sdk.callViewFunction(tokenB, &ERC20::balanceOf, orderBook) ==
+              bookBBefore - bidEscrow);
+      REQUIRE(sdk.callViewFunction(tokenB, &ERC20::balanceOf, orderBook) == bidEscrow);
+    }
+
+    SECTION("partial fill of one ask reduces only that ask identity") {
+      const uint256_t bookABefore = sdk.callViewFunction(tokenA, &ERC20::balanceOf, orderBook);
+      // A 50-unit taker bid at the resting price partially fills the first ask.
+      sdk.callFunction(orderBook, &OrderBook::addBidLimitOrder, uint256_t("50"), uint256_t("20"));
+      asks = sdk.callViewFunction(orderBook, &OrderBook::getAsks);
+      bids = sdk.callViewFunction(orderBook, &OrderBook::getBids);
+      REQUIRE(asks.size() == 2);
+      REQUIRE(bids.size() == 2); // taker bid fully filled, nothing inserted
+      // The matched identity keeps its place with the reduced amount; its peer
+      // is untouched.
+      REQUIRE(std::get<0>(asks[0]) == askId1);
+      REQUIRE(std::get<3>(asks[0]) == uint256_t("50"));
+      REQUIRE(std::get<2>(asks[0]) == ownerOfAskId1);
+      REQUIRE(std::get<0>(asks[1]) == askId2);
+      REQUIRE(std::get<3>(asks[1]) == uint256_t("100"));
+      REQUIRE(std::get<2>(asks[1]) == ownerOfAskId2);
+      // Exactly 50 lots of tokenA left the book escrow.
+      REQUIRE(sdk.callViewFunction(tokenA, &ERC20::balanceOf, orderBook) ==
+              bookABefore - lotSize * uint256_t("50"));
+    }
+
+    SECTION("partial fill of one bid reduces only that bid identity") {
+      const uint256_t bookBBefore = sdk.callViewFunction(tokenB, &ERC20::balanceOf, orderBook);
+      // A 50-unit taker ask at the resting price partially fills the first bid.
+      sdk.callFunction(orderBook, &OrderBook::addAskLimitOrder, uint256_t("50"), uint256_t("10"));
+      asks = sdk.callViewFunction(orderBook, &OrderBook::getAsks);
+      bids = sdk.callViewFunction(orderBook, &OrderBook::getBids);
+      REQUIRE(bids.size() == 2);
+      // Taker ask fully filled, no remainder inserted; the two original asks
+      // resting at price 20 are untouched.
+      REQUIRE(asks.size() == 2);
+      REQUIRE(std::get<0>(bids[0]) == bidId1);
+      REQUIRE(std::get<3>(bids[0]) == uint256_t("50"));
+      REQUIRE(std::get<2>(bids[0]) == ownerOfBidId1);
+      REQUIRE(std::get<0>(bids[1]) == bidId2);
+      REQUIRE(std::get<3>(bids[1]) == uint256_t("100"));
+      REQUIRE(std::get<2>(bids[1]) == ownerOfBidId2);
+      // Exactly half of one bid's tokenB escrow was paid to the ask owner.
+      REQUIRE(sdk.callViewFunction(tokenB, &ERC20::balanceOf, orderBook) ==
+              bookBBefore - bidEscrow / uint256_t("2"));
+    }
+
+    SECTION("market bid erases exactly one ask identity") {
+      const uint256_t bookABefore = sdk.callViewFunction(tokenA, &ERC20::balanceOf, orderBook);
+      // Sized to exactly one 100-unit ask so no remainder is stranded.
+      sdk.callFunction(orderBook, &OrderBook::addBidMarketOrder, uint256_t("100"), uint256_t("20"));
+      asks = sdk.callViewFunction(orderBook, &OrderBook::getAsks);
+      bids = sdk.callViewFunction(orderBook, &OrderBook::getBids);
+      REQUIRE(asks.size() == 1);
+      REQUIRE(bids.size() == 2);
+      REQUIRE(std::get<0>(asks[0]) == askId2);
+      REQUIRE(std::get<3>(asks[0]) == uint256_t("100"));
+      REQUIRE(std::get<2>(asks[0]) == ownerOfAskId2);
+      REQUIRE(sdk.callViewFunction(tokenA, &ERC20::balanceOf, orderBook) ==
+              bookABefore - askEscrow);
+    }
+
+    SECTION("market ask erases exactly one bid identity") {
+      const uint256_t bookBBefore = sdk.callViewFunction(tokenB, &ERC20::balanceOf, orderBook);
+      // Sized to exactly one 100-unit bid; the market-ask remainder is not tested here.
+      sdk.callFunction(orderBook, &OrderBook::addAskMarketOrder, uint256_t("100"), uint256_t("0"));
+      asks = sdk.callViewFunction(orderBook, &OrderBook::getAsks);
+      bids = sdk.callViewFunction(orderBook, &OrderBook::getBids);
+      REQUIRE(bids.size() == 1);
+      // The market ask consumed one bid; the two resting asks at price 20
+      // remain and no taker-ask remainder is inserted.
+      REQUIRE(asks.size() == 2);
+      REQUIRE(std::get<0>(bids[0]) == bidId2);
+      REQUIRE(std::get<3>(bids[0]) == uint256_t("100"));
+      REQUIRE(std::get<2>(bids[0]) == ownerOfBidId2);
+      REQUIRE(sdk.callViewFunction(tokenB, &ERC20::balanceOf, orderBook) ==
+              bookBBefore - bidEscrow);
+    }
+
+    SECTION("multi-order sweep consumes lower identities first and keeps the remainder") {
+      const uint256_t bookABefore = sdk.callViewFunction(tokenA, &ERC20::balanceOf, orderBook);
+      // 150 units sweep the first ask completely and leave 50 on the second.
+      sdk.callFunction(orderBook, &OrderBook::addBidLimitOrder, uint256_t("150"), uint256_t("20"));
+      asks = sdk.callViewFunction(orderBook, &OrderBook::getAsks);
+      bids = sdk.callViewFunction(orderBook, &OrderBook::getBids);
+      REQUIRE(asks.size() == 1);
+      REQUIRE(bids.size() == 2);
+      REQUIRE(std::get<0>(asks[0]) == askId2);
+      REQUIRE(std::get<3>(asks[0]) == uint256_t("50"));
+      REQUIRE(std::get<2>(asks[0]) == ownerOfAskId2);
+      REQUIRE(sdk.callViewFunction(tokenA, &ERC20::balanceOf, orderBook) ==
+              bookABefore - askEscrow - lotSize * uint256_t("50"));
+    }
+
+    SECTION("price priority still selects the cheapest ask first") {
+      // Newer identity, but a better price, so it must be matched first.
+      sdk.callFunction(orderBook, &OrderBook::addAskLimitOrder, uint256_t("100"), uint256_t("15"));
+      asks = sdk.callViewFunction(orderBook, &OrderBook::getAsks);
+      REQUIRE(asks.size() == 3);
+      REQUIRE(std::get<4>(asks[0]) == uint256_t("15"));
+      const uint256_t cheapAskId = std::get<0>(asks[0]);
+      REQUIRE(cheapAskId > askId2);
+      const uint256_t bookABefore = sdk.callViewFunction(tokenA, &ERC20::balanceOf, orderBook);
+      sdk.callFunction(orderBook, &OrderBook::addBidMarketOrder, uint256_t("100"), uint256_t("20"));
+      asks = sdk.callViewFunction(orderBook, &OrderBook::getAsks);
+      bids = sdk.callViewFunction(orderBook, &OrderBook::getBids);
+      REQUIRE(asks.size() == 2);
+      REQUIRE(std::get<0>(asks[0]) == askId1);
+      REQUIRE(std::get<0>(asks[1]) == askId2);
+      REQUIRE(sdk.callViewFunction(tokenA, &ERC20::balanceOf, orderBook) ==
+              bookABefore - askEscrow);
+    }
+
+    SECTION("timestamp priority still selects the older equal-price ask first") {
+      // A third ask at the same price but in a later block gets a newer timestamp.
+      TxBlock newerAskTx = sdk.createNewTx(askOwner1, orderBook, 0,
+        encodeCallData("addAskLimitOrder", uint256_t("100"), uint256_t("20")));
+      sdk.advanceChain({newerAskTx});
+      asks = sdk.callViewFunction(orderBook, &OrderBook::getAsks);
+      REQUIRE(asks.size() == 3);
+      const uint256_t newerAskId = std::get<0>(asks.back());
+      REQUIRE(newerAskId > askId2);
+      REQUIRE(std::get<1>(asks.back()) > std::get<1>(asks[0]));
+      const uint256_t bookABefore = sdk.callViewFunction(tokenA, &ERC20::balanceOf, orderBook);
+      sdk.callFunction(orderBook, &OrderBook::addBidLimitOrder, uint256_t("100"), uint256_t("20"));
+      asks = sdk.callViewFunction(orderBook, &OrderBook::getAsks);
+      bids = sdk.callViewFunction(orderBook, &OrderBook::getBids);
+      REQUIRE(asks.size() == 2);
+      REQUIRE(std::get<0>(asks[0]) == askId2);
+      REQUIRE(std::get<0>(asks[1]) == newerAskId);
+      REQUIRE(sdk.callViewFunction(tokenA, &ERC20::balanceOf, orderBook) ==
+              bookABefore - askEscrow);
+    }
+
+    SECTION("cancelling one bid identity refunds only that bid") {
+      bids = sdk.callViewFunction(orderBook, &OrderBook::getBids);
+      REQUIRE(bids.size() == 2);
+      REQUIRE(std::get<0>(bids[0]) == bidId1);
+      REQUIRE(std::get<2>(bids[0]) == ownerOfBidId1);
+      const uint256_t ownerBBefore =
+        sdk.callViewFunction(tokenB, &ERC20::balanceOf, ownerOfBidId1);
+      if (ownerOfBidId1 == bidOwner1.address) {
+        sdk.callFunction(orderBook, 0, bidOwner1, 0, &OrderBook::delBidLimitOrder, bidId1);
+      } else {
+        REQUIRE(ownerOfBidId1 == bidOwner2.address);
+        sdk.callFunction(orderBook, 0, bidOwner2, 0, &OrderBook::delBidLimitOrder, bidId1);
+      }
+      bids = sdk.callViewFunction(orderBook, &OrderBook::getBids);
+      REQUIRE(bids.size() == 1);
+      REQUIRE(std::get<0>(bids[0]) == bidId2);
+      REQUIRE(sdk.callViewFunction(tokenB, &ERC20::balanceOf, ownerOfBidId1) ==
+              ownerBBefore + bidEscrow);
+    }
+
+    SECTION("wrong owner cannot cancel the surviving order") {
+      sdk.callFunction(orderBook, askOwner1,
+                       &OrderBook::addAskLimitOrder, uint256_t("100"), uint256_t("20"));
+      asks = sdk.callViewFunction(orderBook, &OrderBook::getAsks);
+      // The two equivalent resting asks are still present plus the new one.
+      REQUIRE(asks.size() == 3);
+      // Price/time/ID ordering places the newest identity last.
+      const uint256_t guardedAskId = std::get<0>(asks.back());
+      const uint256_t ownerABefore =
+        sdk.callViewFunction(tokenA, &ERC20::balanceOf, askOwner1.address);
+      // Negative control: a different account must not be able to cancel it.
+      REQUIRE_THROWS(sdk.callFunction(orderBook, 0, askOwner2, 0,
+                                      &OrderBook::delAskLimitOrder, guardedAskId));
+      asks = sdk.callViewFunction(orderBook, &OrderBook::getAsks);
+      REQUIRE(asks.size() == 3);
+      REQUIRE(std::get<0>(asks.back()) == guardedAskId);
+      REQUIRE(sdk.callViewFunction(tokenA, &ERC20::balanceOf, askOwner1.address) ==
+              ownerABefore);
+      // Positive control: the owner cancels exactly that identity and is refunded.
+      sdk.callFunction(orderBook, askOwner1,
+                       &OrderBook::delAskLimitOrder, guardedAskId);
+      asks = sdk.callViewFunction(orderBook, &OrderBook::getAsks);
+      REQUIRE(asks.size() == 2);
+      REQUIRE(sdk.callViewFunction(tokenA, &ERC20::balanceOf, askOwner1.address) ==
+              ownerABefore + askEscrow);
+    }
+
+    SECTION("failed transfer rolls back with no leaked events") {
+      // Keep one resting ask available for the market bid to match.
+      sdk.callFunction(orderBook, 0, askOwner1, 0,
+                       &OrderBook::addAskLimitOrder, uint256_t("100"), uint256_t("20"));
+      const uint256_t noApprovalBBefore =
+        sdk.callViewFunction(tokenB, &ERC20::balanceOf, noApprovalOwner.address);
+      const uint256_t bookABefore =
+        sdk.callViewFunction(tokenA, &ERC20::balanceOf, orderBook);
+      const uint256_t bookBBefore =
+        sdk.callViewFunction(tokenB, &ERC20::balanceOf, orderBook);
+      const size_t asksBefore = sdk.callViewFunction(orderBook, &OrderBook::getAsks).size();
+      const size_t bidsBefore = sdk.callViewFunction(orderBook, &OrderBook::getBids).size();
+      const size_t eventsABefore = sdk.getEvents(0, 1000000, tokenA, {}).size();
+      const size_t eventsBBefore = sdk.getEvents(0, 1000000, tokenB, {}).size();
+      const size_t eventsOrderBookBefore = sdk.getEvents(0, 1000000, orderBook, {}).size();
+      // Balance check passes, but the ERC20 transferFrom has no allowance.
+      REQUIRE_THROWS(sdk.callFunction(orderBook, 0, noApprovalOwner, 0,
+                                      &OrderBook::addBidMarketOrder,
+                                      uint256_t("100"), uint256_t("20")));
+      REQUIRE(sdk.callViewFunction(tokenB, &ERC20::balanceOf, noApprovalOwner.address) ==
+              noApprovalBBefore);
+      REQUIRE(sdk.callViewFunction(tokenA, &ERC20::balanceOf, orderBook) == bookABefore);
+      REQUIRE(sdk.callViewFunction(tokenB, &ERC20::balanceOf, orderBook) == bookBBefore);
+      REQUIRE(sdk.callViewFunction(orderBook, &OrderBook::getAsks).size() == asksBefore);
+      REQUIRE(sdk.callViewFunction(orderBook, &OrderBook::getBids).size() == bidsBefore);
+      REQUIRE(sdk.getEvents(0, 1000000, tokenA, {}).size() == eventsABefore);
+      REQUIRE(sdk.getEvents(0, 1000000, tokenB, {}).size() == eventsBBefore);
+      REQUIRE(sdk.getEvents(0, 1000000, orderBook, {}).size() == eventsOrderBookBefore);
+    }
+  }
 }

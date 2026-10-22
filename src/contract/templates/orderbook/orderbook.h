@@ -9,6 +9,7 @@
 #define ORDERBOOK_H
 
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -125,8 +126,14 @@ inline bool operator<(const Order& lhs, const Order& rhs) {
   const auto& rhs_assetPrice = std::get<4>(rhs);
   const auto& lhs_timestamp = std::get<1>(lhs);
   const auto& rhs_timestamp = std::get<1>(rhs);
+  const auto& lhs_id = std::get<0>(lhs);
+  const auto& rhs_id = std::get<0>(rhs);
+  // Price/time priority, with the sequential order ID as a deterministic
+  // tie-break so equal price/time orders remain distinct identities.
   return (lhs_assetPrice < rhs_assetPrice) ||
-    (lhs_assetPrice == rhs_assetPrice && lhs_timestamp < rhs_timestamp);
+    (lhs_assetPrice == rhs_assetPrice && lhs_timestamp < rhs_timestamp) ||
+    (lhs_assetPrice == rhs_assetPrice && lhs_timestamp == rhs_timestamp &&
+     lhs_id < rhs_id);
 }
 
 /**
@@ -140,8 +147,14 @@ inline bool operator>(const Order& lhs, const Order& rhs) {
   const auto& rhs_assetPrice = std::get<4>(rhs);
   const auto& lhs_timestamp = std::get<1>(lhs);
   const auto& rhs_timestamp = std::get<1>(rhs);
+  const auto& lhs_id = std::get<0>(lhs);
+  const auto& rhs_id = std::get<0>(rhs);
+  // Price/time priority (earlier timestamp first at equal price), with the
+  // sequential order ID as a deterministic tie-break.
   return (lhs_assetPrice > rhs_assetPrice) ||
-    (lhs_assetPrice == rhs_assetPrice && lhs_timestamp < rhs_timestamp);
+    (lhs_assetPrice == rhs_assetPrice && lhs_timestamp < rhs_timestamp) ||
+    (lhs_assetPrice == rhs_assetPrice && lhs_timestamp == rhs_timestamp &&
+     lhs_id < rhs_id);
 }
 
 inline Order orderFromStopOrder(const StopOrder& stopOrder, const uint64_t& timestamp)
@@ -233,6 +246,48 @@ private:
    * @param bidOrder the bid order to be removed.
    */
   inline void eraseBidOrder(const Order& bidOrder);
+
+  /**
+   * Erase exactly the ask order carrying the given unique ID.
+   * @param id The unique order identifier.
+   */
+  inline void eraseAskOrderById(const uint256_t& id);
+
+  /**
+   * Erase exactly the bid order carrying the given unique ID.
+   * @param id The unique order identifier.
+   */
+  inline void eraseBidOrderById(const uint256_t& id);
+
+  /**
+   * Look up an ask order by its stable unique ID.
+   * @param id The unique order identifier.
+   * @return A copy of the order when found, std::nullopt otherwise.
+   */
+  std::optional<Order> findAskOrderById(const uint256_t& id) const;
+
+  /**
+   * Look up a bid order by its stable unique ID.
+   * @param id The unique order identifier.
+   * @return A copy of the order when found, std::nullopt otherwise.
+   */
+  std::optional<Order> findBidOrderById(const uint256_t& id) const;
+
+  /**
+   * Reduce the remaining amount of the identified ask order after a fill,
+   * erasing only that identity once fully filled.
+   * @param id The unique order identifier.
+   * @param filledAmount The amount that was filled.
+   */
+  void consumeAskOrder(const uint256_t& id, const uint256_t& filledAmount);
+
+  /**
+   * Reduce the remaining amount of the identified bid order after a fill,
+   * erasing only that identity once fully filled.
+   * @param id The unique order identifier.
+   * @param filledAmount The amount that was filled.
+   */
+  void consumeBidOrder(const uint256_t& id, const uint256_t& filledAmount);
 
   /**
    * Evaluate the bid order, i.e, try to find the a matching ask order and

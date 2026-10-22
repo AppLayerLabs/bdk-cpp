@@ -128,12 +128,74 @@ inline void OrderBook::insertBidOrder(Order&& bidOrder)
 
 inline void OrderBook::eraseAskOrder(const Order& askOrder)
 {
-  this->asks_.erase(askOrder);
+  this->eraseAskOrderById(std::get<0>(askOrder));
 }
 
 inline void OrderBook::eraseBidOrder(const Order& bidOrder)
 {
-  this->bids_.erase(bidOrder);
+  this->eraseBidOrderById(std::get<0>(bidOrder));
+}
+
+inline void OrderBook::eraseAskOrderById(const uint256_t& id)
+{
+  // Erase exactly one identity. Never erase by an equivalent price/time key,
+  // which would remove every resting order in the same equivalence class.
+  this->asks_.erase_if([&id](const Order& askOrder) {
+    return std::get<0>(askOrder) == id;
+  });
+}
+
+inline void OrderBook::eraseBidOrderById(const uint256_t& id)
+{
+  this->bids_.erase_if([&id](const Order& bidOrder) {
+    return std::get<0>(bidOrder) == id;
+  });
+}
+
+std::optional<Order> OrderBook::findAskOrderById(const uint256_t& id) const
+{
+  for (auto it = this->asks_.cbegin(); it != this->asks_.cend(); ++it) {
+    if (std::get<0>(*it) == id) return *it;
+  }
+  return std::nullopt;
+}
+
+std::optional<Order> OrderBook::findBidOrderById(const uint256_t& id) const
+{
+  for (auto it = this->bids_.cbegin(); it != this->bids_.cend(); ++it) {
+    if (std::get<0>(*it) == id) return *it;
+  }
+  return std::nullopt;
+}
+
+void OrderBook::consumeAskOrder(const uint256_t& id, const uint256_t& filledAmount)
+{
+  const std::optional<Order> order = this->findAskOrderById(id);
+  if (!order.has_value()) return;
+  const uint256_t remaining = std::get<3>(*order);
+  if (remaining <= filledAmount) {
+    this->eraseAskOrderById(id);
+    return;
+  }
+  Order updated = *order;
+  std::get<3>(updated) = remaining - filledAmount;
+  this->eraseAskOrderById(id);
+  this->insertAskOrder(std::move(updated));
+}
+
+void OrderBook::consumeBidOrder(const uint256_t& id, const uint256_t& filledAmount)
+{
+  const std::optional<Order> order = this->findBidOrderById(id);
+  if (!order.has_value()) return;
+  const uint256_t remaining = std::get<3>(*order);
+  if (remaining <= filledAmount) {
+    this->eraseBidOrderById(id);
+    return;
+  }
+  Order updated = *order;
+  std::get<3>(updated) = remaining - filledAmount;
+  this->eraseBidOrderById(id);
+  this->insertBidOrder(std::move(updated));
 }
 
 void OrderBook::executeOrder(const Address& askOwner,
@@ -216,9 +278,12 @@ void OrderBook::evaluateMarketBidOrder(Order&& bidOrder)
   while(((matchAskOrder = findMatchAskOrder(bidOrder)) != nullptr) and \
         (bidTokensToBePaid > 0) and \
         (bidTokenAmount > 0)) {
-    const auto& askOwner = std::get<2>(*matchAskOrder);
-    auto& askTokenAmount = std::get<3>(*matchAskOrder);
-    auto& askTokenPrice = std::get<4>(*matchAskOrder);
+    // Copy the matched fields and stable identity before any external call;
+    // the callback may invalidate the container reference/iterator.
+    const uint256_t matchAskId = std::get<0>(*matchAskOrder);
+    const auto askOwner = std::get<2>(*matchAskOrder);
+    const auto askTokenAmount = std::get<3>(*matchAskOrder);
+    const auto askTokenPrice = std::get<4>(*matchAskOrder);
     // compute the tokens amount and how much must be transfer (temporary variables)
     uint256_t tokenAmount = std::min(askTokenAmount, ((bidTokensToBePaid * 10000) / askTokenPrice));
     uint256_t tokensToBePaid = this->tokensToBePaid(tokenAmount, askTokenPrice);
@@ -230,13 +295,10 @@ void OrderBook::evaluateMarketBidOrder(Order&& bidOrder)
     bidTokensToBePaid -= tokensToBePaid;
     // update amount information
     bidTokenAmount -= tokenAmount;
-    askTokenAmount -= tokenAmount;
     // update the current price
     this->updateLastPrice(askTokenPrice);
-    // remove order if it was filled
-    if (askTokenAmount == 0) {
-      this->eraseAskOrder(*matchAskOrder);
-    }
+    // relookup by stable identity and reduce/erase exactly that order
+    this->consumeAskOrder(matchAskId, tokenAmount);
   }
   // update spread and mid price
   this->updateSpreadAndMidPrice();
@@ -251,10 +313,12 @@ void OrderBook::evaluateBidOrder(Order&& bidOrder)
   // auto& bidTokenPrice = std::get<4>(bidOrder);
   while(((matchAskOrder = findMatchAskOrder(bidOrder)) != nullptr) and
         (bidTokenAmount > 0)) {
-    // get ask order attributes values
-    const auto& askOwner = std::get<2>(*matchAskOrder);
-    auto& askTokenAmount = std::get<3>(*matchAskOrder);
-    auto& askTokenPrice = std::get<4>(*matchAskOrder);
+    // Copy the matched fields and stable identity before any external call;
+    // the callback may invalidate the container reference/iterator.
+    const uint256_t matchAskId = std::get<0>(*matchAskOrder);
+    const auto askOwner = std::get<2>(*matchAskOrder);
+    const auto askTokenAmount = std::get<3>(*matchAskOrder);
+    const auto askTokenPrice = std::get<4>(*matchAskOrder);
     // compute the aTokens and bTokens to be transfered
     uint256_t tokenAmount = std::min(askTokenAmount, bidTokenAmount);
     uint256_t tokensToBePaid = this->tokensToBePaid(tokenAmount, askTokenPrice);
@@ -262,13 +326,10 @@ void OrderBook::evaluateBidOrder(Order&& bidOrder)
     this->executeOrder(askOwner, bidOwner, tokensToBePaid, tokenAmount);
     // update amount information
     bidTokenAmount -= tokenAmount;
-    askTokenAmount -= tokenAmount;
     // update the current price
     this->updateLastPrice(askTokenPrice);
-    // erase the ask asset if filled
-    if (askTokenAmount == 0) {
-      this->eraseAskOrder(*matchAskOrder);
-    }
+    // relookup by stable identity and reduce/erase exactly that order
+    this->consumeAskOrder(matchAskId, tokenAmount);
   }
   // handle the bid order that was not filled (remainder)
   if (bidTokenAmount > 0) {
@@ -287,10 +348,12 @@ void OrderBook::evaluateAskOrder(Order&& askOrder)
   auto& askOrderType = std::get<5>(askOrder);
   while (((matchBidOrder = findMatchBidOrder(askOrder)) != nullptr) and \
          (askTokenAmount > 0)) {
-    // get bid order attributes values
-    const auto& bidOwner = std::get<2>(*matchBidOrder);
-    auto& bidTokenAmount = std::get<3>(*matchBidOrder);
-    auto& bidTokenPrice = std::get<4>(*matchBidOrder);
+    // Copy the matched fields and stable identity before any external call;
+    // the callback may invalidate the container reference/iterator.
+    const uint256_t matchBidId = std::get<0>(*matchBidOrder);
+    const auto bidOwner = std::get<2>(*matchBidOrder);
+    const auto bidTokenAmount = std::get<3>(*matchBidOrder);
+    const auto bidTokenPrice = std::get<4>(*matchBidOrder);
     // compute the asset and token amount
     uint256_t tokenAmount = std::min(askTokenAmount, bidTokenAmount);
     uint256_t tokensToBePaid = this->tokensToBePaid(tokenAmount, bidTokenPrice);
@@ -298,13 +361,10 @@ void OrderBook::evaluateAskOrder(Order&& askOrder)
     this->executeOrder(askOwner, bidOwner, tokensToBePaid, tokenAmount);
     // update order asset amounts
     askTokenAmount -= tokenAmount;
-    bidTokenAmount -= tokenAmount;
     // update the current price
     this->updateLastPrice(bidTokenPrice);
-    // erase the bid order if was filled
-    if (bidTokenAmount == 0) {
-      this->eraseBidOrder(*matchBidOrder);
-    }
+    // relookup by stable identity and reduce/erase exactly that order
+    this->consumeBidOrder(matchBidId, tokenAmount);
   }
   // handle the ask order that was not filled (remainder)
   if (askTokenAmount > 0 and  askOrderType != OrderType::MARKET) {
