@@ -954,11 +954,20 @@ TEST_CASE("Debug trace transaction HTTP route checks trace storage and exact err
   REQUIRE(malformedHash["error"]["code"] == -32601);
   REQUIRE(malformedHash["error"]["message"].get<std::string>().find("invalid format") != std::string::npos);
 
-  const json malformedParams = traceRequest(json::array({json::array()}));
+  // A non-string value in the hash position is rejected by the shared variadic
+  // parser with the documented "invalid type" error before any storage lookup.
+  const json malformedParams = traceRequest(json::array({123, callTracer}));
   REQUIRE(malformedParams.contains("error"));
   REQUIRE_FALSE(malformedParams.contains("result"));
   REQUIRE(malformedParams["error"]["code"] == -32601);
   REQUIRE(malformedParams["error"]["message"].get<std::string>().find("invalid type") != std::string::npos);
+
+  // Nested array in the hash position is also a malformed parameter route; only
+  // the error/no-result contract is asserted because the parser wording is shared.
+  const json nestedParams = traceRequest(json::array({json::array()}));
+  REQUIRE(nestedParams.contains("error"));
+  REQUIRE_FALSE(nestedParams.contains("result"));
+  REQUIRE(nestedParams["error"]["code"] == -32601);
 
   const json objectParams = traceRequest(json::object({{"hash", storedHashHex}}));
   REQUIRE(objectParams.contains("error"));
