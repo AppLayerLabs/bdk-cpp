@@ -1140,7 +1140,7 @@ TEST_CASE("Fee history returns an explicit unavailable error without state mutat
       REQUIRE_FALSE(response["result"].contains("baseFeePerGas"));
       REQUIRE_FALSE(response["result"].contains("gasUsedRatio"));
       REQUIRE_FALSE(response["result"].contains("oldestBlock"));
-      REQUIRE(response["result"].is_null() || response["result"] == json::object());
+      REQUIRE((response["result"].is_null() || response["result"] == json::object()));
     }
 
     // Regression oracle: a successful result on this method is invalid.
