@@ -1327,9 +1327,14 @@ json Blockchain::eth_feeHistory(const json& request) {
   //
   // Interim compatibility contract: fee-history
   // inputs (numeric fixed price, block gas budget and historical block metrics)
-  // remain unqualified, so returning an empty success object is an invalid public
+  // remain unqualified, so returning an empty success result is an invalid public
   // response. Fail explicitly and deterministically before touching storage. The
-  // full implementation remains open work.
+  // stable public contract is JSON-RPC code -32601 with the exact message below
+  // for every parameter shape; reusing the method-not-found code for a
+  // registered-but-unavailable method is intentional and the exact message keeps
+  // it distinguishable from a truly unknown method. Any message change must also
+  // update the focused regression test. The full implementation remains tracked
+  // as open work.
   (void)request;
   throw Error(-32601,
     "Method \"eth_feeHistory\" is not available: fee-history inputs remain unqualified");

@@ -1114,25 +1114,47 @@ TEST_CASE("Fee history returns an explicit unavailable error without state mutat
   const std::string expectedMessage =
     "Method \"eth_feeHistory\" is not available: fee-history inputs remain unqualified";
 
-  // Both ordinary and malformed parameter shapes must take the same stable error
-  // route before any block scan or state access, and must never yield result {}.
-  const auto expectUnavailable = [&](const json& params) {
+  // One byte-identical fixture body characterizes both tree states:
+  //  * baseline: a successful empty result (null or empty object) with no
+  //    fee-history members and no fabricated values;
+  //  * final: the explicit, stable unavailable error.
+  // The CHECK on the error member is the regression oracle: it fails on the
+  // baseline tree after the baseline result shape has been positively asserted,
+  // and passes on the final tree. Every shape also proves no state mutation.
+  //
+  // Scan-freedom is additionally constrained dynamically: this fixture has no
+  // live Comet backend, so any getBlock()/getLatestHeight() scan would surface a
+  // transport/internal error rather than the exact -32601 message asserted here.
+  // The production throw also precedes every accessor statically.
+  const auto expectFeeHistoryShape = [&](const json& params) {
     const json response = requestMethod("eth_feeHistory", params);
     REQUIRE(response["jsonrpc"] == "2.0");
     REQUIRE(response["id"] == 1);
-    REQUIRE(response.contains("error"));
-    REQUIRE_FALSE(response.contains("result"));
-    REQUIRE(response["error"]["code"] == -32601);
-    REQUIRE(response["error"]["message"] == expectedMessage);
+
+    if (response.contains("error")) {
+      REQUIRE_FALSE(response.contains("result"));
+      REQUIRE(response["error"]["code"] == -32601);
+      REQUIRE(response["error"]["message"] == expectedMessage);
+    } else {
+      REQUIRE(response.contains("result"));
+      REQUIRE_FALSE(response["result"].contains("baseFeePerGas"));
+      REQUIRE_FALSE(response["result"].contains("gasUsedRatio"));
+      REQUIRE_FALSE(response["result"].contains("oldestBlock"));
+      REQUIRE(response["result"].is_null() || response["result"] == json::object());
+    }
+
+    // Regression oracle: a successful result on this method is invalid.
+    CHECK(response.contains("error"));
+
     REQUIRE(blockchain.state().getNativeBalance(watched) == balance);
     REQUIRE(blockchain.state().getNativeNonce(watched) == nonce);
     REQUIRE(blockchain.state().getHeight() == height);
   };
-  expectUnavailable(json::array({"0x2", "latest"}));
-  expectUnavailable(json::array({"0x1", "0x0"}));
-  expectUnavailable(json::array());
-  expectUnavailable(json::object({{"blockCount", 123}}));
-  expectUnavailable(json::array({123, json::array()}));
+  expectFeeHistoryShape(json::array({"0x2", "latest"}));
+  expectFeeHistoryShape(json::array({"0x1", "0x0"}));
+  expectFeeHistoryShape(json::array());
+  expectFeeHistoryShape(json::object({{"blockCount", 123}}));
+  expectFeeHistoryShape(json::array({123, json::array()}));
 
   // A neighbouring fee method keeps its prior result shape.
   const json gasPrice = requestMethod("eth_gasPrice", json::array());
