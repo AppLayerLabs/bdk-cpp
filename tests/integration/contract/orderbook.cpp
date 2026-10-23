@@ -700,13 +700,16 @@ namespace TORDERBOOK {
       REQUIRE(std::get<0>(bids[0]) == bidId1);
       REQUIRE(std::get<0>(bids[1]) == bidId2);
       const Address guardedBidOwner = ownerOfBidId1;
-      const Address wrongBidOwner = (guardedBidOwner == bidOwner1.address)
-        ? bidOwner2.address : bidOwner1.address;
+      const bool guardedIsBidOwner1 = (guardedBidOwner == bidOwner1.address);
+      // The SDK identifies the sender by TestAccount, not by raw Address, so
+      // resolve the non-owner back to the concrete account before submitting.
+      const TestAccount& wrongBidAccount = guardedIsBidOwner1 ? bidOwner2 : bidOwner1;
+      const Address wrongBidOwner = wrongBidAccount.address;
       REQUIRE(wrongBidOwner != guardedBidOwner);
       const uint256_t bookBBefore = sdk.callViewFunction(tokenB, &ERC20::balanceOf, orderBook);
       const uint256_t wrongBBefore = sdk.callViewFunction(tokenB, &ERC20::balanceOf, wrongBidOwner);
       // Negative control: a non-owner must not be able to cancel the bid.
-      REQUIRE_THROWS(sdk.callFunction(orderBook, 0, wrongBidOwner,
+      REQUIRE_THROWS(sdk.callFunction(orderBook, 0, wrongBidAccount,
                                       &OrderBook::delBidLimitOrder, bidId1));
       bids = sdk.callViewFunction(orderBook, &OrderBook::getBids);
       REQUIRE(bids.size() == 2);
