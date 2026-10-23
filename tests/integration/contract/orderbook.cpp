@@ -351,6 +351,9 @@ namespace TORDERBOOK {
     const uint256_t lotSize = sdk.callViewFunction(orderBook, &OrderBook::getLotSize);
     const uint256_t askEscrow = lotSize * uint256_t("100");
     const uint256_t bidEscrow = uint256_t("10000000000000"); // tokensToBePaid(100, 10)
+    // tokensToBePaid(100, 20) for a resting ask at price 20: twice the price-10
+    // payment, using the same tick size and precision.
+    const uint256_t askFillPayout = bidEscrow * uint256_t("2");
     const uint256_t funding = uint256_t("100000000000000000000");
 
     // Fund every participant, but deliberately leave `noApprovalOwner` without
@@ -461,6 +464,12 @@ namespace TORDERBOOK {
 
     SECTION("filling one ask erases exactly that ask identity") {
       const uint256_t bookABefore = sdk.callViewFunction(tokenA, &ERC20::balanceOf, orderBook);
+      // Payout attribution baselines: the matched identity's owner must receive
+      // the fill proceeds and the surviving peer must receive nothing.
+      const uint256_t matchedAskOwnerBBefore =
+        sdk.callViewFunction(tokenB, &ERC20::balanceOf, ownerOfAskId1);
+      const uint256_t survivingAskOwnerBBefore =
+        sdk.callViewFunction(tokenB, &ERC20::balanceOf, ownerOfAskId2);
       sdk.callFunction(orderBook, &OrderBook::addBidLimitOrder, uint256_t("100"), uint256_t("20"));
       asks = sdk.callViewFunction(orderBook, &OrderBook::getAsks);
       bids = sdk.callViewFunction(orderBook, &OrderBook::getBids);
@@ -476,26 +485,37 @@ namespace TORDERBOOK {
       // Exactly one ask's escrow was consumed; the survivor's escrow remains.
       REQUIRE(sdk.callViewFunction(tokenA, &ERC20::balanceOf, orderBook) ==
               bookABefore - askEscrow);
-
-      SECTION("cancelling the surviving ask refunds exactly its escrow") {
-        const Address survivingAskOwner = std::get<2>(asks[0]);
-        const uint256_t ownerABefore =
-          sdk.callViewFunction(tokenA, &ERC20::balanceOf, survivingAskOwner);
-        if (survivingAskOwner == askOwner1.address) {
-          sdk.callFunction(orderBook, 0, askOwner1,
-                           &OrderBook::delAskLimitOrder, survivingAskId);
-        } else {
-          REQUIRE(survivingAskOwner == askOwner2.address);
-          sdk.callFunction(orderBook, 0, askOwner2,
-                           &OrderBook::delAskLimitOrder, survivingAskId);
-        }
-        REQUIRE(sdk.callViewFunction(orderBook, &OrderBook::getAsks).size() == 0);
-        REQUIRE(sdk.callViewFunction(tokenA, &ERC20::balanceOf, survivingAskOwner) ==
-                ownerABefore + askEscrow);
+      // Payout attribution: the matched ask owner receives exactly this fill's
+      // tokenB proceeds, and the surviving peer's tokenB is unchanged.
+      REQUIRE(sdk.callViewFunction(tokenB, &ERC20::balanceOf, ownerOfAskId1) ==
+              matchedAskOwnerBBefore + askFillPayout);
+      REQUIRE(sdk.callViewFunction(tokenB, &ERC20::balanceOf, ownerOfAskId2) ==
+              survivingAskOwnerBBefore);
+      // Cancel-one positive control: the surviving identity can be cancelled
+      // by its owner and refunds exactly its own tokenA escrow.
+      const Address survivingAskOwner = std::get<2>(asks[0]);
+      const uint256_t ownerABefore =
+        sdk.callViewFunction(tokenA, &ERC20::balanceOf, survivingAskOwner);
+      if (survivingAskOwner == askOwner1.address) {
+        sdk.callFunction(orderBook, 0, askOwner1,
+                         &OrderBook::delAskLimitOrder, survivingAskId);
+      } else {
+        REQUIRE(survivingAskOwner == askOwner2.address);
+        sdk.callFunction(orderBook, 0, askOwner2,
+                         &OrderBook::delAskLimitOrder, survivingAskId);
       }
+      REQUIRE(sdk.callViewFunction(orderBook, &OrderBook::getAsks).size() == 0);
+      REQUIRE(sdk.callViewFunction(tokenA, &ERC20::balanceOf, survivingAskOwner) ==
+              ownerABefore + askEscrow);
     }
 
     SECTION("filling one bid erases exactly that bid identity") {
+      // Payout attribution baselines: the matched bid owner must receive the
+      // fill proceeds in tokenA and the surviving peer must receive nothing.
+      const uint256_t matchedBidOwnerABefore =
+        sdk.callViewFunction(tokenA, &ERC20::balanceOf, ownerOfBidId1);
+      const uint256_t survivingBidOwnerABefore =
+        sdk.callViewFunction(tokenA, &ERC20::balanceOf, ownerOfBidId2);
       // Consume one ask first so the book has one resting ask at price 20 and
       // still has both equivalent bids at price 10.
       sdk.callFunction(orderBook, &OrderBook::addBidLimitOrder, uint256_t("100"), uint256_t("20"));
@@ -516,6 +536,12 @@ namespace TORDERBOOK {
       REQUIRE(sdk.callViewFunction(tokenB, &ERC20::balanceOf, orderBook) ==
               bookBBefore - bidEscrow);
       REQUIRE(sdk.callViewFunction(tokenB, &ERC20::balanceOf, orderBook) == bidEscrow);
+      // Payout attribution: the matched bid owner receives exactly
+      // tokensLot(100) in tokenA, and the surviving peer's tokenA is unchanged.
+      REQUIRE(sdk.callViewFunction(tokenA, &ERC20::balanceOf, ownerOfBidId1) ==
+              matchedBidOwnerABefore + askEscrow);
+      REQUIRE(sdk.callViewFunction(tokenA, &ERC20::balanceOf, ownerOfBidId2) ==
+              survivingBidOwnerABefore);
     }
 
     SECTION("partial fill of one ask reduces only that ask identity") {
