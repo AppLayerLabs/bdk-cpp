@@ -1093,3 +1093,55 @@ TEST_CASE("Debug trace transaction HTTP batch envelope routes per member",
   blockchain.http().stop();
 }
 
+TEST_CASE("Fee history returns an explicit unavailable error without state mutation [rpc-feehistory-unavailable]",
+          "[integration][net][rpc-feehistory-unavailable]") {
+  const auto dumpPath = SDKTestSuite::createTestDumpPath("testFeeHistoryUnavailable");
+  const Options options = SDKTestSuite::getOptionsForTest(dumpPath);
+  TxRlpAdmissionBlockchain blockchain(options, dumpPath);
+
+  const Address watched = Address(Hex::toBytes("0x27899fface558bde9f284ba5c8c91ec79ee60fd6"));
+  blockchain.state().setBalance(watched, uint256_t(123456));
+  const auto balance = blockchain.state().getNativeBalance(watched);
+  const auto nonce = blockchain.state().getNativeNonce(watched);
+  const auto height = blockchain.state().getHeight();
+  REQUIRE(balance == uint256_t(123456));
+  REQUIRE(height == 0);
+
+  sdkPortRPC = options.getHttpPort();
+  blockchain.http().start();
+  waitForHttpServer(sdkPortRPC);
+
+  const std::string expectedMessage =
+    "Method \"eth_feeHistory\" is not available: fee-history inputs remain unqualified";
+
+  // Both ordinary and malformed parameter shapes must take the same stable error
+  // route before any block scan or state access, and must never yield result {}.
+  const auto expectUnavailable = [&](const json& params) {
+    const json response = requestMethod("eth_feeHistory", params);
+    REQUIRE(response["jsonrpc"] == "2.0");
+    REQUIRE(response["id"] == 1);
+    REQUIRE(response.contains("error"));
+    REQUIRE_FALSE(response.contains("result"));
+    REQUIRE(response["error"]["code"] == -32601);
+    REQUIRE(response["error"]["message"] == expectedMessage);
+    REQUIRE(blockchain.state().getNativeBalance(watched) == balance);
+    REQUIRE(blockchain.state().getNativeNonce(watched) == nonce);
+    REQUIRE(blockchain.state().getHeight() == height);
+  };
+  expectUnavailable(json::array({"0x2", "latest"}));
+  expectUnavailable(json::array({"0x1", "0x0"}));
+  expectUnavailable(json::array());
+  expectUnavailable(json::object({{"blockCount", 123}}));
+  expectUnavailable(json::array({123, json::array()}));
+
+  // A neighbouring fee method keeps its prior result shape.
+  const json gasPrice = requestMethod("eth_gasPrice", json::array());
+  REQUIRE(gasPrice["jsonrpc"] == "2.0");
+  REQUIRE(gasPrice.contains("result"));
+  REQUIRE_FALSE(gasPrice.contains("error"));
+  REQUIRE(gasPrice["result"] == "0x9502f900");
+  REQUIRE(blockchain.state().getHeight() == height);
+
+  blockchain.http().stop();
+}
+

@@ -1324,7 +1324,15 @@ json Blockchain::eth_feeHistory(const json& request) {
   // returned here directly as well); it was just requesting 1,024 blocks from (potentially, or at least now
   // with the new Comet-backed Blockchain::getBlock()) the backing storage, which is expensive and an attack
   // vector on the node, really, and we should just not do that.
-  return {};
+  //
+  // Interim compatibility contract: fee-history
+  // inputs (numeric fixed price, block gas budget and historical block metrics)
+  // remain unqualified, so returning an empty success object is an invalid public
+  // response. Fail explicitly and deterministically before touching storage. The
+  // full implementation remains open work.
+  (void)request;
+  throw Error(-32601,
+    "Method \"eth_feeHistory\" is not available: fee-history inputs remain unqualified");
 }
 
 json Blockchain::eth_getLogs(const json& request) {
