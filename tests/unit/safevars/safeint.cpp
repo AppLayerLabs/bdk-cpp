@@ -151,27 +151,20 @@ template <int Size> struct SafeIntTester {
       SafeInt valZero(UnderlyingType(0));
       SafeInt valOver(std::numeric_limits<UnderlyingType>::max());
       SafeInt valUnder(std::numeric_limits<UnderlyingType>::min());
-      bool hadZero1 = false;
-      bool hadZero2 = false;
-      bool hadZero3 = false;
-      bool hadZero4 = false;
       bool hadOver1 = false;
       bool hadOver2 = false;
       bool hadUnder1 = false;
       bool hadUnder2 = false;
-      // catch over/underflow and mul by zero
-      try { valPos = valPos * valZero; } catch (std::domain_error& e) { hadZero1 = true; }
-      try { valPos = valPos * UnderlyingType(0); } catch (std::domain_error& e) { hadZero2 = true; }
-      try { valZero = valZero * valPos; } catch (std::domain_error& e) { hadZero3 = true; }
-      try { valZero = valZero * UnderlyingType(42); } catch (std::domain_error& e) { hadZero4 = true; }
+      // multiplication by zero yields literal zero (both operand positions)
+      REQUIRE((valPos * valZero) == UnderlyingType(0));
+      REQUIRE((valPos * UnderlyingType(0)) == UnderlyingType(0));
+      REQUIRE((valZero * valPos) == UnderlyingType(0));
+      REQUIRE((valZero * UnderlyingType(42)) == UnderlyingType(0));
+      // catch over/underflow
       try { valOver = valOver * valPos; } catch (std::overflow_error& e) { hadOver1 = true; }
       try { valOver = valOver * UnderlyingType(2); } catch (std::overflow_error& e) { hadOver2 = true; }
       try { valUnder = valUnder * valPos; } catch (std::underflow_error& e) { hadUnder1 = true; }
       try { valUnder = valUnder * UnderlyingType(2); } catch (std::underflow_error& e) { hadUnder2 = true; }
-      REQUIRE(hadZero1);
-      REQUIRE(hadZero2);
-      REQUIRE(hadZero3);
-      REQUIRE(hadZero4);
       REQUIRE(hadOver1);
       REQUIRE(hadOver2);
       REQUIRE(hadUnder1);
@@ -559,27 +552,28 @@ template <int Size> struct SafeIntTester {
       SafeInt valZero(UnderlyingType(0));
       SafeInt valOver(std::numeric_limits<UnderlyingType>::max());
       SafeInt valUnder(std::numeric_limits<UnderlyingType>::min());
-      bool hadZero1 = false;
-      bool hadZero2 = false;
-      bool hadZero3 = false;
-      bool hadZero4 = false;
       bool hadOver1 = false;
       bool hadOver2 = false;
       bool hadUnder1 = false;
       bool hadUnder2 = false;
-      // catch over/underflow and mul by zero
-      try { valPos *= valZero; } catch (std::domain_error& e) { hadZero1 = true; }
-      try { valPos *= UnderlyingType(0); } catch (std::domain_error& e) { hadZero2 = true; }
-      try { valZero *= valPos; } catch (std::domain_error& e) { hadZero3 = true; }
-      try { valZero *= UnderlyingType(42); } catch (std::domain_error& e) { hadZero4 = true; }
+      // multiplication assignment by zero yields literal zero (both operand positions)
+      SafeInt zero1(UnderlyingType(42));
+      zero1 *= valZero;
+      REQUIRE(zero1 == UnderlyingType(0));
+      SafeInt zero2(UnderlyingType(42));
+      zero2 *= UnderlyingType(0);
+      REQUIRE(zero2 == UnderlyingType(0));
+      SafeInt zero3(UnderlyingType(0));
+      zero3 *= valPos;
+      REQUIRE(zero3 == UnderlyingType(0));
+      SafeInt zero4(UnderlyingType(0));
+      zero4 *= UnderlyingType(42);
+      REQUIRE(zero4 == UnderlyingType(0));
+      // catch over/underflow
       try { valOver *= valPos; } catch (std::overflow_error& e) { hadOver1 = true; }
       try { valOver *= UnderlyingType(2); } catch (std::overflow_error& e) { hadOver2 = true; }
       try { valUnder *= valPos; } catch (std::underflow_error& e) { hadUnder1 = true; }
       try { valUnder *= UnderlyingType(2); } catch (std::underflow_error& e) { hadUnder2 = true; }
-      REQUIRE(hadZero1);
-      REQUIRE(hadZero2);
-      REQUIRE(hadZero3);
-      REQUIRE(hadZero4);
       REQUIRE(hadOver1);
       REQUIRE(hadOver2);
       REQUIRE(hadUnder1);
@@ -831,5 +825,180 @@ TEST_CASE("SafeInt tests", "[unit][safevars][safeint]") {
   SafeIntTester<240>()();
   SafeIntTester<248>()();
   SafeIntTester<256>()();
+}
+
+namespace {
+
+using boost::multiprecision::cpp_int;
+
+enum class OracleKind { Zero, Exact, Overflow, Underflow };
+
+// Independent unbounded oracle: the product is computed with cpp_int and
+// classified against the exact numeric_limits range of T.
+template <typename T>
+OracleKind oracleMultiply(const T& lhs, const T& rhs, T& result) {
+  const cpp_int product = cpp_int(lhs) * cpp_int(rhs);
+  const cpp_int minimum = cpp_int(std::numeric_limits<T>::min());
+  const cpp_int maximum = cpp_int(std::numeric_limits<T>::max());
+  if (product > maximum) return OracleKind::Overflow;
+  if (product < minimum) return OracleKind::Underflow;
+  result = static_cast<T>(product);
+  return product == 0 ? OracleKind::Zero : OracleKind::Exact;
+}
+
+template <int Size>
+void checkSafeIntMultiplicationOracle() {
+  using T = typename UnderlyingType<Size>::type;
+  const T values[] = {
+    T(0), T(1), T(-1), T(2), T(-2), T(3), T(-4),
+    std::numeric_limits<T>::max(), std::numeric_limits<T>::min(),
+    T(std::numeric_limits<T>::max() / 2), T(std::numeric_limits<T>::min() / 2),
+    T(std::numeric_limits<T>::max() / 3), T(std::numeric_limits<T>::min() / 3)
+  };
+  for (const T& lhs : values) {
+    for (const T& rhs : values) {
+      T expected = T(0);
+      const OracleKind kind = oracleMultiply<T>(lhs, rhs, expected);
+      SafeInt_t<Size> safeLhs(lhs);
+      SafeInt_t<Size> safeRhs(rhs);
+      if (kind == OracleKind::Overflow) {
+        REQUIRE_THROWS_AS(safeLhs * safeRhs, std::overflow_error);
+        REQUIRE_THROWS_AS(safeLhs * rhs, std::overflow_error);
+      } else if (kind == OracleKind::Underflow) {
+        REQUIRE_THROWS_AS(safeLhs * safeRhs, std::underflow_error);
+        REQUIRE_THROWS_AS(safeLhs * rhs, std::underflow_error);
+      } else {
+        REQUIRE((safeLhs * safeRhs) == expected);
+        REQUIRE((safeLhs * rhs) == expected);
+        if (kind == OracleKind::Zero) {
+          REQUIRE((safeLhs * safeRhs).get() == T(0));
+          REQUIRE((safeLhs * rhs).get() == T(0));
+        }
+      }
+    }
+  }
+}
+
+} // namespace
+
+TEST_CASE("SafeInt multiplication oracle across all widths", "[unit][safevars][safeint]") {
+  checkSafeIntMultiplicationOracle<8>();
+  checkSafeIntMultiplicationOracle<16>();
+  checkSafeIntMultiplicationOracle<24>();
+  checkSafeIntMultiplicationOracle<32>();
+  checkSafeIntMultiplicationOracle<40>();
+  checkSafeIntMultiplicationOracle<48>();
+  checkSafeIntMultiplicationOracle<56>();
+  checkSafeIntMultiplicationOracle<64>();
+  checkSafeIntMultiplicationOracle<72>();
+  checkSafeIntMultiplicationOracle<80>();
+  checkSafeIntMultiplicationOracle<88>();
+  checkSafeIntMultiplicationOracle<96>();
+  checkSafeIntMultiplicationOracle<104>();
+  checkSafeIntMultiplicationOracle<112>();
+  checkSafeIntMultiplicationOracle<120>();
+  checkSafeIntMultiplicationOracle<128>();
+  checkSafeIntMultiplicationOracle<136>();
+  checkSafeIntMultiplicationOracle<144>();
+  checkSafeIntMultiplicationOracle<152>();
+  checkSafeIntMultiplicationOracle<160>();
+  checkSafeIntMultiplicationOracle<168>();
+  checkSafeIntMultiplicationOracle<176>();
+  checkSafeIntMultiplicationOracle<184>();
+  checkSafeIntMultiplicationOracle<192>();
+  checkSafeIntMultiplicationOracle<200>();
+  checkSafeIntMultiplicationOracle<208>();
+  checkSafeIntMultiplicationOracle<216>();
+  checkSafeIntMultiplicationOracle<224>();
+  checkSafeIntMultiplicationOracle<232>();
+  checkSafeIntMultiplicationOracle<240>();
+  checkSafeIntMultiplicationOracle<248>();
+  checkSafeIntMultiplicationOracle<256>();
+}
+
+TEST_CASE("SafeInt8 exhaustive multiplication oracle", "[unit][safevars][safeint]") {
+  using T = int8_t;
+  for (int a = -128; a <= 127; ++a) {
+    for (int b = -128; b <= 127; ++b) {
+      const T lhs = static_cast<T>(a);
+      const T rhs = static_cast<T>(b);
+      T expected = T(0);
+      const OracleKind kind = oracleMultiply<T>(lhs, rhs, expected);
+      SafeInt8_t safeLhs(lhs);
+      SafeInt8_t safeRhs(rhs);
+      if (kind == OracleKind::Overflow) {
+        REQUIRE_THROWS_AS(safeLhs * safeRhs, std::overflow_error);
+      } else if (kind == OracleKind::Underflow) {
+        REQUIRE_THROWS_AS(safeLhs * safeRhs, std::underflow_error);
+      } else {
+        REQUIRE((safeLhs * safeRhs) == expected);
+        if (kind == OracleKind::Zero) REQUIRE((safeLhs * safeRhs).get() == T(0));
+      }
+    }
+  }
+}
+
+TEST_CASE("SafeInt multiplication lifecycle and compound semantics", "[unit][safevars][safeint]") {
+  using T = int32_t;
+  const T minimum = std::numeric_limits<T>::min();
+  const T maximum = std::numeric_limits<T>::max();
+
+  // Ordinary inputs keep their exact mathematical result.
+  SafeInt32_t value(T(-7));
+  value.commit();
+  REQUIRE((value * T(3)) == T(-21));
+  REQUIRE((value * SafeInt32_t(T(3))) == T(-21));
+
+  // Compound multiplication commits the validated result.
+  value *= T(3);
+  REQUIRE(value == T(-21));
+  value.revert();
+  REQUIRE(value == T(-7));
+
+  // Validation happens before enrollment: a failing operation leaves the value
+  // untouched and revert restores the last committed value.
+  SafeInt32_t failing(maximum);
+  failing.commit();
+  REQUIRE_THROWS_AS(failing *= T(2), std::overflow_error);
+  failing.revert();
+  REQUIRE(failing == maximum);
+
+  SafeInt32_t failingUnder(minimum);
+  failingUnder.commit();
+  REQUIRE_THROWS_AS(failingUnder *= T(2), std::underflow_error);
+  failingUnder.revert();
+  REQUIRE(failingUnder == minimum);
+
+  // min * -1 is an overflow, never undefined native arithmetic.
+  SafeInt32_t minNeg(minimum);
+  minNeg.commit();
+  REQUIRE_THROWS_AS(minNeg * T(-1), std::overflow_error);
+  REQUIRE_THROWS_AS(minNeg *= T(-1), std::overflow_error);
+  minNeg.revert();
+  REQUIRE(minNeg == minimum);
+
+  // max * -1 is representable (-max).
+  SafeInt32_t maxNeg(maximum);
+  REQUIRE((maxNeg * T(-1)) == T(-maximum));
+
+  // Self-alias and return-reference semantics.
+  SafeInt32_t self(T(2));
+  self.commit();
+  self *= self;
+  REQUIRE(self == T(4));
+
+  SafeInt32_t referenced(T(5));
+  referenced.commit();
+  SafeInt32_t& returned = (referenced *= T(2));
+  REQUIRE(&returned == &referenced);
+  REQUIRE(referenced == T(10));
+
+  // Zero compound multiplication yields literal zero and is revertible.
+  SafeInt32_t zeroed(T(123));
+  zeroed.commit();
+  zeroed *= T(0);
+  REQUIRE(zeroed == T(0));
+  zeroed.revert();
+  REQUIRE(zeroed == T(123));
 }
 

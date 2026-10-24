@@ -156,31 +156,29 @@ template <int Size> class SafeUint_t : public SafeBase {
      * @param other The integer to multiply.
      * @throw std::overflow_error if an overflow happens.
      * @throw std::underflow_error if an underflow happens.
-     * @throw std::domain_error if the other value is zero.
      * @return A new SafeUint_t with the result of the multiplication.
      */
     inline SafeUint_t<Size> operator*(const SafeUint_t<Size>& other) const {
-      if (other.value_ == 0 || this->value_ == 0) throw std::domain_error("Multiplication by zero");
+      if (this->value_ == 0 || other.value_ == 0) return SafeUint_t<Size>(uint_t(0));
       if (this->value_ > std::numeric_limits<uint_t>::max() / other.value_) {
         throw std::overflow_error("Overflow in multiplication operation.");
       }
       return SafeUint_t<Size>(this->value_ * other.value_);
     }
     inline SafeUint_t<Size> operator*(const uint_t& other) const {
-      if (other == 0 || this->value_ == 0) throw std::domain_error("Multiplication by zero");
+      if (this->value_ == 0 || other == 0) return SafeUint_t<Size>(uint_t(0));
       if (this->value_ > std::numeric_limits<uint_t>::max() / other) {
         throw std::overflow_error("Overflow in multiplication operation.");
       }
       return SafeUint_t<Size>(this->value_ * other);
     }
     inline SafeUint_t<Size> operator*(const int& other) const {
-      if (other == 0 || this->value_ == 0) throw std::domain_error("Multiplication by zero");
+      if (this->value_ == 0 || other == 0) return SafeUint_t<Size>(uint_t(0));
       if (other < 0) {
         throw std::underflow_error("Underflow in multiplication operation.");
-      } else {
-        if (this->value_ > std::numeric_limits<uint_t>::max() / other) {
-          throw std::overflow_error("Overflow in multiplication operation.");
-        }
+      }
+      if (this->value_ > std::numeric_limits<uint_t>::max() / other) {
+        throw std::overflow_error("Overflow in multiplication operation.");
       }
       return SafeUint_t<Size>(this->value_ * other);
     }
@@ -503,32 +501,36 @@ template <int Size> class SafeUint_t : public SafeBase {
      * Multiplication assignment operator.
      * @param other The integer to multiply.
      * @return A reference to this SafeUint_t.
-     * @throw std::domain_error if the other value is zero.
      * @throw std::overflow_error if an overflow happens.
      * @throw std::underflow_error if an underflow happens (for signed values).
      */
     inline SafeUint_t<Size>& operator*=(const SafeUint_t<Size>& other) {
-      if (other.value_ == 0 || this->value_ == 0) throw std::domain_error("Multiplication assignment by zero");
+      if (this->value_ == 0 || other.value_ == 0) {
+        markAsUsed(); this->value_ = uint_t(0); return *this;
+      }
       if (this->value_ > std::numeric_limits<uint_t>::max() / other.value_) {
         throw std::overflow_error("Overflow in multiplication assignment operation.");
       }
       markAsUsed(); this->value_ *= other.value_; return *this;
     }
     inline SafeUint_t<Size>& operator*=(const uint_t& other) {
-      if (other == 0 || this->value_ == 0) throw std::domain_error("Multiplication assignment by zero");
+      if (this->value_ == 0 || other == 0) {
+        markAsUsed(); this->value_ = uint_t(0); return *this;
+      }
       if (this->value_ > std::numeric_limits<uint_t>::max() / other) {
         throw std::overflow_error("Overflow in multiplication assignment operation.");
       }
       markAsUsed(); this->value_ *= other; return *this;
     }
     inline SafeUint_t<Size>& operator*=(const int& other) {
-      if (other == 0 || this->value_ == 0) throw std::domain_error("Multiplication assignment by zero");
+      if (this->value_ == 0 || other == 0) {
+        markAsUsed(); this->value_ = uint_t(0); return *this;
+      }
       if (other < 0) {
         throw std::underflow_error("Underflow in multiplication assignment operation.");
-      } else {
-        if (this->value_ > std::numeric_limits<uint_t>::max() / other) {
-          throw std::overflow_error("Overflow in multiplication assignment operation.");
-        }
+      }
+      if (this->value_ > std::numeric_limits<uint_t>::max() / other) {
+        throw std::overflow_error("Overflow in multiplication assignment operation.");
       }
       markAsUsed(); this->value_ *= other; return *this;
     }

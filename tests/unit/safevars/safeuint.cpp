@@ -156,25 +156,22 @@ template <int Size> struct SafeUintTester {
       SafeUint valZero2(UnderlyingType(0));
       SafeUint valOver(std::numeric_limits<UnderlyingType>::max());
       SafeUint valUnder(1);
-      bool hadZero1 = false;
-      bool hadZero2 = false;
-      bool hadZero3 = false;
-      bool hadZero4 = false;
       bool hadOver1 = false;
       bool hadOver2 = false;
       bool hadUnder = false;
-      // catch over/underflow and mul by zero
-      try { valZero1 = valZero1 * UnderlyingType(0); } catch (std::domain_error& e) { hadZero1 = true; }
-      try { valZero2 = valZero2 * UnderlyingType(10); } catch (std::domain_error& e) { hadZero2 = true; }
-      try { valZero2 = valZero2 * UnderlyingType(0); } catch (std::domain_error& e) { hadZero3 = true; }
-      try { valZero2 = valZero2 * int(0); } catch (std::domain_error& e) { hadZero4 = true; }
+      // multiplication by zero yields literal zero (all overloads, both positions)
+      REQUIRE((valZero1 * UnderlyingType(0)) == UnderlyingType(0));
+      REQUIRE((valZero2 * UnderlyingType(10)) == UnderlyingType(0));
+      REQUIRE((valZero2 * UnderlyingType(0)) == UnderlyingType(0));
+      REQUIRE((valZero2 * int(0)) == UnderlyingType(0));
+      REQUIRE((val * UnderlyingType(0)) == UnderlyingType(0));
+      REQUIRE((val * SafeUint(UnderlyingType(0))) == UnderlyingType(0));
+      REQUIRE((SafeUint(UnderlyingType(0)) * val) == UnderlyingType(0));
+      REQUIRE((SafeUint(UnderlyingType(0)) * int(-1)) == UnderlyingType(0));
+      // catch over/underflow and negative int rejection
       try { valOver = valOver * UnderlyingType(2); } catch (std::overflow_error& e) { hadOver1 = true; }
       try { valOver = valOver * valOver; } catch (std::overflow_error& e) { hadOver2 = true; }
       try { valUnder = valUnder * int(-1); } catch (std::underflow_error& e) { hadUnder = true; }
-      REQUIRE(hadZero1);
-      REQUIRE(hadZero2);
-      REQUIRE(hadZero3);
-      REQUIRE(hadZero4);
       REQUIRE(hadOver1);
       REQUIRE(hadOver2);
       REQUIRE(hadUnder);
@@ -708,25 +705,34 @@ template <int Size> struct SafeUintTester {
       SafeUint valZero2(UnderlyingType(0));
       SafeUint valOver(std::numeric_limits<UnderlyingType>::max());
       SafeUint valUnder(1);
-      bool hadZero1 = false;
-      bool hadZero2 = false;
-      bool hadZero3 = false;
-      bool hadZero4 = false;
       bool hadOver1 = false;
       bool hadOver2 = false;
       bool hadUnder = false;
-      // catch over/underflow and mul by zero
-      try { valZero1 *= UnderlyingType(0); } catch (std::domain_error& e) { hadZero1 = true; }
-      try { valZero2 *= UnderlyingType(10); } catch (std::domain_error& e) { hadZero2 = true; }
-      try { valZero2 *= UnderlyingType(0); } catch (std::domain_error& e) { hadZero3 = true; }
-      try { valZero2 *= int(0); } catch (std::domain_error& e) { hadZero4 = true; }
+      // multiplication assignment by zero yields literal zero (all overloads, both positions)
+      valZero1 *= UnderlyingType(0);
+      REQUIRE(valZero1 == UnderlyingType(0));
+      valZero2 *= UnderlyingType(10);
+      REQUIRE(valZero2 == UnderlyingType(0));
+      valZero2 *= UnderlyingType(0);
+      REQUIRE(valZero2 == UnderlyingType(0));
+      valZero2 *= int(0);
+      REQUIRE(valZero2 == UnderlyingType(0));
+      SafeUint zSelf(UnderlyingType(0));
+      zSelf *= zSelf;
+      REQUIRE(zSelf == UnderlyingType(0));
+      SafeUint zNeg(UnderlyingType(0));
+      zNeg *= int(-1);
+      REQUIRE(zNeg == UnderlyingType(0));
+      SafeUint zVal(UnderlyingType(42));
+      zVal *= SafeUint(UnderlyingType(0));
+      REQUIRE(zVal == UnderlyingType(0));
+      SafeUint zUint(UnderlyingType(42));
+      zUint *= UnderlyingType(0);
+      REQUIRE(zUint == UnderlyingType(0));
+      // catch over/underflow and negative int rejection
       try { valOver *= UnderlyingType(2); } catch (std::overflow_error& e) { hadOver1 = true; }
       try { valOver *= valOver; } catch (std::overflow_error& e) { hadOver2 = true; }
       try { valUnder *= int(-1); } catch (std::underflow_error& e) { hadUnder = true; }
-      REQUIRE(hadZero1);
-      REQUIRE(hadZero2);
-      REQUIRE(hadZero3);
-      REQUIRE(hadZero4);
       REQUIRE(hadOver1);
       REQUIRE(hadOver2);
       REQUIRE(hadUnder);
@@ -1052,5 +1058,143 @@ TEST_CASE("SafeUint tests", "[unit][safevars][safeuint]") {
   SafeUintTester<240>()();
   SafeUintTester<248>()();
   SafeUintTester<256>()();
+}
+
+namespace {
+
+using boost::multiprecision::cpp_int;
+
+enum class UintOracleKind { Zero, Exact, Overflow };
+
+// Independent unbounded oracle: the product is computed with cpp_int and
+// classified against the exact numeric_limits range of T.
+template <typename T>
+UintOracleKind oracleMultiplyUnsigned(const T& lhs, const T& rhs, T& result) {
+  const cpp_int product = cpp_int(lhs) * cpp_int(rhs);
+  const cpp_int maximum = cpp_int(std::numeric_limits<T>::max());
+  if (product > maximum) return UintOracleKind::Overflow;
+  result = static_cast<T>(product);
+  return product == 0 ? UintOracleKind::Zero : UintOracleKind::Exact;
+}
+
+template <int Size>
+void checkSafeUintMultiplicationOracle() {
+  using T = typename UnderlyingType<Size>::type;
+  const T zero = T(0);
+  const T one = T(1);
+  const T two = T(2);
+  const T three = T(3);
+  const T seven = T(7);
+  const T maximum = std::numeric_limits<T>::max();
+
+  // Zero is returned literally by every overload, including the signed one.
+  REQUIRE((SafeUint_t<Size>(zero) * SafeUint_t<Size>(zero)) == zero);
+  REQUIRE((SafeUint_t<Size>(maximum) * SafeUint_t<Size>(zero)) == zero);
+  REQUIRE((SafeUint_t<Size>(zero) * SafeUint_t<Size>(maximum)) == zero);
+  REQUIRE((SafeUint_t<Size>(maximum) * zero) == zero);
+  REQUIRE((SafeUint_t<Size>(zero) * maximum) == zero);
+  REQUIRE((SafeUint_t<Size>(maximum) * int(0)) == zero);
+  REQUIRE((SafeUint_t<Size>(zero) * int(0)) == zero);
+  REQUIRE((SafeUint_t<Size>(zero) * int(-1)) == zero);
+
+  // Exact products match the unbounded oracle.
+  T expected = zero;
+  REQUIRE(oracleMultiplyUnsigned(three, seven, expected) == UintOracleKind::Exact);
+  REQUIRE((SafeUint_t<Size>(three) * SafeUint_t<Size>(seven)) == expected);
+  REQUIRE((SafeUint_t<Size>(three) * seven) == expected);
+  REQUIRE((SafeUint_t<Size>(three) * int(7)) == expected);
+  REQUIRE(oracleMultiplyUnsigned(one, maximum, expected) == UintOracleKind::Exact);
+  REQUIRE((SafeUint_t<Size>(one) * SafeUint_t<Size>(maximum)) == expected);
+  REQUIRE((SafeUint_t<Size>(maximum) * one) == expected);
+
+  // Overflow matches the oracle.
+  REQUIRE(oracleMultiplyUnsigned(maximum, two, expected) == UintOracleKind::Overflow);
+  REQUIRE_THROWS_AS(SafeUint_t<Size>(maximum) * SafeUint_t<Size>(two), std::overflow_error);
+  REQUIRE_THROWS_AS(SafeUint_t<Size>(maximum) * two, std::overflow_error);
+  REQUIRE_THROWS_AS(SafeUint_t<Size>(maximum) * int(2), std::overflow_error);
+
+  // Negative signed factors remain rejected for nonzero values.
+  REQUIRE_THROWS_AS(SafeUint_t<Size>(one) * int(-1), std::underflow_error);
+  REQUIRE_THROWS_AS(SafeUint_t<Size>(maximum) * int(-1), std::underflow_error);
+
+  // Compound lifecycle: validation before enrollment, revert, self-alias, reference.
+  SafeUint_t<Size> failing(maximum);
+  failing.commit();
+  REQUIRE_THROWS_AS(failing *= two, std::overflow_error);
+  failing.revert();
+  REQUIRE(failing == maximum);
+
+  SafeUint_t<Size> failingSigned(one);
+  failingSigned.commit();
+  REQUIRE_THROWS_AS(failingSigned *= int(-1), std::underflow_error);
+  failingSigned.revert();
+  REQUIRE(failingSigned == one);
+
+  SafeUint_t<Size> zeroed(maximum);
+  zeroed.commit();
+  zeroed *= zero;
+  REQUIRE(zeroed == zero);
+  zeroed.revert();
+  REQUIRE(zeroed == maximum);
+
+  SafeUint_t<Size> zeroedSigned(one);
+  zeroedSigned.commit();
+  zeroedSigned *= int(0);
+  REQUIRE(zeroedSigned == zero);
+  zeroedSigned.revert();
+  REQUIRE(zeroedSigned == one);
+
+  SafeUint_t<Size> zeroedNegative(zero);
+  zeroedNegative.commit();
+  zeroedNegative *= int(-1);
+  REQUIRE(zeroedNegative == zero);
+
+  SafeUint_t<Size> self(two);
+  self.commit();
+  self *= self;
+  REQUIRE(self == T(4));
+
+  SafeUint_t<Size> referenced(three);
+  referenced.commit();
+  SafeUint_t<Size>& returned = (referenced *= two);
+  REQUIRE(&returned == &referenced);
+  REQUIRE(referenced == T(6));
+}
+
+} // namespace
+
+TEST_CASE("SafeUint multiplication oracle across all widths", "[unit][safevars][safeuint]") {
+  checkSafeUintMultiplicationOracle<8>();
+  checkSafeUintMultiplicationOracle<16>();
+  checkSafeUintMultiplicationOracle<24>();
+  checkSafeUintMultiplicationOracle<32>();
+  checkSafeUintMultiplicationOracle<40>();
+  checkSafeUintMultiplicationOracle<48>();
+  checkSafeUintMultiplicationOracle<56>();
+  checkSafeUintMultiplicationOracle<64>();
+  checkSafeUintMultiplicationOracle<72>();
+  checkSafeUintMultiplicationOracle<80>();
+  checkSafeUintMultiplicationOracle<88>();
+  checkSafeUintMultiplicationOracle<96>();
+  checkSafeUintMultiplicationOracle<104>();
+  checkSafeUintMultiplicationOracle<112>();
+  checkSafeUintMultiplicationOracle<120>();
+  checkSafeUintMultiplicationOracle<128>();
+  checkSafeUintMultiplicationOracle<136>();
+  checkSafeUintMultiplicationOracle<144>();
+  checkSafeUintMultiplicationOracle<152>();
+  checkSafeUintMultiplicationOracle<160>();
+  checkSafeUintMultiplicationOracle<168>();
+  checkSafeUintMultiplicationOracle<176>();
+  checkSafeUintMultiplicationOracle<184>();
+  checkSafeUintMultiplicationOracle<192>();
+  checkSafeUintMultiplicationOracle<200>();
+  checkSafeUintMultiplicationOracle<208>();
+  checkSafeUintMultiplicationOracle<216>();
+  checkSafeUintMultiplicationOracle<224>();
+  checkSafeUintMultiplicationOracle<232>();
+  checkSafeUintMultiplicationOracle<240>();
+  checkSafeUintMultiplicationOracle<248>();
+  checkSafeUintMultiplicationOracle<256>();
 }
 
