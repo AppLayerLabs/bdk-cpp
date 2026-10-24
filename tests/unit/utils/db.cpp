@@ -12,10 +12,110 @@ See the LICENSE.txt file in the project root for more information.
 
 #include "bytes/random.h"
 
+#include <algorithm>
+#include <filesystem>
+#include <iostream>
+#include <map>
+#include <set>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
+
 using Catch::Matchers::Equals;
 
 namespace TDB {
+  namespace {
+    /**
+     * RAII owner for one isolated DB directory.
+     *
+     * The directory is removed in the destructor, which Catch2 runs while
+     * unwinding a failed REQUIRE/CHECK. This keeps a fixture assertion failure
+     * from leaving a RocksDB directory behind or from contaminating the next
+     * test case. A constructor failure is reported as a fixture failure, not as
+     * a RocksDB status or persistence result.
+     */
+    class ScopedDbDir {
+      public:
+        explicit ScopedDbDir(const std::string& name)
+          : path_(std::filesystem::current_path() / ("bdk-" + name)) {
+          std::error_code ec;
+          std::filesystem::remove_all(path_, ec);
+          std::filesystem::create_directories(path_, ec);
+          if (ec) throw std::runtime_error("failed to create isolated DB fixture directory: " + ec.message());
+        }
+
+        ~ScopedDbDir() {
+          std::error_code ec;
+          std::filesystem::remove_all(path_, ec);
+        }
+
+        ScopedDbDir(const ScopedDbDir&) = delete;
+        ScopedDbDir& operator=(const ScopedDbDir&) = delete;
+
+        const std::filesystem::path& path() const { return path_; }
+
+      private:
+        std::filesystem::path path_;
+    };
+
+    /// Return a full DB key by prepending the logical key with the prefix.
+    Bytes withPrefix(const Bytes& pfx, const Bytes& key) {
+      Bytes out = pfx;
+      out.reserve(pfx.size() + key.size());
+      out.insert(out.end(), key.begin(), key.end());
+      return out;
+    }
+
+    /**
+     * Build the update batch for keys that are already full DB keys.
+     *
+     * DBBatch::push_back(DBEntry) takes the key verbatim. The prefix argument is
+     * retained in the signature so the regression baseline and the corrected
+     * fixture share one byte-identical oracle body; the corrected helper must not
+     * prepend it a second time.
+     */
+    DBBatch makeUpdateBatchForPuts(
+      const std::vector<DBEntry>& puts, const std::vector<Bytes>& values, const Bytes& pfx
+    ) {
+      (void)pfx; // The put keys already contain the prefix.
+      if (puts.size() != values.size()) throw std::logic_error("update fixture size mismatch");
+      DBBatch updates;
+      for (std::size_t i = 0; i < puts.size(); ++i) updates.push_back(DBEntry(puts[i].key, values[i]));
+      return updates;
+    }
+
+    /**
+     * Build the delete batch for keys that are already full DB keys.
+     *
+     * DBBatch::delete_key(Bytes) takes the key verbatim. The prefix argument is
+     * retained for the byte-identical oracle body; the corrected helper must not
+     * prepend it a second time.
+     */
+    DBBatch makeDeleteBatchForPuts(const std::vector<DBEntry>& puts, const Bytes& pfx) {
+      (void)pfx; // The put keys already contain the prefix.
+      DBBatch dels;
+      for (const DBEntry& entry : puts) dels.delete_key(entry.key);
+      return dels;
+    }
+
+    /**
+     * Historical false-oracle fixture behavior, preserved only for the bounded
+     * diagnostic below. This double-prefixes an already-prefixed key, so it
+     * targets keys that were never written.
+     */
+    DBBatch makeLegacyDoublePrefixedDeleteBatch(const std::vector<DBEntry>& puts, const Bytes& pfx) {
+      DBBatch dels;
+      for (const DBEntry& entry : puts) dels.delete_key(entry.key, pfx);
+      return dels;
+    }
+  }
+
   TEST_CASE("DB Tests", "[unit][utils][db]") {
+    // One isolated directory for every section. The RAII guard also cleans up
+    // when a section fails an assertion.
+    ScopedDbDir legacyDir("db-tests-legacy");
+
     SECTION("DBBatch Manipulation") {
       DBBatch batch;
       batch.push_back(StrConv::stringToBytes("aaaa"), StrConv::stringToBytes("1234"), StrConv::stringToBytes("0000"));
@@ -34,16 +134,16 @@ namespace TDB {
 
     SECTION("Open and Close DB (w/ throw)") {
       bool catched = false;
-      DB db("testDB");
-      REQUIRE(std::filesystem::exists(std::filesystem::current_path().string() + "/testDB"));
-      try { DB db2("testDB"); } catch (std::exception& e) { catched = true; }
+      DB db{legacyDir.path()};
+      REQUIRE(std::filesystem::exists(legacyDir.path()));
+      try { DB db2{legacyDir.path()}; } catch (std::exception& e) { catched = true; }
       REQUIRE(catched == true);
       REQUIRE(db.close());
     }
 
     SECTION("Simple CRUD (Create + Read + Update + Delete)") {
       // Open
-      DB db("testDB");
+      DB db{legacyDir.path()};
       std::string key = "d41472b71899ccc0cf16c09ac97af95e";
       std::string value = "5ea04e91c96033ae312af0bb22ec3e370c7789dc28858ea0135966ee2966a616";
       Bytes pfx{0x00, 0x01};
@@ -69,9 +169,14 @@ namespace TDB {
       REQUIRE(db.close());
     }
 
-    SECTION("Batched CRUD (Create + Read + Update + Delete)") {
+    // The original batch fixture is deliberately preserved as historical
+    // false-oracle evidence. It double-prefixes already-prefixed put keys and
+    // its nested read comparisons are unreachable, so its PASS does not prove
+    // that the intended rows were updated or deleted. The corrected oracle is
+    // the separate "[db-batch-oracle]" TEST_CASE below.
+    SECTION("Batched CRUD (legacy false-oracle fixture, preserved as evidence)") {
       // Open
-      DB db("testDB");
+      DB db{legacyDir.path()};
       Bytes pfx{0x00, 0x00}; // 0000 - "test prefix", doesn't actually exist
       DBBatch batchP;
       DBBatch batchD;
@@ -158,15 +263,261 @@ namespace TDB {
     }
 
     SECTION("Throws/Errors") {
-      DB db("testDB");
+      DB db{legacyDir.path()};
       REQUIRE(!db.has(StrConv::stringToBytes("dummy")));
       REQUIRE(db.get(StrConv::stringToBytes("dummy")).empty());
-      REQUIRE(db.getBatch(StrConv::stringToBytes("0001"), {StrConv::stringToBytes(("dummy"))}).empty());
+      REQUIRE(db.getBatch(StrConv::stringToBytes("0001"), {StrConv::stringToBytes("dummy")}).empty());
       REQUIRE(db.close());
     }
+  }
 
-    // Clean up last test so DB creation can be properly tested next time
-    std::filesystem::remove_all(std::filesystem::current_path().string() + "/testDB");
+  /**
+   * Corrected DB batch oracle.
+   *
+   * Fixed literal keys and values are used throughout; expected sets are built
+   * independently of DBBatch::getPuts(). The all-key reads are compared one-to-
+   * one instead of using the old nested "if key matches then compare" loops.
+   *
+   * Specific-key and range exactness are separate subjects (for keys see
+   * "[db-specific-key-exactness]"). The bounded coverage checks below only
+   * require the requested rows to be present and returned keys to be known
+   * rows; they do not require exact specific-key or range semantics to
+   * pass.
+   */
+  TEST_CASE("DB batch oracle: original full keys update and delete", "[unit][utils][db][db-batch-oracle]") {
+    const Bytes pfx{0x00, 0x00};
+    const Bytes adjacentPfx{0x00, 0x01};
+
+    // Independent literal expectations: logical key -> initial value.
+    const std::vector<std::pair<Bytes, Bytes>> initial = {
+      {StrConv::stringToBytes("alpha-01"), StrConv::stringToBytes("value-alpha-01")},
+      {StrConv::stringToBytes("bravo-02"), StrConv::stringToBytes("value-bravo-02")},
+      {StrConv::stringToBytes("charlie-03"), StrConv::stringToBytes("value-charlie-03")},
+      {StrConv::stringToBytes("delta-04"), StrConv::stringToBytes("value-delta-04")},
+      {StrConv::stringToBytes("echo-05"), StrConv::stringToBytes("value-echo-05")},
+      {StrConv::stringToBytes("foxtrot-06"), StrConv::stringToBytes("value-foxtrot-06")},
+      {StrConv::stringToBytes("golf-07"), StrConv::stringToBytes("value-golf-07")},
+      {StrConv::stringToBytes("hotel-08"), StrConv::stringToBytes("value-hotel-08")},
+    };
+    const std::vector<Bytes> updatedValues = {
+      StrConv::stringToBytes("updated-alpha-01"),
+      StrConv::stringToBytes("updated-bravo-02"),
+      StrConv::stringToBytes("updated-charlie-03"),
+      StrConv::stringToBytes("updated-delta-04"),
+      StrConv::stringToBytes("updated-echo-05"),
+      StrConv::stringToBytes("updated-foxtrot-06"),
+      StrConv::stringToBytes("updated-golf-07"),
+      StrConv::stringToBytes("updated-hotel-08"),
+    };
+
+    const Bytes sentinelKey = StrConv::stringToBytes("sentinel-keep");
+    const Bytes sentinelValue = StrConv::stringToBytes("sentinel-value");
+    const Bytes sentinelZKey = StrConv::stringToBytes("sentinel-zzz");
+    const Bytes sentinelZValue = StrConv::stringToBytes("sentinel-z-value");
+    const Bytes adjacentKey = StrConv::stringToBytes("adjacent-keep");
+    const Bytes adjacentValue = StrConv::stringToBytes("adjacent-value");
+    const std::vector<std::pair<Bytes, Bytes>> sentinels = {
+      {sentinelKey, sentinelValue},
+      {sentinelZKey, sentinelZValue},
+    };
+
+    // One isolated directory per Catch2 section invocation, with failure-safe
+    // cleanup through ScopedDbDir.
+    ScopedDbDir dir("db-batch-oracle");
+    DB db{dir.path()};
+
+    // The fixture writes unprefixed logical keys with a prefix.
+    DBBatch originalPuts;
+    for (const auto& [key, value] : initial) originalPuts.push_back(key, value, pfx);
+
+    DBBatch allPuts = originalPuts;
+    for (const auto& [key, value] : sentinels) allPuts.push_back(DBEntry(withPrefix(pfx, key), value));
+    // An already-prefixed full key passed without a prefix is the second
+    // supported fixture style.
+    allPuts.push_back(DBEntry(withPrefix(adjacentPfx, adjacentKey), adjacentValue));
+
+    INFO("fixture setup: putBatch returned false, which is a RocksDB write-status failure, not a fixture key mismatch");
+    REQUIRE(db.putBatch(allPuts));
+
+    // Positive pre-update/pre-delete checks on the original full keys.
+    for (const auto& [key, value] : initial) {
+      const Bytes fullKey = withPrefix(pfx, key);
+      INFO("expected original full key to exist: " << StrConv::bytesToString(key));
+      REQUIRE(db.has(fullKey));
+      REQUIRE(db.get(fullKey) == value);
+      REQUIRE(db.has(key, pfx));
+      REQUIRE(db.get(key, pfx) == value);
+    }
+    for (const auto& [key, value] : sentinels) {
+      REQUIRE(db.has(withPrefix(pfx, key)));
+      REQUIRE(db.get(withPrefix(pfx, key)) == value);
+    }
+    REQUIRE(db.has(withPrefix(adjacentPfx, adjacentKey)));
+    REQUIRE(db.get(withPrefix(adjacentPfx, adjacentKey)) == adjacentValue);
+
+    // All-key read: exact one-to-one key/value comparison (keys are returned
+    // without the prefix by DB::getBatch).
+    {
+      std::vector<DBEntry> all = db.getBatch(pfx);
+      REQUIRE(all.size() == initial.size() + sentinels.size());
+      std::map<Bytes, Bytes> got;
+      for (const DBEntry& entry : all) got[entry.key] = entry.value;
+      REQUIRE(got.size() == all.size());
+      for (const auto& [key, value] : initial) {
+        REQUIRE(got.count(key) == 1);
+        REQUIRE(got.at(key) == value);
+      }
+      for (const auto& [key, value] : sentinels) {
+        REQUIRE(got.count(key) == 1);
+        REQUIRE(got.at(key) == value);
+      }
+    }
+
+    // All-key key set: exact set equality for the no-limit query.
+    {
+      std::set<Bytes> expectedKeys;
+      for (const auto& [key, value] : initial) expectedKeys.insert(key);
+      for (const auto& [key, value] : sentinels) expectedKeys.insert(key);
+      std::vector<Bytes> gotKeys = db.getKeys(pfx);
+      std::set<Bytes> gotSet(gotKeys.begin(), gotKeys.end());
+      REQUIRE(gotSet == expectedKeys);
+    }
+
+    // Specific-key coverage. Exactness of this product path belongs to
+    // "[db-specific-key-exactness]"; here only the requested rows are
+    // required to be present.
+    {
+      const std::vector<std::pair<Bytes, Bytes>> requested = {initial[0], initial[2]};
+      std::vector<Bytes> keysToSearch;
+      for (const auto& [key, value] : requested) keysToSearch.push_back(key);
+      std::vector<DBEntry> found = db.getBatch(pfx, keysToSearch);
+      for (const auto& [key, value] : requested) {
+        auto it = std::find_if(found.begin(), found.end(), [&](const DBEntry& entry) { return entry.key == key; });
+        REQUIRE(it != found.end());
+        REQUIRE(it->value == value);
+      }
+    }
+
+    // Range coverage. Exact range semantics are a separate subject;
+    // this only checks that the no-limit and bounded queries return known rows.
+    {
+      std::set<Bytes> expectedKeys;
+      for (const auto& [key, value] : initial) expectedKeys.insert(key);
+      for (const auto& [key, value] : sentinels) expectedKeys.insert(key);
+      std::vector<Bytes> bounded = db.getKeys(pfx, initial[0].first, initial[3].first);
+      for (const Bytes& key : bounded) REQUIRE(expectedKeys.count(key) == 1);
+    }
+
+    // getLastByPrefix must report the value of the lexicographically last
+    // logical key under the prefix (sentinel-zzz in this fixed set).
+    REQUIRE(db.getLastByPrefix(pfx) == sentinelZValue);
+
+    SECTION("update keeps and rewrites the original full keys") {
+      // The fixture passes already-prefixed full keys without a prefix.
+      DBBatch updates = makeUpdateBatchForPuts(originalPuts.getPuts(), updatedValues, pfx);
+      INFO("fixture update: putBatch returned false, which is a RocksDB write-status failure, not a fixture key mismatch");
+      REQUIRE(db.putBatch(updates));
+
+      for (std::size_t i = 0; i < initial.size(); ++i) {
+        const Bytes fullKey = withPrefix(pfx, initial[i].first);
+        INFO("expected updated original full key: " << StrConv::bytesToString(initial[i].first));
+        REQUIRE(db.has(fullKey));
+        REQUIRE(db.get(fullKey) == updatedValues[i]);
+        REQUIRE(db.get(initial[i].first, pfx) == updatedValues[i]);
+      }
+      for (const auto& [key, value] : sentinels) {
+        REQUIRE(db.get(withPrefix(pfx, key)) == value);
+      }
+      REQUIRE(db.get(withPrefix(adjacentPfx, adjacentKey)) == adjacentValue);
+
+      // All-key read after update: exact one-to-one key/value comparison.
+      std::vector<DBEntry> all = db.getBatch(pfx);
+      REQUIRE(all.size() == initial.size() + sentinels.size());
+      std::map<Bytes, Bytes> got;
+      for (const DBEntry& entry : all) got[entry.key] = entry.value;
+      REQUIRE(got.size() == all.size());
+      for (std::size_t i = 0; i < initial.size(); ++i) {
+        REQUIRE(got.count(initial[i].first) == 1);
+        REQUIRE(got.at(initial[i].first) == updatedValues[i]);
+      }
+      for (const auto& [key, value] : sentinels) {
+        REQUIRE(got.count(key) == 1);
+        REQUIRE(got.at(key) == value);
+      }
+    }
+
+    SECTION("delete removes the original full keys and keeps sentinels") {
+      // The fixture passes unprefixed logical keys with a prefix.
+      DBBatch dels = makeDeleteBatchForPuts(originalPuts.getPuts(), pfx);
+      INFO("fixture delete: putBatch returned false, which is a RocksDB write-status failure, not a fixture key mismatch");
+      REQUIRE(db.putBatch(dels));
+
+      // Negative post-delete checks on every original full key.
+      for (const auto& [key, value] : initial) {
+        const Bytes fullKey = withPrefix(pfx, key);
+        INFO("expected original full key to be absent after delete: " << StrConv::bytesToString(key));
+        REQUIRE_FALSE(db.has(fullKey));
+        REQUIRE_FALSE(db.has(key, pfx));
+        REQUIRE(db.get(fullKey).empty());
+      }
+
+      // Adjacent sentinel keys under the same prefix survive.
+      for (const auto& [key, value] : sentinels) {
+        REQUIRE(db.has(withPrefix(pfx, key)));
+        REQUIRE(db.get(withPrefix(pfx, key)) == value);
+      }
+      // A key under an adjacent prefix survives too.
+      REQUIRE(db.has(withPrefix(adjacentPfx, adjacentKey)));
+      REQUIRE(db.get(withPrefix(adjacentPfx, adjacentKey)) == adjacentValue);
+
+      // All-key read after delete: only the sentinels remain.
+      std::vector<DBEntry> remaining = db.getBatch(pfx);
+      REQUIRE(remaining.size() == sentinels.size());
+      std::map<Bytes, Bytes> got;
+      for (const DBEntry& entry : remaining) got[entry.key] = entry.value;
+      REQUIRE(got.size() == remaining.size());
+      for (const auto& [key, value] : initial) REQUIRE(got.count(key) == 0);
+      for (const auto& [key, value] : sentinels) {
+        REQUIRE(got.count(key) == 1);
+        REQUIRE(got.at(key) == value);
+      }
+    }
+  }
+
+  /**
+   * Bounded historical diagnostic on the exact integration base.
+   *
+   * This reproduces the old fixture's double-prefixed delete and observes that
+   * the original rows survive. It is evidence that the old unit test was a
+   * false oracle; it is NOT a production defect claim. DB::putBatch deletes
+   * exactly the key it is given, and the legacy fixture handed it a key that
+   * was never written.
+   */
+  TEST_CASE("DB batch legacy double-prefixed delete diagnostic", "[unit][utils][db][db-batch-legacy-diagnostic]") {
+    const Bytes pfx{0x00, 0x00};
+    const Bytes logicalKey = StrConv::stringToBytes("legacy-key");
+    const Bytes value = StrConv::stringToBytes("legacy-value");
+    const Bytes fullKey = withPrefix(pfx, logicalKey);
+    const Bytes doublePrefixedKey = withPrefix(pfx, fullKey);
+
+    ScopedDbDir dir("db-batch-legacy-diagnostic");
+    DB db{dir.path()};
+
+    DBBatch puts;
+    puts.push_back(logicalKey, value, pfx);
+    REQUIRE(db.putBatch(puts));
+    REQUIRE(db.has(fullKey));
+    REQUIRE(db.get(fullKey) == value);
+
+    DBBatch legacyDels = makeLegacyDoublePrefixedDeleteBatch(puts.getPuts(), pfx);
+    REQUIRE(legacyDels.getDels().size() == 1);
+    REQUIRE(legacyDels.getDels()[0] == doublePrefixedKey);
+
+    REQUIRE(db.putBatch(legacyDels));
+
+    // The original row survives the legacy double-prefixed delete.
+    REQUIRE(db.has(fullKey));
+    REQUIRE(db.get(fullKey) == value);
+    REQUIRE_FALSE(db.has(doublePrefixedKey));
   }
 }
-
