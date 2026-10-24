@@ -39,15 +39,29 @@ namespace TDB {
       public:
         explicit ScopedDbDir(const std::string& name)
           : path_(std::filesystem::current_path() / ("bdk-" + name)) {
-          std::error_code ec;
-          std::filesystem::remove_all(path_, ec);
-          std::filesystem::create_directories(path_, ec);
-          if (ec) throw std::runtime_error("failed to create isolated DB fixture directory: " + ec.message());
+          // Remove any stale directory first, then create a fresh one. The two
+          // steps use separate error codes so a failed removal cannot be
+          // masked by a later successful creation and leave stale RocksDB
+          // files behind. Both failures are fixture failures, not RocksDB
+          // status or persistence results.
+          std::error_code removeEc;
+          std::filesystem::remove_all(path_, removeEc);
+          if (removeEc) throw std::runtime_error("failed to clear isolated DB fixture directory: " + removeEc.message());
+          std::error_code createEc;
+          std::filesystem::create_directories(path_, createEc);
+          if (createEc) throw std::runtime_error("failed to create isolated DB fixture directory: " + createEc.message());
+          std::error_code statEc;
+          if (!std::filesystem::is_directory(path_, statEc) || statEc) {
+            throw std::runtime_error("isolated DB fixture path is not a usable directory: " + statEc.message());
+          }
         }
 
         ~ScopedDbDir() {
+          // Destructors must not throw. Report a cleanup failure on stderr so
+          // it is visible in captured test output instead of being silent.
           std::error_code ec;
           std::filesystem::remove_all(path_, ec);
+          if (ec) std::cerr << "warning: failed to remove isolated DB fixture directory '" << path_.string() << "': " << ec.message() << std::endl;
         }
 
         ScopedDbDir(const ScopedDbDir&) = delete;
@@ -506,9 +520,10 @@ namespace TDB {
    * the original rows survive. It is evidence that the old unit test was a
    * false oracle; it is NOT a production defect claim. DB::putBatch deletes
    * exactly the key it is given, and the legacy fixture handed it a key that
-   * was never written.
+   * was never written. It carries the [db-batch-oracle] tag so the focused
+   * selection executes this bounded diagnostic alongside the corrected oracle.
    */
-  TEST_CASE("DB batch legacy double-prefixed delete diagnostic", "[unit][utils][db][db-batch-legacy-diagnostic]") {
+  TEST_CASE("DB batch legacy double-prefixed delete diagnostic", "[unit][utils][db][db-batch-oracle][db-batch-legacy-diagnostic]") {
     const Bytes pfx{0x00, 0x00};
     const Bytes logicalKey = StrConv::stringToBytes("legacy-key");
     const Bytes value = StrConv::stringToBytes("legacy-value");
