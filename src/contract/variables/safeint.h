@@ -74,9 +74,13 @@ template <int Size> class SafeInt_t : public SafeBase {
           throw std::underflow_error("Underflow in multiplication operation.");
         }
       } else if (rhs == -1) {
-        // Negating the minimum value is the only overflow for a -1 factor.
-        // Checked explicitly so native min / -1 is never evaluated.
-        if (lhs == std::numeric_limits<int_t>::min()) {
+        // Negating is the only possible overflow for a -1 factor, and it only
+        // happens when the negated value is below the minimum. Comparing
+        // against -max (instead of testing lhs == min) is correct for both
+        // range shapes: asymmetric native types have -max == min + 1, while
+        // Boost's signed-magnitude types have -max == min, where min * -1 is
+        // representable. This also never evaluates native min / -1.
+        if (lhs < -std::numeric_limits<int_t>::max()) {
           throw std::overflow_error("Overflow in multiplication operation.");
         }
       } else {
