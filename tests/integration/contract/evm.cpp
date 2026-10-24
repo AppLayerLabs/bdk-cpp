@@ -397,7 +397,11 @@ TEST_CASE("Prague empty-account code hash follows EIP-161",
   ExecutionContext::Contracts contracts;
   ExecutionContext::EVMContracts evmContracts;
   auto context = ExecutionContext::Builder().storage(storage).accounts(accounts)
-    .contracts(contracts).evmContracts(evmContracts).build();
+    .contracts(contracts).evmContracts(evmContracts)
+    .blockGasLimit(0).blockNumber(0).blockTimestamp(0).txIndex(0)
+    .blockCoinbase(Address{}).txOrigin(Address{})
+    .blockHash(Hash{}).txHash(Hash{}).chainId(uint256_t(0)).txGasPrice(uint256_t(0))
+    .build();
   EvmContractExecutor executor(context, nullptr, IndexingMode::RPC_TRACE);
   const Address absent = bytes::hex("0x94000000000000000000000000000000000000f0");
   const Address empty = bytes::hex("0x94000000000000000000000000000000000000f1");

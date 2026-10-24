@@ -2,6 +2,7 @@
 #define BDK_EXECUTIONCONTEXT_H
 
 #include <stack>
+#include "utils/dynamicexception.h"
 #include "utils/hash.h"
 #include "utils/address.h"
 #include "utils/utils.h"
@@ -226,61 +227,104 @@ public:
 
   Builder() {}
 
-  Builder& storage(ExecutionContext::Storage& storage) { storage_ = &storage; return *this; }
+  Builder& storage(ExecutionContext::Storage& storage) { storage_ = &storage; hasStorage_ = true; return *this; }
 
-  Builder& accounts(ExecutionContext::Accounts& accounts) { accounts_ = &accounts; return *this; }
+  Builder& accounts(ExecutionContext::Accounts& accounts) { accounts_ = &accounts; hasAccounts_ = true; return *this; }
 
-  Builder& contracts(ExecutionContext::Contracts& contracts) { contracts_ = &contracts; return *this; }
+  Builder& contracts(ExecutionContext::Contracts& contracts) { contracts_ = &contracts; hasContracts_ = true; return *this; }
 
-  Builder& evmContracts(ExecutionContext::EVMContracts& evmContracts) { evmContracts_ = &evmContracts; return *this; }
+  Builder& evmContracts(ExecutionContext::EVMContracts& evmContracts) { evmContracts_ = &evmContracts; hasEVMContracts_ = true; return *this; }
 
-  Builder& blockHash(View<Hash> blockHash) { blockHash_ = Hash(blockHash); return *this; }
+  Builder& blockHash(View<Hash> blockHash) { blockHash_ = Hash(blockHash); hasBlockHash_ = true; return *this; }
 
-  Builder& txHash(View<Hash> txHash) { txHash_ = Hash(txHash); return *this; }
+  Builder& txHash(View<Hash> txHash) { txHash_ = Hash(txHash); hasTxHash_ = true; return *this; }
 
-  Builder& txOrigin(View<Address> txOrigin) { txOrigin_ = Address(txOrigin); return *this; }
+  Builder& txOrigin(View<Address> txOrigin) { txOrigin_ = Address(txOrigin); hasTxOrigin_ = true; return *this; }
 
-  Builder& blockCoinbase(View<Address> blockCoinbase) { blockCoinbase_ = Address(blockCoinbase); return *this; }
+  Builder& blockCoinbase(View<Address> blockCoinbase) { blockCoinbase_ = Address(blockCoinbase); hasBlockCoinbase_ = true; return *this; }
 
-  Builder& txIndex(int64_t txIndex) { txIndex_ = txIndex; return *this; }
+  Builder& txIndex(int64_t txIndex) { txIndex_ = txIndex; hasTxIndex_ = true; return *this; }
 
-  Builder& blockNumber(int64_t blockNumber) { blockNumber_ = blockNumber; return *this; }
+  Builder& blockNumber(int64_t blockNumber) { blockNumber_ = blockNumber; hasBlockNumber_ = true; return *this; }
 
-  Builder& blockTimestamp(int64_t blockTimestamp) { blockTimestamp_ = blockTimestamp; return *this; }
+  Builder& blockTimestamp(int64_t blockTimestamp) { blockTimestamp_ = blockTimestamp; hasBlockTimestamp_ = true; return *this; }
 
-  Builder& blockGasLimit(int64_t blockGasLimit) { blockGasLimit_ = blockGasLimit; return *this; }
+  Builder& blockGasLimit(int64_t blockGasLimit) { blockGasLimit_ = blockGasLimit; hasBlockGasLimit_ = true; return *this; }
 
-  Builder& txGasPrice(const uint256_t& txGasPrice) { txGasPrice_ = txGasPrice; return *this; }
+  Builder& txGasPrice(const uint256_t& txGasPrice) { txGasPrice_ = txGasPrice; hasTxGasPrice_ = true; return *this; }
 
-  Builder& chainId(const uint256_t& chainId) { chainId_ = chainId; return *this; }
+  Builder& chainId(const uint256_t& chainId) { chainId_ = chainId; hasChainId_ = true; return *this; }
 
   ExecutionContext build() {
+    validate();
     return ExecutionContext(
       *accounts_, *storage_, *contracts_, *evmContracts_, blockGasLimit_, blockNumber_, blockTimestamp_, txIndex_,
       blockCoinbase_, txOrigin_, blockHash_, txHash_, chainId_, txGasPrice_);
   }
 
   std::unique_ptr<ExecutionContext> buildPtr() {
+    validate();
     return std::make_unique<ExecutionContext>(
       *accounts_, *storage_, *contracts_, *evmContracts_, blockGasLimit_, blockNumber_, blockTimestamp_, txIndex_,
       blockCoinbase_, txOrigin_, blockHash_, txHash_, chainId_, txGasPrice_);
   }
 
 private:
-  ExecutionContext::Accounts* accounts_;
-  ExecutionContext::Storage* storage_;
-  ExecutionContext::Contracts* contracts_;
-  ExecutionContext::EVMContracts* evmContracts_;
-  int64_t blockGasLimit_;
-  int64_t blockNumber_;
-  int64_t blockTimestamp_;
-  int64_t txIndex_;
+  // Presence is tracked independently of value so an explicitly supplied zero
+  // (or default-constructed address/hash/container) is accepted. Validation is
+  // the single deterministic gate shared by build() and buildPtr() and runs
+  // before any dereference, allocation, journaling or mutation.
+  void validate() const {
+    requirePresent(hasAccounts_, "accounts");
+    requirePresent(hasStorage_, "storage");
+    requirePresent(hasContracts_, "contracts");
+    requirePresent(hasEVMContracts_, "evmContracts");
+    requirePresent(hasBlockGasLimit_, "blockGasLimit");
+    requirePresent(hasBlockNumber_, "blockNumber");
+    requirePresent(hasBlockTimestamp_, "blockTimestamp");
+    requirePresent(hasTxIndex_, "txIndex");
+    requirePresent(hasBlockCoinbase_, "blockCoinbase");
+    requirePresent(hasTxOrigin_, "txOrigin");
+    requirePresent(hasBlockHash_, "blockHash");
+    requirePresent(hasTxHash_, "txHash");
+    requirePresent(hasChainId_, "chainId");
+    requirePresent(hasTxGasPrice_, "txGasPrice");
+  }
+
+  static void requirePresent(bool present, const char* field) {
+    if (!present) {
+      throw DynamicException("ExecutionContext::Builder: missing required field '", field, "'");
+    }
+  }
+
+  ExecutionContext::Accounts* accounts_ = nullptr;
+  ExecutionContext::Storage* storage_ = nullptr;
+  ExecutionContext::Contracts* contracts_ = nullptr;
+  ExecutionContext::EVMContracts* evmContracts_ = nullptr;
+  int64_t blockGasLimit_ = 0;
+  int64_t blockNumber_ = 0;
+  int64_t blockTimestamp_ = 0;
+  int64_t txIndex_ = 0;
   Address blockCoinbase_;
   Address txOrigin_;
   Hash blockHash_;
   Hash txHash_;
   uint256_t chainId_;
   uint256_t txGasPrice_;
+  bool hasAccounts_ = false;
+  bool hasStorage_ = false;
+  bool hasContracts_ = false;
+  bool hasEVMContracts_ = false;
+  bool hasBlockGasLimit_ = false;
+  bool hasBlockNumber_ = false;
+  bool hasBlockTimestamp_ = false;
+  bool hasTxIndex_ = false;
+  bool hasBlockCoinbase_ = false;
+  bool hasTxOrigin_ = false;
+  bool hasBlockHash_ = false;
+  bool hasTxHash_ = false;
+  bool hasChainId_ = false;
+  bool hasTxGasPrice_ = false;
 };
 
 #endif // BDK_EXECUTIONCONTEXT_H

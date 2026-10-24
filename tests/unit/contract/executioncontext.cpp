@@ -11,6 +11,20 @@ See the LICENSE.txt file in the project root for more information.
 
 #include "bytes/hex.h"
 
+namespace TExecutionContextFixtures {
+  // Complete, explicitly neutral builder used by fixtures that do not assert
+  // any particular environment value.
+  inline ExecutionContext::Builder neutral(ExecutionContext::Accounts& accounts,
+      ExecutionContext::Storage& storage, ExecutionContext::Contracts& contracts,
+      ExecutionContext::EVMContracts& evmContracts) {
+    return ExecutionContext::Builder()
+      .accounts(accounts).storage(storage).contracts(contracts).evmContracts(evmContracts)
+      .blockGasLimit(0).blockNumber(0).blockTimestamp(0).txIndex(0)
+      .blockCoinbase(Address{}).txOrigin(Address{})
+      .blockHash(Hash{}).txHash(Hash{}).chainId(uint256_t(0)).txGasPrice(uint256_t(0));
+  }
+}
+
 TEST_CASE("Native capability binding rejects concurrent contexts and expires with its owner",
           "[unit][static-capability][static-capability-binding]") {
   ExecutionContext::Accounts accounts;
@@ -22,10 +36,8 @@ TEST_CASE("Native capability binding rejects concurrent contexts and expires wit
   BaseContract* contractPtr = contract.get();
   contracts.emplace(address, std::move(contract));
 
-  auto first = ExecutionContext::Builder().accounts(accounts).storage(storage)
-    .contracts(contracts).evmContracts(code).buildPtr();
-  auto second = ExecutionContext::Builder().accounts(accounts).storage(storage)
-    .contracts(contracts).evmContracts(code).buildPtr();
+  auto first = TExecutionContextFixtures::neutral(accounts, storage, contracts, code).buildPtr();
+  auto second = TExecutionContextFixtures::neutral(accounts, storage, contracts, code).buildPtr();
   REQUIRE(&first->getContract(address) == contractPtr);
   {
     ExecutionContext::ReadOnlyFrame outer(*first, true);
@@ -59,8 +71,7 @@ TEST_CASE("Nested account creation honors outer rollback order",
   accounts.emplace(sender, Account(100, 7));
   accounts.emplace(presentEmpty, Account{});
   const Bytes presentBefore = accounts.at(presentEmpty)->serialize();
-  auto context = ExecutionContext::Builder().accounts(accounts).storage(storage)
-    .contracts(contracts).evmContracts(code).build();
+  auto context = TExecutionContextFixtures::neutral(accounts, storage, contracts, code).build();
 
   {
     auto outer = context.checkpoint();
@@ -102,8 +113,7 @@ TEST_CASE("Inner rollback preserves outer creation and prior empty account",
   accounts.emplace(sender, Account(100, 7));
   accounts.emplace(presentEmpty, Account{});
   const Bytes presentBefore = accounts.at(presentEmpty)->serialize();
-  auto context = ExecutionContext::Builder().accounts(accounts).storage(storage)
-    .contracts(contracts).evmContracts(code).build();
+  auto context = TExecutionContextFixtures::neutral(accounts, storage, contracts, code).build();
 
   {
     auto outer = context.checkpoint();
@@ -143,8 +153,7 @@ TEST_CASE("Account observations preserve absence [account-presence]", "[unit][co
   const Address present = bytes::hex("0x1000000000000000000000000000000000000002");
   accounts.emplace(present, Account{});
   const Bytes original = accounts.at(present)->serialize();
-  auto context = ExecutionContext::Builder().accounts(accounts).storage(storage)
-    .contracts(contracts).evmContracts(code).build();
+  auto context = TExecutionContextFixtures::neutral(accounts, storage, contracts, code).build();
 
   REQUIRE_FALSE(context.accountExists(absent));
   REQUIRE(context.getAccount(absent).getBalance() == uint256_t(0));
@@ -174,8 +183,7 @@ TEST_CASE("Transfers journal account presence [account-presence]", "[unit][contr
   accounts.emplace(sender, Account(100, 7));
   accounts.emplace(empty, Account{});
   const Bytes emptyBefore = accounts.at(empty)->serialize();
-  auto context = ExecutionContext::Builder().accounts(accounts).storage(storage)
-    .contracts(contracts).evmContracts(code).build();
+  auto context = TExecutionContextFixtures::neutral(accounts, storage, contracts, code).build();
 
   SECTION("zero and insufficient amounts do not create a recipient") {
     context.transferBalance(sender, absent, uint256_t(0));
@@ -249,8 +257,7 @@ TEST_CASE("Native creation journals account and object presence",
   const Address creator = bytes::hex("0x3100000000000000000000000000000000000001");
   const Address created = bytes::hex("0x3100000000000000000000000000000000000002");
   accounts.emplace(creator, Account(100, 7));
-  auto context = ExecutionContext::Builder().accounts(accounts).storage(storage)
-    .contracts(contracts).evmContracts(code).build();
+  auto context = TExecutionContextFixtures::neutral(accounts, storage, contracts, code).build();
 
   SECTION("new account and object roll back together") {
     {
@@ -308,6 +315,7 @@ TEST_CASE("Execution Context Test Cases", "[unit][contract][executioncontext]") 
   SECTION("Building correctly") {
     ExecutionContext::Accounts accounts;
     ExecutionContext::Storage storage;
+    ExecutionContext::Contracts contracts;
     ExecutionContext::EVMContracts evmContracts;
 
     const Address accountAddress1 = bytes::hex("0xa29F7649159DBF66daaa6D03F9ed5733c85BDc27");
@@ -336,6 +344,7 @@ TEST_CASE("Execution Context Test Cases", "[unit][contract][executioncontext]") 
     ExecutionContext context = ExecutionContext::Builder()
       .storage(storage)
       .accounts(accounts)
+      .contracts(contracts)
       .evmContracts(evmContracts)
       .blockHash(blockHash)
       .txHash(txHash)
@@ -369,6 +378,7 @@ TEST_CASE("Execution Context Test Cases", "[unit][contract][executioncontext]") 
   SECTION("Checkpoint revert to accounts") {
     ExecutionContext::Accounts accounts;
     ExecutionContext::Storage storage;
+    ExecutionContext::Contracts contracts;
     ExecutionContext::EVMContracts evmContracts;
 
     const std::array<const Account, 10> accountsArr = {
@@ -392,11 +402,7 @@ TEST_CASE("Execution Context Test Cases", "[unit][contract][executioncontext]") 
 
     accounts.emplace(addresses[0], accountsArr[0]);
 
-    ExecutionContext context = ExecutionContext::Builder()
-      .storage(storage)
-      .accounts(accounts)
-      .evmContracts(evmContracts)
-      .build();
+    ExecutionContext context = TExecutionContextFixtures::neutral(accounts, storage, contracts, evmContracts).build();
 
     addAccount(context, addresses[1], accountsArr[1]);
     addAccount(context, addresses[2], accountsArr[2]);
@@ -482,15 +488,12 @@ TEST_CASE("Execution Context Test Cases", "[unit][contract][executioncontext]") 
 
     ExecutionContext::Accounts accounts;
     ExecutionContext::Storage storage;
+    ExecutionContext::Contracts contracts;
     ExecutionContext::EVMContracts evmContracts;
 
     storage.emplace(StorageKeyView(addr[0], slots[0]), data[0]);
 
-    ExecutionContext context = ExecutionContext::Builder()
-      .storage(storage)
-      .accounts(accounts)
-      .evmContracts(evmContracts)
-      .build();
+    ExecutionContext context = TExecutionContextFixtures::neutral(accounts, storage, contracts, evmContracts).build();
 
     context.store(addr[1], slots[1], data[1]);
     context.store(addr[2], slots[2], data[2]);
@@ -581,15 +584,12 @@ TEST_CASE("Execution Context Test Cases", "[unit][contract][executioncontext]") 
 
     ExecutionContext::Accounts accounts;
     ExecutionContext::Storage storage;
+    ExecutionContext::Contracts contracts;
     ExecutionContext::EVMContracts evmContracts;
 
     storage.emplace(StorageKeyView(addr[0], slots[0]), data[0]);
 
-    ExecutionContext context = ExecutionContext::Builder()
-      .storage(storage)
-      .accounts(accounts)
-      .evmContracts(evmContracts)
-      .build();
+    ExecutionContext context = TExecutionContextFixtures::neutral(accounts, storage, contracts, evmContracts).build();
 
     context.store(addr[1], slots[1], data[1]);
     context.store(addr[2], slots[2], data[2]);
@@ -643,6 +643,153 @@ TEST_CASE("Execution Context Test Cases", "[unit][contract][executioncontext]") 
     REQUIRE(context.retrieve(addr[4], slots[4]) == Hash());
     REQUIRE(context.retrieve(addr[5], slots[5]) == Hash());
     REQUIRE(context.retrieve(addr[6], slots[6]) == Hash());
+  }
+}
+
+namespace TBuilderValidation {
+  struct Containers {
+    ExecutionContext::Accounts accounts;
+    ExecutionContext::Storage storage;
+    ExecutionContext::Contracts contracts;
+    ExecutionContext::EVMContracts evmContracts;
+  };
+
+  ExecutionContext::Builder allBut(Containers& containers, const std::string& skip) {
+    ExecutionContext::Builder builder;
+    if (skip != "accounts") builder.accounts(containers.accounts);
+    if (skip != "storage") builder.storage(containers.storage);
+    if (skip != "contracts") builder.contracts(containers.contracts);
+    if (skip != "evmContracts") builder.evmContracts(containers.evmContracts);
+    if (skip != "blockGasLimit") builder.blockGasLimit(0);
+    if (skip != "blockNumber") builder.blockNumber(0);
+    if (skip != "blockTimestamp") builder.blockTimestamp(0);
+    if (skip != "txIndex") builder.txIndex(0);
+    if (skip != "blockCoinbase") builder.blockCoinbase(Address{});
+    if (skip != "txOrigin") builder.txOrigin(Address{});
+    if (skip != "blockHash") builder.blockHash(Hash{});
+    if (skip != "txHash") builder.txHash(Hash{});
+    if (skip != "chainId") builder.chainId(uint256_t(0));
+    if (skip != "txGasPrice") builder.txGasPrice(uint256_t(0));
+    return builder;
+  }
+
+  void requireMissing(const std::string& field, ExecutionContext::Builder builder) {
+    try {
+      (void)builder.build();
+      FAIL("builder accepted missing field '" << field << "'");
+    } catch (const DynamicException& exception) {
+      CHECK(std::string(exception.what()).find(field) != std::string::npos);
+    }
+  }
+
+  void requireMissingPtr(const std::string& field, ExecutionContext::Builder builder) {
+    try {
+      (void)builder.buildPtr();
+      FAIL("builder accepted missing field '" << field << "'");
+    } catch (const DynamicException& exception) {
+      CHECK(std::string(exception.what()).find(field) != std::string::npos);
+    }
+  }
+
+  // The exact message is part of the contract: only the first field that is
+  // absent in the stable validation order may be named.
+  void requireFirstMissing(const std::string& field, ExecutionContext::Builder builder) {
+    const std::string expected =
+      "ExecutionContext::Builder: missing required field '" + field + "'";
+    try {
+      (void)builder.build();
+      FAIL("builder accepted a context whose first missing field is '" << field << "'");
+    } catch (const DynamicException& exception) {
+      CHECK(std::string(exception.what()) == expected);
+    }
+    try {
+      (void)builder.buildPtr();
+      FAIL("buildPtr accepted a context whose first missing field is '" << field << "'");
+    } catch (const DynamicException& exception) {
+      CHECK(std::string(exception.what()) == expected);
+    }
+  }
+
+  void supply(ExecutionContext::Builder& builder, Containers& containers, const std::string& field) {
+    if (field == "accounts") builder.accounts(containers.accounts);
+    else if (field == "storage") builder.storage(containers.storage);
+    else if (field == "contracts") builder.contracts(containers.contracts);
+    else if (field == "evmContracts") builder.evmContracts(containers.evmContracts);
+    else if (field == "blockGasLimit") builder.blockGasLimit(0);
+    else if (field == "blockNumber") builder.blockNumber(0);
+    else if (field == "blockTimestamp") builder.blockTimestamp(0);
+    else if (field == "txIndex") builder.txIndex(0);
+    else if (field == "blockCoinbase") builder.blockCoinbase(Address{});
+    else if (field == "txOrigin") builder.txOrigin(Address{});
+    else if (field == "blockHash") builder.blockHash(Hash{});
+    else if (field == "txHash") builder.txHash(Hash{});
+    else if (field == "chainId") builder.chainId(uint256_t(0));
+    else if (field == "txGasPrice") builder.txGasPrice(uint256_t(0));
+    else FAIL("unknown field '" << field << "'");
+  }
+}
+
+TEST_CASE("ExecutionContext builder rejects every omitted field deterministically",
+          "[unit][contract][executioncontext][builder-validation]") {
+  using namespace TBuilderValidation;
+  Containers containers;
+
+  SECTION("complete explicit zero builder constructs") {
+    auto context = allBut(containers, "").build();
+    CHECK(context.getBlockGasLimit() == 0);
+    CHECK(context.getBlockNumber() == 0);
+    CHECK(context.getBlockTimestamp() == 0);
+    CHECK(context.getTxIndex() == 0);
+    CHECK(context.getBlockCoinbase() == Address{});
+    CHECK(context.getTxOrigin() == Address{});
+    CHECK(context.getBlockHash() == Hash{});
+    CHECK(context.getTxHash() == Hash{});
+    CHECK(context.getChainId() == uint256_t(0));
+    CHECK(context.getTxGasPrice() == uint256_t(0));
+    auto pointer = allBut(containers, "").buildPtr();
+    CHECK(pointer != nullptr);
+  }
+
+  SECTION("every omitted dependency and environment field is rejected") {
+    const char* fields[] = {
+      "accounts", "storage", "contracts", "evmContracts",
+      "blockGasLimit", "blockNumber", "blockTimestamp", "txIndex",
+      "blockCoinbase", "txOrigin", "blockHash", "txHash", "chainId", "txGasPrice"
+    };
+    for (const char* field : fields) {
+      INFO("omitted field=" << field);
+      requireMissing(field, allBut(containers, field));
+      requireMissingPtr(field, allBut(containers, field));
+    }
+  }
+
+  SECTION("first missing field follows the stable validation order") {
+    const char* order[] = {
+      "accounts", "storage", "contracts", "evmContracts",
+      "blockGasLimit", "blockNumber", "blockTimestamp", "txIndex",
+      "blockCoinbase", "txOrigin", "blockHash", "txHash", "chainId", "txGasPrice"
+    };
+    ExecutionContext::Builder builder;
+    for (const char* field : order) {
+      INFO("expected first missing field=" << field);
+      requireFirstMissing(field, builder);
+      supply(builder, containers, field);
+    }
+    ExecutionContext complete = builder.build();
+    CHECK(complete.getBlockGasLimit() == 0);
+    CHECK(complete.getChainId() == uint256_t(0));
+    auto pointer = builder.buildPtr();
+    CHECK(pointer != nullptr);
+  }
+
+  SECTION("dependency-only builder fails closed on the first environment field") {
+    // Mirrors the integration fixture call shape: all four containers are
+    // present, but no environment field is supplied. Validation must run
+    // before the context is constructed or allocated.
+    ExecutionContext::Builder builder;
+    builder.accounts(containers.accounts).storage(containers.storage)
+      .contracts(containers.contracts).evmContracts(containers.evmContracts);
+    requireFirstMissing("blockGasLimit", builder);
   }
 }
 

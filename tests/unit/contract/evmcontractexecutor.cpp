@@ -51,7 +51,12 @@ struct NoOpObserver {
 template<typename Observer>
 struct MockedEnvironment {
   MockedEnvironment(Observer observer)
-    : vm(evmc_create_evmone(), evmc_destroy), storage(), accounts(), context(ExecutionContext::Builder().storage(storage).accounts(accounts).contracts(contracts).evmContracts(evmContracts).build()),
+    : vm(evmc_create_evmone(), evmc_destroy), storage(), accounts(), context(ExecutionContext::Builder()
+        .storage(storage).accounts(accounts).contracts(contracts).evmContracts(evmContracts)
+        .blockGasLimit(0).blockNumber(0).blockTimestamp(0).txIndex(0)
+        .blockCoinbase(Address{}).txOrigin(Address{})
+        .blockHash(Hash{}).txHash(Hash{}).chainId(uint256_t(0)).txGasPrice(uint256_t(0))
+        .build()),
       executor(AnyEncodedMessageHandler::from(*this), context, vm.get(), IndexingMode::RPC_TRACE) {}
 
   MockedEnvironment() : MockedEnvironment(NoOpObserver{}) {}
