@@ -65,8 +65,9 @@ class StaticCapabilityProbe : public DynamicContract {
 /**
  * Install this probe through the State test-target fixture seam.
  *
- * Called explicitly by the smoke test and automatically by the weak hook that
- * `State` invokes when it is constructed in the test executable.
+ * Installed automatically by the weak hook that `State` invokes when it is
+ * constructed in the test executable. Kept as a plain function so tests and
+ * future fixtures can install it directly without going through State.
  */
 void installStaticCapabilityProbeFixture();
 

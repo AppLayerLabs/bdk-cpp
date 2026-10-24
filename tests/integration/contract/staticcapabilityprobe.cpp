@@ -14,9 +14,11 @@ See the LICENSE.txt file in the project root for more information.
 #include "utils/strconv.h"
 #include "utils/uintconv.h"
 #include "utils/utils.h"
+#include "libs/json.hpp"
 
 #include <algorithm>
 #include <cstring>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <memory>
@@ -212,6 +214,62 @@ namespace {
     }
     return {};
   }
+
+  bool endsWith(const std::string& value, const std::string& suffix) {
+    return value.size() >= suffix.size() &&
+           value.compare(value.size() - suffix.size(), suffix.size(), suffix) == 0;
+  }
+
+  // Locate the build's exported compilation database by walking up from the
+  // working directory and from the running test executable.
+  std::filesystem::path locateCompileCommands(const std::filesystem::path& self) {
+    std::error_code ec;
+    std::vector<std::filesystem::path> starts;
+    const std::filesystem::path cwd = std::filesystem::current_path(ec);
+    if (!ec) starts.push_back(cwd);
+    starts.push_back(self.parent_path());
+    for (const auto& start : starts) {
+      std::filesystem::path dir = start;
+      for (int depth = 0; depth < 8 && !dir.empty(); ++depth) {
+        const std::filesystem::path candidate = dir / "compile_commands.json";
+        if (std::filesystem::is_regular_file(candidate, ec)) return candidate;
+        const std::filesystem::path parent = dir.parent_path();
+        if (parent == dir) break;
+        dir = parent;
+      }
+    }
+    return {};
+  }
+
+  struct StateCompileEntry {
+    bool hasBuildTests = false;
+    std::string command;
+  };
+
+  // Collect every compilation-database entry for src/core/state.cpp whose
+  // output/command belongs to the target identified by `objectMarker`.
+  std::vector<StateCompileEntry> findStateCompileEntries(
+      const nlohmann::json& database, const std::string& objectMarker) {
+    std::vector<StateCompileEntry> entries;
+    for (const auto& item : database) {
+      if (!item.is_object()) continue;
+      const std::string file = item.value("file", std::string{});
+      if (!endsWith(file, "src/core/state.cpp")) continue;
+      std::string command = item.value("command", std::string{});
+      if (command.empty() && item.contains("arguments") && item.at("arguments").is_array()) {
+        for (const auto& argument : item.at("arguments")) {
+          if (!argument.is_string()) continue;
+          if (!command.empty()) command += ' ';
+          command += argument.get<std::string>();
+        }
+      }
+      const std::string output = item.value("output", std::string{});
+      if ((output + " " + command).find(objectMarker) == std::string::npos) continue;
+      entries.push_back(StateCompileEntry{
+        command.find("-DBUILD_TESTS") != std::string::npos, command});
+    }
+    return entries;
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -219,9 +277,13 @@ namespace {
 // ---------------------------------------------------------------------------
 TEST_CASE("Native fixture deploys and executes in the test target",
           "[integration][native-fixture-bootstrap]") {
-  // Explicit install also exercises the seam directly; the State weak hook
-  // performs the same idempotent install when the environment is constructed.
-  installStaticCapabilityProbeFixture();
+  // The explicit installer is deliberately NOT called here. The environment
+  // below must acquire the fixture solely through State's weak
+  // bdk_static_capability_probe_install() hook, so a successful deployment
+  // proves the hook is defined, non-null and actually invoked in this test
+  // executable. (deployContract() registers reflection metadata itself.)
+  void (*volatile weakHook)() = &bdk_static_capability_probe_install;
+  REQUIRE(weakHook != nullptr);
   SDKTestSuite sdk = SDKTestSuite::createNewEnvironment("nativeFixtureBootstrap");
   const Address probe = sdk.deployContract<StaticCapabilityProbe>();
   REQUIRE(probe != Address());
@@ -240,9 +302,6 @@ TEST_CASE("Production binaries do not acquire the native fixture",
   std::error_code ec;
   const std::filesystem::path self = std::filesystem::canonical("/proc/self/exe", ec);
   REQUIRE_FALSE(ec);
-  const std::filesystem::path daemon = locateProductionDaemon(self);
-  const std::filesystem::path library = locateProductionLibrary(self);
-  REQUIRE((!daemon.empty() || !library.empty()));
 
   const std::vector<std::string> needles = {
     "StaticCapabilityProbe",
@@ -250,6 +309,23 @@ TEST_CASE("Production binaries do not acquire the native fixture",
     "installNativeContractFixture",
     "NativeContractFixture"
   };
+
+  // Positive control: the same scanner and needle set must detect the fixture
+  // in a known-positive artifact (this test executable, which links the fixture
+  // translation unit). Without this control the absence checks below could pass
+  // vacuously if the scanner or the needle encoding were wrong.
+  {
+    const NeedleScanResult control = scanFileForNeedles(self, needles);
+    REQUIRE(control.ok);
+    for (std::size_t i = 0; i < needles.size(); ++i) {
+      CAPTURE(needles[i]);
+      CHECK(control.found[i]);
+    }
+  }
+
+  const std::filesystem::path daemon = locateProductionDaemon(self);
+  const std::filesystem::path library = locateProductionLibrary(self);
+  REQUIRE((!daemon.empty() || !library.empty()));
 
   const auto checkArtifact = [&needles](const std::filesystem::path& artifact) {
     CAPTURE(artifact.string());
@@ -263,4 +339,48 @@ TEST_CASE("Production binaries do not acquire the native fixture",
 
   if (!daemon.empty()) checkArtifact(daemon);
   if (!library.empty()) checkArtifact(library);
+
+  // Compilation-flag isolation: the production archive's State translation unit
+  // must be compiled without BUILD_TESTS, while the test-only State object must
+  // have it. The binary scan above cannot establish the build-target boundary,
+  // so assert it on the build's exported compilation database (the required
+  // profiles enable CMAKE_EXPORT_COMPILE_COMMANDS).
+  std::filesystem::path compileCommands = locateCompileCommands(self);
+  if (compileCommands.empty() && !daemon.empty()) {
+    compileCommands = locateCompileCommands(daemon);
+  }
+  if (compileCommands.empty() && !library.empty()) {
+    compileCommands = locateCompileCommands(library);
+  }
+  REQUIRE_FALSE(compileCommands.empty());
+  CAPTURE(compileCommands.string());
+
+  bool parsed = false;
+  nlohmann::json database;
+  try {
+    std::ifstream in(compileCommands);
+    if (in.good()) {
+      in >> database;
+      parsed = true;
+    }
+  } catch (const std::exception&) {
+    parsed = false;
+  }
+  REQUIRE(parsed);
+  REQUIRE(database.is_array());
+
+  const std::vector<StateCompileEntry> testState =
+    findStateCompileEntries(database, "bdk_test_native_state");
+  const std::vector<StateCompileEntry> productionState =
+    findStateCompileEntries(database, "bdk_lib.dir");
+  REQUIRE_FALSE(testState.empty());
+  REQUIRE_FALSE(productionState.empty());
+  for (const auto& entry : testState) {
+    CAPTURE(entry.command);
+    CHECK(entry.hasBuildTests);
+  }
+  for (const auto& entry : productionState) {
+    CAPTURE(entry.command);
+    CHECK_FALSE(entry.hasBuildTests);
+  }
 }
