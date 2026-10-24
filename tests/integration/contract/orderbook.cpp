@@ -837,4 +837,163 @@ namespace TORDERBOOK {
       REQUIRE(sdk.getEvents(0, 1000000, orderBook, {}).size() == eventsOrderBookBefore);
     }
   }
+
+  TEST_CASE("OrderBook market ask remainder custody", "[contract][orderbook][market-ask-remainder]") {
+    const std::string dumpPath = testDumpPath + "/testOrderBookMarketAskRemainder";
+    TestAccount askOwner = TestAccount::newRandomAccount();
+    TestAccount bidOwner = TestAccount::newRandomAccount();
+    TestAccount noApprovalAskOwner = TestAccount::newRandomAccount();
+    std::vector<TestAccount> participants = {askOwner, bidOwner, noApprovalAskOwner};
+    SDKTestSuite sdk = SDKTestSuite::createNewEnvironment(dumpPath, participants);
+
+    Address tokenA = sdk.deployContract<ERC20>(std::string("A_Token"), std::string("TKN_A"),
+                                               uint8_t(18), uint256_t("10000000000000000000000"));
+    Address tokenB = sdk.deployContract<ERC20>(std::string("B_Token"), std::string("TKN_B"),
+                                               uint8_t(18), uint256_t("10000000000000000000000"));
+    uint8_t decA = sdk.callViewFunction(tokenA, &ERC20::decimals);
+    uint8_t decB = sdk.callViewFunction(tokenB, &ERC20::decimals);
+    Address orderBook = sdk.deployContract<OrderBook>(tokenA, std::string("A_Token"), decA,
+                                                      tokenB, std::string("B_Token"), decB);
+    const uint256_t lotSize = sdk.callViewFunction(orderBook, &OrderBook::getLotSize);
+    const uint256_t funding = uint256_t("100000000000000000000");
+
+    // Fund every participant. `noApprovalAskOwner` deliberately never receives
+    // an allowance, so its market-ask escrow transfer fails.
+    for (const TestAccount& account : participants) {
+      sdk.callFunction(tokenA, &ERC20::transfer, account.address, funding);
+      sdk.callFunction(tokenB, &ERC20::transfer, account.address, funding);
+    }
+    // The chain owner also acts as a taker below, so it needs an allowance too.
+    sdk.callFunction(tokenA, &ERC20::approve, orderBook, funding);
+    sdk.callFunction(tokenB, &ERC20::approve, orderBook, funding);
+    for (const TestAccount& account : {askOwner, bidOwner}) {
+      sdk.callFunction(tokenA, account, &ERC20::approve, orderBook, funding);
+      sdk.callFunction(tokenB, account, &ERC20::approve, orderBook, funding);
+    }
+
+    SECTION("zero liquidity refunds the whole market ask escrow") {
+      const uint256_t askABefore =
+        sdk.callViewFunction(tokenA, &ERC20::balanceOf, askOwner.address);
+      const uint256_t bookABefore =
+        sdk.callViewFunction(tokenA, &ERC20::balanceOf, orderBook);
+      sdk.callFunction(orderBook, askOwner, &OrderBook::addAskMarketOrder,
+                       uint256_t("100"), uint256_t("0"));
+      // Nothing matched, so the entire escrowed lot amount must come back and
+      // the OrderBook must retain no asset A custody.
+      REQUIRE(sdk.callViewFunction(tokenA, &ERC20::balanceOf, askOwner.address) == askABefore);
+      REQUIRE(sdk.callViewFunction(tokenA, &ERC20::balanceOf, orderBook) == bookABefore);
+      REQUIRE(sdk.callViewFunction(orderBook, &OrderBook::getAsks).empty());
+      REQUIRE(sdk.callViewFunction(orderBook, &OrderBook::getBids).empty());
+    }
+
+    SECTION("partial liquidity settles the fill once and refunds the remainder") {
+      // Rest a 40-unit bid at price 10 and read its exact escrow from the book
+      // balance delta instead of hard-coding the price conversion.
+      const uint256_t bookBBeforeBid =
+        sdk.callViewFunction(tokenB, &ERC20::balanceOf, orderBook);
+      sdk.callFunction(orderBook, bidOwner, &OrderBook::addBidLimitOrder,
+                       uint256_t("40"), uint256_t("10"));
+      const uint256_t bookBAfterBid =
+        sdk.callViewFunction(tokenB, &ERC20::balanceOf, orderBook);
+      REQUIRE(bookBAfterBid > bookBBeforeBid);
+      const uint256_t bidEscrow = bookBAfterBid - bookBBeforeBid;
+
+      const uint256_t askABefore =
+        sdk.callViewFunction(tokenA, &ERC20::balanceOf, askOwner.address);
+      const uint256_t bidABefore =
+        sdk.callViewFunction(tokenA, &ERC20::balanceOf, bidOwner.address);
+      const uint256_t bookABefore =
+        sdk.callViewFunction(tokenA, &ERC20::balanceOf, orderBook);
+      const uint256_t askBBefore =
+        sdk.callViewFunction(tokenB, &ERC20::balanceOf, askOwner.address);
+
+      sdk.callFunction(orderBook, askOwner, &OrderBook::addAskMarketOrder,
+                       uint256_t("100"), uint256_t("0"));
+
+      // 40 units settled: the taker pays exactly those lots and the bid owner
+      // receives exactly those lots.
+      REQUIRE(sdk.callViewFunction(tokenA, &ERC20::balanceOf, askOwner.address) ==
+              askABefore - lotSize * uint256_t("40"));
+      REQUIRE(sdk.callViewFunction(tokenA, &ERC20::balanceOf, bidOwner.address) ==
+              bidABefore + lotSize * uint256_t("40"));
+      // The unfilled 60 lots were refunded, so the book's asset A is unchanged.
+      REQUIRE(sdk.callViewFunction(tokenA, &ERC20::balanceOf, orderBook) == bookABefore);
+      // The fill paid the bid escrow exactly once to the taker ask owner.
+      REQUIRE(sdk.callViewFunction(tokenB, &ERC20::balanceOf, askOwner.address) ==
+              askBBefore + bidEscrow);
+      REQUIRE(sdk.callViewFunction(tokenB, &ERC20::balanceOf, orderBook) ==
+              bookBAfterBid - bidEscrow);
+      REQUIRE(sdk.callViewFunction(orderBook, &OrderBook::getAsks).empty());
+      REQUIRE(sdk.callViewFunction(orderBook, &OrderBook::getBids).empty());
+    }
+
+    SECTION("full liquidity settles exactly once and leaves no refund") {
+      const uint256_t bookBBeforeBid =
+        sdk.callViewFunction(tokenB, &ERC20::balanceOf, orderBook);
+      sdk.callFunction(orderBook, bidOwner, &OrderBook::addBidLimitOrder,
+                       uint256_t("100"), uint256_t("10"));
+      const uint256_t bookBAfterBid =
+        sdk.callViewFunction(tokenB, &ERC20::balanceOf, orderBook);
+      REQUIRE(bookBAfterBid > bookBBeforeBid);
+      const uint256_t bidEscrow = bookBAfterBid - bookBBeforeBid;
+
+      const uint256_t askABefore =
+        sdk.callViewFunction(tokenA, &ERC20::balanceOf, askOwner.address);
+      const uint256_t bidABefore =
+        sdk.callViewFunction(tokenA, &ERC20::balanceOf, bidOwner.address);
+      const uint256_t bookABefore =
+        sdk.callViewFunction(tokenA, &ERC20::balanceOf, orderBook);
+      const uint256_t askBBefore =
+        sdk.callViewFunction(tokenB, &ERC20::balanceOf, askOwner.address);
+
+      sdk.callFunction(orderBook, askOwner, &OrderBook::addAskMarketOrder,
+                       uint256_t("100"), uint256_t("0"));
+
+      REQUIRE(sdk.callViewFunction(tokenA, &ERC20::balanceOf, askOwner.address) ==
+              askABefore - lotSize * uint256_t("100"));
+      REQUIRE(sdk.callViewFunction(tokenA, &ERC20::balanceOf, bidOwner.address) ==
+              bidABefore + lotSize * uint256_t("100"));
+      REQUIRE(sdk.callViewFunction(tokenA, &ERC20::balanceOf, orderBook) == bookABefore);
+      REQUIRE(sdk.callViewFunction(tokenB, &ERC20::balanceOf, askOwner.address) ==
+              askBBefore + bidEscrow);
+      REQUIRE(sdk.callViewFunction(tokenB, &ERC20::balanceOf, orderBook) ==
+              bookBAfterBid - bidEscrow);
+      REQUIRE(sdk.callViewFunction(orderBook, &OrderBook::getAsks).empty());
+      REQUIRE(sdk.callViewFunction(orderBook, &OrderBook::getBids).empty());
+    }
+
+    SECTION("failed market ask transfer rolls back with no partial fill or refund") {
+      // A resting bid ensures the failing call would otherwise fill and refund.
+      sdk.callFunction(orderBook, bidOwner, &OrderBook::addBidLimitOrder,
+                       uint256_t("100"), uint256_t("10"));
+      const uint256_t askABefore =
+        sdk.callViewFunction(tokenA, &ERC20::balanceOf, noApprovalAskOwner.address);
+      const uint256_t bidABefore =
+        sdk.callViewFunction(tokenA, &ERC20::balanceOf, bidOwner.address);
+      const uint256_t bookABefore =
+        sdk.callViewFunction(tokenA, &ERC20::balanceOf, orderBook);
+      const uint256_t bookBBefore =
+        sdk.callViewFunction(tokenB, &ERC20::balanceOf, orderBook);
+      const size_t asksBefore = sdk.callViewFunction(orderBook, &OrderBook::getAsks).size();
+      const size_t bidsBefore = sdk.callViewFunction(orderBook, &OrderBook::getBids).size();
+      const size_t eventsABefore = sdk.getEvents(0, 1000000, tokenA, {}).size();
+      const size_t eventsBBefore = sdk.getEvents(0, 1000000, tokenB, {}).size();
+      const size_t eventsOrderBookBefore = sdk.getEvents(0, 1000000, orderBook, {}).size();
+      // The escrow transferFrom has no allowance, so native execution fails.
+      REQUIRE_THROWS(sdk.callFunction(orderBook, noApprovalAskOwner,
+                                      &OrderBook::addAskMarketOrder,
+                                      uint256_t("100"), uint256_t("0")));
+      REQUIRE(sdk.callViewFunction(tokenA, &ERC20::balanceOf, noApprovalAskOwner.address) ==
+              askABefore);
+      REQUIRE(sdk.callViewFunction(tokenA, &ERC20::balanceOf, bidOwner.address) ==
+              bidABefore);
+      REQUIRE(sdk.callViewFunction(tokenA, &ERC20::balanceOf, orderBook) == bookABefore);
+      REQUIRE(sdk.callViewFunction(tokenB, &ERC20::balanceOf, orderBook) == bookBBefore);
+      REQUIRE(sdk.callViewFunction(orderBook, &OrderBook::getAsks).size() == asksBefore);
+      REQUIRE(sdk.callViewFunction(orderBook, &OrderBook::getBids).size() == bidsBefore);
+      REQUIRE(sdk.getEvents(0, 1000000, tokenA, {}).size() == eventsABefore);
+      REQUIRE(sdk.getEvents(0, 1000000, tokenB, {}).size() == eventsBBefore);
+      REQUIRE(sdk.getEvents(0, 1000000, orderBook, {}).size() == eventsOrderBookBefore);
+    }
+  }
 }

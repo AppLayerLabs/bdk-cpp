@@ -367,8 +367,28 @@ void OrderBook::evaluateAskOrder(Order&& askOrder)
     this->consumeBidOrder(matchBidId, tokenAmount);
   }
   // handle the ask order that was not filled (remainder)
-  if (askTokenAmount > 0 and  askOrderType != OrderType::MARKET) {
-    this->insertAskOrder(std::move(askOrder));
+  if (askTokenAmount > 0) {
+    if (askOrderType == OrderType::MARKET) {
+      // A market ask can never rest in the book, so any unmatched part of its
+      // escrowed asset must return to the caller. Without this refund the
+      // OrderBook keeps custody of asset A with no owner claim and no order
+      // that could ever release it. The refund is a single transfer made after
+      // the fills; if it reverts, the whole native execution rolls back so
+      // neither the fills nor a partial refund are published.
+      // A false return is also treated as failure here. General false-return
+      // token handling is not done here; this guard only protects the
+      // custody refund from silently publishing a lost remainder.
+      const bool refunded = this->callContractFunction(
+        this->addressAssetA_.get(),
+        &ERC20::transfer,
+        askOwner,
+        this->tokensLot(askTokenAmount));
+      if (not refunded) {
+        throw std::runtime_error("OrderBook::evaluateAskOrder: REFUND_FAILED");
+      }
+    } else {
+      this->insertAskOrder(std::move(askOrder));
+    }
   }
   // update spread and mid price
   this->updateSpreadAndMidPrice();
