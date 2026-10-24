@@ -995,5 +995,44 @@ namespace TORDERBOOK {
       REQUIRE(sdk.getEvents(0, 1000000, tokenB, {}).size() == eventsBBefore);
       REQUIRE(sdk.getEvents(0, 1000000, orderBook, {}).size() == eventsOrderBookBefore);
     }
+
+    SECTION("refund failure rolls back the fill and the market ask") {
+      // A minimal token whose every call returns a zero word. Its transfer
+      // therefore reports failure, which the OrderBook ignores for the escrow
+      // transferFrom and the fill transfer but rejects for the custody refund.
+      // Reaching that guard requires a real fill first, so a resting bid is
+      // placed on a dedicated book that uses this token as asset A.
+      const Address failingTokenA = sdk.deployBytecode(Hex::toBytes(
+        "0x600a600c600039600a6000f3600060005260206000f3"));
+      const Address failingBook = sdk.deployContract<OrderBook>(
+        failingTokenA, std::string("FAIL_A"), uint8_t(18),
+        tokenB, std::string("TKN_B"), decB);
+      sdk.callFunction(tokenB, bidOwner, &ERC20::approve, failingBook, funding);
+      sdk.callFunction(failingBook, bidOwner, &OrderBook::addBidLimitOrder,
+                       uint256_t("40"), uint256_t("10"));
+
+      const uint256_t bidBBefore =
+        sdk.callViewFunction(tokenB, &ERC20::balanceOf, bidOwner.address);
+      const uint256_t askBBefore =
+        sdk.callViewFunction(tokenB, &ERC20::balanceOf, askOwner.address);
+      const uint256_t bookBBefore =
+        sdk.callViewFunction(tokenB, &ERC20::balanceOf, failingBook);
+      const size_t eventsBBefore = sdk.getEvents(0, 1000000, tokenB, {}).size();
+      const size_t eventsBookBefore = sdk.getEvents(0, 1000000, failingBook, {}).size();
+
+      // The 40-unit bid matches, then the 60-unit remainder refund fails.
+      REQUIRE_THROWS(sdk.callFunction(failingBook, askOwner,
+                                      &OrderBook::addAskMarketOrder,
+                                      uint256_t("100"), uint256_t("0")));
+
+      // Neither the fill nor any part of the ask may be published.
+      REQUIRE(sdk.callViewFunction(tokenB, &ERC20::balanceOf, bidOwner.address) == bidBBefore);
+      REQUIRE(sdk.callViewFunction(tokenB, &ERC20::balanceOf, askOwner.address) == askBBefore);
+      REQUIRE(sdk.callViewFunction(tokenB, &ERC20::balanceOf, failingBook) == bookBBefore);
+      REQUIRE(sdk.callViewFunction(failingBook, &OrderBook::getAsks).empty());
+      REQUIRE(sdk.callViewFunction(failingBook, &OrderBook::getBids).size() == 1);
+      REQUIRE(sdk.getEvents(0, 1000000, tokenB, {}).size() == eventsBBefore);
+      REQUIRE(sdk.getEvents(0, 1000000, failingBook, {}).size() == eventsBookBefore);
+    }
   }
 }
