@@ -8,6 +8,7 @@ See the LICENSE.txt file in the project root for more information.
 #include "libs/catch2/catch_amalgamated.hpp"
 
 #include "contract/variables/safeuint.h"
+#include "contract/dynamiccontract.h"
 
 #include "utils/uintconv.h" // UnderlyingType
 
@@ -1117,6 +1118,64 @@ void checkSafeUintMultiplicationOracle() {
   REQUIRE_THROWS_AS(SafeUint_t<Size>(one) * int(-1), std::underflow_error);
   REQUIRE_THROWS_AS(SafeUint_t<Size>(maximum) * int(-1), std::underflow_error);
 
+  // All-width boundary matrix for the multiply and multiply-assign overloads,
+  // including the probe adjacent to max/2 and max/3.
+  const T half = T(maximum / 2);
+  const T halfPlusOne = T(half + 1);
+  const T third = T(maximum / 3);
+  const T boundary[] = {zero, one, maximum, half, halfPlusOne, third};
+  for (const T& lhs : boundary) {
+    for (const T& rhs : boundary) {
+      T expected = zero;
+      const UintOracleKind kind = oracleMultiplyUnsigned(lhs, rhs, expected);
+      SafeUint_t<Size> safeLhs(lhs);
+      SafeUint_t<Size> safeRhs(rhs);
+      SafeUint_t<Size> compoundSafe(lhs);
+      compoundSafe.commit();
+      SafeUint_t<Size> compoundUint(lhs);
+      compoundUint.commit();
+      if (kind == UintOracleKind::Overflow) {
+        REQUIRE_THROWS_AS(safeLhs * safeRhs, std::overflow_error);
+        REQUIRE_THROWS_AS(safeLhs * rhs, std::overflow_error);
+        REQUIRE_THROWS_AS(compoundSafe *= safeRhs, std::overflow_error);
+        REQUIRE_THROWS_AS(compoundUint *= rhs, std::overflow_error);
+        REQUIRE(compoundSafe == lhs);
+        REQUIRE(compoundUint == lhs);
+      } else {
+        REQUIRE((safeLhs * safeRhs) == expected);
+        REQUIRE((safeLhs * rhs) == expected);
+        compoundSafe *= safeRhs;
+        compoundUint *= rhs;
+        REQUIRE(compoundSafe == expected);
+        REQUIRE(compoundUint == expected);
+        if (kind == UintOracleKind::Zero) {
+          REQUIRE((safeLhs * safeRhs).get() == zero);
+          REQUIRE((safeLhs * rhs).get() == zero);
+        }
+      }
+    }
+  }
+
+  // Signed overloads: zero in either operand position is literal zero, while a
+  // nonzero value times int(-1) remains an underflow that leaves lhs untouched.
+  for (const T& lhs : boundary) {
+    SafeUint_t<Size> safeLhs(lhs);
+    SafeUint_t<Size> compoundInt(lhs);
+    compoundInt.commit();
+    REQUIRE((safeLhs * int(0)) == zero);
+    compoundInt *= int(0);
+    REQUIRE(compoundInt == zero);
+    if (lhs == zero) {
+      REQUIRE((safeLhs * int(-1)) == zero);
+    } else {
+      REQUIRE_THROWS_AS(safeLhs * int(-1), std::underflow_error);
+      SafeUint_t<Size> failing(lhs);
+      failing.commit();
+      REQUIRE_THROWS_AS(failing *= int(-1), std::underflow_error);
+      REQUIRE(failing == lhs);
+    }
+  }
+
   // Compound lifecycle: validation before enrollment, revert, self-alias, reference.
   SafeUint_t<Size> failing(maximum);
   failing.commit();
@@ -1196,5 +1255,25 @@ TEST_CASE("SafeUint multiplication oracle across all widths", "[unit][safevars][
   checkSafeUintMultiplicationOracle<240>();
   checkSafeUintMultiplicationOracle<248>();
   checkSafeUintMultiplicationOracle<256>();
+}
+
+TEST_CASE("SafeUint multiplication results are owner-detached", "[unit][safevars][safeuint]") {
+  DynamicContract owner(
+    "SafeUintMultiplicationOwner", Address(Utils::randBytes(20)),
+    Address(Utils::randBytes(20)), uint64_t(1)
+  );
+  SafeUint_t<32> owned(&owner, uint32_t(6));
+  SafeUint_t<32> result = owned * SafeUint_t<32>(uint32_t(7));
+  REQUIRE(result == uint32_t(42));
+  // A detached result is a plain local value: enabling registration must not
+  // consult the source contract's mutable-access state.
+  REQUIRE_NOTHROW(result.enableRegister());
+  result.commit();
+  result.revert();
+  REQUIRE(result == uint32_t(42));
+
+  SafeUint_t<32> intResult = owned * int(7);
+  REQUIRE(intResult == uint32_t(42));
+  REQUIRE_NOTHROW(intResult.enableRegister());
 }
 

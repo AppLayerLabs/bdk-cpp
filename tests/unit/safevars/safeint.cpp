@@ -8,6 +8,7 @@ See the LICENSE.txt file in the project root for more information.
 #include "libs/catch2/catch_amalgamated.hpp"
 
 #include "contract/variables/safeint.h"
+#include "contract/dynamiccontract.h"
 
 #include "utils/intconv.h" // UnderlyingType
 
@@ -849,11 +850,16 @@ OracleKind oracleMultiply(const T& lhs, const T& rhs, T& result) {
 template <int Size>
 void checkSafeIntMultiplicationOracle() {
   using T = typename UnderlyingType<Size>::type;
+  const T maximum = std::numeric_limits<T>::max();
+  const T minimum = std::numeric_limits<T>::min();
+  // Adjacent boundary probes are computed in T without overflowing, so an
+  // off-by-one in the division guards is observable at every width. max*max
+  // and min*min are covered by the maximum/minimum entries themselves.
   const T values[] = {
     T(0), T(1), T(-1), T(2), T(-2), T(3), T(-4),
-    std::numeric_limits<T>::max(), std::numeric_limits<T>::min(),
-    T(std::numeric_limits<T>::max() / 2), T(std::numeric_limits<T>::min() / 2),
-    T(std::numeric_limits<T>::max() / 3), T(std::numeric_limits<T>::min() / 3)
+    maximum, minimum,
+    T(maximum / 2), T(minimum / 2), T(maximum / 2 + 1), T(minimum / 2 - 1),
+    T(maximum / 3), T(minimum / 3), T(maximum / 3 + 1), T(minimum / 3 - 1)
   };
   for (const T& lhs : values) {
     for (const T& rhs : values) {
@@ -873,6 +879,33 @@ void checkSafeIntMultiplicationOracle() {
         if (kind == OracleKind::Zero) {
           REQUIRE((safeLhs * safeRhs).get() == T(0));
           REQUIRE((safeLhs * rhs).get() == T(0));
+        }
+      }
+
+      // The compound overloads share the same sign-aware guards but must also
+      // leave lhs untouched when validation fails.
+      SafeInt_t<Size> compoundSafe(lhs);
+      compoundSafe.commit();
+      SafeInt_t<Size> compoundInt(lhs);
+      compoundInt.commit();
+      if (kind == OracleKind::Overflow) {
+        REQUIRE_THROWS_AS(compoundSafe *= safeRhs, std::overflow_error);
+        REQUIRE_THROWS_AS(compoundInt *= rhs, std::overflow_error);
+        REQUIRE(compoundSafe == lhs);
+        REQUIRE(compoundInt == lhs);
+      } else if (kind == OracleKind::Underflow) {
+        REQUIRE_THROWS_AS(compoundSafe *= safeRhs, std::underflow_error);
+        REQUIRE_THROWS_AS(compoundInt *= rhs, std::underflow_error);
+        REQUIRE(compoundSafe == lhs);
+        REQUIRE(compoundInt == lhs);
+      } else {
+        compoundSafe *= safeRhs;
+        compoundInt *= rhs;
+        REQUIRE(compoundSafe == expected);
+        REQUIRE(compoundInt == expected);
+        if (kind == OracleKind::Zero) {
+          REQUIRE(compoundSafe.get() == T(0));
+          REQUIRE(compoundInt.get() == T(0));
         }
       }
     }
@@ -926,13 +959,35 @@ TEST_CASE("SafeInt8 exhaustive multiplication oracle", "[unit][safevars][safeint
       const OracleKind kind = oracleMultiply<T>(lhs, rhs, expected);
       SafeInt8_t safeLhs(lhs);
       SafeInt8_t safeRhs(rhs);
+      SafeInt8_t compoundSafe(lhs);
+      compoundSafe.commit();
+      SafeInt8_t compoundInt(lhs);
+      compoundInt.commit();
       if (kind == OracleKind::Overflow) {
         REQUIRE_THROWS_AS(safeLhs * safeRhs, std::overflow_error);
+        REQUIRE_THROWS_AS(safeLhs * rhs, std::overflow_error);
+        REQUIRE_THROWS_AS(compoundSafe *= safeRhs, std::overflow_error);
+        REQUIRE_THROWS_AS(compoundInt *= rhs, std::overflow_error);
       } else if (kind == OracleKind::Underflow) {
         REQUIRE_THROWS_AS(safeLhs * safeRhs, std::underflow_error);
+        REQUIRE_THROWS_AS(safeLhs * rhs, std::underflow_error);
+        REQUIRE_THROWS_AS(compoundSafe *= safeRhs, std::underflow_error);
+        REQUIRE_THROWS_AS(compoundInt *= rhs, std::underflow_error);
       } else {
         REQUIRE((safeLhs * safeRhs) == expected);
-        if (kind == OracleKind::Zero) REQUIRE((safeLhs * safeRhs).get() == T(0));
+        REQUIRE((safeLhs * rhs) == expected);
+        compoundSafe *= safeRhs;
+        compoundInt *= rhs;
+        REQUIRE(compoundSafe == expected);
+        REQUIRE(compoundInt == expected);
+        if (kind == OracleKind::Zero) {
+          REQUIRE((safeLhs * safeRhs).get() == T(0));
+          REQUIRE((safeLhs * rhs).get() == T(0));
+        }
+      }
+      if (kind == OracleKind::Overflow || kind == OracleKind::Underflow) {
+        REQUIRE(compoundSafe == lhs);
+        REQUIRE(compoundInt == lhs);
       }
     }
   }
@@ -1000,5 +1055,71 @@ TEST_CASE("SafeInt multiplication lifecycle and compound semantics", "[unit][saf
   REQUIRE(zeroed == T(0));
   zeroed.revert();
   REQUIRE(zeroed == T(123));
+}
+
+TEST_CASE("SafeInt min and -max times -1 are sign-aware", "[unit][safevars][safeint]") {
+  // Native asymmetric ranges: min * -1 overflows, max * -1 is exactly -max.
+  {
+    using T = int32_t;
+    const T minimum = std::numeric_limits<T>::min();
+    const T maximum = std::numeric_limits<T>::max();
+    SafeInt32_t minValue(minimum);
+    minValue.commit();
+    REQUIRE_THROWS_AS(minValue * T(-1), std::overflow_error);
+    REQUIRE_THROWS_AS(minValue *= T(-1), std::overflow_error);
+    REQUIRE(minValue == minimum);
+    SafeInt32_t maxValue(maximum);
+    maxValue.commit();
+    REQUIRE((maxValue * T(-1)) == T(-maximum));
+    maxValue *= T(-1);
+    REQUIRE(maxValue == T(-maximum));
+  }
+  {
+    using T = int64_t;
+    const T minimum = std::numeric_limits<T>::min();
+    const T maximum = std::numeric_limits<T>::max();
+    SafeInt64_t minValue(minimum);
+    minValue.commit();
+    REQUIRE_THROWS_AS(minValue * T(-1), std::overflow_error);
+    REQUIRE_THROWS_AS(minValue *= T(-1), std::overflow_error);
+    REQUIRE(minValue == minimum);
+    SafeInt64_t maxValue(maximum);
+    maxValue.commit();
+    REQUIRE((maxValue * T(-1)) == T(-maximum));
+    maxValue *= T(-1);
+    REQUIRE(maxValue == T(-maximum));
+  }
+  // Symmetric Boost widths have min == -max, so min * -1 is exactly max.
+  {
+    using T = int24_t;
+    const T minimum = std::numeric_limits<T>::min();
+    const T maximum = std::numeric_limits<T>::max();
+    REQUIRE(minimum == -maximum);
+    SafeInt_t<24> minValue(minimum);
+    minValue.commit();
+    REQUIRE((minValue * T(-1)) == maximum);
+    minValue *= T(-1);
+    REQUIRE(minValue == maximum);
+  }
+}
+
+TEST_CASE("SafeInt multiplication results are owner-detached", "[unit][safevars][safeint]") {
+  DynamicContract owner(
+    "SafeIntMultiplicationOwner", Address(Utils::randBytes(20)),
+    Address(Utils::randBytes(20)), uint64_t(1)
+  );
+  SafeInt32_t owned(&owner, int32_t(6));
+  SafeInt32_t result = owned * SafeInt32_t(int32_t(7));
+  REQUIRE(result == int32_t(42));
+  // A detached result is a plain local value: enabling registration must not
+  // consult the source contract's mutable-access state.
+  REQUIRE_NOTHROW(result.enableRegister());
+  result.commit();
+  result.revert();
+  REQUIRE(result == int32_t(42));
+
+  SafeInt32_t intResult = owned * int32_t(7);
+  REQUIRE(intResult == int32_t(42));
+  REQUIRE_NOTHROW(intResult.enableRegister());
 }
 
