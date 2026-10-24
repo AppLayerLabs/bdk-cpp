@@ -49,6 +49,7 @@ if(BUILD_TESTS)
     ${CMAKE_SOURCE_DIR}/tests/integration/contract/precompiles.cpp
     ${CMAKE_SOURCE_DIR}/tests/integration/contract/randomness.cpp
     ${CMAKE_SOURCE_DIR}/tests/integration/contract/simplecontract.cpp
+    ${CMAKE_SOURCE_DIR}/tests/integration/contract/staticcapabilityprobe.cpp
     ${CMAKE_SOURCE_DIR}/tests/integration/contract/throwtest.cpp
     ${CMAKE_SOURCE_DIR}/tests/integration/contract/orderbook.cpp
     ${CMAKE_SOURCE_DIR}/tests/integration/contract/evmcalls.cpp
@@ -85,6 +86,23 @@ if(BUILD_TESTS)
       ${CMAKE_SOURCE_DIR}/tests/benchmark/uniswapv2.cpp
     )
   endif()
+
+  # Test-target-only compilation of State with the native fixture seam enabled.
+  # The root CMakeLists.txt adds this object file directly to bdkd-tests ahead
+  # of bdk_lib, so the production archive member compiled without BUILD_TESTS is
+  # not used by the test executable. The production daemon never links this
+  # object and therefore never acquires the fixture registry.
+  add_library(bdk_test_native_state OBJECT
+    ${CMAKE_SOURCE_DIR}/src/core/state.cpp
+  )
+  target_compile_definitions(bdk_test_native_state PRIVATE BUILD_TESTS)
+  target_include_directories(bdk_test_native_state PRIVATE
+    ${OPENSSL_INCLUDE_DIR} ${ETHASH_INCLUDE_DIR} ${KECCAK_INCLUDE_DIR}
+    ${EVMC_INCLUDE_DIR} ${EVMONE_INCLUDE_DIR} ${ROCKSDB_INCLUDE_DIR}
+    ${SECP256K1_INCLUDE_DIR}
+  )
+  add_dependencies(bdk_test_native_state gen-proto)
+  target_link_libraries(bdk_test_native_state PRIVATE gen-proto)
 endif()
 
 set(TESTS_HEADERS ${TESTS_HEADERS} PARENT_SCOPE)

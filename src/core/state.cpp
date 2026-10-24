@@ -21,19 +21,65 @@ See the LICENSE.txt file in the project root for more information.
 #include "bytes/random.h"
 #include "libs/base64.hpp" // To decode the base64-encoded key strings
 
+#if defined(BUILD_TESTS)
+// Test-target-only native contract fixture registry.
+//
+// The dedicated fixture translation unit linked only into the test executable
+// defines bdk_static_capability_probe_install(). Production daemon binaries do
+// not define it, so the weak reference below stays null and this registry stays
+// empty: no production type, selector, wire or storage surface is acquired.
+// This baseline registers fixtures for live deployment only; snapshot loading
+// remains on the fixed PersistedContractTypes tuple.
+namespace {
+std::vector<NativeContractFixture>& nativeContractFixtures() {
+  static std::vector<NativeContractFixture> fixtures;
+  return fixtures;
+}
+}
+
+extern "C" void bdk_static_capability_probe_install() __attribute__((weak));
+
+void State::installNativeContractFixture(NativeContractFixture fixture) {
+  auto& fixtures = nativeContractFixtures();
+  for (const auto& existing : fixtures) {
+    if (existing.name == fixture.name) return; // Idempotent install.
+  }
+  fixtures.push_back(std::move(fixture));
+}
+
+void State::clearNativeContractFixtures() {
+  nativeContractFixtures().clear();
+}
+#endif // BUILD_TESTS
+
 // Only need to register contract templates once
 std::once_flag State::stateRegisterContractsFlag;
 void State::registerContracts() {
   ContractFactory::registerContracts<ContractTypes>();
   ContractFactory::registerContracts<InterfaceTypes>();
+#if defined(BUILD_TESTS)
+  for (auto& fixture : nativeContractFixtures()) {
+    if (fixture.registerContract) fixture.registerContract();
+  }
+#endif
 }
 
 State::State(Blockchain& blockchain) : blockchain_(blockchain), vm_(evmc_create_evmone()) {
+#if defined(BUILD_TESTS)
+  // The weak hook has a definition only in the dedicated fixture test target.
+  if (bdk_static_capability_probe_install) bdk_static_capability_probe_install();
+#endif
+
   // Register all contract templates in this binary at the ContractFactory
   std::call_once(stateRegisterContractsFlag, &State::registerContracts);
 
   // Populate State::createContractFuncs_ with all contract templates in the binary
   ContractFactory::addAllContractFuncs<ContractTypes>(this->createContractFuncs_);
+#if defined(BUILD_TESTS)
+  for (auto& fixture : nativeContractFixtures()) {
+    if (fixture.addCreateFuncs) fixture.addCreateFuncs(this->createContractFuncs_);
+  }
+#endif
 
   // Set the machine state to an UNDEFINED state.
   // To set this State instance to a block height, must call either State::initChain()

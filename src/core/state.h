@@ -19,6 +19,25 @@ See the LICENSE.txt file in the project root for more information.
 #include "typedefs.h"
 #include "comet.h"
 
+#if defined(BUILD_TESTS)
+/**
+ * Test-target-only description of a native contract type that may be registered
+ * through State.
+ *
+ * First version: a fixture can be installed and
+ * deployed into a live State, but State::loadSnapshot() still reconstructs
+ * contracts exclusively from the fixed PersistedContractTypes tuple. A native
+ * fixture therefore survives a live block but is not reconstructible from a
+ * snapshot.
+ */
+struct NativeContractFixture {
+  std::string name; ///< Exact Utils::getRealTypeName<T>() value persisted in ContractManager.
+  std::function<void()> registerContract; ///< Registers reflection metadata (idempotent).
+  std::function<void(CreateContractFuncsType&)> addCreateFuncs; ///< Registers createNew<T> selector.
+  std::function<std::unique_ptr<BaseContract>(const Address&, const DB&)> load; ///< Reconstructs from a snapshot.
+};
+#endif // BUILD_TESTS
+
 /// Mempool model to help validate multiple txs with same from account and various nonce values.
 using MempoolModel =
   std::unordered_map<
@@ -192,6 +211,21 @@ class State : public Log::LogicalLocationProvider {
     State(Blockchain& blockchain); ///< Constructor.
 
     ~State(); ///< Destructor.
+
+#if defined(BUILD_TESTS)
+    /**
+     * Install a test-target-only native contract fixture.
+     *
+     * The fixture can be deployed into a live State. Its type is not part of
+     * the fixed PersistedContractTypes tuple that State::loadSnapshot() uses
+     * for the normal contract types.
+     * @param fixture Fixture description to install (idempotent by name).
+     */
+    static void installNativeContractFixture(NativeContractFixture fixture);
+
+    /// Remove all installed test-target-only native contract fixtures.
+    static void clearNativeContractFixtures();
+#endif // BUILD_TESTS
 
     std::string getLogicalLocation() const override; ///< Log helper.
 

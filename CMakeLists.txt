@@ -101,9 +101,10 @@ endif()
 if(BUILD_TESTNET)
   add_definitions(-DBUILD_TESTNET)
 endif()
-if(BUILD_TESTS)
-  add_compile_definitions(BUILD_TESTS)
-endif()
+# BUILD_TESTS is deliberately not defined globally: the production library and
+# daemon must be compiled without the test-only native fixture seam. The test
+# executable receives the definition below, and src/core/state.cpp is compiled a
+# second time (with BUILD_TESTS) into a test-only object library.
 if(BUILD_BENCHMARK_TESTS)
   add_compile_definitions(BUILD_BENCHMARK_TESTS)
 endif()
@@ -246,4 +247,21 @@ target_link_libraries(bdk_lib
 )
 
 add_subdirectory(src/bins)
+
+# ---------------------------------------------------------------------------
+# Test-only native fixture wiring.
+#
+# bdk_lib and every production binary (including bdkd) are compiled without
+# BUILD_TESTS. Only the test executable receives the fixture seam: its State
+# translation unit is recompiled into bdk_test_native_state with BUILD_TESTS and
+# that object file is placed directly on the bdkd-tests link line, ahead of
+# bdk_lib. The test therefore uses the seam-enabled State definitions and the
+# seam-free archive member is never pulled in. This is build-target isolation,
+# not a global definition.
+# ---------------------------------------------------------------------------
+if(BUILD_TESTS AND TARGET bdkd-tests)
+  target_compile_definitions(bdkd-tests PRIVATE BUILD_TESTS)
+  target_sources(bdkd-tests PRIVATE $<TARGET_OBJECTS:bdk_test_native_state>)
+  add_dependencies(bdkd-tests bdk_test_native_state bdkd networkdeployer)
+endif()
 
