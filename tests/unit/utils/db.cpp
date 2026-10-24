@@ -336,8 +336,13 @@ namespace TDB {
     // supported fixture style.
     allPuts.push_back(DBEntry(withPrefix(adjacentPfx, adjacentKey), adjacentValue));
 
-    INFO("fixture setup: putBatch returned false, which is a RocksDB write-status failure, not a fixture key mismatch");
-    REQUIRE(db.putBatch(allPuts));
+    {
+      // This hint is scoped to the status assertion only. A later key/value
+      // mismatch is a fixture key mismatch and must never be reported as a
+      // RocksDB write-status failure.
+      INFO("DB::putBatch returned false here; that is a RocksDB write-status failure, not a fixture key mismatch");
+      REQUIRE(db.putBatch(allPuts));
+    }
 
     // Positive pre-update/pre-delete checks on the original full keys.
     for (const auto& [key, value] : initial) {
@@ -415,8 +420,13 @@ namespace TDB {
     SECTION("update keeps and rewrites the original full keys") {
       // The fixture passes already-prefixed full keys without a prefix.
       DBBatch updates = makeUpdateBatchForPuts(originalPuts.getPuts(), updatedValues, pfx);
-      INFO("fixture update: putBatch returned false, which is a RocksDB write-status failure, not a fixture key mismatch");
-      REQUIRE(db.putBatch(updates));
+      {
+        // Scoped to the status assertion: the value checks below are fixture
+        // key/value expectations, not a write-status report.
+        INFO("DB::putBatch returned false here; that is a RocksDB write-status failure, not a fixture key mismatch");
+        REQUIRE(db.putBatch(updates));
+      }
+      INFO("a key/value mismatch below is a fixture key mismatch, not a RocksDB write-status failure");
 
       for (std::size_t i = 0; i < initial.size(); ++i) {
         const Bytes fullKey = withPrefix(pfx, initial[i].first);
@@ -449,8 +459,13 @@ namespace TDB {
     SECTION("delete removes the original full keys and keeps sentinels") {
       // The fixture passes unprefixed logical keys with a prefix.
       DBBatch dels = makeDeleteBatchForPuts(originalPuts.getPuts(), pfx);
-      INFO("fixture delete: putBatch returned false, which is a RocksDB write-status failure, not a fixture key mismatch");
-      REQUIRE(db.putBatch(dels));
+      {
+        // Scoped to the status assertion: the absence checks below are fixture
+        // key expectations, not a write-status report.
+        INFO("DB::putBatch returned false here; that is a RocksDB write-status failure, not a fixture key mismatch");
+        REQUIRE(db.putBatch(dels));
+      }
+      INFO("a key/value mismatch below is a fixture key mismatch, not a RocksDB write-status failure");
 
       // Negative post-delete checks on every original full key.
       for (const auto& [key, value] : initial) {
