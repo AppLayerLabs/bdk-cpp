@@ -457,7 +457,7 @@ namespace TDB {
     }
 
     SECTION("delete removes the original full keys and keeps sentinels") {
-      // The fixture passes unprefixed logical keys with a prefix.
+      // The fixture passes already-prefixed full keys without a prefix.
       DBBatch dels = makeDeleteBatchForPuts(originalPuts.getPuts(), pfx);
       {
         // Scoped to the status assertion: the absence checks below are fixture
@@ -465,7 +465,7 @@ namespace TDB {
         INFO("DB::putBatch returned false here; that is a RocksDB write-status failure, not a fixture key mismatch");
         REQUIRE(db.putBatch(dels));
       }
-      INFO("a key/value mismatch below is a fixture key mismatch, not a RocksDB write-status failure");
+      INFO("a presence mismatch below is a fixture key expectation, not a RocksDB write-status failure");
 
       // Negative post-delete checks on every original full key.
       for (const auto& [key, value] : initial) {
