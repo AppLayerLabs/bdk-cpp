@@ -997,19 +997,45 @@ namespace TORDERBOOK {
     }
 
     SECTION("refund failure rolls back the fill and the market ask") {
-      // A minimal token whose every call returns a zero word. Its transfer
-      // therefore reports failure, which the OrderBook ignores for the escrow
-      // transferFrom and the fill transfer but rejects for the custody refund.
-      // Reaching that guard requires a real fill first, so a resting bid is
-      // placed on a dedicated book that uses this token as asset A.
+      // A stateful mock asset A. balanceOf reports a large balance so the
+      // market-ask balance check passes; transferFrom reports success; the
+      // first transfer (the fill to the bid owner) succeeds and records that a
+      // fill happened; any later transfer (the custody refund) returns a zero
+      // word and is therefore rejected by the REFUND_FAILED guard. The case is
+      // a real oracle: it only throws when a fill executed before the refund,
+      // and the old code (which never refunds) does not throw at all.
+      //
+      // Runtime layout (131 bytes):
+      //   selector == balanceOf    -> return 2^248
+      //   selector == transferFrom -> return 1
+      //   selector == transfer     -> first call: slot0 = 1, return 1
+      //                               later call: return 0
+      //   otherwise                -> return 0
+      const std::string mockRuntime =
+        std::string("60003560e01c806370a0823114602d578063a9059cbb146062576323b872dd14605757")
+        + "600060005260206000f35b7f" + "01" + std::string(62, '0')
+        + "60005260206000f35b600160005260206000f35b6000546078576001600055600160005260206000f35b600060005260206000f3";
       const Address failingTokenA = sdk.deployBytecode(Hex::toBytes(
-        "0x600a600c600039600a6000f3600060005260206000f3"));
+        std::string("0x6083600c60003960836000f3") + mockRuntime));
       const Address failingBook = sdk.deployContract<OrderBook>(
         failingTokenA, std::string("FAIL_A"), uint8_t(18),
         tokenB, std::string("TKN_B"), decB);
       sdk.callFunction(tokenB, bidOwner, &ERC20::approve, failingBook, funding);
       sdk.callFunction(failingBook, bidOwner, &OrderBook::addBidLimitOrder,
                        uint256_t("40"), uint256_t("10"));
+
+      // The mock must pass the pre-escrow balance check, otherwise the refund
+      // guard would never be reachable.
+      REQUIRE(sdk.callViewFunction(failingTokenA, &ERC20::balanceOf, askOwner.address) >=
+              lotSize * uint256_t("100"));
+      // A real 40-unit bid is resting, and a market ask matches the first bid
+      // unconditionally, so a fill is guaranteed before the refund.
+      const auto bidsBeforeCall =
+        sdk.callViewFunction(failingBook, &OrderBook::getBids);
+      REQUIRE(bidsBeforeCall.size() == 1);
+      REQUIRE(std::get<3>(bidsBeforeCall[0]) == uint256_t("40"));
+      REQUIRE(std::get<4>(bidsBeforeCall[0]) == uint256_t("10"));
+      REQUIRE(sdk.callViewFunction(failingBook, &OrderBook::getAsks).empty());
 
       const uint256_t bidBBefore =
         sdk.callViewFunction(tokenB, &ERC20::balanceOf, bidOwner.address);
@@ -1020,7 +1046,9 @@ namespace TORDERBOOK {
       const size_t eventsBBefore = sdk.getEvents(0, 1000000, tokenB, {}).size();
       const size_t eventsBookBefore = sdk.getEvents(0, 1000000, failingBook, {}).size();
 
-      // The 40-unit bid matches, then the 60-unit remainder refund fails.
+      // The 40-unit bid matches, then the 60-unit remainder refund fails. The
+      // mock only fails a transfer after the fill transfer already succeeded,
+      // so the throw can only come from the post-fill refund guard.
       REQUIRE_THROWS(sdk.callFunction(failingBook, askOwner,
                                       &OrderBook::addAskMarketOrder,
                                       uint256_t("100"), uint256_t("0")));
@@ -1030,7 +1058,11 @@ namespace TORDERBOOK {
       REQUIRE(sdk.callViewFunction(tokenB, &ERC20::balanceOf, askOwner.address) == askBBefore);
       REQUIRE(sdk.callViewFunction(tokenB, &ERC20::balanceOf, failingBook) == bookBBefore);
       REQUIRE(sdk.callViewFunction(failingBook, &OrderBook::getAsks).empty());
-      REQUIRE(sdk.callViewFunction(failingBook, &OrderBook::getBids).size() == 1);
+      const auto bidsAfterCall =
+        sdk.callViewFunction(failingBook, &OrderBook::getBids);
+      REQUIRE(bidsAfterCall.size() == 1);
+      REQUIRE(std::get<0>(bidsAfterCall[0]) == std::get<0>(bidsBeforeCall[0]));
+      REQUIRE(std::get<3>(bidsAfterCall[0]) == uint256_t("40"));
       REQUIRE(sdk.getEvents(0, 1000000, tokenB, {}).size() == eventsBBefore);
       REQUIRE(sdk.getEvents(0, 1000000, failingBook, {}).size() == eventsBookBefore);
     }
