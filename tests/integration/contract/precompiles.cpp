@@ -13,6 +13,7 @@ See the LICENSE.txt file in the project root for more information.
 #include "evmone/evmone.h"
 
 #include "bytes/hex.h"
+#include "utils/ecdsa.h"
 #include "utils/uintconv.h"
 
 #include "../../sdktestsuite.hpp"
@@ -227,5 +228,251 @@ TEST_CASE("Existing precompile address set remains registered",
   blake[19] = 9;
   REQUIRE(executor.isPrecompiled(blake));
   REQUIRE(executor.isPrecompiled(randomness));
+}
+
+namespace {
+
+// Independent literal reference for the fixed 128-byte ECRECOVER window.
+// The expected returndata below is constructed from raw bytes only, never
+// from the production precompile's own output.
+Bytes ecWord(const uint256_t& value) {
+  const auto bytes = UintConv::uint256ToBytes(value);
+  return Bytes(bytes.begin(), bytes.end());
+}
+
+Bytes ecJoin(std::initializer_list<Bytes> parts) {
+  Bytes out;
+  for (const auto& part : parts) {
+    out.insert(out.end(), part.begin(), part.end());
+  }
+  return out;
+}
+
+const Bytes EC_HASH = Utils::makeBytes(bytes::hex("0x456e9aea5e197a1f1af7a3e85a3212fa4049a3ba34c2289b4c860fc0b0c64ef3"));
+const Bytes EC_R = Utils::makeBytes(bytes::hex("0x9242685bf161793cc25603c231bc2f568eb630ea16aa137d2664ac8038825608"));
+const Bytes EC_S = Utils::makeBytes(bytes::hex("0x4f8ae3bd7535248d0bd448298cc2e2071e56992d0774dc340c368ae950852ada"));
+const Bytes EC_N = Utils::makeBytes(bytes::hex("0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141"));
+const Bytes EC_V27 = Utils::makeBytes(bytes::hex("0x000000000000000000000000000000000000000000000000000000000000001b"));
+const Bytes EC_V28 = Utils::makeBytes(bytes::hex("0x000000000000000000000000000000000000000000000000000000000000001c"));
+const Bytes EC_EXPECTED = Utils::makeBytes(bytes::hex("0x0000000000000000000000007156526fbd7a3c72969b54f64e42c10fbb768c8a"));
+
+Bytes ecCall(const Bytes& input, uint64_t gasLimit = 3000) {
+  Gas gas(gasLimit);
+  return precompiles::ecrecover(input, gas);
+}
+
+} // namespace
+
+TEST_CASE("ECRECOVER fixed 128-byte input window (integration)",
+          "[integration][contract][precompiles][ecrecover-window]") {
+  const uint256_t n = UintConv::bytesToUint256(View<Bytes>(EC_N));
+  const Bytes window = ecJoin({EC_HASH, EC_V28, EC_R, EC_S});
+
+  SECTION("valid v=28 returns exactly one left-padded address word") {
+    Gas gas(3000);
+    const Bytes output = precompiles::ecrecover(window, gas);
+    REQUIRE(output.size() == 32);
+    REQUIRE(output == EC_EXPECTED);
+    REQUIRE(uint256_t(gas) == 0);
+  }
+
+  SECTION("valid v=27 returns a full 32-byte address word") {
+    const Bytes output = ecCall(ecJoin({EC_HASH, EC_V27, EC_R, EC_S}));
+    const Address expectedAddress = precompiles::ecrecover(Hash(EC_HASH), 27, Hash(EC_R), Hash(EC_S));
+    REQUIRE(output.size() == 32);
+    REQUIRE(output == ABI::Encoder::encodeData(expectedAddress));
+    REQUIRE(output != EC_EXPECTED);
+  }
+
+  SECTION("dirty full-width v is rejected instead of narrowed") {
+    const Bytes dirtyV = Utils::makeBytes(bytes::hex("0x010000000000000000000000000000000000000000000000000000000000001c"));
+    const Bytes output = ecCall(ecJoin({EC_HASH, dirtyV, EC_R, EC_S}));
+    REQUIRE(output.empty());
+    REQUIRE(output.size() == 0);
+  }
+
+  SECTION("invalid v words are rejected") {
+    for (const auto& v : std::vector<uint256_t>{uint256_t(0), uint256_t(1), uint256_t(26),
+                                                uint256_t(29), uint256_t(255), uint256_t(256)}) {
+      REQUIRE(ecCall(ecJoin({EC_HASH, ecWord(v), EC_R, EC_S})).empty());
+    }
+  }
+
+  SECTION("zero and out-of-range r and s are rejected") {
+    for (const auto& r : std::vector<uint256_t>{uint256_t(0), n, n + 1}) {
+      REQUIRE(ecCall(ecJoin({EC_HASH, EC_V28, ecWord(r), EC_S})).empty());
+    }
+    for (const auto& s : std::vector<uint256_t>{uint256_t(0), n, n + 1}) {
+      REQUIRE(ecCall(ecJoin({EC_HASH, EC_V28, EC_R, ecWord(s)})).empty());
+    }
+  }
+
+  SECTION("in-range r and s boundaries stay consistent with checked recovery") {
+    for (const auto& r : std::vector<uint256_t>{uint256_t(1), n - 1}) {
+      const Bytes rWord = ecWord(r);
+      const Bytes output = ecCall(ecJoin({EC_HASH, EC_V28, rWord, EC_S}));
+      const Address expectedAddress = precompiles::ecrecover(Hash(EC_HASH), 28, Hash(rWord), Hash(EC_S));
+      REQUIRE(output.size() == (expectedAddress == Address{} ? 0 : 32));
+      REQUIRE(output == (expectedAddress == Address{} ? Bytes{} : ABI::Encoder::encodeData(expectedAddress)));
+    }
+    for (const auto& s : std::vector<uint256_t>{uint256_t(1), n - 1}) {
+      const Bytes sWord = ecWord(s);
+      const Bytes output = ecCall(ecJoin({EC_HASH, EC_V28, EC_R, sWord}));
+      const Address expectedAddress = precompiles::ecrecover(Hash(EC_HASH), 28, Hash(EC_R), Hash(sWord));
+      REQUIRE(output.size() == (expectedAddress == Address{} ? 0 : 32));
+      REQUIRE(output == (expectedAddress == Address{} ? Bytes{} : ABI::Encoder::encodeData(expectedAddress)));
+    }
+  }
+
+  SECTION("failed recovery returns empty returndata") {
+    Bytes failingR;
+    for (uint256_t candidate = 1; candidate < 1000; ++candidate) {
+      if (!Secp256k1::recover(Secp256k1::makeSig(candidate, uint256_t(1), 0), Hash(EC_HASH))) {
+        failingR = ecWord(candidate);
+        break;
+      }
+    }
+    REQUIRE_FALSE(failingR.empty());
+    REQUIRE(ecCall(ecJoin({EC_HASH, EC_V27, failingR, ecWord(uint256_t(1))})).empty());
+  }
+
+  SECTION("short inputs are right-zero-padded and trailing bytes are ignored") {
+    for (const std::size_t length : {std::size_t(1), std::size_t(31), std::size_t(32),
+                                     std::size_t(33), std::size_t(64), std::size_t(95),
+                                     std::size_t(96), std::size_t(127), std::size_t(128)}) {
+      const Bytes input(window.begin(), window.begin() + length);
+      Bytes padded(128, Byte(0));
+      for (std::size_t i = 0; i < input.size(); ++i) padded[i] = input[i];
+      const Bytes hashWord(padded.begin(), padded.begin() + 32);
+      const Bytes vWord(padded.begin() + 32, padded.begin() + 64);
+      const Bytes rWord(padded.begin() + 64, padded.begin() + 96);
+      const Bytes sWord(padded.begin() + 96, padded.begin() + 128);
+      const uint256_t v = UintConv::bytesToUint256(View<Bytes>(vWord));
+      const uint256_t r = UintConv::bytesToUint256(View<Bytes>(rWord));
+      const uint256_t s = UintConv::bytesToUint256(View<Bytes>(sWord));
+      Bytes expected{};
+      if ((v == 27 || v == 28) && r > 0 && r < n && s > 0 && s < n) {
+        const Address expectedAddress = precompiles::ecrecover(
+          Hash(hashWord), static_cast<uint8_t>(v), Hash(rWord), Hash(sWord));
+        if (expectedAddress != Address{}) expected = ABI::Encoder::encodeData(expectedAddress);
+      }
+      CAPTURE(length);
+      REQUIRE(ecCall(input) == expected);
+    }
+    REQUIRE(ecCall(window) == EC_EXPECTED);
+    const Bytes trailing = ecJoin({window, Utils::makeBytes(bytes::hex("0xdeadbeef"))});
+    REQUIRE(ecCall(trailing) == EC_EXPECTED);
+  }
+
+  SECTION("high-S signatures are accepted by ECRECOVER") {
+    const uint256_t s = UintConv::bytesToUint256(View<Bytes>(EC_S));
+    const uint256_t highS = n - s;
+    REQUIRE(highS > n / 2);
+    const Bytes output = ecCall(ecJoin({EC_HASH, EC_V27, EC_R, ecWord(highS)}));
+    REQUIRE(output.size() == 32);
+    REQUIRE(output == EC_EXPECTED);
+  }
+
+  SECTION("insufficient gas is not relabeled as invalid signature") {
+    Gas gas(2999);
+    REQUIRE_THROWS(precompiles::ecrecover(window, gas));
+    REQUIRE(uint256_t(gas) == 0);
+  }
+
+  SECTION("typed wrapper keeps its zero-address result while raw invalid bytes stay empty") {
+    const Address invalid = precompiles::ecrecover(Hash(EC_HASH), 29, Hash(EC_R), Hash(EC_S));
+    REQUIRE(invalid == Address{});
+    REQUIRE(ecCall(ecJoin({EC_HASH, ecWord(uint256_t(29)), EC_R, EC_S})).empty());
+    const Address expectedResult = bytes::hex("0x7156526fbd7a3c72969b54f64e42c10fbb768c8a");
+    REQUIRE(precompiles::ecrecover(Hash(EC_HASH), 28, Hash(EC_R), Hash(EC_S)) == expectedResult);
+  }
+}
+
+namespace TPrecompileEcRecoverHost {
+  constexpr Address sender = bytes::hex("0x00dead00665771855a34155f5e7405489df2c3c6");
+  constexpr Address target = bytes::hex("0x0000000000000000000000000000000000000001");
+
+  struct HostResult {
+    bool succeeded = false;
+    Bytes output;
+    uint64_t gasLeft = 0;
+    uint256_t senderBalance = 0;
+    uint256_t targetBalance = 0;
+    uint64_t senderNonce = 0;
+    size_t events = 0;
+  };
+
+  HostResult run(SDKTestSuite& sdk, evmc_vm* vm, bool isStatic, const Bytes& data,
+                 uint64_t gasLimit, uint64_t value) {
+    ExecutionContext::Storage slots;
+    ExecutionContext::Accounts accounts;
+    ExecutionContext::Contracts contracts;
+    ExecutionContext::EVMContracts evmContracts;
+    accounts.emplace(sender, NonNullUniquePtr<Account>(uint256_t(100), uint64_t(3)));
+    accounts.emplace(target, NonNullUniquePtr<Account>(uint256_t(0), uint64_t(0)));
+    ExecutionContext context = ExecutionContext::Builder()
+      .storage(slots).accounts(accounts).contracts(contracts).evmContracts(evmContracts)
+      .blockGasLimit(1'000'000).blockNumber(1).blockTimestamp(1).txIndex(0)
+      .blockCoinbase(Address{}).txOrigin(sender).blockHash(Hash{}).txHash(Hash{})
+      .chainId(uint256_t(1)).txGasPrice(uint256_t(0)).build();
+    Gas gas(gasLimit);
+    HostResult result;
+    {
+      ContractHost host(vm, sdk.getStorage(), Hash{}, context);
+      try {
+        if (isStatic) {
+          EncodedStaticCallMessage msg(sender, target, gas, View<Bytes>(data));
+          result.output = host.execute(msg);
+        } else {
+          EncodedCallMessage msg(sender, target, gas, uint256_t(value), View<Bytes>(data));
+          result.output = host.execute(msg);
+        }
+        result.succeeded = true;
+      } catch (const std::exception&) {
+        result.succeeded = false;
+      }
+    }
+    result.gasLeft = uint64_t(gas);
+    result.senderBalance = accounts.at(sender)->balance;
+    result.targetBalance = accounts.at(target)->balance;
+    result.senderNonce = accounts.at(sender)->nonce;
+    result.events = context.getEvents().size();
+    return result;
+  }
+}
+
+TEST_CASE("ECRECOVER raw CALL and STATICCALL distinguish invalid returndata",
+          "[integration][contract][precompiles][ecrecover-window]") {
+  using namespace TPrecompileEcRecoverHost;
+  auto sdk = SDKTestSuite::createNewEnvironment("PrecompileEcRecoverHost");
+  std::unique_ptr<evmc_vm, void(*)(evmc_vm*)> vm(evmc_create_evmone(), evmc_destroy);
+  const Bytes window = ecJoin({EC_HASH, EC_V28, EC_R, EC_S});
+  const Bytes invalidWindow = ecJoin({EC_HASH, ecWord(uint256_t(29)), EC_R, EC_S});
+  for (const bool isStatic : {false, true}) {
+    const auto valid = run(sdk, vm.get(), isStatic, window, 1'000'000, 0);
+    const auto invalid = run(sdk, vm.get(), isStatic, invalidWindow, 1'000'000, 0);
+    CAPTURE(isStatic);
+    REQUIRE(valid.succeeded);
+    REQUIRE(invalid.succeeded);
+    REQUIRE(valid.output.size() == 32);
+    REQUIRE(valid.output == EC_EXPECTED);
+    REQUIRE(invalid.output.empty());
+    REQUIRE(invalid.output.size() == 0);
+    REQUIRE(valid.gasLeft == invalid.gasLeft);
+    REQUIRE(valid.senderBalance == uint256_t(100));
+    REQUIRE(valid.senderNonce == 3);
+    REQUIRE(valid.events == 0);
+    REQUIRE(invalid.senderBalance == uint256_t(100));
+    REQUIRE(invalid.senderNonce == 3);
+    REQUIRE(invalid.events == 0);
+  }
+  // An outer call that cannot pay the 3,000 gas fails and rolls back value and
+  // state; it is not reported as a successful invalid-signature result.
+  const auto low = run(sdk, vm.get(), false, window, 22'000, 7);
+  REQUIRE_FALSE(low.succeeded);
+  REQUIRE(low.senderBalance == uint256_t(100));
+  REQUIRE(low.targetBalance == uint256_t(0));
+  REQUIRE(low.senderNonce == 3);
+  REQUIRE(low.events == 0);
 }
 
