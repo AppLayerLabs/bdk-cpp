@@ -8,6 +8,10 @@
 #include "contract/variables/safevector.h"
 #include "core/blockchain.h"
 #include "evmone/evmone.h"
+#include "../../src/contract/common.h"
+#include "../../src/contract/packedmessages.h"
+#include "contract/templates/standards/erc721uristorage.h"
+#include "contract/templates/pebble.h"
 
 #include <chrono>
 #include <atomic>
@@ -1890,4 +1894,60 @@ TEST_CASE("Offline EVM STATICCALL native SafeVector lifecycle preserves outer un
     CHECK(probePtr->size() == 1); // No capability or registration state leaked.
     if (probePtr->size() == 1) CHECK(probePtr->first() == 22);
   }
+}
+
+namespace TURIStorageMetadata {
+  // Init code returning a 12-byte runtime that copies the first four calldata
+  // bytes to memory and returns them. The callee is an independent selector
+  // oracle: it echoes whatever selector the packed message encoded.
+  const Bytes selectorEchoBytecode = Hex::toBytes(
+    "0x600c600c600039600c6000f36004600060003760046000f3");
+
+  Bytes firstFour(const Bytes& data) {
+    if (data.size() < 4) return Bytes{};
+    return Bytes(data.begin(), data.begin() + 4);
+  }
+}
+
+TEST_CASE("ERC721URIStorage packed tokenURI metadata reaches an EVM callee",
+          "[integration][evm][uri-storage-tokenuri-metadata]") {
+  using namespace TURIStorageMetadata;
+
+  // Registering the class populates the pointer-to-name table read by
+  // messageInputEncoded. It neither deploys nor mutates a contract instance.
+  ERC721URIStorage::registerContract();
+  Pebble::registerContract();
+
+  SDKTestSuite sdk = SDKTestSuite::createNewEnvironment("uriStorageTokenUriMetadata");
+  const Address owner = sdk.getChainOwnerAccount().address;
+  const Address callee = sdk.deployBytecode(selectorEchoBytecode);
+  const Address callerAddress = bytes::hex("0x000000000000000000000000000000000000c8dd");
+  BaseContract caller("URIStoragePackedCaller", callerAddress, owner, sdk.getOptions().getChainID());
+
+  const uint256_t tokenId(7);
+
+  // Positive control: Pebble already advertises and serves tokenURI(uint256).
+  Gas pebblePackedGas(1'000'000);
+  PackedStaticCallMessage<decltype(&Pebble::tokenURI), const uint256_t&> pebbleMessage(
+    owner, callee, pebblePackedGas, caller, &Pebble::tokenURI, tokenId);
+  const Bytes pebbleInput = messageInputEncoded(pebbleMessage);
+  REQUIRE(pebbleInput.size() == 36);
+  CHECK(firstFour(pebbleInput) == Bytes{0xc8, 0x7b, 0x56, 0xdd});
+  Gas pebbleCallGas(1'000'000);
+  EncodedStaticCallMessage pebbleCall(owner, callee, pebbleCallGas, pebbleInput);
+  CHECK(sdk.getState().ethCall(pebbleCall) == Bytes{0xc8, 0x7b, 0x56, 0xdd});
+
+  // The URIStorage descriptor must name the same runtime method. A stale
+  // descriptor encodes tokenOfOwnerByIndex(uint256) instead, which this EVM
+  // callee echoes as 0x4245f3da and the runtime contract never serves.
+  Gas storagePackedGas(1'000'000);
+  PackedStaticCallMessage<decltype(&ERC721URIStorage::tokenURI), const uint256_t&> storageMessage(
+    owner, callee, storagePackedGas, caller, &ERC721URIStorage::tokenURI, tokenId);
+  const Bytes storageInput = messageInputEncoded(storageMessage);
+  REQUIRE(storageInput.size() == 36);
+  CHECK(firstFour(storageInput) == Bytes{0xc8, 0x7b, 0x56, 0xdd});
+  CHECK(firstFour(storageInput) != Bytes{0x42, 0x45, 0xf3, 0xda});
+  Gas storageCallGas(1'000'000);
+  EncodedStaticCallMessage storageCall(owner, callee, storageCallGas, storageInput);
+  CHECK(sdk.getState().ethCall(storageCall) == Bytes{0xc8, 0x7b, 0x56, 0xdd});
 }
