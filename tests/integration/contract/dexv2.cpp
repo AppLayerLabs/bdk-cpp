@@ -119,7 +119,10 @@ namespace TDEXV2 {
         tokenA = sdk.deployContract<ERC20>(std::string("TokenA"), std::string("TKNA"), uint8_t(18), uint256_t("10000000000000000000000"));
         tokenB = sdk.deployContract<ERC20>(std::string("TokenB"), std::string("TKNB"), uint8_t(18), uint256_t("10000000000000000000000"));
         wrapped = sdk.deployContract<NativeWrapper>(std::string("WSPARQ"), std::string("WSPARQ"), uint8_t(18));
-        factory = sdk.deployContract<DEXV2Factory>(Address());
+        // Fee-setter authority is enforced against the stored role, so the
+        // factory is deployed with an explicit feeToSetter (the chain owner)
+        // before the authorized setter calls below.
+        factory = sdk.deployContract<DEXV2Factory>(sdk.getChainOwnerAccount().address);
         router = sdk.deployContract<DEXV2Router02>(factory, wrapped);
         sdk.callFunction(factory, &DEXV2Factory::createPair, tokenA, tokenB);
         pair = sdk.callViewFunction(factory, &DEXV2Factory::getPairByIndex, uint64_t(0));
@@ -150,7 +153,7 @@ namespace TDEXV2 {
       REQUIRE(sdk.callViewFunction(router, &DEXV2Router02::factory) == factory);
       REQUIRE(sdk.callViewFunction(router, &DEXV2Router02::wrappedNative) == wrapped);
       REQUIRE(sdk.callViewFunction(factory, &DEXV2Factory::feeTo) == Address());
-      REQUIRE(sdk.callViewFunction(factory, &DEXV2Factory::feeToSetter) == Address());
+      REQUIRE(sdk.callViewFunction(factory, &DEXV2Factory::feeToSetter) == sdk.getChainOwnerAccount().address);
       REQUIRE(sdk.callViewFunction(factory, &DEXV2Factory::allPairsLength) == 1);
       std::vector<Address> allPairs = sdk.callViewFunction(factory, &DEXV2Factory::allPairs);
       REQUIRE(allPairs.size() == 1);
@@ -1116,6 +1119,88 @@ namespace TDEXV2 {
       std::tuple<uint256_t, uint256_t, uint256_t> post = outputGuardReserves(sdk, context.pair);
       REQUIRE(std::get<0>(post) == reserves);
       REQUIRE(std::get<1>(post) == reserves);
+    }
+  }
+
+  TEST_CASE("DEXV2Factory fee setter authority", "[integration][contract][dexv2][dexv2factory][fee-auth]") {
+    SECTION("Unauthorized callers cannot set fee roles") {
+      TestAccount attacker = TestAccount::newRandomAccount();
+      SDKTestSuite sdk = SDKTestSuite::createNewEnvironment("testDEXV2FactoryFeeAuthUnauthorized", {attacker});
+      Address owner = sdk.getChainOwnerAccount().address;
+      Address factory = sdk.deployContract<DEXV2Factory>(owner);
+      Address replacement(bytes::hex("0x1234567890123456789012345678901234567890"));
+      uint64_t nonceBefore = sdk.getNativeNonce(attacker.address);
+      // The attacker does not occupy feeToSetter_, so neither setter may mutate
+      // state. The baseline (which checks nothing) lets both calls succeed.
+      REQUIRE_THROWS(sdk.callFunction(factory, attacker, &DEXV2Factory::setFeeTo, replacement));
+      REQUIRE_THROWS(sdk.callFunction(factory, attacker, &DEXV2Factory::setFeeToSetter, attacker.address));
+      uint64_t nonceAfter = sdk.getNativeNonce(attacker.address);
+      CAPTURE(nonceBefore, nonceAfter);
+      // A rejected call is either not included or included-but-reverted.
+      REQUIRE(nonceAfter >= nonceBefore);
+      REQUIRE(nonceAfter <= nonceBefore + 2);
+      REQUIRE(sdk.callViewFunction(factory, &DEXV2Factory::feeTo) == Address());
+      REQUIRE(sdk.callViewFunction(factory, &DEXV2Factory::feeToSetter) == owner);
+    }
+
+    SECTION("Current fee setter can rotate the role") {
+      TestAccount successor = TestAccount::newRandomAccount();
+      SDKTestSuite sdk = SDKTestSuite::createNewEnvironment("testDEXV2FactoryFeeAuthRotation", {successor});
+      Address owner = sdk.getChainOwnerAccount().address;
+      Address factory = sdk.deployContract<DEXV2Factory>(owner);
+      Address feeRecipient(bytes::hex("0x00000000000000000000000000000000000000dd"));
+      Address secondRecipient(bytes::hex("0x00000000000000000000000000000000000000ee"));
+      // The stored role holder is authorized.
+      sdk.callFunction(factory, &DEXV2Factory::setFeeTo, feeRecipient);
+      REQUIRE(sdk.callViewFunction(factory, &DEXV2Factory::feeTo) == feeRecipient);
+      sdk.callFunction(factory, &DEXV2Factory::setFeeToSetter, successor.address);
+      REQUIRE(sdk.callViewFunction(factory, &DEXV2Factory::feeToSetter) == successor.address);
+      // Once rotated, the previous holder loses both powers.
+      REQUIRE_THROWS(sdk.callFunction(factory, &DEXV2Factory::setFeeTo, Address()));
+      REQUIRE_THROWS(sdk.callFunction(factory, &DEXV2Factory::setFeeToSetter, owner));
+      REQUIRE(sdk.callViewFunction(factory, &DEXV2Factory::feeTo) == feeRecipient);
+      REQUIRE(sdk.callViewFunction(factory, &DEXV2Factory::feeToSetter) == successor.address);
+      // The new holder inherits both powers.
+      sdk.callFunction(factory, successor, &DEXV2Factory::setFeeTo, secondRecipient);
+      REQUIRE(sdk.callViewFunction(factory, &DEXV2Factory::feeTo) == secondRecipient);
+    }
+
+    SECTION("Fee recipient receives LP fees after the fee is enabled") {
+      SDKTestSuite sdk = SDKTestSuite::createNewEnvironment("testDEXV2FactoryFeeAuthLpFee");
+      Address owner = sdk.getChainOwnerAccount().address;
+      Address feeRecipient(bytes::hex("0x00000000000000000000000000000000000000dd"));
+      Address tokenA = sdk.deployContract<ERC20>(
+        std::string("FeeAuthTokenA"), std::string("FATA"), uint8_t(18), uint256_t("1000000")
+      );
+      Address tokenB = sdk.deployContract<ERC20>(
+        std::string("FeeAuthTokenB"), std::string("FATB"), uint8_t(18), uint256_t("1000000")
+      );
+      Address factory = sdk.deployContract<DEXV2Factory>(owner);
+      sdk.callFunction(factory, &DEXV2Factory::setFeeTo, feeRecipient);
+      sdk.callFunction(factory, &DEXV2Factory::createPair, tokenA, tokenB);
+      Address pair = sdk.callViewFunction(factory, &DEXV2Factory::getPair, tokenA, tokenB);
+      // Seed the pair. The first mint locks MINIMUM_LIQUIDITY and creates no
+      // fee, because kLast is still zero when _mintFee runs.
+      sdk.callFunction(tokenA, &ERC20::transfer, pair, uint256_t("10000"));
+      sdk.callFunction(tokenB, &ERC20::transfer, pair, uint256_t("10000"));
+      sdk.callFunction(pair, &DEXV2Pair::mint, owner);
+      REQUIRE(sdk.callViewFunction(pair, &ERC20::balanceOf, owner) == uint256_t("9000"));
+      REQUIRE(sdk.callViewFunction(pair, &ERC20::balanceOf, feeRecipient) == uint256_t(0));
+      // Donate and sync to grow the reserves past kLast, as a swap would.
+      sdk.callFunction(tokenA, &ERC20::transfer, pair, uint256_t("1000"));
+      sdk.callFunction(tokenB, &ERC20::transfer, pair, uint256_t("1000"));
+      sdk.callFunction(pair, &DEXV2Pair::sync);
+      // The next mint sees kLast growth, so _mintFee mints to feeTo before the
+      // caller's liquidity is computed: 153 fee LP and 923 caller LP.
+      sdk.callFunction(tokenA, &ERC20::transfer, pair, uint256_t("1000"));
+      sdk.callFunction(tokenB, &ERC20::transfer, pair, uint256_t("1000"));
+      sdk.callFunction(pair, &DEXV2Pair::mint, owner);
+      REQUIRE(sdk.callViewFunction(pair, &ERC20::balanceOf, feeRecipient) == uint256_t("153"));
+      REQUIRE(sdk.callViewFunction(pair, &ERC20::balanceOf, owner) == uint256_t("9923"));
+      std::tuple<uint256_t, uint256_t, uint256_t> reserves =
+        sdk.callViewFunction(pair, &DEXV2Pair::getReserves);
+      REQUIRE(std::get<0>(reserves) == uint256_t("12000"));
+      REQUIRE(std::get<1>(reserves) == uint256_t("12000"));
     }
   }
 }

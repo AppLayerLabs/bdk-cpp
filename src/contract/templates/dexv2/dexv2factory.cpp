@@ -110,9 +110,24 @@ Address DEXV2Factory::createPair(const Address& tokenA, const Address& tokenB) {
   return pair;
 }
 
-void DEXV2Factory::setFeeTo(const Address& feeTo) { this->feeTo_ = feeTo; }
+void DEXV2Factory::setFeeTo(const Address& feeTo) {
+  // The stored feeToSetter is the only authorized caller. The comparison runs
+  // before the assignment so a rejected call publishes no state change.
+  if (this->feeToSetter_.get() != this->getCaller()) {
+    throw DynamicException("DEXV2Factory::setFeeTo: FORBIDDEN");
+  }
+  this->feeTo_ = feeTo;
+}
 
-void DEXV2Factory::setFeeToSetter(const Address& feeToSetter) { this->feeToSetter_ = feeToSetter; }
+void DEXV2Factory::setFeeToSetter(const Address& feeToSetter) {
+  // The role is transferable: whoever currently occupies feeToSetter_ (as read
+  // from storage at call time) may hand it to another address. Unauthorized
+  // callers are rejected before the mutation.
+  if (this->feeToSetter_.get() != this->getCaller()) {
+    throw DynamicException("DEXV2Factory::setFeeToSetter: FORBIDDEN");
+  }
+  this->feeToSetter_ = feeToSetter;
+}
 
 DBBatch DEXV2Factory::dump() const {
   DBBatch dbBatch = BaseContract::dump();
