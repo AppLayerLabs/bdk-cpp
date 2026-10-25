@@ -31,11 +31,13 @@ namespace DEXV2Library {
   ) {
     if (host == nullptr) throw DynamicException("DEXV2Library: INVALID_HOST");
     auto pair = pairFor(host, factory, tokenA, tokenB);
-    std::pair<uint256_t, uint256_t> ret;
-    const auto& [reserveA, reserveB, timestamp] = host->getContract<DEXV2Pair>(pair)->getReserves();
-    ret.first = reserveA;
-    ret.second = reserveB;
-    return ret;
+    auto pairContract = host->getContract<DEXV2Pair>(pair);
+    const auto& [reserve0, reserve1, timestamp] = pairContract->getReserves();
+    // Reserves are stored in the pair's canonical token0/token1 order. The
+    // caller supplied tokenA/tokenB, which may be the reverse order, so remap
+    // the pair's canonical reserves back to the caller's argument order.
+    if (tokenA == pairContract->token0()) return {reserve0, reserve1};
+    return {reserve1, reserve0};
   }
 
   uint256_t quote(const uint256_t& amountA, const uint256_t& reserveA, const uint256_t& reserveB) {

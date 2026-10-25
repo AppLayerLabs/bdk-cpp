@@ -1600,5 +1600,341 @@ namespace TDEXV2 {
       }
     }
   }
+
+  namespace {
+
+    struct ReserveOrderContext {
+      Address token0;
+      Address token1;
+      Address wrapped;
+      Address factory;
+      Address router;
+      Address pair;
+      Address owner;
+      Address recipient;
+      uint256_t deadline;
+    };
+
+    // Independent integer oracles: the same constant-product/fee formulas as
+    // UniswapV2, written here so the test does not trust the library under test.
+    uint256_t reserveOrderAmountOut(
+      const uint256_t& amountIn, const uint256_t& reserveIn, const uint256_t& reserveOut
+    ) {
+      const uint256_t amountInWithFee = amountIn * uint256_t(997);
+      return (amountInWithFee * reserveOut)
+        / (reserveIn * uint256_t(1000) + amountInWithFee);
+    }
+
+    uint256_t reserveOrderAmountIn(
+      const uint256_t& amountOut, const uint256_t& reserveIn, const uint256_t& reserveOut
+    ) {
+      return (reserveIn * amountOut * uint256_t(1000))
+        / ((reserveOut - amountOut) * uint256_t(997)) + uint256_t(1);
+    }
+
+    ReserveOrderContext deployReserveOrderContext(
+      SDKTestSuite& sdk, const uint256_t& reserve0, const uint256_t& reserve1
+    ) {
+      ReserveOrderContext context;
+      Address tokenX = sdk.deployContract<ERC20>(
+        std::string("ReserveOrderTokenX"), std::string("ROX"), uint8_t(18),
+        uint256_t("1000000000000000000000000")
+      );
+      Address tokenY = sdk.deployContract<ERC20>(
+        std::string("ReserveOrderTokenY"), std::string("ROY"), uint8_t(18),
+        uint256_t("1000000000000000000000000")
+      );
+      context.wrapped = sdk.deployContract<NativeWrapper>(
+        std::string("WSPARQ"), std::string("WSPARQ"), uint8_t(18)
+      );
+      context.factory = sdk.deployContract<DEXV2Factory>(Address());
+      context.router = sdk.deployContract<DEXV2Router02>(context.factory, context.wrapped);
+      context.owner = sdk.getChainOwnerAccount().address;
+      context.recipient = Address(bytes::hex("0x00000000000000000000000000000000000000ab"));
+      context.deadline = std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::system_clock::now().time_since_epoch()
+      ).count() + 60000000;
+
+      sdk.callFunction(context.factory, &DEXV2Factory::createPair, tokenX, tokenY);
+      context.pair = sdk.callViewFunction(
+        context.factory, &DEXV2Factory::getPair, tokenX, tokenY
+      );
+      context.token0 = sdk.callViewFunction(context.pair, &DEXV2Pair::token0);
+      context.token1 = sdk.callViewFunction(context.pair, &DEXV2Pair::token1);
+
+      sdk.callFunction(
+        context.token0, &ERC20::approve, context.router,
+        uint256_t("1000000000000000000000000")
+      );
+      sdk.callFunction(
+        context.token1, &ERC20::approve, context.router,
+        uint256_t("1000000000000000000000000")
+      );
+
+      // Seed in the pair's canonical order. The pair is empty, so the
+      // zero-reserve branch is taken and this seed is identical before/after
+      // the fix; only the asymmetric reserves it leaves behind matter.
+      sdk.callFunction(
+        context.router, &DEXV2Router02::addLiquidity,
+        context.token0, context.token1, reserve0, reserve1,
+        uint256_t(0), uint256_t(0), context.owner, context.deadline
+      );
+      return context;
+    }
+
+    void requireReserveOrderPair(
+      SDKTestSuite& sdk, const ReserveOrderContext& context,
+      const uint256_t& expectedReserve0, const uint256_t& expectedReserve1
+    ) {
+      std::tuple<uint256_t, uint256_t, uint256_t> reserves =
+        sdk.callViewFunction(context.pair, &DEXV2Pair::getReserves);
+      REQUIRE(std::get<0>(reserves) == expectedReserve0);
+      REQUIRE(std::get<1>(reserves) == expectedReserve1);
+      REQUIRE(
+        sdk.callViewFunction(context.token0, &ERC20::balanceOf, context.pair)
+          == expectedReserve0
+      );
+      REQUIRE(
+        sdk.callViewFunction(context.token1, &ERC20::balanceOf, context.pair)
+          == expectedReserve1
+      );
+    }
+
+    template <typename Invoke>
+    void requireReserveOrderRejection(const std::string& expected, Invoke&& invoke) {
+      bool rejected = false;
+      std::string rejection;
+      try {
+        invoke();
+      } catch (const std::exception& e) {
+        rejected = true;
+        rejection = e.what();
+      }
+      CAPTURE(expected, rejection);
+      REQUIRE(rejected);
+      REQUIRE(rejection.find(expected) != std::string::npos);
+    }
+
+  }
+
+  TEST_CASE("DEXV2 reserve order follows caller token order",
+            "[integration][contract][dexv2][reserve-order]") {
+    const uint256_t reserve0("10000");
+    const uint256_t reserve1("20000");
+
+    SECTION("Canonical-order exact input is unchanged") {
+      SDKTestSuite sdk = SDKTestSuite::createNewEnvironment("testReserveOrderCanonicalExactIn");
+      ReserveOrderContext context = deployReserveOrderContext(sdk, reserve0, reserve1);
+      const uint256_t amountIn("1000");
+      const uint256_t expectedOut = reserveOrderAmountOut(amountIn, reserve0, reserve1);
+      REQUIRE(expectedOut == uint256_t("1813"));
+      std::vector<Address> path = {context.token0, context.token1};
+      sdk.callFunction(
+        context.router, &DEXV2Router02::swapExactTokensForTokens,
+        amountIn, expectedOut, path, context.recipient, context.deadline
+      );
+      REQUIRE(
+        sdk.callViewFunction(context.token1, &ERC20::balanceOf, context.recipient)
+          == expectedOut
+      );
+      requireReserveOrderPair(
+        sdk, context, reserve0 + amountIn, reserve1 - expectedOut
+      );
+    }
+
+    SECTION("Reverse-order exact input uses caller token order") {
+      SDKTestSuite sdk = SDKTestSuite::createNewEnvironment("testReserveOrderReverseExactIn");
+      ReserveOrderContext context = deployReserveOrderContext(sdk, reserve0, reserve1);
+      const uint256_t amountIn("1000");
+      const uint256_t expectedOut = reserveOrderAmountOut(amountIn, reserve1, reserve0);
+      REQUIRE(expectedOut == uint256_t("474"));
+      const uint256_t ownerBefore =
+        sdk.callViewFunction(context.token1, &ERC20::balanceOf, context.owner);
+      std::vector<Address> path = {context.token1, context.token0};
+      sdk.callFunction(
+        context.router, &DEXV2Router02::swapExactTokensForTokens,
+        amountIn, expectedOut, path, context.recipient, context.deadline
+      );
+      REQUIRE(
+        sdk.callViewFunction(context.token0, &ERC20::balanceOf, context.recipient)
+          == expectedOut
+      );
+      REQUIRE(
+        sdk.callViewFunction(context.token1, &ERC20::balanceOf, context.owner)
+          == ownerBefore - amountIn
+      );
+      requireReserveOrderPair(
+        sdk, context, reserve0 - expectedOut, reserve1 + amountIn
+      );
+    }
+
+    SECTION("Reverse-order exact output uses caller token order") {
+      SDKTestSuite sdk = SDKTestSuite::createNewEnvironment("testReserveOrderReverseExactOut");
+      ReserveOrderContext context = deployReserveOrderContext(sdk, reserve0, reserve1);
+      const uint256_t amountOut("900");
+      const uint256_t expectedIn = reserveOrderAmountIn(amountOut, reserve1, reserve0);
+      REQUIRE(expectedIn == uint256_t("1984"));
+      const uint256_t ownerBefore =
+        sdk.callViewFunction(context.token1, &ERC20::balanceOf, context.owner);
+      std::vector<Address> path = {context.token1, context.token0};
+      sdk.callFunction(
+        context.router, &DEXV2Router02::swapTokensForExactTokens,
+        amountOut, expectedIn, path, context.recipient, context.deadline
+      );
+      REQUIRE(
+        sdk.callViewFunction(context.token0, &ERC20::balanceOf, context.recipient)
+          == amountOut
+      );
+      REQUIRE(
+        sdk.callViewFunction(context.token1, &ERC20::balanceOf, context.owner)
+          == ownerBefore - expectedIn
+      );
+      requireReserveOrderPair(
+        sdk, context, reserve0 - amountOut, reserve1 + expectedIn
+      );
+    }
+
+    SECTION("Reverse-order liquidity uses caller token order") {
+      SDKTestSuite sdk = SDKTestSuite::createNewEnvironment("testReserveOrderReverseLiquidity");
+      ReserveOrderContext context = deployReserveOrderContext(sdk, reserve0, reserve1);
+      const uint256_t supplyBefore =
+        sdk.callViewFunction(context.pair, &ERC20::totalSupply);
+      const uint256_t ownerLpBefore =
+        sdk.callViewFunction(context.pair, &ERC20::balanceOf, context.owner);
+      const uint256_t ownerToken0Before =
+        sdk.callViewFunction(context.token0, &ERC20::balanceOf, context.owner);
+      const uint256_t ownerToken1Before =
+        sdk.callViewFunction(context.token1, &ERC20::balanceOf, context.owner);
+      const uint256_t expectedToken1("1000");
+      const uint256_t expectedToken0("500");
+      const uint256_t expectedLiquidity0 = expectedToken0 * supplyBefore / reserve0;
+      const uint256_t expectedLiquidity1 = expectedToken1 * supplyBefore / reserve1;
+      REQUIRE(expectedLiquidity0 == expectedLiquidity1);
+      sdk.callFunction(
+        context.router, &DEXV2Router02::addLiquidity,
+        context.token1, context.token0, expectedToken1, expectedToken1,
+        uint256_t(0), uint256_t(0), context.owner, context.deadline
+      );
+      REQUIRE(
+        sdk.callViewFunction(context.token0, &ERC20::balanceOf, context.owner)
+          == ownerToken0Before - expectedToken0
+      );
+      REQUIRE(
+        sdk.callViewFunction(context.token1, &ERC20::balanceOf, context.owner)
+          == ownerToken1Before - expectedToken1
+      );
+      REQUIRE(
+        sdk.callViewFunction(context.pair, &ERC20::balanceOf, context.owner)
+          == ownerLpBefore + expectedLiquidity0
+      );
+      requireReserveOrderPair(
+        sdk, context, reserve0 + expectedToken0, reserve1 + expectedToken1
+      );
+    }
+
+    SECTION("Reverse-order liquidity respects the second branch") {
+      SDKTestSuite sdk = SDKTestSuite::createNewEnvironment("testReserveOrderReverseLiquiditySecond");
+      ReserveOrderContext context = deployReserveOrderContext(sdk, reserve0, reserve1);
+      const uint256_t ownerToken0Before =
+        sdk.callViewFunction(context.token0, &ERC20::balanceOf, context.owner);
+      const uint256_t ownerToken1Before =
+        sdk.callViewFunction(context.token1, &ERC20::balanceOf, context.owner);
+      const uint256_t expectedToken1("200");
+      const uint256_t expectedToken0("100");
+      sdk.callFunction(
+        context.router, &DEXV2Router02::addLiquidity,
+        context.token1, context.token0, uint256_t("1000"), expectedToken0,
+        uint256_t(0), uint256_t(0), context.owner, context.deadline
+      );
+      REQUIRE(
+        sdk.callViewFunction(context.token0, &ERC20::balanceOf, context.owner)
+          == ownerToken0Before - expectedToken0
+      );
+      REQUIRE(
+        sdk.callViewFunction(context.token1, &ERC20::balanceOf, context.owner)
+          == ownerToken1Before - expectedToken1
+      );
+      requireReserveOrderPair(
+        sdk, context, reserve0 + expectedToken0, reserve1 + expectedToken1
+      );
+    }
+
+    SECTION("Reverse-order slippage rejection rolls back") {
+      SDKTestSuite sdk = SDKTestSuite::createNewEnvironment("testReserveOrderReverseSlippage");
+      ReserveOrderContext context = deployReserveOrderContext(sdk, reserve0, reserve1);
+      const uint256_t ownerToken0Before =
+        sdk.callViewFunction(context.token0, &ERC20::balanceOf, context.owner);
+      const uint256_t ownerToken1Before =
+        sdk.callViewFunction(context.token1, &ERC20::balanceOf, context.owner);
+      // Correct mapping quotes 500 token0 for 1000 token1; 501 must reject.
+      requireReserveOrderRejection("INSUFFICIENT_B_AMOUNT", [&] {
+        sdk.callFunction(
+          context.router, &DEXV2Router02::addLiquidity,
+          context.token1, context.token0, uint256_t("1000"), uint256_t("1000"),
+          uint256_t(0), uint256_t("501"), context.owner, context.deadline
+        );
+      });
+      REQUIRE(
+        sdk.callViewFunction(context.token0, &ERC20::balanceOf, context.owner)
+          == ownerToken0Before
+      );
+      REQUIRE(
+        sdk.callViewFunction(context.token1, &ERC20::balanceOf, context.owner)
+          == ownerToken1Before
+      );
+      requireReserveOrderPair(sdk, context, reserve0, reserve1);
+    }
+
+    SECTION("Equal reserves mask the ordering defect") {
+      SDKTestSuite sdk = SDKTestSuite::createNewEnvironment("testReserveOrderEqualReserves");
+      const uint256_t equal("10000");
+      ReserveOrderContext context = deployReserveOrderContext(sdk, equal, equal);
+      const uint256_t amountIn("1000");
+      const uint256_t expectedOut = reserveOrderAmountOut(amountIn, equal, equal);
+      REQUIRE(expectedOut == uint256_t("906"));
+      std::vector<Address> path = {context.token1, context.token0};
+      sdk.callFunction(
+        context.router, &DEXV2Router02::swapExactTokensForTokens,
+        amountIn, expectedOut, path, context.recipient, context.deadline
+      );
+      REQUIRE(
+        sdk.callViewFunction(context.token0, &ERC20::balanceOf, context.recipient)
+          == expectedOut
+      );
+      requireReserveOrderPair(sdk, context, equal - expectedOut, equal + amountIn);
+    }
+
+    SECTION("Reverse-order quote survives snapshot and reload") {
+      ReserveOrderContext context;
+      std::unique_ptr<Options> options;
+      {
+        SDKTestSuite sdk = SDKTestSuite::createNewEnvironment("testReserveOrderSnapshot");
+        context = deployReserveOrderContext(sdk, reserve0, reserve1);
+        options = std::make_unique<Options>(sdk.getOptions());
+        sdk.saveSnapshot();
+      }
+      SDKTestSuite sdk(*options);
+      REQUIRE(sdk.callViewFunction(context.pair, &DEXV2Pair::token0) == context.token0);
+      REQUIRE(sdk.callViewFunction(context.pair, &DEXV2Pair::token1) == context.token1);
+      requireReserveOrderPair(sdk, context, reserve0, reserve1);
+      context.deadline = std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::system_clock::now().time_since_epoch()
+      ).count() + 60000000;
+      const uint256_t amountIn("1000");
+      const uint256_t expectedOut = reserveOrderAmountOut(amountIn, reserve1, reserve0);
+      std::vector<Address> path = {context.token1, context.token0};
+      sdk.callFunction(
+        context.router, &DEXV2Router02::swapExactTokensForTokens,
+        amountIn, expectedOut, path, context.recipient, context.deadline
+      );
+      REQUIRE(
+        sdk.callViewFunction(context.token0, &ERC20::balanceOf, context.recipient)
+          == expectedOut
+      );
+      requireReserveOrderPair(
+        sdk, context, reserve0 - expectedOut, reserve1 + amountIn
+      );
+    }
+  }
 }
 

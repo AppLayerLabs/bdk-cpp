@@ -98,8 +98,11 @@ std::pair<uint256_t, uint256_t> DEXV2Router02::_addLiquidity(
   } else {
     Utils::safePrint("_addLiquidity: contract exists!");
   }
-  auto reserves = this->callContractViewFunction(pairAddress, &DEXV2Pair::getReserves);
-  const auto& [reserveA, reserveB, timestamp] = reserves;
+  // Read reserves through the library so they are mapped to the caller's
+  // tokenA/tokenB order instead of the pair's canonical token0/token1 order.
+  const auto [reserveA, reserveB] = DEXV2Library::getReserves(
+    this->host_, this->factory_.get(), tokenA, tokenB
+  );
   if (reserveA == 0 && reserveB == 0) {
     amountA = amountADesired;
     amountB = amountBDesired;
