@@ -171,7 +171,14 @@ namespace ABI {
       return calculateOffsetForType<typename T::type>();
     }
     if constexpr (isDynamic<T>()) return 32;
-    if constexpr (isTuple<T>::value) return 32 * std::tuple_size<T>::value;
+    if constexpr (isTuple<T>::value) {
+      // A static tuple occupies its complete inline body in the head. Recurse
+      // so a nested static tuple contributes every member word instead of its
+      // immediate arity; a dynamic member contributes exactly one head word.
+      return []<typename... Ts>(const std::tuple<Ts...>*) constexpr {
+        return (calculateOffsetForType<Ts>() + ... + uint64_t{0});
+      }(static_cast<const T*>(nullptr));
+    }
     return 32;
   }
 

@@ -158,5 +158,29 @@ namespace TEvent {
       REQUIRE(e2.getSelector() != Hash());
     }
   }
+
+  TEST_CASE("Event nonindexed recursive tuple head size", "[unit][contract][abi-recursive-head]") {
+    using Inner = std::tuple<uint256_t, uint256_t>;
+    using S = std::tuple<Inner, uint256_t>;
+    const auto word = [](const uint256_t& value) { return ABI::Encoder::encodeUint(value); };
+    const auto byteWord = [](uint8_t value) {
+      Bytes out(32, 0);
+      out[31] = value;
+      return out;
+    };
+    const auto concat = [](std::initializer_list<Bytes> parts) {
+      Bytes out;
+      for (const Bytes& part : parts) Utils::appendBytes(out, part);
+      return out;
+    };
+    const S value{Inner{uint256_t(1), uint256_t(2)}, uint256_t(3)};
+    const Bytes tail{0x61};
+    const auto params = std::make_tuple(
+      EventParam<S, false>(value), EventParam<Bytes, false>(tail));
+    const Bytes expected = concat({
+      word(uint256_t(1)), word(uint256_t(2)), word(uint256_t(3)),
+      word(uint256_t(0x80)), word(uint256_t(1)), byteWord(0x61)});
+    REQUIRE(ABI::EventEncoder::encodeEventData(params) == expected);
+  }
 }
 

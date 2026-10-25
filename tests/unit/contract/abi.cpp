@@ -2999,4 +2999,63 @@ TEST_CASE("ABI zero-extent dynamic array stays empty", "[unit][contract][abi-arr
     REQUIRE_THROWS_AS(ABI::Decoder::decodeData<Empty>(damaged), std::length_error);
   }
 }
+
+TEST_CASE("ABI recursive static tuple head sizes", "[unit][contract][abi-recursive-head]") {
+  using Inner = std::tuple<uint256_t, uint256_t>;
+  using S = std::tuple<Inner, uint256_t>;
+  const auto word = [](const uint256_t& value) { return ABI::Encoder::encodeUint(value); };
+  const auto byteWord = [](uint8_t value) {
+    Bytes out(32, 0);
+    out[31] = value;
+    return out;
+  };
+  const auto concat = [](std::initializer_list<Bytes> parts) {
+    Bytes out;
+    for (const Bytes& part : parts) Utils::appendBytes(out, part);
+    return out;
+  };
+  const S value{Inner{uint256_t(1), uint256_t(2)}, uint256_t(3)};
+  const Bytes tail{0x61};
+  const Bytes body = concat({
+    word(uint256_t(1)), word(uint256_t(2)), word(uint256_t(3)),
+    word(uint256_t(0x80)), word(uint256_t(1)), byteWord(0x61)});
+
+  SECTION("top-level static tuple and adjacent dynamic value") {
+    const Bytes encoded = ABI::Encoder::encodeData(value, tail);
+    REQUIRE(encoded == body);
+    const auto decoded = ABI::Decoder::decodeData<S, Bytes>(encoded);
+    REQUIRE(std::get<0>(decoded) == value);
+    REQUIRE(std::get<1>(decoded) == tail);
+  }
+
+  SECTION("dynamic tuple body retains local offset base") {
+    using Outer = std::tuple<S, Bytes>;
+    const Outer outer{value, tail};
+    const Bytes expected = concat({word(uint256_t(0x20)), body});
+    REQUIRE(ABI::Encoder::encodeData(outer) == expected);
+  }
+
+  SECTION("vector element body retains local offset base") {
+    using Element = std::tuple<S, Bytes>;
+    const std::vector<Element> elements{{value, tail}};
+    const Bytes expected = concat({
+      word(uint256_t(0x20)), word(uint256_t(1)), word(uint256_t(0x20)), body});
+    REQUIRE(ABI::Encoder::encodeData(elements) == expected);
+  }
+
+  SECTION("wholly static vector and flat tuple keep prior wire") {
+    const std::vector<S> values{value, value};
+    const Bytes staticVector = concat({
+      word(uint256_t(0x20)), word(uint256_t(2)),
+      word(uint256_t(1)), word(uint256_t(2)), word(uint256_t(3)),
+      word(uint256_t(1)), word(uint256_t(2)), word(uint256_t(3))});
+    REQUIRE(ABI::Encoder::encodeData(values) == staticVector);
+
+    const std::tuple<uint256_t, uint256_t, Bytes> flat{uint256_t(1), uint256_t(2), tail};
+    const Bytes flatWire = concat({
+      word(uint256_t(0x20)), word(uint256_t(1)), word(uint256_t(2)),
+      word(uint256_t(0x60)), word(uint256_t(1)), byteWord(0x61)});
+    REQUIRE(ABI::Encoder::encodeData(flat) == flatWire);
+  }
+}
 } // namespace TABI

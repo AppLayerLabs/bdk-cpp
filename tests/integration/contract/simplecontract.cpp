@@ -333,6 +333,132 @@ namespace TSimpleContract {
     CHECK(wrapperPtr->balanceOf(owner) == value * 2);
   }
 
+  class RecursiveHeadProbe final : public DynamicContract {
+  public:
+    using Inner = std::tuple<uint256_t, uint256_t>;
+    using S = std::tuple<Inner, uint256_t>;
+    unsigned calls = 0;
+    RecursiveHeadProbe(const Address& address, const Address& creator)
+      : DynamicContract("RecursiveHeadProbe", address, creator, uint64_t(8080)) {
+      registerContractFunctions();
+    }
+    S roundTrip(const S& value, const Bytes& tail) {
+      ++calls;
+      this->emitEvent("roundTrip", std::make_tuple(
+        EventParam<S, false>(value), EventParam<Bytes, false>(tail)));
+      return value;
+    }
+    void explode(const S& value, const Bytes& tail) {
+      ++calls;
+      this->emitEvent("explode", std::make_tuple(
+        EventParam<S, false>(value), EventParam<Bytes, false>(tail)));
+      throw DynamicException("probe rollback");
+    }
+  private:
+    void registerContractFunctions() override {
+      registerMemberFunctions(
+        std::make_tuple("roundTrip", &RecursiveHeadProbe::roundTrip, FunctionTypes::NonPayable, this),
+        std::make_tuple("explode", &RecursiveHeadProbe::explode, FunctionTypes::NonPayable, this));
+    }
+  };
+
+  TEST_CASE("Native recursive static tuple head admits canonical calldata and event", "[integration][contract][abi-recursive-head]") {
+    struct OfflineChain final : Blockchain {
+      using Blockchain::Blockchain;
+      Storage& storage() { return storage_; }
+    };
+    const std::string root = Utils::getTestDumpPath() + "/recursiveHeadOffline";
+    std::filesystem::remove_all(root);
+    OfflineChain chain(SDKTestSuite::getOptionsForTest(root), "recursive-head-offline");
+    std::unique_ptr<evmc_vm, void(*)(evmc_vm*)> vm(evmc_create_evmone(), evmc_destroy);
+    REQUIRE(vm != nullptr);
+    const Address owner = SDKTestSuite::chainOwnerAccount().address;
+    const Address address = Address(Hex::toBytes("0x0000000000000000000000000000000000000192"));
+    ExecutionContext::Storage slots;
+    ExecutionContext::Accounts accounts;
+    ExecutionContext::Contracts contracts;
+    ExecutionContext::EVMContracts evmContracts;
+    accounts.emplace(owner, NonNullUniquePtr<Account>(uint256_t(1000000), uint64_t(0)));
+    accounts.emplace(address, NonNullUniquePtr<Account>(uint256_t(0), uint64_t(1)));
+    accounts.at(address)->contractType = ContractType::CPP;
+    auto probe = std::make_unique<RecursiveHeadProbe>(address, owner);
+    auto* probePtr = probe.get();
+    contracts.emplace(address, std::move(probe));
+    const auto dispatch = [&](const Bytes& input) -> std::pair<bool, Bytes> {
+      ExecutionContext context = ExecutionContext::Builder()
+        .storage(slots).accounts(accounts).contracts(contracts).evmContracts(evmContracts)
+        .blockGasLimit(1'000'000).blockNumber(1).blockTimestamp(1).txIndex(0)
+        .blockCoinbase(Address{}).txOrigin(owner).blockHash(Hash{}).txHash(Hash{})
+        .chainId(uint256_t(8080)).txGasPrice(uint256_t(0)).build();
+      Gas gas(1'000'000);
+      Bytes result;
+      bool succeeded = false;
+      {
+        ContractHost host(vm.get(), chain.storage(), Hash{}, context);
+        try {
+          EncodedCallMessage msg(owner, address, gas, uint256_t(0), View<Bytes>(input));
+          result = host.execute(msg);
+          succeeded = true;
+        } catch (const std::exception&) {
+          // Failed decode marks this frame for rollback before the member runs.
+        }
+      }
+      return {succeeded, result};
+    };
+    const auto calldata = [](const auto& selector, const Bytes& args) {
+      Bytes input;
+      Utils::appendBytes(input, UintConv::uint32ToBytes(selector.value));
+      input.insert(input.end(), args.begin(), args.end());
+      return input;
+    };
+    const auto word = [](const uint256_t& value) { return ABI::Encoder::encodeUint(value); };
+    const auto byteWord = [](uint8_t value) {
+      Bytes out(32, 0);
+      out[31] = value;
+      return out;
+    };
+    const auto concat = [](std::initializer_list<Bytes> parts) {
+      Bytes out;
+      for (const Bytes& part : parts) Utils::appendBytes(out, part);
+      return out;
+    };
+    const RecursiveHeadProbe::Inner inner{uint256_t(1), uint256_t(2)};
+    const RecursiveHeadProbe::S value{inner, uint256_t(3)};
+    const Bytes tail{0x61};
+    const Bytes canonicalArgs = concat({
+      word(uint256_t(1)), word(uint256_t(2)), word(uint256_t(3)),
+      word(uint256_t(0x80)), word(uint256_t(1)), byteWord(0x61)});
+    const auto selector = ABI::FunctorEncoder::encode<RecursiveHeadProbe::S, Bytes>("roundTrip");
+    const Bytes input = calldata(selector, canonicalArgs);
+
+    // A noncanonical offset into the head and a truncated tail both fail before invocation.
+    Bytes badOffset = canonicalArgs;
+    badOffset[31 + 3 * 32] = 0x60;
+    CHECK_FALSE(dispatch(calldata(selector, badOffset)).first);
+    CHECK(probePtr->calls == 0);
+    Bytes truncated = canonicalArgs;
+    truncated.resize(truncated.size() - 1);
+    CHECK_FALSE(dispatch(calldata(selector, truncated)).first);
+    CHECK(probePtr->calls == 0);
+
+    // Canonical input commits: independent decode of the return and the event body.
+    const auto [accepted, returned] = dispatch(input);
+    REQUIRE(accepted);
+    REQUIRE(probePtr->calls == 1);
+    REQUIRE(returned == concat({
+      word(uint256_t(1)), word(uint256_t(2)), word(uint256_t(3))}));
+    const auto decoded = ABI::Decoder::decodeData<RecursiveHeadProbe::S>(returned);
+    REQUIRE(std::get<0>(decoded) == value);
+    REQUIRE(chain.storage().events().getEvents({}, 100).size() == 1);
+    REQUIRE(chain.storage().events().getEvents({}, 100).back().getData() == canonicalArgs);
+
+    // A body failure rolls the call counter and event frame back.
+    const auto explodeSelector = ABI::FunctorEncoder::encode<RecursiveHeadProbe::S, Bytes>("explode");
+    CHECK_FALSE(dispatch(calldata(explodeSelector, canonicalArgs)).first);
+    CHECK(probePtr->calls == 1);
+    CHECK(chain.storage().events().getEvents({}, 100).size() == 1);
+  }
+
   TEST_CASE("SimpleContract class", "[integration][contract][simplecontract]") {
     SECTION("SimpleContract creation and dump") {
       Address simpleContract;
