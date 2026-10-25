@@ -1518,3 +1518,159 @@ TEST_CASE("Transient storage real TSTORE clears on successful root finalization"
   CHECK(env.storage.empty());
 }
 
+TEST_CASE("EVM TLOAD retrieval fault poisons the whole body without a partial word",
+          "[unit][contract][transient-journal]") {
+  using namespace TTransientJournal;
+  if constexpr (!HasTransientFaultHooks<ExecutionContext>) {
+    SUCCEED("baseline has no transient fault-injection seam");
+    return;
+  }
+  MockedEnvironment env;
+  const Address contract = bytes::hex("0x95000000000000000000000000000000000000d1");
+  const evmc::bytes32 slot{};
+
+  // TLOAD(0); MSTORE(0); RETURN(32)
+  const Bytes runtime{
+    0x60, 0x00, 0x5c,
+    0x60, 0x00, 0x52,
+    0x60, 0x20, 0x60, 0x00, 0xf3
+  };
+  installEvm(env, contract, runtime);
+  env.executor.set_transient_storage(addressOf(contract), slot, word(7));
+
+  // Arm the fault only for the EVM frame's TLOAD. The callback must not let a
+  // zero word masquerade as a successful read: the whole body is poisoned.
+  armTransientFault(env.context, retrieveFault);
+  Gas gas(1'000'000);
+  EncodedCallMessage message(ORIGIN_ADDRESS, contract, gas, uint256_t(0), Bytes{});
+  CHECK_THROWS_AS(env.executor.execute(message), DynamicException);
+  CHECK(hasTransientFault(env.context));
+  CHECK(env.executor.get_transient_storage(addressOf(contract), slot) == word(7));
+  CHECK(env.storage.empty());
+
+  env.context.revert();
+  CHECK_FALSE(hasTransientFault(env.context));
+  CHECK(env.executor.get_transient_storage(addressOf(contract), slot) == evmc::bytes32{});
+}
+
+TEST_CASE("EVM TSTORE journal-push fault poisons the whole body without a partial write",
+          "[unit][contract][transient-journal]") {
+  using namespace TTransientJournal;
+  if constexpr (!HasTransientFaultHooks<ExecutionContext>) {
+    SUCCEED("baseline has no transient fault-injection seam");
+    return;
+  }
+  MockedEnvironment env;
+  const Address contract = bytes::hex("0x95000000000000000000000000000000000000e1");
+  const evmc::bytes32 slot{};
+
+  // TSTORE(0, 1); STOP
+  const Bytes runtime{0x60, 0x01, 0x60, 0x00, 0x5d, 0x00};
+  installEvm(env, contract, runtime);
+  env.executor.set_transient_storage(addressOf(contract), slot, word(7));
+
+  // The failure happens before the undo record is installed. The previous word
+  // must survive and the native fault must poison the body.
+  armTransientFault(env.context, journalPushFault);
+  Gas gas(1'000'000);
+  EncodedCallMessage message(ORIGIN_ADDRESS, contract, gas, uint256_t(0), Bytes{});
+  CHECK_THROWS_AS(env.executor.execute(message), DynamicException);
+  CHECK(hasTransientFault(env.context));
+  CHECK(env.executor.get_transient_storage(addressOf(contract), slot) == word(7));
+  CHECK(env.storage.empty());
+
+  env.context.revert();
+  CHECK_FALSE(hasTransientFault(env.context));
+  CHECK(env.executor.get_transient_storage(addressOf(contract), slot) == evmc::bytes32{});
+}
+
+TEST_CASE("Transient storage DELEGATECALL revert restores an overwritten parent entry",
+          "[unit][contract][transient-journal]") {
+  using namespace TTransientJournal;
+  MockedEnvironment env;
+  const Address parent = bytes::hex("0x95000000000000000000000000000000000000b1");
+  const Address codeOwner = bytes::hex("0x95000000000000000000000000000000000000b2");
+  const evmc::bytes32 slot{};
+  const evmc::bytes32 newSlot = word(1);
+
+  // The delegated child overwrites the parent's existing word and also creates
+  // a new entry, then reverts. Both changes must be undone in the parent frame.
+  const Bytes childRuntime{
+    0x60, 0x09, 0x60, 0x00, 0x5d, // TSTORE(0, 9)
+    0x60, 0x05, 0x60, 0x01, 0x5d, // TSTORE(1, 5)
+    0x60, 0x00, 0x60, 0x00, 0xfd  // REVERT(0, 0)
+  };
+  // TSTORE(0, 7); DELEGATECALL(codeOwner); TLOAD(0); MSTORE(0); RETURN(32)
+  Bytes parentRuntime;
+  appendBytes(parentRuntime, Bytes{0x60, 0x07, 0x60, 0x00, 0x5d});
+  appendBytes(parentRuntime, Bytes{0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00});
+  pushAddress(parentRuntime, codeOwner);
+  appendBytes(parentRuntime, Bytes{0x61, 0xff, 0xff, 0xf4, 0x50});
+  appendBytes(parentRuntime, Bytes{0x60, 0x00, 0x5c, 0x60, 0x00, 0x52});
+  appendBytes(parentRuntime, Bytes{0x60, 0x20, 0x60, 0x00, 0xf3});
+  installEvm(env, parent, parentRuntime);
+  installEvm(env, codeOwner, childRuntime);
+
+  Gas gas(2'000'000);
+  EncodedCallMessage message(ORIGIN_ADDRESS, parent, gas, uint256_t(0), Bytes{});
+  const Bytes output = env.executor.execute(message);
+  REQUIRE(output.size() == 32);
+  CHECK(output.back() == 0x07); // Parent observes its own restored word.
+  for (size_t i = 0; i + 1 < output.size(); ++i) {
+    CHECK(output[i] == 0x00);
+  }
+  CHECK(env.executor.get_transient_storage(addressOf(parent), slot) == word(7));
+  CHECK(env.executor.get_transient_storage(addressOf(parent), newSlot) == evmc::bytes32{});
+  CHECK(env.executor.get_transient_storage(addressOf(codeOwner), slot) == evmc::bytes32{});
+  CHECK(env.storage.empty());
+
+  env.context.revert();
+  CHECK(env.executor.get_transient_storage(addressOf(parent), slot) == evmc::bytes32{});
+}
+
+TEST_CASE("Transient storage successful child commit stays revertible by the enclosing frame",
+          "[unit][contract][transient-journal]") {
+  using namespace TTransientJournal;
+  MockedEnvironment env;
+  const Address parent = bytes::hex("0x95000000000000000000000000000000000000c1");
+  const Address codeOwner = bytes::hex("0x95000000000000000000000000000000000000c2");
+  const evmc::bytes32 slot{};
+
+  const Bytes childRuntime{
+    0x60, 0x09, 0x60, 0x00, 0x5d, // TSTORE(0, 9)
+    0x00                          // STOP (successful child)
+  };
+  // TSTORE(0, 7); DELEGATECALL(codeOwner); TLOAD(0); MSTORE(0); RETURN(32)
+  Bytes parentRuntime;
+  appendBytes(parentRuntime, Bytes{0x60, 0x07, 0x60, 0x00, 0x5d});
+  appendBytes(parentRuntime, Bytes{0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00});
+  pushAddress(parentRuntime, codeOwner);
+  appendBytes(parentRuntime, Bytes{0x61, 0xff, 0xff, 0xf4, 0x50});
+  appendBytes(parentRuntime, Bytes{0x60, 0x00, 0x5c, 0x60, 0x00, 0x52});
+  appendBytes(parentRuntime, Bytes{0x60, 0x20, 0x60, 0x00, 0xf3});
+  installEvm(env, parent, parentRuntime);
+  installEvm(env, codeOwner, childRuntime);
+
+  env.executor.set_transient_storage(addressOf(parent), slot, word(3));
+  auto enclosing = env.context.checkpoint();
+
+  Gas gas(2'000'000);
+  EncodedCallMessage message(ORIGIN_ADDRESS, parent, gas, uint256_t(0), Bytes{});
+  const Bytes output = env.executor.execute(message);
+  REQUIRE(output.size() == 32);
+  CHECK(output.back() == 0x09); // The successful delegated write overwrote 7.
+  CHECK(env.executor.get_transient_storage(addressOf(parent), slot) == word(9));
+  CHECK(env.executor.get_transient_storage(addressOf(codeOwner), slot) == evmc::bytes32{});
+
+  // The child committed into the parent frame, but the enclosing revert must
+  // still undo both writes and restore the pre-frame word.
+  enclosing.revert();
+  CHECK(env.executor.get_transient_storage(addressOf(parent), slot) == word(3));
+  CHECK(env.executor.get_transient_storage(addressOf(codeOwner), slot) == evmc::bytes32{});
+  CHECK(env.storage.empty());
+  CHECK_FALSE(hasTransientFault(env.context));
+
+  env.context.revert();
+  CHECK(env.executor.get_transient_storage(addressOf(parent), slot) == evmc::bytes32{});
+}
+
