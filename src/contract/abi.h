@@ -1268,31 +1268,15 @@ namespace ABI {
     std::array<ElementType, N> TypeDecoder<std::array<ElementType, N>>::decode(
         const View<Bytes>& bytes, uint64_t& index, DecodeContext& context) {
       context.checkFrame(bytes);
-      constexpr bool dynamicArray = isDynamic<std::array<ElementType, N>>();
       size_t arrayStart;
-      bool outOfLine = false;
-      if constexpr (dynamicArray) {
+      if constexpr (isDynamic<std::array<ElementType, N>>())
         arrayStart = readOffset(bytes, index, context);
-        outOfLine = true;
-      } else {
+      else {
         requireRange(bytes, index, 0);
-        const size_t leading = readSizeWord(bytes, index, context);
-        if (leading == N) {
-          arrayStart = static_cast<size_t>(index);
-        } else if constexpr (!isDynamic<ElementType>()) {
-          // Historical std::array wire: the head word is a T[] offset whose
-          // target begins with the element count. The current inline wire
-          // keeps precedence whenever the leading word already equals N.
-          if (leading % 32 != 0 || leading < 32)
-            throw std::length_error("ABI array body is unaligned or overlaps its head");
-          arrayStart = leading;
-          outOfLine = true;
-          index = static_cast<uint64_t>(static_cast<size_t>(index) + 32);
-        } else {
-          arrayStart = static_cast<size_t>(index);
-        }
+        arrayStart = static_cast<size_t>(index);
       }
-      if (arrayStart % 32 != 0 || (outOfLine && arrayStart < 32))
+      if (arrayStart % 32 != 0 ||
+          (isDynamic<std::array<ElementType, N>>() && arrayStart < 32))
         throw std::length_error("ABI array body is unaligned or overlaps its head");
       const size_t arrayLength = readSizeWord(bytes, arrayStart, context);
       if (arrayLength != N) throw std::length_error("Array length does not match the expected size");
@@ -1317,15 +1301,13 @@ namespace ABI {
       for (size_t i = 0; i < N; ++i) {
         retArray[i] = decodeValue<ElementType>(view, newIndex, context);
       }
-      if constexpr (!dynamicArray) {
-        if (!outOfLine) {
-          const size_t frameBegin = context.rootOffset(bytes);
-          const size_t reached = context.currentEnd() - frameBegin;
-          const size_t used = std::max(checkedSum(elementBase, static_cast<size_t>(newIndex)), reached) - arrayStart;
-          const size_t bodyBytes = checkedProduct(checkedSum(used, 31) / 32, 32);
-          requireRange(bytes, arrayStart, bodyBytes);
-          index = arrayStart + bodyBytes;
-        }
+      if constexpr (!isDynamic<std::array<ElementType, N>>()) {
+        const size_t frameBegin = context.rootOffset(bytes);
+        const size_t reached = context.currentEnd() - frameBegin;
+        const size_t used = std::max(checkedSum(elementBase, static_cast<size_t>(newIndex)), reached) - arrayStart;
+        const size_t bodyBytes = checkedProduct(checkedSum(used, 31) / 32, 32);
+        requireRange(bytes, arrayStart, bodyBytes);
+        index = arrayStart + bodyBytes;
       }
       return retArray;
     };
