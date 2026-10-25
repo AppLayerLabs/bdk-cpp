@@ -143,6 +143,13 @@ Bytes EvmContractExecutor::executeEvmcMessage(evmc_vm* vm, const evmc_host_inter
 
   gas = Gas(result.gas_left);
 
+  // A transient journal/retrieval failure is a native fault: poison the whole
+  // body rather than letting a nested EVMC_REVERT look like an ordinary
+  // contract failure that the enclosing frame could catch and continue from.
+  if (context_.hasTransientFault()) {
+    throw DynamicException("EVM transient storage journal failure");
+  }
+
   if (violation.violated) {
     throw DynamicException("Read-only EVM frame attempted a state change");
   }
@@ -399,7 +406,15 @@ evmc_access_status EvmContractExecutor::access_storage(const evmc::address& addr
 }
 
 evmc::bytes32 EvmContractExecutor::get_transient_storage(const evmc::address &addr, const evmc::bytes32 &key) const noexcept {
-  return getAndThen(transientStorage_, StorageKeyView(addr, key), [] (const auto& result) { return bytes::cast<evmc_bytes32>(result); });
+  try {
+    return bytes::cast<evmc::bytes32>(context_.retrieveTransient(addr, key));
+  } catch (...) {
+    // The EVMC ABI cannot throw, so report a zero word here but latch a native
+    // fault; executeEvmcMessage turns it into a whole-body failure, so an
+    // internal retrieval error can never masquerade as a successful TLOAD(0).
+    context_.latchTransientFault();
+    return evmc::bytes32{};
+  }
 }
 
 void EvmContractExecutor::set_transient_storage(const evmc::address &addr, const evmc::bytes32 &key, const evmc::bytes32 &value) noexcept {
@@ -407,11 +422,13 @@ void EvmContractExecutor::set_transient_storage(const evmc::address &addr, const
     latchStaticViolation();
     return;
   }
-  // TODO: This also must be controlled by transactions
   try {
-    transientStorage_.emplace(StorageKeyView{addr, key}, value);
+    context_.storeTransient(addr, key, value);
   } catch (...) {
-    latchStaticViolation();
+    // The context installs the undo record before mutating, so a failure here
+    // leaves the previous word intact. Latch a native whole-body fault instead
+    // of reporting a successful TSTORE across the nonthrowing C ABI.
+    context_.latchTransientFault();
   }
 }
 
@@ -433,51 +450,69 @@ evmc::Result EvmContractExecutor::call(const evmc_message& msg) noexcept {
   Gas gas(msg.gas);
   const uint256_t value = EVMCConv::evmcUint256ToUint256(msg.value);
 
-  const auto process = [&] (auto& msg) {
-    try {
-      const auto output = messageHandler_.onMessage(msg);
+  // Every EVMC child frame owns a checkpoint over the shared transaction
+  // journal, exactly like a nested MessageDispatcher message. A successful
+  // frame commits so its writes remain revertible by the enclosing frame; any
+  // failed frame (revert, out of gas, native fault) restores every journaled
+  // mutation - transient words included - before evmone observes the result.
+  // This boundary is required because a host may be driven without the
+  // dispatcher (direct executor use), while production frames get the same
+  // ordering through the nested dispatcher checkpoint.
+  auto checkpoint = context_.checkpoint();
+  evmc::Result result = [&] () -> evmc::Result {
+    const auto process = [&] (auto& msg) -> evmc::Result {
+      try {
+        const auto output = messageHandler_.onMessage(msg);
 
-      if constexpr (concepts::CreateMessage<decltype(msg)>) {
-        return evmc::Result(EVMC_SUCCESS, int64_t(gas), 0, bytes::cast<evmc_address>(output));
-      } else {
-        return evmc::Result(EVMC_SUCCESS, int64_t(gas), 0, output.data(), output.size());
+        if constexpr (concepts::CreateMessage<decltype(msg)>) {
+          return evmc::Result(EVMC_SUCCESS, int64_t(gas), 0, bytes::cast<evmc_address>(output));
+        } else {
+          return evmc::Result(EVMC_SUCCESS, int64_t(gas), 0, output.data(), output.size());
+        }
+      } catch (const OutOfGas&) {
+        // TODO: ExecutionReverted exception is important
+        return evmc::Result(EVMC_OUT_OF_GAS);
+      } catch (const VMExecutionError& err) {
+        if (!deepestError_) {
+          // Make sure that if C++ throws VMExecutionError, we store it so if there is another EVM on top of this call
+          // it can access the true deepest error.
+          deepestError_ = std::make_unique<VMExecutionError>(err);
+        }
+        return evmc::Result(EVMC_REVERT, int64_t(gas), 0, err.data().data(), err.data().size());
+      } catch (const std::exception& err) {
+        Bytes output;
+        if (err.what() != nullptr) {
+          output = ABI::Encoder::encodeError(err.what()); // TODO: this may throw...
+        }
+        return evmc::Result(EVMC_REVERT, int64_t(gas), 0, output.data(), output.size());
       }
-    } catch (const OutOfGas&) {
-      // TODO: ExecutionReverted exception is important
-      return evmc::Result(EVMC_OUT_OF_GAS);
-    } catch (const VMExecutionError& err) {
-      if (!deepestError_) {
-        // Make sure that if C++ throws VMExecutionError, we store it so if there is another EVM on top of this call
-        // it can access the true deepest error.
-        deepestError_ = std::make_unique<VMExecutionError>(err);
-      }
-      return evmc::Result(EVMC_REVERT, int64_t(gas), 0, err.data().data(), err.data().size());
-    } catch (const std::exception& err) {
-      Bytes output;
-      if (err.what() != nullptr) {
-        output = ABI::Encoder::encodeError(err.what()); // TODO: this may throw...
-      }
-      return evmc::Result(EVMC_REVERT, int64_t(gas), 0, output.data(), output.size());
+    };
+    if (msg.kind == EVMC_DELEGATECALL) {
+      EncodedDelegateCallMessage encodedMessage(msg.sender, msg.recipient, gas, value, View<Bytes>(msg.input_data, msg.input_size), msg.code_address);
+      return process(encodedMessage);
+    } else if (msg.kind == EVMC_CALL && (msg.flags & EVMC_STATIC) != 0) {
+      EncodedStaticCallMessage encodedMessage(msg.sender, msg.recipient, gas, View<Bytes>(msg.input_data, msg.input_size));
+      return process(encodedMessage);
+    } else if (msg.kind == EVMC_CALL) {
+      EncodedCallMessage encodedMessage(msg.sender, msg.recipient, gas, value, View<Bytes>(msg.input_data, msg.input_size));
+      return process(encodedMessage);
+    } else if (msg.kind == EVMC_CREATE) {
+      EncodedCreateMessage encodedMessage(msg.sender, gas, value, View<Bytes>(msg.input_data, msg.input_size));
+      return process(encodedMessage);
+    } else if (msg.kind == EVMC_CREATE2) {
+      EncodedSaltCreateMessage encodedMessage(msg.sender, gas, value, View<Bytes>(msg.input_data, msg.input_size), msg.create2_salt);
+      return process(encodedMessage);
     }
-  };
-  if (msg.kind == EVMC_DELEGATECALL) {
-    EncodedDelegateCallMessage encodedMessage(msg.sender, msg.recipient, gas, value, View<Bytes>(msg.input_data, msg.input_size), msg.code_address);
-    return process(encodedMessage);
-  } else if (msg.kind == EVMC_CALL && (msg.flags & EVMC_STATIC) != 0) {
-    EncodedStaticCallMessage encodedMessage(msg.sender, msg.recipient, gas, View<Bytes>(msg.input_data, msg.input_size));
-    return process(encodedMessage);
-  } else if (msg.kind == EVMC_CALL) {
-    EncodedCallMessage encodedMessage(msg.sender, msg.recipient, gas, value, View<Bytes>(msg.input_data, msg.input_size));
-    return process(encodedMessage);
-  } else if (msg.kind == EVMC_CREATE) {
-    EncodedCreateMessage encodedMessage(msg.sender, gas, value, View<Bytes>(msg.input_data, msg.input_size));
-    return process(encodedMessage);
-  } else if (msg.kind == EVMC_CREATE2) {
-    EncodedSaltCreateMessage encodedMessage(msg.sender, gas, value, View<Bytes>(msg.input_data, msg.input_size), msg.create2_salt);
-    return process(encodedMessage);
-  }
 
-  return evmc::Result(EVMC_FAILURE);
+    return evmc::Result(EVMC_FAILURE);
+  }();
+
+  if (result.status_code == EVMC_SUCCESS) {
+    checkpoint.commit();
+  } else {
+    checkpoint.revert();
+  }
+  return result;
   } catch (...) {
     // This EVMC callback is noexcept, including message construction and
     // failure encoding paths. A failure status lets the VM unwind its frame.

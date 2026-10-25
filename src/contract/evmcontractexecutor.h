@@ -36,10 +36,10 @@ class EvmContractExecutor : public evmc::Host {
 public:
   EvmContractExecutor(
     AnyEncodedMessageHandler messageHandler, ExecutionContext& context, evmc_vm *vm, IndexingMode indexingMode)
-      : messageHandler_(messageHandler), context_(context), vm_(vm), transientStorage_(), depth_(0), indexingMode_(indexingMode), deepestError_(nullptr) {}
+      : messageHandler_(messageHandler), context_(context), vm_(vm), depth_(0), indexingMode_(indexingMode), deepestError_(nullptr) {}
 
   EvmContractExecutor(ExecutionContext& context, evmc_vm *vm, IndexingMode indexingMode)
-      : context_(context), vm_(vm), transientStorage_(), depth_(0), indexingMode_(indexingMode), deepestError_(nullptr) {}
+      : context_(context), vm_(vm), depth_(0), indexingMode_(indexingMode), deepestError_(nullptr) {}
 
   void setMessageHandler(AnyEncodedMessageHandler messageHandler) { messageHandler_ = messageHandler; }
 
@@ -132,7 +132,6 @@ private:
   AnyEncodedMessageHandler messageHandler_;
   ExecutionContext& context_;
   evmc_vm *vm_;
-  boost::unordered_flat_map<StorageKey, Hash, SafeHash, SafeCompare> transientStorage_;
   IndexingMode indexingMode_;
   uint64_t depth_;
   std::unique_ptr<VMExecutionError> deepestError_;

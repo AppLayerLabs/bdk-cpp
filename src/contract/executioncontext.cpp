@@ -155,6 +155,43 @@ Hash ExecutionContext::retrieve(View<Address> addr, View<Hash> slot) const {
   return (iterator == storage_.end()) ? Hash() : iterator->second;
 }
 
+void ExecutionContext::storeTransient(View<Address> addr, View<Hash> slot, View<Hash> data) {
+  requireMutable();
+  const StorageKey key(addr, slot);
+  const Hash value(data);
+
+  const auto iterator = transientStorage_.find(key);
+  const bool existed = iterator != transientStorage_.end();
+  const Hash previous = existed ? iterator->second : Hash();
+
+  // Install the undo record before mutating. If either the journal entry or
+  // the map assignment throws, the map is still at its previous value and no
+  // partial successful write can be observed or reported by the EVMC layer.
+  auto undo = transactional::BasicTransactional(transientStorage_,
+    [key, existed, previous](TransientStorage& transient) noexcept {
+      if (existed) {
+        transient.insert_or_assign(key, previous);
+      } else {
+        transient.erase(key);
+      }
+    });
+  transactions_.push(transactional::AnyTransactional(std::move(undo)));
+
+  try {
+    transientStorage_.insert_or_assign(key, value);
+  } catch (...) {
+    // The write did not land; discard the now-unused undo record so a later
+    // checkpoint cannot roll back an unrelated successful write.
+    transactions_.pop();
+    throw;
+  }
+}
+
+Hash ExecutionContext::retrieveTransient(View<Address> addr, View<Hash> slot) const {
+  const auto iterator = transientStorage_.find(StorageKeyView(addr, slot));
+  return (iterator == transientStorage_.end()) ? Hash() : iterator->second;
+}
+
 void ExecutionContext::commit() {
   requireMutable();
   while (!transactions_.empty()) {
@@ -162,6 +199,10 @@ void ExecutionContext::commit() {
     transactions_.pop();
   }
   events_.clear();
+  // Root finalization: transient words must not survive into another
+  // transaction or a reused execution context.
+  transientStorage_.clear();
+  transientFault_.store(false, std::memory_order_relaxed);
 }
 
 void ExecutionContext::revert() {
@@ -170,6 +211,10 @@ void ExecutionContext::revert() {
     transactions_.pop(); // transactions revert on destructor (by default)
   }
   events_.clear();
+  // Even if a journal record was missing or the map was populated outside the
+  // journal, a failed root finalization leaves no transient state behind.
+  transientStorage_.clear();
+  transientFault_.store(false, std::memory_order_relaxed);
 }
 
 ExecutionContext::Checkpoint ExecutionContext::checkpoint() {

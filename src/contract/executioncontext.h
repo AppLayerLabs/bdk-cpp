@@ -1,6 +1,7 @@
 #ifndef BDK_EXECUTIONCONTEXT_H
 #define BDK_EXECUTIONCONTEXT_H
 
+#include <atomic>
 #include <stack>
 #include "utils/dynamicexception.h"
 #include "utils/hash.h"
@@ -14,6 +15,11 @@
 class ExecutionContext {
 public:
   using Storage = boost::unordered_flat_map<StorageKey, Hash, SafeHash, SafeCompare>;
+  // EIP-1153 words are transaction-scoped: they live only in this context and
+  // are never handed to State/Storage persistence. Mutations share the same
+  // checkpoint journal as persistent storage so nested frames roll back in
+  // order, and the whole map is cleared on root commit and root abort.
+  using TransientStorage = boost::unordered_flat_map<StorageKey, Hash, SafeHash, SafeCompare>;
   using Accounts = boost::unordered_flat_map<Address, NonNullUniquePtr<Account>, SafeHash, SafeCompare>;
   using Contracts = boost::unordered_flat_map<Address, std::unique_ptr<BaseContract>, SafeHash, SafeCompare>;
 
@@ -114,6 +120,14 @@ public:
 
   bool isReadOnly() const noexcept { return capability_->readOnly.load(std::memory_order_relaxed); }
 
+  // A transient journal/retrieval failure is a native execution fault, not an
+  // EVM-level revert: it must poison the whole body instead of being
+  // observable as a successful TSTORE/TLOAD. The flag lives on the context so
+  // every executor view sharing this transaction observes it.
+  void latchTransientFault() const noexcept { transientFault_.store(true, std::memory_order_relaxed); }
+
+  bool hasTransientFault() const noexcept { return transientFault_.load(std::memory_order_relaxed); }
+
   void requireMutable() const {
     capability_->requireMutable();
   }
@@ -127,6 +141,14 @@ public:
   void store(View<Address> addr, View<Hash> slot, View<Hash> data);
 
   Hash retrieve(View<Address> addr, View<Hash> slot) const;
+
+  // Overwrite-capable transient write. The previous existence/value is
+  // captured before mutation and the undo record is installed before the map
+  // changes, so an allocation or journal failure cannot leave a partial,
+  // unjournaled word behind.
+  void storeTransient(View<Address> addr, View<Hash> slot, View<Hash> data);
+
+  Hash retrieveTransient(View<Address> addr, View<Hash> slot) const;
 
   void commit();
 
@@ -151,6 +173,8 @@ private:
   uint256_t txGasPrice_;
   size_t eventIndex_ = 0;
   std::vector<Event> events_;
+  TransientStorage transientStorage_;
+  mutable std::atomic<bool> transientFault_{false};
   std::stack<transactional::AnyTransactional> transactions_;
   std::shared_ptr<ExecutionCapabilityState> capability_ = std::make_shared<ExecutionCapabilityState>();
 };
