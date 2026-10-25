@@ -7,6 +7,7 @@ if(BUILD_TESTS)
   )
   list(APPEND TESTS_SOURCES
     ${CMAKE_SOURCE_DIR}/tests/sdktestsuite.cpp
+    ${CMAKE_SOURCE_DIR}/tests/contract/precompiles.cpp
   )
 
   list(APPEND TESTS_SOURCES

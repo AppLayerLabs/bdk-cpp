@@ -261,6 +261,13 @@ Bytes ecCall(const Bytes& input, uint64_t gasLimit = 3000) {
   return precompiles::ecrecover(input, gas);
 }
 
+Bytes ecCallTracked(const Bytes& input, uint256_t& gasLeft, uint64_t gasLimit = 3000) {
+  Gas gas(gasLimit);
+  const Bytes output = precompiles::ecrecover(input, gas);
+  gasLeft = uint256_t(gas);
+  return output;
+}
+
 } // namespace
 
 TEST_CASE("ECRECOVER fixed 128-byte input window (integration)",
@@ -286,24 +293,32 @@ TEST_CASE("ECRECOVER fixed 128-byte input window (integration)",
 
   SECTION("dirty full-width v is rejected instead of narrowed") {
     const Bytes dirtyV = Utils::makeBytes(bytes::hex("0x010000000000000000000000000000000000000000000000000000000000001c"));
-    const Bytes output = ecCall(ecJoin({EC_HASH, dirtyV, EC_R, EC_S}));
+    uint256_t gasLeft = 1;
+    const Bytes output = ecCallTracked(ecJoin({EC_HASH, dirtyV, EC_R, EC_S}), gasLeft);
     REQUIRE(output.empty());
     REQUIRE(output.size() == 0);
+    REQUIRE(gasLeft == 0);
   }
 
   SECTION("invalid v words are rejected") {
     for (const auto& v : std::vector<uint256_t>{uint256_t(0), uint256_t(1), uint256_t(26),
                                                 uint256_t(29), uint256_t(255), uint256_t(256)}) {
-      REQUIRE(ecCall(ecJoin({EC_HASH, ecWord(v), EC_R, EC_S})).empty());
+      uint256_t gasLeft = 1;
+      REQUIRE(ecCallTracked(ecJoin({EC_HASH, ecWord(v), EC_R, EC_S}), gasLeft).empty());
+      REQUIRE(gasLeft == 0);
     }
   }
 
   SECTION("zero and out-of-range r and s are rejected") {
     for (const auto& r : std::vector<uint256_t>{uint256_t(0), n, n + 1}) {
-      REQUIRE(ecCall(ecJoin({EC_HASH, EC_V28, ecWord(r), EC_S})).empty());
+      uint256_t gasLeft = 1;
+      REQUIRE(ecCallTracked(ecJoin({EC_HASH, EC_V28, ecWord(r), EC_S}), gasLeft).empty());
+      REQUIRE(gasLeft == 0);
     }
     for (const auto& s : std::vector<uint256_t>{uint256_t(0), n, n + 1}) {
-      REQUIRE(ecCall(ecJoin({EC_HASH, EC_V28, EC_R, ecWord(s)})).empty());
+      uint256_t gasLeft = 1;
+      REQUIRE(ecCallTracked(ecJoin({EC_HASH, EC_V28, EC_R, ecWord(s)}), gasLeft).empty());
+      REQUIRE(gasLeft == 0);
     }
   }
 
@@ -325,15 +340,38 @@ TEST_CASE("ECRECOVER fixed 128-byte input window (integration)",
   }
 
   SECTION("failed recovery returns empty returndata") {
-    Bytes failingR;
-    for (uint256_t candidate = 1; candidate < 1000; ++candidate) {
-      if (!Secp256k1::recover(Secp256k1::makeSig(candidate, uint256_t(1), 0), Hash(EC_HASH))) {
-        failingR = ecWord(candidate);
-        break;
-      }
-    }
-    REQUIRE_FALSE(failingR.empty());
-    REQUIRE(ecCall(ecJoin({EC_HASH, EC_V27, failingR, ecWord(uint256_t(1))})).empty());
+    // x = 5 is not on secp256k1 (5^3 + 7 = 132 is a quadratic non-residue),
+    // so recid 0 with r = 5 has no recoverable point and must return empty bytes.
+    const Bytes failingR = ecWord(uint256_t(5));
+    uint256_t gasLeft = 1;
+    const Bytes output = ecCallTracked(ecJoin({EC_HASH, EC_V27, failingR, ecWord(uint256_t(1))}), gasLeft);
+    REQUIRE(output.empty());
+    REQUIRE(output.size() == 0);
+    REQUIRE(gasLeft == 0);
+  }
+
+  SECTION("partial window right-pads to an independent literal address") {
+    // Independent vector: R = G, hash = 0x68, v = 27, r = Gx and s = Gx + 0x68.
+    // Recovery yields Q = G, whose address is the private-key-1 address below.
+    // s ends in 0x00, so truncating the last byte and right-padding restores the
+    // same 128-byte window and therefore the same literal address.
+    const Bytes gx = Utils::makeBytes(bytes::hex("0x79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"));
+    const Bytes gs = Utils::makeBytes(bytes::hex("0x79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81800"));
+    const Bytes hash = Utils::makeBytes(bytes::hex("0x0000000000000000000000000000000000000000000000000000000000000068"));
+    const Bytes fullWindow = ecJoin({hash, EC_V27, gx, gs});
+    REQUIRE(fullWindow.size() == 128);
+    REQUIRE(fullWindow.back() == Byte(0));
+    const Bytes partial(fullWindow.begin(), fullWindow.end() - 1);
+    REQUIRE(partial.size() == 127);
+    const Bytes expected = Utils::makeBytes(bytes::hex("0x0000000000000000000000007e5f4552091a69125d5dfcb7b8c2659029395bdf"));
+    uint256_t gasLeft = 1;
+    const Bytes output = ecCallTracked(partial, gasLeft);
+    REQUIRE(output.size() == 32);
+    REQUIRE(output == expected);
+    REQUIRE(gasLeft == 0);
+    Gas fullGas(3000);
+    REQUIRE(precompiles::ecrecover(fullWindow, fullGas) == expected);
+    REQUIRE(uint256_t(fullGas) == 0);
   }
 
   SECTION("short inputs are right-zero-padded and trailing bytes are ignored") {
@@ -470,6 +508,10 @@ TEST_CASE("ECRECOVER raw CALL and STATICCALL distinguish invalid returndata",
   // state; it is not reported as a successful invalid-signature result.
   const auto low = run(sdk, vm.get(), false, window, 22'000, 7);
   REQUIRE_FALSE(low.succeeded);
+  // The outer call consumes its whole gas budget: 21,000 intrinsic plus the
+  // precompile's 3,000 requirement cannot both be paid from 22,000, so the
+  // failed call is charged down to zero rather than leaking leftover gas.
+  REQUIRE(low.gasLeft == 0);
   REQUIRE(low.senderBalance == uint256_t(100));
   REQUIRE(low.targetBalance == uint256_t(0));
   REQUIRE(low.senderNonce == 3);
