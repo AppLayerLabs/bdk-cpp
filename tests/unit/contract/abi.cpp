@@ -3065,4 +3065,235 @@ TEST_CASE("ABI recursive static tuple head sizes", "[unit][contract][abi-recursi
     REQUIRE(ABI::Encoder::encodeData(flat) == flatWire);
   }
 }
+
+// Regression oracles for the FixedBytes cursor. Every literal below is
+// hand-assembled from the ABI schema; the BDK encoder is not used to produce
+// the inputs that the decoder is being validated against.
+TEST_CASE("ABI FixedBytes scalar advances the shared cursor by one word",
+          "[unit][contract][abi-fixedbytes-cursor]") {
+  const auto word = [](uint64_t value) {
+    Bytes out(32, 0);
+    for (size_t i = 0; i < 8; ++i) out[31 - i] = static_cast<uint8_t>(value >> (8 * i));
+    return out;
+  };
+
+  SECTION("N=1,4,31,32 at a nonzero prefix index") {
+    const auto checkScalar = [&word](auto nConstant) {
+      constexpr size_t N = decltype(nConstant)::value;
+      Bytes payload(32, 0);
+      for (size_t i = 0; i < N; ++i) payload[i] = static_cast<uint8_t>(0x40 + i);
+      Bytes wire(32, 0);
+      Utils::appendBytes(wire, payload);
+      Utils::appendBytes(wire, word(7));
+      const View<Bytes> view = Utils::create_view_span(wire);
+      ABI::Decoder::DecodeContext context(view);
+      uint64_t cursor = 32;
+      const FixedBytes<N> decoded = ABI::Decoder::decodeValue<FixedBytes<N>>(view, cursor, context);
+      REQUIRE(cursor == 64);
+      REQUIRE(decoded.asBytes() == Bytes(payload.begin(), payload.begin() + N));
+      const uint256_t following = ABI::Decoder::decodeValue<uint256_t>(view, cursor, context);
+      REQUIRE(following == uint256_t(7));
+      REQUIRE(cursor == 96);
+    };
+    checkScalar(std::integral_constant<size_t, 1>{});
+    checkScalar(std::integral_constant<size_t, 4>{});
+    checkScalar(std::integral_constant<size_t, 31>{});
+    checkScalar(std::integral_constant<size_t, 32>{});
+  }
+
+  SECTION("a short final word rejects and leaves the cursor untouched") {
+    Bytes shortWire(31, 0xaa);
+    const View<Bytes> view = Utils::create_view_span(shortWire);
+    ABI::Decoder::DecodeContext context(view);
+    uint64_t cursor = 0;
+    REQUIRE_THROWS_AS((ABI::Decoder::decodeValue<Bytes1>(view, cursor, context)), std::length_error);
+    REQUIRE(cursor == 0);
+    REQUIRE_THROWS_AS((ABI::Decoder::decodeValue<Bytes32>(view, cursor, context)), std::length_error);
+    REQUIRE(cursor == 0);
+  }
+
+  SECTION("a nonzero start with a partial remainder rejects and preserves the cursor") {
+    Bytes wire(32, 0);
+    const View<Bytes> view = Utils::create_view_span(wire);
+    ABI::Decoder::DecodeContext context(view);
+    uint64_t cursor = 1;
+    REQUIRE_THROWS_AS((ABI::Decoder::decodeValue<Bytes4>(view, cursor, context)), std::length_error);
+    REQUIRE(cursor == 1);
+  }
+}
+
+TEST_CASE("ABI FixedBytes keeps following argument words distinct",
+          "[unit][contract][abi-fixedbytes-cursor]") {
+  SECTION("TWO-ARGS direct shared cursor") {
+    const Bytes wire = Hex::toBytes(
+      "0x1122334400000000000000000000000000000000000000000000000000000000"
+      "0000000000000000000000000000000000000000000000000000000000000007");
+    const View<Bytes> view = Utils::create_view_span(wire);
+    ABI::Decoder::DecodeContext context(view);
+    uint64_t cursor = 0;
+    const Bytes4 first = ABI::Decoder::decodeValue<Bytes4>(view, cursor, context);
+    REQUIRE(cursor == 32);
+    const uint256_t second = ABI::Decoder::decodeValue<uint256_t>(view, cursor, context);
+    REQUIRE(first.asBytes() == Hex::toBytes("0x11223344"));
+    REQUIRE(second == uint256_t(7));
+    REQUIRE(cursor == 64);
+  }
+
+  SECTION("TWO-ARGS decodeData") {
+    const Bytes wire = Hex::toBytes(
+      "0x1122334400000000000000000000000000000000000000000000000000000000"
+      "0000000000000000000000000000000000000000000000000000000000000007");
+    const auto decoded = ABI::Decoder::decodeData<Bytes4, uint256_t>(wire);
+    REQUIRE(std::get<0>(decoded).asBytes() == Hex::toBytes("0x11223344"));
+    REQUIRE(std::get<1>(decoded) == uint256_t(7));
+  }
+
+  SECTION("REPEATED-SCALARS") {
+    const Bytes wire = Hex::toBytes(
+      "0x1122334400000000000000000000000000000000000000000000000000000000"
+      "aabbccdd00000000000000000000000000000000000000000000000000000000"
+      "0000000000000000000000000000000000000000000000000000000000000009");
+    const auto decoded = ABI::Decoder::decodeData<Bytes4, Bytes4, uint256_t>(wire);
+    REQUIRE(std::get<0>(decoded).asBytes() == Hex::toBytes("0x11223344"));
+    REQUIRE(std::get<1>(decoded).asBytes() == Hex::toBytes("0xaabbccdd"));
+    REQUIRE(std::get<2>(decoded) == uint256_t(9));
+  }
+
+  SECTION("STATIC-NESTED") {
+    const Bytes wire = Hex::toBytes(
+      "0x1122334400000000000000000000000000000000000000000000000000000000"
+      "0000000000000000000000000000000000000000000000000000000000000007"
+      "0000000000000000000000000000000000000000000000000000000000000009");
+    const auto decoded =
+      ABI::Decoder::decodeData<std::tuple<Bytes4, uint256_t>, uint256_t>(wire);
+    REQUIRE(std::get<0>(std::get<0>(decoded)).asBytes() == Hex::toBytes("0x11223344"));
+    REQUIRE(std::get<1>(std::get<0>(decoded)) == uint256_t(7));
+    REQUIRE(std::get<1>(decoded) == uint256_t(9));
+  }
+
+  SECTION("DYNAMIC-SIBLING") {
+    const Bytes wire = Hex::toBytes(
+      "0x1122334400000000000000000000000000000000000000000000000000000000"
+      "0000000000000000000000000000000000000000000000000000000000000040"
+      "0000000000000000000000000000000000000000000000000000000000000002"
+      "0102000000000000000000000000000000000000000000000000000000000000");
+    const auto decoded = ABI::Decoder::decodeData<Bytes4, Bytes>(wire);
+    REQUIRE(std::get<0>(decoded).asBytes() == Hex::toBytes("0x11223344"));
+    REQUIRE(std::get<1>(decoded) == Hex::toBytes("0x0102"));
+  }
+
+  SECTION("DYNAMIC-TUPLE") {
+    const Bytes wire = Hex::toBytes(
+      "0x0000000000000000000000000000000000000000000000000000000000000040"
+      "0000000000000000000000000000000000000000000000000000000000000009"
+      "1122334400000000000000000000000000000000000000000000000000000000"
+      "0000000000000000000000000000000000000000000000000000000000000040"
+      "0000000000000000000000000000000000000000000000000000000000000001"
+      "4100000000000000000000000000000000000000000000000000000000000000");
+    const auto decoded =
+      ABI::Decoder::decodeData<std::tuple<Bytes4, std::string>, uint256_t>(wire);
+    const auto& inner = std::get<0>(decoded);
+    REQUIRE(std::get<0>(inner).asBytes() == Hex::toBytes("0x11223344"));
+    REQUIRE(std::get<1>(inner) == std::string("A"));
+    REQUIRE(std::get<1>(decoded) == uint256_t(9));
+  }
+}
+
+TEST_CASE("ABI FixedBytes container element cursors advance",
+          "[unit][contract][abi-fixedbytes-cursor]") {
+  SECTION("VECTOR") {
+    const Bytes wire = Hex::toBytes(
+      "0x0000000000000000000000000000000000000000000000000000000000000020"
+      "0000000000000000000000000000000000000000000000000000000000000002"
+      "1122334400000000000000000000000000000000000000000000000000000000"
+      "aabbccdd00000000000000000000000000000000000000000000000000000000");
+    const auto decoded = std::get<0>(ABI::Decoder::decodeData<std::vector<Bytes4>>(wire));
+    REQUIRE(decoded.size() == 2);
+    REQUIRE(decoded[0].asBytes() == Hex::toBytes("0x11223344"));
+    REQUIRE(decoded[1].asBytes() == Hex::toBytes("0xaabbccdd"));
+  }
+
+  SECTION("VECTOR-OUTER-SIBLING") {
+    const Bytes wire = Hex::toBytes(
+      "0x0000000000000000000000000000000000000000000000000000000000000040"
+      "0000000000000000000000000000000000000000000000000000000000000009"
+      "0000000000000000000000000000000000000000000000000000000000000002"
+      "1122334400000000000000000000000000000000000000000000000000000000"
+      "aabbccdd00000000000000000000000000000000000000000000000000000000");
+    const auto decoded = ABI::Decoder::decodeData<std::vector<Bytes4>, uint256_t>(wire);
+    const auto& elements = std::get<0>(decoded);
+    REQUIRE(elements.size() == 2);
+    REQUIRE(elements[0].asBytes() == Hex::toBytes("0x11223344"));
+    REQUIRE(elements[1].asBytes() == Hex::toBytes("0xaabbccdd"));
+    REQUIRE(std::get<1>(decoded) == uint256_t(9));
+  }
+
+  SECTION("CURRENT-STDARRAY keeps the offset+length T[] mapping") {
+    const Bytes wire = Hex::toBytes(
+      "0x0000000000000000000000000000000000000000000000000000000000000020"
+      "0000000000000000000000000000000000000000000000000000000000000002"
+      "1122334400000000000000000000000000000000000000000000000000000000"
+      "aabbccdd00000000000000000000000000000000000000000000000000000000");
+    const auto decoded = std::get<0>(ABI::Decoder::decodeData<std::array<Bytes4, 2>>(wire));
+    REQUIRE(decoded[0].asBytes() == Hex::toBytes("0x11223344"));
+    REQUIRE(decoded[1].asBytes() == Hex::toBytes("0xaabbccdd"));
+  }
+
+  SECTION("std::array cardinality mismatch still rejects") {
+    Bytes wire = Hex::toBytes(
+      "0x0000000000000000000000000000000000000000000000000000000000000020"
+      "0000000000000000000000000000000000000000000000000000000000000003"
+      "1122334400000000000000000000000000000000000000000000000000000000"
+      "aabbccdd00000000000000000000000000000000000000000000000000000000");
+    REQUIRE_THROWS_AS(
+      (ABI::Decoder::decodeData<std::array<Bytes4, 2>>(wire)), std::length_error);
+  }
+
+  SECTION("VECTOR-STATIC-TUPLE") {
+    const Bytes wire = Hex::toBytes(
+      "0x0000000000000000000000000000000000000000000000000000000000000020"
+      "0000000000000000000000000000000000000000000000000000000000000002"
+      "1122334400000000000000000000000000000000000000000000000000000000"
+      "0000000000000000000000000000000000000000000000000000000000000007"
+      "aabbccdd00000000000000000000000000000000000000000000000000000000"
+      "0000000000000000000000000000000000000000000000000000000000000009");
+    const auto decoded =
+      std::get<0>(ABI::Decoder::decodeData<std::vector<std::tuple<Bytes4, uint256_t>>>(wire));
+    REQUIRE(decoded.size() == 2);
+    REQUIRE(std::get<0>(decoded[0]).asBytes() == Hex::toBytes("0x11223344"));
+    REQUIRE(std::get<1>(decoded[0]) == uint256_t(7));
+    REQUIRE(std::get<0>(decoded[1]).asBytes() == Hex::toBytes("0xaabbccdd"));
+    REQUIRE(std::get<1>(decoded[1]) == uint256_t(9));
+  }
+}
+
+TEST_CASE("ABI FixedBytes control types keep their own cursor semantics",
+          "[unit][contract][abi-fixedbytes-cursor]") {
+  SECTION("Hash followed by uint256") {
+    const Bytes wire = Hex::toBytes(
+      "0x1122334400000000000000000000000000000000000000000000000000000000"
+      "0000000000000000000000000000000000000000000000000000000000000007");
+    const auto decoded = ABI::Decoder::decodeData<Hash, uint256_t>(wire);
+    REQUIRE(std::get<0>(decoded).asBytes() ==
+      Hex::toBytes("0x1122334400000000000000000000000000000000000000000000000000000000"));
+    REQUIRE(std::get<1>(decoded) == uint256_t(7));
+  }
+
+  SECTION("raw Bytes32 follows the FixedBytes path") {
+    const Bytes wire = Hex::toBytes(
+      "0x1122334400000000000000000000000000000000000000000000000000000000"
+      "0000000000000000000000000000000000000000000000000000000000000007");
+    const auto decoded = ABI::Decoder::decodeData<Bytes32, uint256_t>(wire);
+    REQUIRE(std::get<0>(decoded).asBytes() ==
+      Hex::toBytes("0x1122334400000000000000000000000000000000000000000000000000000000"));
+    REQUIRE(std::get<1>(decoded) == uint256_t(7));
+  }
+
+  SECTION("single Bytes4 value is unchanged") {
+    const Bytes wire = Hex::toBytes(
+      "0x1122334400000000000000000000000000000000000000000000000000000000");
+    const auto decoded = ABI::Decoder::decodeData<Bytes4>(wire);
+    REQUIRE(std::get<0>(decoded).asBytes() == Hex::toBytes("0x11223344"));
+  }
+}
 } // namespace TABI

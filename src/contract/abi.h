@@ -1088,6 +1088,7 @@ namespace ABI {
         context.chargeWork();
         FixedBytes<N> result;
         std::ranges::copy(bytes.subspan(index, N), result.begin());
+        index += 32;
         return result;
       }
     };
