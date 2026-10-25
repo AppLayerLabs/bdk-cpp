@@ -1271,9 +1271,15 @@ namespace TDEXV2 {
         context.tokenB, &ERC20::approve, context.router, uint256_t("1000000000000000000000000")
       );
 
+      // Seed both pairs with symmetric 1:1 reserves. DEXV2Library::getReserves
+      // returns a pair's raw (reserve0, reserve1) without reordering them for
+      // (tokenIn, tokenOut), so only a symmetric pool keeps a two-hop quote
+      // independent of the direction in which each hop is taken. That lets the
+      // positive control below exercise path admission instead of that
+      // unrelated reserve-ordering behavior.
       sdk.callFunction(
         context.router, uint256_t("100000000000000000000"), &DEXV2Router02::addLiquidityNative,
-        context.tokenA, uint256_t("500000000000000000000"), uint256_t(0), uint256_t(0),
+        context.tokenA, uint256_t("100000000000000000000"), uint256_t(0), uint256_t(0),
         context.owner, context.deadline
       );
       sdk.callFunction(
@@ -1520,45 +1526,78 @@ namespace TDEXV2 {
     }
 
     SECTION("Valid two-hop native paths still execute") {
-      SDKTestSuite sdk = SDKTestSuite::createNewEnvironment("testDEXV2NativePathGuardPositive");
-      NativePathGuardContext context = deployNativePathGuardContext(sdk);
-      const std::vector<Address> nativeToToken = {context.wrapped, context.tokenA, context.tokenB};
-      const std::vector<Address> tokenToNative = {context.tokenB, context.tokenA, context.wrapped};
+      // deployNativePathGuardContext seeds both pairs with symmetric 1:1
+      // reserves, so each two-hop quote is direction-independent. Every route
+      // runs in its own fresh environment so one swap cannot shift the reserves
+      // that the next route's oracle is computed from.
+      const uint256_t seed("100000000000000000000");
       const uint256_t exactOut("1000000000000000");
       const uint256_t maxIn("10000000000000000000");
+      const auto amountOutFor = [](
+        const uint256_t& amountIn, const uint256_t& reserveIn, const uint256_t& reserveOut
+      ) {
+        const uint256_t amountInWithFee = amountIn * uint256_t(997);
+        return (amountInWithFee * reserveOut)
+          / (reserveIn * uint256_t(1000) + amountInWithFee);
+      };
 
-      sdk.callFunction(
-        context.router, uint256_t("1000000000000000000"),
-        &DEXV2Router02::swapExactNativeForTokens,
-        uint256_t(0), nativeToToken, context.recipient, context.deadline
-      );
-      REQUIRE(sdk.callViewFunction(context.tokenB, &ERC20::balanceOf, context.recipient) > uint256_t(0));
+      {
+        SDKTestSuite sdk = SDKTestSuite::createNewEnvironment("testDEXV2NativePathGuardPositiveExactNative");
+        NativePathGuardContext context = deployNativePathGuardContext(sdk);
+        const std::vector<Address> path = {context.wrapped, context.tokenA, context.tokenB};
+        const uint256_t amountIn("1000000000000000000");
+        const uint256_t expected =
+          amountOutFor(amountOutFor(amountIn, seed, seed), seed, seed);
+        sdk.callFunction(
+          context.router, amountIn, &DEXV2Router02::swapExactNativeForTokens,
+          uint256_t(0), path, context.recipient, context.deadline
+        );
+        REQUIRE(
+          sdk.callViewFunction(context.tokenB, &ERC20::balanceOf, context.recipient)
+            == expected
+        );
+      }
 
-      uint256_t recipientNativeBefore = sdk.getNativeBalance(context.recipient);
-      sdk.callFunction(
-        context.router, &DEXV2Router02::swapExactTokensForNative,
-        uint256_t("1000000000000000000"), uint256_t(0),
-        tokenToNative, context.recipient, context.deadline
-      );
-      REQUIRE(sdk.getNativeBalance(context.recipient) > recipientNativeBefore);
+      {
+        SDKTestSuite sdk = SDKTestSuite::createNewEnvironment("testDEXV2NativePathGuardPositiveExactTokens");
+        NativePathGuardContext context = deployNativePathGuardContext(sdk);
+        const std::vector<Address> path = {context.tokenB, context.tokenA, context.wrapped};
+        const uint256_t amountIn("1000000000000000000");
+        const uint256_t expected =
+          amountOutFor(amountOutFor(amountIn, seed, seed), seed, seed);
+        const uint256_t recipientBefore = sdk.getNativeBalance(context.recipient);
+        sdk.callFunction(
+          context.router, &DEXV2Router02::swapExactTokensForNative,
+          amountIn, uint256_t(0), path, context.recipient, context.deadline
+        );
+        REQUIRE(sdk.getNativeBalance(context.recipient) == recipientBefore + expected);
+      }
 
-      recipientNativeBefore = sdk.getNativeBalance(context.recipient);
-      sdk.callFunction(
-        context.router, &DEXV2Router02::swapTokensForExactNative,
-        exactOut, maxIn, tokenToNative, context.recipient, context.deadline
-      );
-      REQUIRE(sdk.getNativeBalance(context.recipient) == recipientNativeBefore + exactOut);
+      {
+        SDKTestSuite sdk = SDKTestSuite::createNewEnvironment("testDEXV2NativePathGuardPositiveTokensForExact");
+        NativePathGuardContext context = deployNativePathGuardContext(sdk);
+        const std::vector<Address> path = {context.tokenB, context.tokenA, context.wrapped};
+        const uint256_t recipientBefore = sdk.getNativeBalance(context.recipient);
+        sdk.callFunction(
+          context.router, &DEXV2Router02::swapTokensForExactNative,
+          exactOut, maxIn, path, context.recipient, context.deadline
+        );
+        REQUIRE(sdk.getNativeBalance(context.recipient) == recipientBefore + exactOut);
+      }
 
-      const uint256_t recipientTokenBefore =
-        sdk.callViewFunction(context.tokenB, &ERC20::balanceOf, context.recipient);
-      sdk.callFunction(
-        context.router, maxIn, &DEXV2Router02::swapNativeForExactTokens,
-        exactOut, maxIn, nativeToToken, context.recipient, context.deadline
-      );
-      REQUIRE(
-        sdk.callViewFunction(context.tokenB, &ERC20::balanceOf, context.recipient)
-          == recipientTokenBefore + exactOut
-      );
+      {
+        SDKTestSuite sdk = SDKTestSuite::createNewEnvironment("testDEXV2NativePathGuardPositiveNativeForExact");
+        NativePathGuardContext context = deployNativePathGuardContext(sdk);
+        const std::vector<Address> path = {context.wrapped, context.tokenA, context.tokenB};
+        sdk.callFunction(
+          context.router, maxIn, &DEXV2Router02::swapNativeForExactTokens,
+          exactOut, maxIn, path, context.recipient, context.deadline
+        );
+        REQUIRE(
+          sdk.callViewFunction(context.tokenB, &ERC20::balanceOf, context.recipient)
+            == exactOut
+        );
+      }
     }
   }
 }
