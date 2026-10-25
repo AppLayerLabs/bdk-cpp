@@ -1,5 +1,7 @@
 #include "executioncontext.h"
 
+#include <new>
+
 void ExecutionContext::addEvent(Event event) {
   requireMutable();
   transactional::AnyTransactional emplaceTransaction(transactional::emplaceBack(events_, std::move(event)));
@@ -160,6 +162,12 @@ void ExecutionContext::storeTransient(View<Address> addr, View<Hash> slot, View<
   const StorageKey key(addr, slot);
   const Hash value(data);
 
+  // Test-only deterministic fault: fail before the journal record is created,
+  // leaving the map exactly as it was.
+  if (consumeTransientFault(TransientFaultPoint::JournalPush)) {
+    throw std::bad_alloc();
+  }
+
   const auto iterator = transientStorage_.find(key);
   const bool existed = iterator != transientStorage_.end();
   const Hash previous = existed ? iterator->second : Hash();
@@ -178,6 +186,11 @@ void ExecutionContext::storeTransient(View<Address> addr, View<Hash> slot, View<
   transactions_.push(transactional::AnyTransactional(std::move(undo)));
 
   try {
+    // Test-only deterministic fault: the undo record is already installed, so
+    // the catch below discards it and the previous word remains observable.
+    if (consumeTransientFault(TransientFaultPoint::MapAssign)) {
+      throw std::bad_alloc();
+    }
     transientStorage_.insert_or_assign(key, value);
   } catch (...) {
     // The write did not land; discard the now-unused undo record so a later
@@ -188,6 +201,9 @@ void ExecutionContext::storeTransient(View<Address> addr, View<Hash> slot, View<
 }
 
 Hash ExecutionContext::retrieveTransient(View<Address> addr, View<Hash> slot) const {
+  if (consumeTransientFault(TransientFaultPoint::Retrieve)) {
+    throw std::bad_alloc();
+  }
   const auto iterator = transientStorage_.find(StorageKeyView(addr, slot));
   return (iterator == transientStorage_.end()) ? Hash() : iterator->second;
 }
@@ -203,6 +219,7 @@ void ExecutionContext::commit() {
   // transaction or a reused execution context.
   transientStorage_.clear();
   transientFault_.store(false, std::memory_order_relaxed);
+  clearTransientFaultInjection();
 }
 
 void ExecutionContext::revert() {
@@ -215,6 +232,7 @@ void ExecutionContext::revert() {
   // journal, a failed root finalization leaves no transient state behind.
   transientStorage_.clear();
   transientFault_.store(false, std::memory_order_relaxed);
+  clearTransientFaultInjection();
 }
 
 ExecutionContext::Checkpoint ExecutionContext::checkpoint() {

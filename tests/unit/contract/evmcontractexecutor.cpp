@@ -21,6 +21,9 @@ See the LICENSE.txt file in the project root for more information.
 #include <csignal>
 #include <array>
 #include <limits>
+#include <map>
+#include <utility>
+#include <vector>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -844,6 +847,36 @@ namespace TTransientJournal {
   evmc::address addressOf(const Address& address) {
     return bytes::cast<evmc::address>(address);
   }
+
+  // The regression baseline is the unmodified earlier source and has no
+  // fault-injection seam. This dependent feature check keeps one byte-identical
+  // test translation unit compiling against both trees. The behavioral
+  // overwrite and checkpoint oracles below never depend on the seam and fail
+  // on the baseline; only the deterministic fault-injection case is skipped
+  // when the seam is absent.
+  template<typename Context>
+  concept HasTransientFaultHooks = requires { typename Context::TransientFaultPoint; };
+
+  template<typename Context>
+  void armTransientFault(const Context& context, int point) {
+    if constexpr (HasTransientFaultHooks<Context>) {
+      using Point = typename Context::TransientFaultPoint;
+      context.armTransientFault(static_cast<Point>(point));
+    }
+  }
+
+  template<typename Context>
+  bool hasTransientFault(const Context& context) {
+    if constexpr (HasTransientFaultHooks<Context>) {
+      return context.hasTransientFault();
+    } else {
+      return false;
+    }
+  }
+
+  constexpr int journalPushFault = 1;
+  constexpr int mapAssignFault = 2;
+  constexpr int retrieveFault = 3;
 }
 
 TEST_CASE("Transient storage direct writes overwrite including zero",
@@ -1152,5 +1185,336 @@ TEST_CASE("Transient storage simulation discard starts the next call empty",
   CHECK(output == Bytes(32, 0));
   CHECK(env.storage.empty());
   CHECK(env.evmContracts.size() == 2);
+}
+
+namespace TTransientJournal {
+  // Independent latest-write oracle: a stack of write frames. Reads search the
+  // newest frame first, so prior existence and value are modeled without
+  // consulting the executor's own map. Commit merges a child into its parent;
+  // revert discards only the child; clear drops every frame.
+  struct StackOfMapsModel {
+    using Key = std::pair<Address, evmc::bytes32>;
+    using Entry = std::pair<Key, evmc::bytes32>;
+    std::vector<std::vector<Entry>> frames;
+
+    StackOfMapsModel() { frames.emplace_back(); }
+
+    void push() { frames.emplace_back(); }
+
+    void commit() {
+      if (frames.size() < 2) return;
+      auto child = std::move(frames.back());
+      frames.pop_back();
+      for (const auto& entry : child) {
+        set(entry.first.first, entry.first.second, entry.second);
+      }
+    }
+
+    void revert() {
+      if (frames.size() < 2) {
+        frames.front().clear();
+      } else {
+        frames.pop_back();
+      }
+    }
+
+    void clear() {
+      frames.clear();
+      frames.emplace_back();
+    }
+
+    void set(const Address& address, const evmc::bytes32& slot, const evmc::bytes32& value) {
+      for (auto& entry : frames.back()) {
+        if (entry.first.first == address && entry.first.second == slot) {
+          entry.second = value;
+          return;
+        }
+      }
+      frames.back().push_back(Entry{Key{address, slot}, value});
+    }
+
+    evmc::bytes32 get(const Address& address, const evmc::bytes32& slot) const {
+      for (auto frame = frames.rbegin(); frame != frames.rend(); ++frame) {
+        for (const auto& entry : *frame) {
+          if (entry.first.first == address && entry.first.second == slot) {
+            return entry.second;
+          }
+        }
+      }
+      return evmc::bytes32{};
+    }
+  };
+
+  void appendBytes(Bytes& code, const Bytes& bytes) {
+    code.insert(code.end(), bytes.begin(), bytes.end());
+  }
+
+  void pushAddress(Bytes& code, const Address& address) {
+    code.push_back(0x73);
+    const auto raw = bytes::cast<evmc::address>(address);
+    code.insert(code.end(), raw.bytes, raw.bytes + 20);
+  }
+
+  void expectTransient(EvmContractExecutor& executor, const Address& address,
+                       const evmc::bytes32& slot, const StackOfMapsModel& model) {
+    CHECK(executor.get_transient_storage(bytes::cast<evmc::address>(address), slot)
+          == model.get(address, slot));
+  }
+}
+
+TEST_CASE("Transient storage matches an independent stack-of-maps model",
+          "[unit][contract][transient-journal]") {
+  using namespace TTransientJournal;
+  MockedEnvironment env;
+  StackOfMapsModel model;
+  const Address first = bytes::hex("0x9500000000000000000000000000000000000051");
+  const Address second = bytes::hex("0x9500000000000000000000000000000000000052");
+  const Address third = bytes::hex("0x9500000000000000000000000000000000000053");
+  const std::array<Address, 3> addresses{first, second, third};
+  const std::array<evmc::bytes32, 2> slots{evmc::bytes32{}, word(1)};
+
+  const auto setBoth = [&] (const Address& address, const evmc::bytes32& slot, uint8_t value) {
+    env.executor.set_transient_storage(addressOf(address), slot, word(value));
+    model.set(address, slot, word(value));
+  };
+  const auto checkAll = [&] () {
+    for (const auto& address : addresses) {
+      for (const auto& slot : slots) expectTransient(env.executor, address, slot, model);
+    }
+  };
+
+  setBoth(first, slots[0], 1);
+  setBoth(second, slots[1], 2);
+  checkAll();
+
+  {
+    auto child = env.context.checkpoint();
+    model.push();
+    setBoth(first, slots[0], 3);
+    setBoth(third, slots[0], 0); // An explicit zero is a real latest write.
+    checkAll();
+    child.revert();
+    model.revert();
+  }
+  checkAll();
+
+  {
+    auto parent = env.context.checkpoint();
+    model.push();
+    setBoth(first, slots[0], 4);
+    {
+      auto child = env.context.checkpoint();
+      model.push();
+      setBoth(first, slots[0], 5);
+      setBoth(second, slots[1], 6);
+      child.commit();
+      model.commit();
+    }
+    checkAll(); // A committed child stays revertible by its parent.
+    parent.revert();
+    model.revert();
+  }
+  checkAll();
+
+  {
+    auto root = env.context.checkpoint();
+    model.push();
+    setBoth(first, slots[0], 0);
+    root.commit();
+    model.commit();
+  }
+  checkAll();
+
+  env.context.revert(); // Root abort clears every word in both model and host.
+  model.clear();
+  checkAll();
+}
+
+TEST_CASE("Transient journal faults stay inside noexcept and never partial-write",
+          "[unit][contract][transient-journal]") {
+  using namespace TTransientJournal;
+  if constexpr (!HasTransientFaultHooks<ExecutionContext>) {
+    SUCCEED("baseline has no transient fault-injection seam");
+    return;
+  }
+  MockedEnvironment env;
+  const auto address = addressOf(ORIGIN_ADDRESS);
+  const evmc::bytes32 slot{};
+
+  env.executor.set_transient_storage(address, slot, word(5));
+  CHECK(env.executor.get_transient_storage(address, slot) == word(5));
+
+  // Journal allocation failure: the previous word must survive, and the
+  // nonthrowing EVMC callback must latch a native whole-body fault.
+  armTransientFault(env.context, journalPushFault);
+  CHECK_NOTHROW(env.executor.set_transient_storage(address, slot, word(6)));
+  CHECK(env.executor.get_transient_storage(address, slot) == word(5));
+  CHECK(hasTransientFault(env.context));
+  env.context.revert();
+  CHECK_FALSE(hasTransientFault(env.context));
+  CHECK(env.executor.get_transient_storage(address, slot) == evmc::bytes32{});
+
+  // Map assignment failure after the undo record was installed: no partial
+  // write is observable and no exception escapes the callback.
+  env.executor.set_transient_storage(address, slot, word(7));
+  armTransientFault(env.context, mapAssignFault);
+  CHECK_NOTHROW(env.executor.set_transient_storage(address, slot, word(8)));
+  CHECK(env.executor.get_transient_storage(address, slot) == word(7));
+  CHECK(hasTransientFault(env.context));
+  env.context.revert();
+
+  // Retrieval failure returns a zero word across the ABI but latches a fault,
+  // so it can never masquerade as a successful TLOAD(0).
+  env.executor.set_transient_storage(address, slot, word(9));
+  armTransientFault(env.context, retrieveFault);
+  evmc::bytes32 observed{};
+  CHECK_NOTHROW(observed = env.executor.get_transient_storage(address, slot));
+  CHECK(observed == evmc::bytes32{});
+  CHECK(hasTransientFault(env.context));
+  env.context.revert();
+  CHECK_FALSE(hasTransientFault(env.context));
+
+  // A real EVM TSTORE hitting the fault must poison the whole body with a
+  // native exception rather than return an EVMC_REVERT a caller can catch.
+  const Address contract = bytes::hex("0x9500000000000000000000000000000000000061");
+  const Bytes runtime{0x60, 0x01, 0x60, 0x00, 0x5d, 0x00};
+  installEvm(env, contract, runtime);
+  armTransientFault(env.context, mapAssignFault);
+  Gas gas(1'000'000);
+  EncodedCallMessage message(ORIGIN_ADDRESS, contract, gas, uint256_t(0), Bytes{});
+  CHECK_THROWS_AS(env.executor.execute(message), DynamicException);
+  CHECK(hasTransientFault(env.context));
+  env.context.revert();
+  CHECK_FALSE(hasTransientFault(env.context));
+  CHECK(env.executor.get_transient_storage(addressOf(contract), slot) == evmc::bytes32{});
+}
+
+TEST_CASE("EVM opcode STATICCALL rejects TSTORE and restores the caller frame",
+          "[unit][contract][transient-journal]") {
+  using namespace TTransientJournal;
+  MockedEnvironment env;
+  const Address caller = bytes::hex("0x9500000000000000000000000000000000000071");
+  const Address staticTarget = bytes::hex("0x9500000000000000000000000000000000000072");
+  const Address mutableTarget = bytes::hex("0x9500000000000000000000000000000000000073");
+  const evmc::bytes32 slot{};
+
+  // TSTORE(0, 1); TLOAD(0); MSTORE(0); RETURN(32)
+  Bytes staticTargetRuntime;
+  appendBytes(staticTargetRuntime, Bytes{0x60, 0x01, 0x60, 0x00, 0x5d});
+  appendBytes(staticTargetRuntime, Bytes{0x60, 0x00, 0x5c, 0x60, 0x00, 0x52});
+  appendBytes(staticTargetRuntime, Bytes{0x60, 0x20, 0x60, 0x00, 0xf3});
+
+  const Bytes mutableTargetRuntime{0x60, 0x07, 0x60, 0x00, 0x5d, 0x00};
+
+  // STATICCALL(staticTarget); CALL(mutableTarget); TLOAD(0); RETURN(32)
+  Bytes callerRuntime;
+  appendBytes(callerRuntime, Bytes{0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00});
+  pushAddress(callerRuntime, staticTarget);
+  appendBytes(callerRuntime, Bytes{0x61, 0xff, 0xff, 0xfa, 0x50});
+  appendBytes(callerRuntime, Bytes{0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00});
+  pushAddress(callerRuntime, mutableTarget);
+  appendBytes(callerRuntime, Bytes{0x61, 0xff, 0xff, 0xf1, 0x50});
+  appendBytes(callerRuntime, Bytes{0x60, 0x00, 0x5c, 0x60, 0x00, 0x52});
+  appendBytes(callerRuntime, Bytes{0x60, 0x20, 0x60, 0x00, 0xf3});
+
+  installEvm(env, caller, callerRuntime);
+  installEvm(env, staticTarget, staticTargetRuntime);
+  installEvm(env, mutableTarget, mutableTargetRuntime);
+
+  Gas gas(2'000'000);
+  EncodedCallMessage message(ORIGIN_ADDRESS, caller, gas, uint256_t(0), Bytes{});
+  const Bytes output = env.executor.execute(message);
+  REQUIRE(output.size() == 32);
+  CHECK(output == Bytes(32, 0));
+  CHECK(env.executor.get_transient_storage(addressOf(staticTarget), slot) == evmc::bytes32{});
+  CHECK(env.executor.get_transient_storage(addressOf(caller), slot) == evmc::bytes32{});
+  // The static rejection must not leak read-only capability to a mutable
+  // sibling frame, which still writes its own transient slot.
+  CHECK(env.executor.get_transient_storage(addressOf(mutableTarget), slot) == word(7));
+  CHECK_FALSE(env.context.isReadOnly());
+  CHECK(env.storage.empty());
+}
+
+TEST_CASE("EVM STATICCALL to DELEGATECALL keeps the recipient frame read-only",
+          "[unit][contract][transient-journal]") {
+  using namespace TTransientJournal;
+  MockedEnvironment env;
+  const Address caller = bytes::hex("0x9500000000000000000000000000000000000081");
+  const Address staticCaller = bytes::hex("0x9500000000000000000000000000000000000082");
+  const Address delegateOwner = bytes::hex("0x9500000000000000000000000000000000000083");
+  const evmc::bytes32 slot{};
+
+  const Bytes delegateRuntime{0x60, 0x07, 0x60, 0x00, 0x5d, 0x00};
+
+  // DELEGATECALL(delegateOwner); STOP
+  Bytes staticCallerRuntime;
+  appendBytes(staticCallerRuntime, Bytes{0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00});
+  pushAddress(staticCallerRuntime, delegateOwner);
+  appendBytes(staticCallerRuntime, Bytes{0x61, 0xff, 0xff, 0xf4, 0x50, 0x00});
+
+  // STATICCALL(staticCaller); STOP
+  Bytes callerRuntime;
+  appendBytes(callerRuntime, Bytes{0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00});
+  pushAddress(callerRuntime, staticCaller);
+  appendBytes(callerRuntime, Bytes{0x61, 0xff, 0xff, 0xfa, 0x50, 0x00});
+
+  installEvm(env, caller, callerRuntime);
+  installEvm(env, staticCaller, staticCallerRuntime);
+  installEvm(env, delegateOwner, delegateRuntime);
+
+  Gas gas(2'000'000);
+  EncodedCallMessage message(ORIGIN_ADDRESS, caller, gas, uint256_t(0), Bytes{});
+  CHECK_NOTHROW(env.executor.execute(message));
+  // A delegated write is owned by the static recipient and must be rejected;
+  // the code owner's own transient slot stays empty too.
+  CHECK(env.executor.get_transient_storage(addressOf(staticCaller), slot) == evmc::bytes32{});
+  CHECK(env.executor.get_transient_storage(addressOf(delegateOwner), slot) == evmc::bytes32{});
+  CHECK_FALSE(env.context.isReadOnly());
+  CHECK(env.storage.empty());
+}
+
+TEST_CASE("Transient storage real TSTORE clears on successful root finalization",
+          "[unit][contract][transient-journal]") {
+  using namespace TTransientJournal;
+  MockedEnvironment env;
+  const Address writer = bytes::hex("0x9500000000000000000000000000000000000091");
+  const Address reader = bytes::hex("0x9500000000000000000000000000000000000092");
+  const Address sender = ORIGIN_ADDRESS;
+  const evmc::bytes32 slot{};
+
+  auto senderAccount = env.context.createAccount(sender);
+  senderAccount.setNonce(7);
+  senderAccount.setBalance(uint256_t(123456));
+  const uint64_t nonceBefore = env.context.getAccount(sender).getNonce();
+  const uint256_t balanceBefore = env.context.getAccount(sender).getBalance();
+  const uint256_t gasPriceBefore = env.context.getTxGasPrice();
+  const uint256_t chainIdBefore = env.context.getChainId();
+
+  const Bytes writerRuntime{0x60, 0x09, 0x60, 0x00, 0x5d, 0x00};
+  const Bytes readerRuntime{0x60, 0x00, 0x5c, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3};
+  installEvm(env, writer, writerRuntime);
+  installEvm(env, reader, readerRuntime);
+
+  Gas gas(1'000'000);
+  EncodedCallMessage writeMessage(sender, writer, gas, uint256_t(0), Bytes{});
+  env.executor.execute(writeMessage);
+  CHECK(env.executor.get_transient_storage(addressOf(writer), slot) == word(9));
+
+  // A successful root finalization must clear transient words before the same
+  // context and executor are reused, without touching outer settlement fields.
+  env.context.commit();
+  CHECK(env.executor.get_transient_storage(addressOf(writer), slot) == evmc::bytes32{});
+  CHECK_FALSE(hasTransientFault(env.context));
+  CHECK(env.context.getAccount(sender).getNonce() == nonceBefore);
+  CHECK(env.context.getAccount(sender).getBalance() == balanceBefore);
+  CHECK(env.context.getTxGasPrice() == gasPriceBefore);
+  CHECK(env.context.getChainId() == chainIdBefore);
+
+  Gas secondGas(1'000'000);
+  EncodedCallMessage readMessage(sender, reader, secondGas, uint256_t(0), Bytes{});
+  const Bytes output = env.executor.execute(readMessage);
+  REQUIRE(output.size() == 32);
+  CHECK(output == Bytes(32, 0));
+  CHECK(env.storage.empty());
 }
 

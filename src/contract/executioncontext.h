@@ -128,6 +128,19 @@ public:
 
   bool hasTransientFault() const noexcept { return transientFault_.load(std::memory_order_relaxed); }
 
+  // Deterministic, test-only fault injection points. They are inert unless
+  // armed and are consumed by the next matching transient operation, so a
+  // regression can prove the no-partial-write and nonthrowing EVMC paths.
+  enum class TransientFaultPoint { None = 0, JournalPush = 1, MapAssign = 2, Retrieve = 3 };
+
+  void armTransientFault(TransientFaultPoint point) const noexcept {
+    transientFaultPoint_.store(static_cast<int>(point), std::memory_order_relaxed);
+  }
+
+  void clearTransientFaultInjection() const noexcept {
+    transientFaultPoint_.store(0, std::memory_order_relaxed);
+  }
+
   void requireMutable() const {
     capability_->requireMutable();
   }
@@ -175,6 +188,13 @@ private:
   std::vector<Event> events_;
   TransientStorage transientStorage_;
   mutable std::atomic<bool> transientFault_{false};
+  mutable std::atomic<int> transientFaultPoint_{0};
+
+  bool consumeTransientFault(TransientFaultPoint point) const noexcept {
+    int expected = static_cast<int>(point);
+    return transientFaultPoint_.compare_exchange_strong(expected, 0, std::memory_order_relaxed);
+  }
+
   std::stack<transactional::AnyTransactional> transactions_;
   std::shared_ptr<ExecutionCapabilityState> capability_ = std::make_shared<ExecutionCapabilityState>();
 };
