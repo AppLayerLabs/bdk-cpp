@@ -162,10 +162,17 @@ namespace TEvent {
   TEST_CASE("Event nonindexed recursive tuple head size", "[unit][contract][abi-recursive-head]") {
     using Inner = std::tuple<uint256_t, uint256_t>;
     using S = std::tuple<Inner, uint256_t>;
-    const auto word = [](const uint256_t& value) { return ABI::Encoder::encodeUint(value); };
-    const auto byteWord = [](uint8_t value) {
+    // Independent big-endian word construction; the oracle must not reuse the
+    // encoder that it is validating.
+    const auto word = [](uint64_t value) {
       Bytes out(32, 0);
-      out[31] = value;
+      for (size_t i = 0; i < 8; ++i) out[31 - i] = static_cast<uint8_t>(value >> (8 * i));
+      return out;
+    };
+    // Dynamic bytes are right-padded inside their final data word.
+    const auto tailWord = [](uint8_t value) {
+      Bytes out(32, 0);
+      out[0] = value;
       return out;
     };
     const auto concat = [](std::initializer_list<Bytes> parts) {
@@ -178,8 +185,8 @@ namespace TEvent {
     const auto params = std::make_tuple(
       EventParam<S, false>(value), EventParam<Bytes, false>(tail));
     const Bytes expected = concat({
-      word(uint256_t(1)), word(uint256_t(2)), word(uint256_t(3)),
-      word(uint256_t(0x80)), word(uint256_t(1)), byteWord(0x61)});
+      word(static_cast<uint64_t>(1)), word(static_cast<uint64_t>(2)), word(static_cast<uint64_t>(3)),
+      word(static_cast<uint64_t>(0x80)), word(static_cast<uint64_t>(1)), tailWord(0x61)});
     REQUIRE(ABI::EventEncoder::encodeEventData(params) == expected);
   }
 }

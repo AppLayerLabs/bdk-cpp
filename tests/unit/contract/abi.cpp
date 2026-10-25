@@ -3003,10 +3003,17 @@ TEST_CASE("ABI zero-extent dynamic array stays empty", "[unit][contract][abi-arr
 TEST_CASE("ABI recursive static tuple head sizes", "[unit][contract][abi-recursive-head]") {
   using Inner = std::tuple<uint256_t, uint256_t>;
   using S = std::tuple<Inner, uint256_t>;
-  const auto word = [](const uint256_t& value) { return ABI::Encoder::encodeUint(value); };
-  const auto byteWord = [](uint8_t value) {
+  // Independent big-endian word construction; the oracle must not reuse the
+  // encoder that it is validating.
+  const auto word = [](uint64_t value) {
     Bytes out(32, 0);
-    out[31] = value;
+    for (size_t i = 0; i < 8; ++i) out[31 - i] = static_cast<uint8_t>(value >> (8 * i));
+    return out;
+  };
+  // Dynamic bytes are right-padded inside their final data word.
+  const auto tailWord = [](uint8_t value) {
+    Bytes out(32, 0);
+    out[0] = value;
     return out;
   };
   const auto concat = [](std::initializer_list<Bytes> parts) {
@@ -3017,8 +3024,8 @@ TEST_CASE("ABI recursive static tuple head sizes", "[unit][contract][abi-recursi
   const S value{Inner{uint256_t(1), uint256_t(2)}, uint256_t(3)};
   const Bytes tail{0x61};
   const Bytes body = concat({
-    word(uint256_t(1)), word(uint256_t(2)), word(uint256_t(3)),
-    word(uint256_t(0x80)), word(uint256_t(1)), byteWord(0x61)});
+    word(static_cast<uint64_t>(1)), word(static_cast<uint64_t>(2)), word(static_cast<uint64_t>(3)),
+    word(static_cast<uint64_t>(0x80)), word(static_cast<uint64_t>(1)), tailWord(0x61)});
 
   SECTION("top-level static tuple and adjacent dynamic value") {
     const Bytes encoded = ABI::Encoder::encodeData(value, tail);
@@ -3031,7 +3038,7 @@ TEST_CASE("ABI recursive static tuple head sizes", "[unit][contract][abi-recursi
   SECTION("dynamic tuple body retains local offset base") {
     using Outer = std::tuple<S, Bytes>;
     const Outer outer{value, tail};
-    const Bytes expected = concat({word(uint256_t(0x20)), body});
+    const Bytes expected = concat({word(static_cast<uint64_t>(0x20)), body});
     REQUIRE(ABI::Encoder::encodeData(outer) == expected);
   }
 
@@ -3039,22 +3046,22 @@ TEST_CASE("ABI recursive static tuple head sizes", "[unit][contract][abi-recursi
     using Element = std::tuple<S, Bytes>;
     const std::vector<Element> elements{{value, tail}};
     const Bytes expected = concat({
-      word(uint256_t(0x20)), word(uint256_t(1)), word(uint256_t(0x20)), body});
+      word(static_cast<uint64_t>(0x20)), word(static_cast<uint64_t>(1)), word(static_cast<uint64_t>(0x20)), body});
     REQUIRE(ABI::Encoder::encodeData(elements) == expected);
   }
 
   SECTION("wholly static vector and flat tuple keep prior wire") {
     const std::vector<S> values{value, value};
     const Bytes staticVector = concat({
-      word(uint256_t(0x20)), word(uint256_t(2)),
-      word(uint256_t(1)), word(uint256_t(2)), word(uint256_t(3)),
-      word(uint256_t(1)), word(uint256_t(2)), word(uint256_t(3))});
+      word(static_cast<uint64_t>(0x20)), word(static_cast<uint64_t>(2)),
+      word(static_cast<uint64_t>(1)), word(static_cast<uint64_t>(2)), word(static_cast<uint64_t>(3)),
+      word(static_cast<uint64_t>(1)), word(static_cast<uint64_t>(2)), word(static_cast<uint64_t>(3))});
     REQUIRE(ABI::Encoder::encodeData(values) == staticVector);
 
     const std::tuple<uint256_t, uint256_t, Bytes> flat{uint256_t(1), uint256_t(2), tail};
     const Bytes flatWire = concat({
-      word(uint256_t(0x20)), word(uint256_t(1)), word(uint256_t(2)),
-      word(uint256_t(0x60)), word(uint256_t(1)), byteWord(0x61)});
+      word(static_cast<uint64_t>(0x20)), word(static_cast<uint64_t>(1)), word(static_cast<uint64_t>(2)),
+      word(static_cast<uint64_t>(0x60)), word(static_cast<uint64_t>(1)), tailWord(0x61)});
     REQUIRE(ABI::Encoder::encodeData(flat) == flatWire);
   }
 }

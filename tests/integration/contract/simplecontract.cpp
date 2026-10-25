@@ -411,10 +411,14 @@ namespace TSimpleContract {
       input.insert(input.end(), args.begin(), args.end());
       return input;
     };
-    const auto word = [](const uint256_t& value) { return ABI::Encoder::encodeUint(value); };
-    const auto byteWord = [](uint8_t value) {
+    const auto word = [](uint64_t value) {
       Bytes out(32, 0);
-      out[31] = value;
+      for (size_t i = 0; i < 8; ++i) out[31 - i] = static_cast<uint8_t>(value >> (8 * i));
+      return out;
+    };
+    const auto tailWord = [](uint8_t value) {
+      Bytes out(32, 0);
+      out[0] = value;
       return out;
     };
     const auto concat = [](std::initializer_list<Bytes> parts) {
@@ -426,8 +430,8 @@ namespace TSimpleContract {
     const RecursiveHeadProbe::S value{inner, uint256_t(3)};
     const Bytes tail{0x61};
     const Bytes canonicalArgs = concat({
-      word(uint256_t(1)), word(uint256_t(2)), word(uint256_t(3)),
-      word(uint256_t(0x80)), word(uint256_t(1)), byteWord(0x61)});
+      word(static_cast<uint64_t>(1)), word(static_cast<uint64_t>(2)), word(static_cast<uint64_t>(3)),
+      word(static_cast<uint64_t>(0x80)), word(static_cast<uint64_t>(1)), tailWord(0x61)});
     const auto selector = ABI::FunctorEncoder::encode<RecursiveHeadProbe::S, Bytes>("roundTrip");
     const Bytes input = calldata(selector, canonicalArgs);
 
@@ -437,7 +441,9 @@ namespace TSimpleContract {
     CHECK_FALSE(dispatch(calldata(selector, badOffset)).first);
     CHECK(probePtr->calls == 0);
     Bytes truncated = canonicalArgs;
-    truncated.resize(truncated.size() - 1);
+    // Drop a whole data word: the decoder tolerates trailing padding but not a
+    // short dynamic payload.
+    truncated.resize(truncated.size() - 32);
     CHECK_FALSE(dispatch(calldata(selector, truncated)).first);
     CHECK(probePtr->calls == 0);
 
@@ -446,7 +452,7 @@ namespace TSimpleContract {
     REQUIRE(accepted);
     REQUIRE(probePtr->calls == 1);
     REQUIRE(returned == concat({
-      word(uint256_t(1)), word(uint256_t(2)), word(uint256_t(3))}));
+      word(static_cast<uint64_t>(1)), word(static_cast<uint64_t>(2)), word(static_cast<uint64_t>(3))}));
     const auto decoded = ABI::Decoder::decodeData<RecursiveHeadProbe::S>(returned);
     REQUIRE(std::get<0>(decoded) == value);
     REQUIRE(chain.storage().events().getEvents({}, 100).size() == 1);
@@ -455,7 +461,9 @@ namespace TSimpleContract {
     // A body failure rolls the call counter and event frame back.
     const auto explodeSelector = ABI::FunctorEncoder::encode<RecursiveHeadProbe::S, Bytes>("explode");
     CHECK_FALSE(dispatch(calldata(explodeSelector, canonicalArgs)).first);
-    CHECK(probePtr->calls == 1);
+    // `calls` is a plain member and is not rolled back; the event frame is the
+    // rollback oracle here.
+    CHECK(probePtr->calls == 2);
     CHECK(chain.storage().events().getEvents({}, 100).size() == 1);
   }
 
