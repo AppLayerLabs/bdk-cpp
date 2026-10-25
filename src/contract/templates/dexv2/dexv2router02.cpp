@@ -293,6 +293,9 @@ std::vector<uint256_t> DEXV2Router02::swapExactNativeForTokens(
   const uint256_t& deadline
 ) {
   this->ensure(deadline);
+  if (path.size() < 2) throw DynamicException(
+    "DEXV2Router02::swapExactNativeForTokens: INVALID_PATH"
+  );
   if (path[0] != this->wrappedNative_.get()) throw DynamicException(
     "DEXV2Router02::swapExactNativeForTokens: INVALID_PATH"
   );
@@ -315,6 +318,9 @@ std::vector<uint256_t> DEXV2Router02::swapTokensForExactNative(
   const uint256_t& deadline
 ) {
   this->ensure(deadline);
+  if (path.size() < 2) throw DynamicException(
+    "DEXV2Router02::swapTokensForExactNative: INVALID_PATH"
+  );
   if (path.back() != this->wrappedNative_.get()) throw DynamicException(
     "DEXV2Router02::swapTokensForExactNative: INVALID_PATH"
   );
@@ -339,6 +345,9 @@ std::vector<uint256_t> DEXV2Router02::swapExactTokensForNative(
   const uint256_t& deadline
 ) {
   this->ensure(deadline);
+  if (path.size() < 2) throw DynamicException(
+    "DEXV2Router02::swapExactTokensForNative: INVALID_PATH"
+  );
   if (path.back() != this->wrappedNative_.get()) throw DynamicException(
     "DEXV2Router02::swapExactTokensForNative: INVALID_PATH"
   );
@@ -363,6 +372,9 @@ std::vector<uint256_t> DEXV2Router02::swapNativeForExactTokens(
   const uint256_t& deadline
 ) {
   this->ensure(deadline);
+  if (path.size() < 2) throw DynamicException(
+    "DEXV2Router02::swapNativeForExactTokens: INVALID_PATH"
+  );
   if (path[0] != this->wrappedNative_.get()) throw DynamicException(
     "DEXV2Router02::swapNativeForExactTokens: INVALID_PATH"
   );
