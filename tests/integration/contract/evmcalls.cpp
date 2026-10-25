@@ -594,6 +594,7 @@ namespace TNativeValueEvmCall {
   constexpr Address viewCaller = bytes::hex("0x000000000000000000000000000000000000b102");
   constexpr Address payableCaller = bytes::hex("0x000000000000000000000000000000000000b103");
   constexpr Address specialAddress = bytes::hex("0x000000000000000000000000000000000000a103");
+  constexpr Address mixedAddress = bytes::hex("0x000000000000000000000000000000000000a104");
 
   struct SpecialContract : DynamicContract {
     SafeUint256_t counter_{this};
@@ -641,6 +642,31 @@ namespace TNativeValueEvmCall {
         throw DynamicException("NativeValueFailure");
       }
       return Bytes{0x5a};
+    }
+  };
+
+  // Dispatch and returndata fixture for adjacent FixedBytes words. The three
+  // arguments are deliberately different so a stale cursor is observable.
+  struct MixedFixedBytesContract : DynamicContract {
+    Bytes4 seenPrefix{};
+    uint256_t seenMiddle = 0;
+    Bytes4 seenSuffix{};
+
+    MixedFixedBytesContract() : DynamicContract("MixedFixedBytes", mixedAddress, sender, 1) {
+      registerContractFunctions();
+    }
+
+    std::tuple<Bytes4, uint256_t, Bytes4> mixed(Bytes4 prefix, uint256_t middle, Bytes4 suffix) {
+      seenPrefix = prefix;
+      seenMiddle = middle;
+      seenSuffix = suffix;
+      return std::make_tuple(prefix, middle, suffix);
+    }
+
+  protected:
+    void registerContractFunctions() override {
+      registerMemberFunctions(
+        std::make_tuple("mixed", &MixedFixedBytesContract::mixed, FunctionTypes::NonPayable, this));
     }
   };
 
@@ -765,6 +791,81 @@ namespace TNativeValueEvmCall {
 
     uint256_t balance(const Address& address) const { return accounts.at(address)->balance; }
   };
+
+  // The dispatcher keys the selector on the full signature, so the argument
+  // types are part of it. Argument and returndata words are hand-assembled.
+  Bytes mixedCalldata(const char* prefixWord, const char* middleWord, const char* suffixWord) {
+    const auto encoded = UintConv::uint32ToBytes(
+      ABI::FunctorEncoder::encode<Bytes4, uint256_t, Bytes4>("mixed").value);
+    Bytes input(encoded.begin(), encoded.end());
+    for (const char* word : {prefixWord, middleWord, suffixWord}) {
+      const Bytes part = Hex::toBytes(word);
+      input.insert(input.end(), part.begin(), part.end());
+    }
+    return input;
+  }
+
+  Bytes mixedReturndata(const char* prefixWord, const char* middleWord, const char* suffixWord) {
+    Bytes output;
+    for (const char* word : {prefixWord, middleWord, suffixWord}) {
+      const Bytes part = Hex::toBytes(word);
+      output.insert(output.end(), part.begin(), part.end());
+    }
+    return output;
+  }
+}
+
+TEST_CASE("Native dispatch advances each FixedBytes argument word",
+          "[integration][contract][abi-fixedbytes-cursor]") {
+  using namespace TNativeValueEvmCall;
+  constexpr auto prefixWord =
+    "0x0102030400000000000000000000000000000000000000000000000000000000";
+  constexpr auto middleWord =
+    "0x0000000000000000000000000000000000000000000000000000000000000009";
+  constexpr auto suffixWord =
+    "0xa1b2c3d400000000000000000000000000000000000000000000000000000000";
+
+  Fixture fixture;
+  auto mixed = std::make_unique<MixedFixedBytesContract>();
+  auto* contract = mixed.get();
+  fixture.addNative(mixedAddress, std::move(mixed));
+  const auto result = fixture.callNative(
+    mixedAddress, uint256_t(0), mixedCalldata(prefixWord, middleWord, suffixWord));
+  REQUIRE(result.succeeded);
+  CHECK(contract->seenPrefix.asBytes() == Hex::toBytes("0x01020304"));
+  CHECK(contract->seenMiddle == uint256_t(9));
+  CHECK(contract->seenSuffix.asBytes() == Hex::toBytes("0xa1b2c3d4"));
+  CHECK(result.output == mixedReturndata(prefixWord, middleWord, suffixWord));
+}
+
+TEST_CASE("Native composite returndata keeps every FixedBytes element distinct",
+          "[integration][contract][abi-fixedbytes-cursor]") {
+  using namespace TNativeValueEvmCall;
+  constexpr auto prefixWord =
+    "0x1122334400000000000000000000000000000000000000000000000000000000";
+  constexpr auto middleWord =
+    "0x0000000000000000000000000000000000000000000000000000000000000007";
+  constexpr auto suffixWord =
+    "0xdeadbeef00000000000000000000000000000000000000000000000000000000";
+
+  Fixture fixture;
+  fixture.addNative(mixedAddress, std::make_unique<MixedFixedBytesContract>());
+  const auto result = fixture.callNative(
+    mixedAddress, uint256_t(0), mixedCalldata(prefixWord, middleWord, suffixWord));
+  REQUIRE(result.succeeded);
+  REQUIRE(result.output == mixedReturndata(prefixWord, middleWord, suffixWord));
+
+  const auto decoded = std::get<0>(
+    ABI::Decoder::decodeData<std::tuple<Bytes4, uint256_t, Bytes4>>(result.output));
+  CHECK(std::get<0>(decoded).asBytes() == Hex::toBytes("0x11223344"));
+  CHECK(std::get<1>(decoded) == uint256_t(7));
+  CHECK(std::get<2>(decoded).asBytes() == Hex::toBytes("0xdeadbeef"));
+
+  // Single-Bytes4 returndata keeps the ERC-165 supportsInterface reading.
+  const Bytes single = Hex::toBytes(
+    "0x01ffc9a700000000000000000000000000000000000000000000000000000000");
+  CHECK(std::get<0>(ABI::Decoder::decodeData<Bytes4>(single)).asBytes() ==
+        Hex::toBytes("0x01ffc9a7"));
 }
 
 TEST_CASE("EVM CALL to native functions enforces the forwarded value", "[native-value]") {
