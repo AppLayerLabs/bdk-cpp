@@ -812,11 +812,13 @@ TEST_CASE("ERC721URIStorage tokenURI metadata matches runtime selector", "[unit]
   Pebble::registerContract();
 
   // Independent literal selector bytes, written out on purpose instead of
-  // being derived from the name under test:
-  //   keccak256("tokenURI(uint256)")[0..3]          == 0xc87b56dd
-  //   keccak256("tokenOfOwnerByIndex(uint256)")[0..3] == 0x2f745c59
+  // being derived from the name under test. The false alias is the selector
+  // the baseline descriptor actually encodes for its single uint256 argument
+  // (it is not the standard two-argument ERC721 tokenOfOwnerByIndex selector):
+  //   keccak256("tokenURI(uint256)")[0..3]            == 0xc87b56dd
+  //   keccak256("tokenOfOwnerByIndex(uint256)")[0..3] == 0x4245f3da
   constexpr uint32_t expectedTokenUriSelector = 0xc87b56ddU;
-  constexpr uint32_t falseAliasSelector = 0x2f745c59U;
+  constexpr uint32_t falseAliasSelector = 0x4245f3daU;
 
   SECTION("typed pointer resolves the runtime name") {
     const std::string name = ContractReflectionInterface::getFunctionName(&ERC721URIStorage::tokenURI);
@@ -837,17 +839,26 @@ TEST_CASE("ERC721URIStorage tokenURI metadata matches runtime selector", "[unit]
   SECTION("static ABI descriptor advertises tokenURI(uint256) exactly once") {
     const std::vector<ABI::MethodDescription> methods =
       ContractReflectionInterface::getFunctionsDataStructure<ERC721URIStorage>();
-    REQUIRE(methods.size() == 1);
-    const ABI::MethodDescription& method = methods.front();
-    REQUIRE(method.name == "tokenURI");
-    REQUIRE(method.name != "tokenOfOwnerByIndex");
-    REQUIRE(method.type == "function");
-    REQUIRE(method.stateMutability == FunctionTypes::View);
-    REQUIRE(method.inputs.size() == 1);
-    REQUIRE(method.inputs[0].first == "uint256");
-    REQUIRE(method.inputs[0].second == "tokenId");
-    REQUIRE(method.outputs.size() == 1);
-    REQUIRE(method.outputs[0] == "string");
+    // registerContractMethods injects the ERC-165 supportsInterface descriptor,
+    // so assert on the tokenURI descriptor itself rather than on total size.
+    std::size_t tokenUriCount = 0;
+    const ABI::MethodDescription* tokenUriMethod = nullptr;
+    for (const ABI::MethodDescription& method : methods) {
+      REQUIRE(method.name != "tokenOfOwnerByIndex");
+      if (method.name == "tokenURI") {
+        ++tokenUriCount;
+        tokenUriMethod = &method;
+      }
+    }
+    REQUIRE(tokenUriCount == 1);
+    REQUIRE(tokenUriMethod != nullptr);
+    REQUIRE(tokenUriMethod->type == "function");
+    REQUIRE(tokenUriMethod->stateMutability == FunctionTypes::View);
+    REQUIRE(tokenUriMethod->inputs.size() == 1);
+    REQUIRE(tokenUriMethod->inputs[0].first == "uint256");
+    REQUIRE(tokenUriMethod->inputs[0].second == "tokenId");
+    REQUIRE(tokenUriMethod->outputs.size() == 1);
+    REQUIRE(tokenUriMethod->outputs[0] == "string");
   }
 
   SECTION("Pebble tokenURI remains the positive control") {
