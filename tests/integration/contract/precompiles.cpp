@@ -8,10 +8,12 @@ See the LICENSE.txt file in the project root for more information.
 #include "libs/catch2/catch_amalgamated.hpp"
 
 #include "contract/precompiles/precompiles.h"
+#include "contract/abi.h"
 #include "contract/contracthost.h"
 #include "evmone/evmone.h"
 
 #include "bytes/hex.h"
+#include "utils/uintconv.h"
 
 #include "../../sdktestsuite.hpp"
 
