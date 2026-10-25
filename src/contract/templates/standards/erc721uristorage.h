@@ -87,7 +87,12 @@ class ERC721URIStorage : virtual public ERC721 {
       std::call_once(once, []() {
         DynamicContract::registerContractMethods<ERC721URIStorage>(
           std::vector<std::string>{"erc721_name", "erc721_symbol"},
-          std::make_tuple("tokenOfOwnerByIndex", &ERC721URIStorage::tokenURI, FunctionTypes::View, std::vector<std::string>{"tokenId"})
+          // The descriptor name must be the canonical signature name that the
+          // instance dispatch table registers for this member (see
+          // erc721uristorage.cpp registerContractFunctions). It is also the
+          // name hashed into packed-call calldata, so a different literal here
+          // advertises and encodes a selector the runtime never serves.
+          std::make_tuple("tokenURI", &ERC721URIStorage::tokenURI, FunctionTypes::View, std::vector<std::string>{"tokenId"})
         );
       });
     }

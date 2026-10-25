@@ -9,6 +9,7 @@ See the LICENSE.txt file in the project root for more information.
 #include "libs/json.hpp"
 
 #include "utils/jsonabi.h" // customcontracts.h -> dynamiccontract.h -> contracthost.h -> contractreflectioninterface.h -> contract/abi.h -> libs/json.hpp -> filesystem
+#include "contract/templates/pebble.h" // ERC721URIStorage positive-control fixture
 
 using json = nlohmann::ordered_json; ///< Typedef for json.
 
@@ -801,6 +802,70 @@ TEST_CASE("ContractABIGenerator Helper", "[unit][contract][contractabigenerator]
     REQUIRE(ContractReflectionInterface::getFunctionName(&NativeWrapper::withdraw) == "withdraw");
     REQUIRE(ContractReflectionInterface::getFunctionName(&NativeWrapper::transfer) == "transfer");
     REQUIRE(ContractReflectionInterface::getFunctionName(&ERC20::transfer) == "transfer");
+  }
+}
+
+TEST_CASE("ERC721URIStorage tokenURI metadata matches runtime selector", "[unit][contract][contractabigenerator][uri-storage-tokenuri-metadata]") {
+  // Registration is process-global and idempotent; call it explicitly so this
+  // test case does not depend on section ordering in other test cases.
+  ERC721URIStorage::registerContract();
+  Pebble::registerContract();
+
+  // Independent literal selector bytes, written out on purpose instead of
+  // being derived from the name under test:
+  //   keccak256("tokenURI(uint256)")[0..3]          == 0xc87b56dd
+  //   keccak256("tokenOfOwnerByIndex(uint256)")[0..3] == 0x2f745c59
+  constexpr uint32_t expectedTokenUriSelector = 0xc87b56ddU;
+  constexpr uint32_t falseAliasSelector = 0x2f745c59U;
+
+  SECTION("typed pointer resolves the runtime name") {
+    const std::string name = ContractReflectionInterface::getFunctionName(&ERC721URIStorage::tokenURI);
+    REQUIRE(name == "tokenURI");
+    REQUIRE(name != "tokenOfOwnerByIndex");
+  }
+
+  SECTION("packed calldata selector matches the independent tokenURI bytes") {
+    const std::string name = ContractReflectionInterface::getFunctionName(&ERC721URIStorage::tokenURI);
+    // Same derivation used by messageInputEncoded() for a packed call to an
+    // EVM target: getFunctionName(pointer) then FunctorEncoder::encode.
+    const uint32_t selector = ABI::FunctorEncoder::encode<uint256_t>(name).value;
+    REQUIRE(selector == expectedTokenUriSelector);
+    REQUIRE(selector != falseAliasSelector);
+    REQUIRE(ABI::FunctorEncoder::encode<uint256_t>("tokenOfOwnerByIndex").value == falseAliasSelector);
+  }
+
+  SECTION("static ABI descriptor advertises tokenURI(uint256) exactly once") {
+    const std::vector<ABI::MethodDescription> methods =
+      ContractReflectionInterface::getFunctionsDataStructure<ERC721URIStorage>();
+    REQUIRE(methods.size() == 1);
+    const ABI::MethodDescription& method = methods.front();
+    REQUIRE(method.name == "tokenURI");
+    REQUIRE(method.name != "tokenOfOwnerByIndex");
+    REQUIRE(method.type == "function");
+    REQUIRE(method.stateMutability == FunctionTypes::View);
+    REQUIRE(method.inputs.size() == 1);
+    REQUIRE(method.inputs[0].first == "uint256");
+    REQUIRE(method.inputs[0].second == "tokenId");
+    REQUIRE(method.outputs.size() == 1);
+    REQUIRE(method.outputs[0] == "string");
+  }
+
+  SECTION("Pebble tokenURI remains the positive control") {
+    REQUIRE(ContractReflectionInterface::getFunctionName(&Pebble::tokenURI) == "tokenURI");
+    const std::vector<ABI::MethodDescription> methods =
+      ContractReflectionInterface::getFunctionsDataStructure<Pebble>();
+    bool foundTokenUri = false;
+    for (const ABI::MethodDescription& method : methods) {
+      REQUIRE(method.name != "tokenOfOwnerByIndex");
+      if (method.name == "tokenURI") {
+        REQUIRE_FALSE(foundTokenUri);
+        foundTokenUri = true;
+        REQUIRE(method.stateMutability == FunctionTypes::View);
+        REQUIRE(method.inputs.size() == 1);
+        REQUIRE(method.inputs[0].first == "uint256");
+      }
+    }
+    REQUIRE(foundTokenUri);
   }
 }
 
