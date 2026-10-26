@@ -192,6 +192,36 @@ namespace ABI {
   }
 
   /**
+   * Inline event-data head width contributed by one native event parameter.
+   * The indexing flag is taken from the wrapper's actual bool non-type
+   * parameter instead of being inferred from a type-only parameter pack, so an
+   * indexed parameter contributes zero data bytes and a nonindexed parameter
+   * contributes its ordinary ABI head width.
+   * @tparam T The EventParam wrapper type.
+   */
+  template <typename T> struct EventParamHeadWidth;
+
+  template <typename T, bool Index>
+  struct EventParamHeadWidth<EventParam<T, Index>> {
+    static constexpr uint64_t value = Index ? uint64_t{0} : calculateOffsetForType<T>();
+  };
+
+  /**
+   * Complete inline event-data head width for a tuple of event parameters.
+   * Indexed parameters are omitted from the emitted head, so their type, count,
+   * placement, value and dynamic payload length add no bytes. The fold has an
+   * explicit identity so a zero-parameter event is valid.
+   * @tparam Tuple The std::tuple<EventParam<...>...> type.
+   */
+  template <typename Tuple> struct EventDataHeadWidth;
+
+  template <typename... Params>
+  struct EventDataHeadWidth<std::tuple<Params...>> {
+    static constexpr uint64_t value =
+      (EventParamHeadWidth<Params>::value + ... + uint64_t{0});
+  };
+
+  /**
    * Append a Bytes piece to another Bytes piece.
    * @param dest The Bytes piece to append to.
    * @param src The Bytes piece to be appended.
@@ -852,7 +882,11 @@ namespace ABI {
     template <typename... Args, bool... Flags>
     Bytes encodeEventData(const std::tuple<EventParam<Args, Flags>...>& params) {
       Bytes result;
-      uint64_t nextOffset = calculateTotalOffset<Args...>();
+      // Only nonindexed parameters appear in event data, so the starting
+      // dynamic offset must count the filtered head width rather than every
+      // raw Args type.
+      uint64_t nextOffset =
+        EventDataHeadWidth<std::tuple<EventParam<Args, Flags>...>>::value;
       Bytes dynamicBytes;
       auto encodeItem = [&]<typename EventParamType>(const EventParamType& item) {
         if constexpr (EventParamType::isIndexed) return;

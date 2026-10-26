@@ -189,5 +189,158 @@ namespace TEvent {
       word(static_cast<uint64_t>(0x80)), word(static_cast<uint64_t>(1)), tailWord(0x61)});
     REQUIRE(ABI::EventEncoder::encodeEventData(params) == expected);
   }
+
+  TEST_CASE("Event data head excludes indexed parameters", "[unit][contract][native-event-data-head]") {
+    // Independent big-endian word construction; these oracles never call the
+    // production encoder, decoder or offset helper.
+    const auto word = [](uint64_t value) {
+      Bytes out(32, 0);
+      for (size_t i = 0; i < 8; ++i) out[31 - i] = static_cast<uint8_t>(value >> (8 * i));
+      return out;
+    };
+    const auto paddedTail = [&word](const auto& value) {
+      Bytes out = word(static_cast<uint64_t>(value.size()));
+      Bytes payload;
+      payload.reserve(value.size());
+      for (const auto& item : value) payload.push_back(static_cast<uint8_t>(item));
+      size_t padded = ((payload.size() + 31) / 32) * 32;
+      if (padded == 0) padded = 32;
+      payload.resize(padded, 0);
+      out.insert(out.end(), payload.begin(), payload.end());
+      return out;
+    };
+    const auto concat = [](std::initializer_list<Bytes> parts) {
+      Bytes out;
+      for (const Bytes& part : parts) Utils::appendBytes(out, part);
+      return out;
+    };
+
+    SECTION("indexed scalar plus nonindexed string") {
+      const uint256_t id(7);
+      const std::string text = "A";
+      const auto params = std::make_tuple(
+        EventParam<uint256_t, true>(id), EventParam<std::string, false>(text));
+      const Bytes expected = concat({word(0x20), paddedTail(text)});
+      REQUIRE(expected.size() == 96);
+      REQUIRE(ABI::EventEncoder::encodeEventData(params) == expected);
+    }
+
+    SECTION("indexed dynamic tag plus static and dynamic survivors") {
+      const std::string tag = "I";
+      const uint256_t count(9);
+      const std::string text = "A";
+      const auto params = std::make_tuple(
+        EventParam<std::string, true>(tag), EventParam<uint256_t, false>(count),
+        EventParam<std::string, false>(text));
+      const Bytes expected = concat({word(9), word(0x40), paddedTail(text)});
+      REQUIRE(expected.size() == 128);
+      REQUIRE(ABI::EventEncoder::encodeEventData(params) == expected);
+    }
+
+    SECTION("two indexed fields and two dynamic survivors") {
+      const uint256_t id(7);
+      const std::string a = "A";
+      const bool flag = true;
+      const Bytes b{0x42, 0x43};
+      const auto params = std::make_tuple(
+        EventParam<uint256_t, true>(id), EventParam<std::string, false>(a),
+        EventParam<bool, true>(flag), EventParam<Bytes, false>(b));
+      const Bytes expected = concat({word(0x40), word(0x80), paddedTail(a), paddedTail(b)});
+      REQUIRE(expected.size() == 192);
+      REQUIRE(ABI::EventEncoder::encodeEventData(params) == expected);
+    }
+
+    SECTION("flat static tuple survives at full width") {
+      const bool flag = true;
+      const std::tuple<uint256_t, uint256_t> pair{uint256_t(1), uint256_t(2)};
+      const std::string text = "A";
+      const auto params = std::make_tuple(
+        EventParam<bool, true>(flag), EventParam<std::tuple<uint256_t, uint256_t>, false>(pair),
+        EventParam<std::string, false>(text));
+      const Bytes expected = concat({word(1), word(2), word(0x60), paddedTail(text)});
+      REQUIRE(expected.size() == 160);
+      REQUIRE(ABI::EventEncoder::encodeEventData(params) == expected);
+    }
+
+    SECTION("no indexed parameters keeps the existing head width") {
+      const uint256_t id(7);
+      const std::string text = "A";
+      const auto params = std::make_tuple(
+        EventParam<uint256_t, false>(id), EventParam<std::string, false>(text));
+      const Bytes expected = concat({word(7), word(0x40), paddedTail(text)});
+      REQUIRE(expected.size() == 128);
+      REQUIRE(ABI::EventEncoder::encodeEventData(params) == expected);
+    }
+
+    SECTION("static mixed event data is unchanged") {
+      const Address from(bytes::hex("0x0000000000000000000000000000000000000001"));
+      const Address to(bytes::hex("0x0000000000000000000000000000000000000002"));
+      const uint256_t amount(42);
+      const auto params = std::make_tuple(
+        EventParam<Address, true>(from), EventParam<Address, true>(to),
+        EventParam<uint256_t, false>(amount));
+      REQUIRE(ABI::EventEncoder::encodeEventData(params) == concat({word(42)}));
+    }
+
+    SECTION("all indexed event data is empty") {
+      const uint256_t id(7);
+      const std::string tag = "I";
+      const auto params = std::make_tuple(
+        EventParam<uint256_t, true>(id), EventParam<std::string, true>(tag));
+      REQUIRE(ABI::EventEncoder::encodeEventData(params) == Bytes());
+    }
+
+    SECTION("indexed placement does not move surviving data") {
+      const uint256_t id(7);
+      const uint256_t count(9);
+      const std::string text = "A";
+      const auto leading = std::make_tuple(
+        EventParam<uint256_t, true>(id), EventParam<std::string, false>(text),
+        EventParam<uint256_t, false>(count));
+      const auto middle = std::make_tuple(
+        EventParam<std::string, false>(text), EventParam<uint256_t, true>(id),
+        EventParam<uint256_t, false>(count));
+      const auto trailing = std::make_tuple(
+        EventParam<uint256_t, false>(count), EventParam<std::string, false>(text),
+        EventParam<uint256_t, true>(id));
+      const Bytes expectedLeading = concat({word(0x40), word(9), paddedTail(text)});
+      const Bytes expectedTrailing = concat({word(9), word(0x40), paddedTail(text)});
+      REQUIRE(expectedLeading.size() == 128);
+      REQUIRE(ABI::EventEncoder::encodeEventData(leading) == expectedLeading);
+      REQUIRE(ABI::EventEncoder::encodeEventData(middle) == expectedLeading);
+      REQUIRE(ABI::EventEncoder::encodeEventData(trailing) == expectedTrailing);
+    }
+
+    SECTION("nonempty payload length boundaries") {
+      const uint256_t id(7);
+      const std::string len1 = "A";
+      const std::string len31(31, 'B');
+      const std::string len32(32, 'C');
+      const std::string len33(33, 'D');
+      const auto encode = [&id](const std::string& text) {
+        return ABI::EventEncoder::encodeEventData(std::make_tuple(
+          EventParam<uint256_t, true>(id), EventParam<std::string, false>(text)));
+      };
+      REQUIRE(encode(len1) == concat({word(0x20), paddedTail(len1)}));
+      REQUIRE(encode(len31) == concat({word(0x20), paddedTail(len31)}));
+      REQUIRE(encode(len32) == concat({word(0x20), paddedTail(len32)}));
+      REQUIRE(encode(len33) == concat({word(0x20), paddedTail(len33)}));
+      REQUIRE(encode(len1).size() == 96);
+      REQUIRE(encode(len31).size() == 96);
+      REQUIRE(encode(len32).size() == 96);
+      REQUIRE(encode(len33).size() == 128);
+    }
+
+    SECTION("Event constructor stores filtered data") {
+      const uint256_t id(7);
+      const std::string text = "A";
+      Hash txHash;
+      Hash blockHash;
+      const Address add(bytes::hex("0x1234567890123456789012345678901234567890"));
+      Event event("Mixed", 0, txHash, 1, blockHash, 2, add, std::make_tuple(
+        EventParam<uint256_t, true>(id), EventParam<std::string, false>(text)), false);
+      REQUIRE(event.getData() == concat({word(0x20), paddedTail(text)}));
+    }
+  }
 }
 
