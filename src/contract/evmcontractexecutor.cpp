@@ -9,6 +9,16 @@
 
 #include <algorithm>
 
+static_assert(static_cast<int>(ExecutionContext::StorageStatus::Assigned) == EVMC_STORAGE_ASSIGNED);
+static_assert(static_cast<int>(ExecutionContext::StorageStatus::Added) == EVMC_STORAGE_ADDED);
+static_assert(static_cast<int>(ExecutionContext::StorageStatus::Deleted) == EVMC_STORAGE_DELETED);
+static_assert(static_cast<int>(ExecutionContext::StorageStatus::Modified) == EVMC_STORAGE_MODIFIED);
+static_assert(static_cast<int>(ExecutionContext::StorageStatus::DeletedAdded) == EVMC_STORAGE_DELETED_ADDED);
+static_assert(static_cast<int>(ExecutionContext::StorageStatus::ModifiedDeleted) == EVMC_STORAGE_MODIFIED_DELETED);
+static_assert(static_cast<int>(ExecutionContext::StorageStatus::DeletedRestored) == EVMC_STORAGE_DELETED_RESTORED);
+static_assert(static_cast<int>(ExecutionContext::StorageStatus::AddedDeleted) == EVMC_STORAGE_ADDED_DELETED);
+static_assert(static_cast<int>(ExecutionContext::StorageStatus::ModifiedRestored) == EVMC_STORAGE_MODIFIED_RESTORED);
+
 Bytes AccountCodeIdentity::nativeCode() const {
   std::string code(nativePrefix_);
   code.append(nativeContract_->getContractName());
@@ -132,6 +142,13 @@ constexpr evmc_message makeEvmcMessage(const M& msg, uint64_t depth, View<Addres
 
 Bytes EvmContractExecutor::executeEvmcMessage(evmc_vm* vm, const evmc_host_interface* host, evmc_host_context* context, const evmc_message& msg, Gas& gas, View<Bytes> code) {
   StaticViolationFrame violation(*this);
+
+  // evmone applies host.set_storage before it charges the SSTORE gas, so a
+  // frame that runs out of gas (or otherwise fails natively) can leave a
+  // journaled write behind. Give every EVMC frame its own checkpoint and only
+  // commit the journal when the frame reports success; exceptions and
+  // EVMC_OUT_OF_GAS unwind through ~Checkpoint and restore the pre-frame state.
+  auto checkpoint = context_.checkpoint();
   evmc::Result result(::evmc_execute(
     vm,
     host,
@@ -150,11 +167,18 @@ Bytes EvmContractExecutor::executeEvmcMessage(evmc_vm* vm, const evmc_host_inter
     throw DynamicException("EVM transient storage journal failure");
   }
 
+  // The same whole-body poisoning applies to SSTORE classification/journal
+  // failures: a nested EVMC_REVERT must not mask an internal host fault.
+  if (context_.hasStorageFault()) {
+    throw DynamicException("EVM storage journal failure");
+  }
+
   if (violation.violated) {
     throw DynamicException("Read-only EVM frame attempted a state change");
   }
 
   if (result.status_code == EVMC_SUCCESS) {
+    checkpoint.commit();
     return Bytes(result.output_data, result.output_data + result.output_size);
   } else if (result.status_code == EVMC_OUT_OF_GAS) {
     throw OutOfGas();
@@ -285,10 +309,13 @@ evmc_storage_status EvmContractExecutor::set_storage(const evmc::address& addr, 
     return EVMC_STORAGE_ASSIGNED;
   }
   try {
-    context_.store(addr, key, value);
-    return EVMC_STORAGE_MODIFIED;
+    return static_cast<evmc_storage_status>(context_.storeStorage(addr, key, value));
   } catch (...) {
-    latchStaticViolation();
+    // The context captures the original and installs the undo record before
+    // mutating, so a failure here leaves the previous word intact. Latch a
+    // native whole-body fault instead of reporting a successful SSTORE across
+    // the nonthrowing C ABI.
+    context_.latchStorageFault();
     return EVMC_STORAGE_ASSIGNED;
   }
 }

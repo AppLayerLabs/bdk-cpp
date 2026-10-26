@@ -146,10 +146,88 @@ void ExecutionContext::transferBalance(View<Address> fromAddress, View<Address> 
   recipient.setBalance(recipient.getBalance() + value);
 }
 
+namespace {
+ExecutionContext::StorageStatus classifyStorageStatus(const Hash& original, const Hash& current, const Hash& value) {
+  using Status = ExecutionContext::StorageStatus;
+  if (current == value) {
+    // Unchanged and already-dirty no-op writes carry no gas or journal effect.
+    return Status::Assigned;
+  }
+  if (original == current) {
+    if (original == Hash()) return Status::Added;
+    if (value == Hash()) return Status::Deleted;
+    return Status::Modified;
+  }
+  if (original == Hash()) {
+    return (value == Hash()) ? Status::AddedDeleted : Status::Assigned;
+  }
+  if (current == Hash()) {
+    return (value == original) ? Status::DeletedRestored : Status::DeletedAdded;
+  }
+  if (value == Hash()) return Status::ModifiedDeleted;
+  if (value == original) return Status::ModifiedRestored;
+  return Status::Assigned;
+}
+}
+
 void ExecutionContext::store(View<Address> addr, View<Hash> slot, View<Hash> data) {
   requireMutable();
+  const StorageKey key(addr, slot);
+  // Native writes share the canonical baseline with SSTORE. try_emplace never
+  // replaces an already captured original.
+  originalStorage_.try_emplace(key, retrieve(addr, slot));
   transactional::AnyTransactional transaction(transactional::emplaceOrAssign(storage_, StorageKeyView(addr, slot), data));
   transactions_.push(std::move(transaction));
+}
+
+ExecutionContext::StorageStatus ExecutionContext::storeStorage(View<Address> addr, View<Hash> slot, View<Hash> data) {
+  requireMutable();
+  const StorageKey key(addr, slot);
+  const Hash value(data);
+  const Hash current = retrieve(addr, slot);
+
+  // Capture the canonical original before any mutation. A failed allocation
+  // leaves both storage and the original map untouched.
+  if (consumeStorageFault(StorageFaultPoint::OriginalMap)) {
+    throw std::bad_alloc();
+  }
+  originalStorage_.try_emplace(key, current);
+  const auto originalIterator = originalStorage_.find(key);
+  const StorageStatus status = classifyStorageStatus(originalIterator->second, current, value);
+
+  // No physical or journal mutation for a write that cannot change state.
+  if (current == value) return status;
+
+  if (consumeStorageFault(StorageFaultPoint::JournalPush)) {
+    throw std::bad_alloc();
+  }
+
+  const auto iterator = storage_.find(key);
+  const bool existed = iterator != storage_.end();
+  const Hash previous = existed ? iterator->second : Hash();
+
+  // Install the undo record before mutating, exactly like transient storage:
+  // allocation/journal failure cannot leave a partial unjournaled word.
+  auto undo = transactional::BasicTransactional(storage_,
+    [key, existed, previous](Storage& storage) noexcept {
+      if (existed) {
+        storage.insert_or_assign(key, previous);
+      } else {
+        storage.erase(key);
+      }
+    });
+  transactions_.push(transactional::AnyTransactional(std::move(undo)));
+
+  try {
+    if (consumeStorageFault(StorageFaultPoint::MapAssign)) {
+      throw std::bad_alloc();
+    }
+    storage_.insert_or_assign(key, value);
+  } catch (...) {
+    transactions_.pop();
+    throw;
+  }
+  return status;
 }
 
 Hash ExecutionContext::retrieve(View<Address> addr, View<Hash> slot) const {
@@ -220,6 +298,11 @@ void ExecutionContext::commit() {
   transientStorage_.clear();
   transientFault_.store(false, std::memory_order_relaxed);
   clearTransientFaultInjection();
+  // Transaction-original SSTORE metadata must not leak into the next
+  // transaction or a reused execution context.
+  originalStorage_.clear();
+  storageFault_.store(false, std::memory_order_relaxed);
+  clearStorageFaultInjection();
 }
 
 void ExecutionContext::revert() {
@@ -233,6 +316,9 @@ void ExecutionContext::revert() {
   transientStorage_.clear();
   transientFault_.store(false, std::memory_order_relaxed);
   clearTransientFaultInjection();
+  originalStorage_.clear();
+  storageFault_.store(false, std::memory_order_relaxed);
+  clearStorageFaultInjection();
 }
 
 ExecutionContext::Checkpoint ExecutionContext::checkpoint() {

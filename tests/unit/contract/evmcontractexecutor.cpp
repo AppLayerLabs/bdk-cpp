@@ -1674,3 +1674,334 @@ TEST_CASE("Transient storage successful child commit stays revertible by the enc
   CHECK(env.executor.get_transient_storage(addressOf(parent), slot) == evmc::bytes32{});
 }
 
+namespace TSStoreTransition {
+  template<typename Context>
+  concept HasStorageFaultHooks = requires { typename Context::StorageFaultPoint; };
+
+  template<typename Context>
+  void armStorageFault(const Context& context, int point) {
+    if constexpr (HasStorageFaultHooks<Context>) {
+      using Point = typename Context::StorageFaultPoint;
+      context.armStorageFault(static_cast<Point>(point));
+    }
+  }
+
+  template<typename Context>
+  bool hasStorageFault(const Context& context) {
+    if constexpr (HasStorageFaultHooks<Context>) {
+      return context.hasStorageFault();
+    } else {
+      return false;
+    }
+  }
+
+  constexpr int originalMapFault = 1;
+  constexpr int storageJournalFault = 2;
+  constexpr int storageMapAssignFault = 3;
+}
+
+TEST_CASE("SSTORE classification matches every EVMC transition status",
+          "[unit][contract][sstore-transition]") {
+  using namespace TTransientJournal;
+  MockedEnvironment env;
+  const auto address = addressOf(ORIGIN_ADDRESS);
+  const evmc::bytes32 zero{};
+  const auto seed = [&](const evmc::bytes32& slot, const evmc::bytes32& value) {
+    env.executor.set_storage(address, slot, value);
+    env.context.commit();
+  };
+
+  // Unchanged zero and unchanged non-zero are no-op ASSIGNED writes.
+  CHECK(env.executor.set_storage(address, word(10), zero) == EVMC_STORAGE_ASSIGNED);
+  // 0 -> non-zero is ADDED; repeating it and dirtying it stay ASSIGNED.
+  CHECK(env.executor.set_storage(address, word(10), word(5)) == EVMC_STORAGE_ADDED);
+  CHECK(env.executor.set_storage(address, word(10), word(5)) == EVMC_STORAGE_ASSIGNED);
+  CHECK(env.executor.set_storage(address, word(10), word(6)) == EVMC_STORAGE_ASSIGNED);
+  CHECK(env.executor.set_storage(address, word(10), zero) == EVMC_STORAGE_ADDED_DELETED);
+
+  seed(word(11), word(5));
+  CHECK(env.executor.set_storage(address, word(11), zero) == EVMC_STORAGE_DELETED);
+
+  seed(word(12), word(5));
+  CHECK(env.executor.set_storage(address, word(12), word(7)) == EVMC_STORAGE_MODIFIED);
+
+  seed(word(13), word(5));
+  CHECK(env.executor.set_storage(address, word(13), zero) == EVMC_STORAGE_DELETED);
+  CHECK(env.executor.set_storage(address, word(13), word(7)) == EVMC_STORAGE_DELETED_ADDED);
+
+  seed(word(14), word(5));
+  CHECK(env.executor.set_storage(address, word(14), word(7)) == EVMC_STORAGE_MODIFIED);
+  CHECK(env.executor.set_storage(address, word(14), zero) == EVMC_STORAGE_MODIFIED_DELETED);
+
+  seed(word(15), word(5));
+  CHECK(env.executor.set_storage(address, word(15), zero) == EVMC_STORAGE_DELETED);
+  CHECK(env.executor.set_storage(address, word(15), word(5)) == EVMC_STORAGE_DELETED_RESTORED);
+
+  seed(word(16), word(5));
+  CHECK(env.executor.set_storage(address, word(16), word(7)) == EVMC_STORAGE_MODIFIED);
+  CHECK(env.executor.set_storage(address, word(16), word(5)) == EVMC_STORAGE_MODIFIED_RESTORED);
+
+  // A further dirty write to a third value is ASSIGNED.
+  seed(word(17), word(5));
+  CHECK(env.executor.set_storage(address, word(17), word(7)) == EVMC_STORAGE_MODIFIED);
+  CHECK(env.executor.set_storage(address, word(17), word(9)) == EVMC_STORAGE_ASSIGNED);
+}
+
+TEST_CASE("SSTORE keeps the transaction original across nested checkpoints",
+          "[unit][contract][sstore-transition]") {
+  using namespace TTransientJournal;
+  MockedEnvironment env;
+  const auto address = addressOf(ORIGIN_ADDRESS);
+  const evmc::bytes32 zero{};
+  const evmc::bytes32 slot = word(1);
+
+  env.executor.set_storage(address, slot, word(10));
+  env.context.commit();
+  CHECK(env.executor.set_storage(address, slot, zero) == EVMC_STORAGE_DELETED);
+
+  {
+    auto child = env.context.checkpoint();
+    CHECK(env.executor.set_storage(address, slot, word(5)) == EVMC_STORAGE_DELETED_ADDED);
+    child.revert();
+  }
+  CHECK(env.executor.get_storage(address, slot) == zero);
+  // The rollback must not have replaced or discarded the original 10.
+  CHECK(env.executor.set_storage(address, slot, word(10)) == EVMC_STORAGE_DELETED_RESTORED);
+
+  {
+    auto child = env.context.checkpoint();
+    CHECK(env.executor.set_storage(address, slot, word(7)) == EVMC_STORAGE_MODIFIED);
+    child.commit();
+  }
+  CHECK(env.executor.get_storage(address, slot) == word(7));
+  CHECK(env.executor.set_storage(address, slot, word(10)) == EVMC_STORAGE_MODIFIED_RESTORED);
+
+  env.context.revert();
+  CHECK(env.executor.get_storage(address, slot) == word(10));
+}
+
+TEST_CASE("SSTORE root commit clears transaction-original metadata",
+          "[unit][contract][sstore-transition]") {
+  using namespace TTransientJournal;
+  MockedEnvironment env;
+  const auto address = addressOf(ORIGIN_ADDRESS);
+  const evmc::bytes32 zero{};
+  const evmc::bytes32 slot = word(2);
+
+  env.executor.set_storage(address, slot, word(5));
+  env.context.commit();
+  CHECK(env.executor.set_storage(address, slot, zero) == EVMC_STORAGE_DELETED);
+  env.context.commit();
+  CHECK(env.executor.get_storage(address, slot) == zero);
+
+  // A stale original of 5 would classify this as DELETED_RESTORED; clearing
+  // root metadata makes the new transaction see a fresh 0 -> 5 ADDED write.
+  CHECK(env.executor.set_storage(address, slot, word(5)) == EVMC_STORAGE_ADDED);
+}
+
+TEST_CASE("EVM SSTORE 0-to-nonzero is underpriced out of gas",
+          "[unit][contract][sstore-transition]") {
+  using namespace TTransientJournal;
+  MockedEnvironment env;
+  const Address contract = bytes::hex("0x95000000000000000000000000000000000000d1");
+  const evmc::bytes32 slot{};
+  // PUSH1 1; PUSH1 0; SSTORE; STOP
+  const Bytes runtime{0x60, 0x01, 0x60, 0x00, 0x55, 0x00};
+  installEvm(env, contract, runtime);
+
+  Gas gas(6'000);
+  EncodedCallMessage message(ORIGIN_ADDRESS, contract, gas, uint256_t(0), Bytes{});
+  CHECK_THROWS(env.executor.execute(message));
+  CHECK(env.executor.get_storage(addressOf(contract), slot) == evmc::bytes32{});
+  CHECK(env.storage.empty());
+}
+
+TEST_CASE("EVM SSTORE no-op succeeds with less gas than a dirty write",
+          "[unit][contract][sstore-transition]") {
+  using namespace TTransientJournal;
+  MockedEnvironment env;
+  const Address contract = bytes::hex("0x95000000000000000000000000000000000000d2");
+  const evmc::bytes32 slot{};
+  env.executor.set_storage(addressOf(contract), slot, word(5));
+  env.context.commit();
+
+  // PUSH1 5; PUSH1 0; SSTORE; STOP - current already equals 5.
+  const Bytes runtime{0x60, 0x05, 0x60, 0x00, 0x55, 0x00};
+  installEvm(env, contract, runtime);
+
+  // 2'500 leaves 2'494 after the two PUSH1s, which clears the unconditional
+  // EIP-2200 SSTORE sentry (gas_left > 2'300) while staying well below the
+  // ~2'900 a dirty (MODIFIED) write would cost. A correct no-op classification
+  // therefore succeeds, while a misclassification still runs out of gas.
+  Gas gas(2'500);
+  EncodedCallMessage message(ORIGIN_ADDRESS, contract, gas, uint256_t(0), Bytes{});
+  CHECK_NOTHROW(env.executor.execute(message));
+  CHECK(env.executor.get_storage(addressOf(contract), slot) == word(5));
+}
+
+TEST_CASE("SSTORE allocation and journal failures are atomic and poison the body",
+          "[unit][contract][sstore-transition]") {
+  using namespace TTransientJournal;
+  using namespace TSStoreTransition;
+  if constexpr (!HasStorageFaultHooks<ExecutionContext>) {
+    SUCCEED("baseline has no storage fault-injection seam");
+    return;
+  }
+  MockedEnvironment env;
+  const auto address = addressOf(ORIGIN_ADDRESS);
+  const evmc::bytes32 zero{};
+  const evmc::bytes32 slot = word(3);
+
+  // Original-map allocation failure happens before any mutation.
+  armStorageFault(env.context, originalMapFault);
+  CHECK(env.executor.set_storage(address, slot, word(1)) == EVMC_STORAGE_ASSIGNED);
+  CHECK(hasStorageFault(env.context));
+  CHECK(env.executor.get_storage(address, slot) == zero);
+  env.context.revert();
+  CHECK_FALSE(hasStorageFault(env.context));
+
+  env.executor.set_storage(address, slot, word(5));
+  env.context.commit();
+
+  // Journal push failure leaves the current word untouched.
+  armStorageFault(env.context, storageJournalFault);
+  CHECK(env.executor.set_storage(address, slot, zero) == EVMC_STORAGE_ASSIGNED);
+  CHECK(hasStorageFault(env.context));
+  CHECK(env.executor.get_storage(address, slot) == word(5));
+  env.context.revert();
+  CHECK_FALSE(hasStorageFault(env.context));
+  CHECK(env.executor.get_storage(address, slot) == word(5));
+
+  // Map assignment failure after the undo record is installed must pop the
+  // unused record and leave the previous word observable.
+  armStorageFault(env.context, storageMapAssignFault);
+  CHECK(env.executor.set_storage(address, slot, zero) == EVMC_STORAGE_ASSIGNED);
+  CHECK(hasStorageFault(env.context));
+  CHECK(env.executor.get_storage(address, slot) == word(5));
+  env.context.revert();
+  CHECK_FALSE(hasStorageFault(env.context));
+  CHECK(env.executor.get_storage(address, slot) == word(5));
+
+  // An EVM body that hits the fault must fail natively, not as a catchable
+  // EVMC_REVERT or a successful no-op SSTORE.
+  const Address contract = bytes::hex("0x95000000000000000000000000000000000000d3");
+  const evmc::bytes32 contractSlot{};
+  env.executor.set_storage(addressOf(contract), contractSlot, word(5));
+  env.context.commit();
+  const Bytes runtime{0x60, 0x01, 0x60, 0x00, 0x55, 0x00};
+  installEvm(env, contract, runtime);
+  armStorageFault(env.context, storageJournalFault);
+  Gas gas(1'000'000);
+  EncodedCallMessage message(ORIGIN_ADDRESS, contract, gas, uint256_t(0), Bytes{});
+  CHECK_THROWS_AS(env.executor.execute(message), DynamicException);
+  CHECK(hasStorageFault(env.context));
+  CHECK(env.executor.get_storage(addressOf(contract), contractSlot) == word(5));
+  env.context.revert();
+  CHECK_FALSE(hasStorageFault(env.context));
+}
+
+TEST_CASE("SSTORE simulation persists nothing and replay matches uninterrupted execution",
+          "[unit][contract][sstore-transition]") {
+  using namespace TTransientJournal;
+  const Address contract = bytes::hex("0x95000000000000000000000000000000000000d4");
+  const evmc::bytes32 slot{};
+  // PUSH1 0; SLOAD; PUSH1 1; ADD; PUSH1 0; SSTORE; STOP
+  const Bytes runtime{
+    0x60, 0x00, 0x54,
+    0x60, 0x01, 0x01,
+    0x60, 0x00, 0x55,
+    0x00
+  };
+
+  // A read-only simulation must reject the write and leave persistent storage
+  // and the transaction journal untouched.
+  MockedEnvironment simulation;
+  installEvm(simulation, contract, runtime);
+  Gas simulationGas(1'000'000);
+  EncodedStaticCallMessage staticMessage(ORIGIN_ADDRESS, contract, simulationGas, Bytes{});
+  CHECK_THROWS(simulation.executor.execute(staticMessage));
+  CHECK(simulation.executor.get_storage(addressOf(contract), slot) == evmc::bytes32{});
+  CHECK(simulation.storage.empty());
+
+  const auto run = [&](MockedEnvironment<NoOpObserver>& env) {
+    installEvm(env, contract, runtime);
+    for (int i = 0; i < 3; ++i) {
+      Gas gas(1'000'000);
+      EncodedCallMessage message(ORIGIN_ADDRESS, contract, gas, uint256_t(0), Bytes{});
+      env.executor.execute(message);
+    }
+    return env.executor.get_storage(addressOf(contract), slot);
+  };
+  MockedEnvironment first;
+  MockedEnvironment second;
+  const evmc::bytes32 replayed = run(first);
+  const evmc::bytes32 uninterrupted = run(second);
+  CHECK(replayed == uninterrupted);
+  CHECK(replayed == word(3));
+}
+
+TEST_CASE("EVM SSTORE mutable simulation discards canonical, journal and original state",
+          "[unit][contract][sstore-transition][transient-journal]") {
+  using namespace TTransientJournal;
+  MockedEnvironment env;
+  const Address parent = bytes::hex("0x95000000000000000000000000000000000000e1");
+  const Address child = bytes::hex("0x95000000000000000000000000000000000000e2");
+  const evmc::bytes32 slot{};
+
+  // Pre-call canonical state: the parent slot already holds 5 and the
+  // transaction-original map is empty after the root commit. This makes the
+  // metadata-discard oracle below non-trivial.
+  env.executor.set_storage(addressOf(parent), slot, word(5));
+  env.context.commit();
+
+  // Child body performs a real nested SSTORE(0, 9).
+  const Bytes childRuntime{
+    0x60, 0x09, 0x60, 0x00, 0x55,
+    0x00
+  };
+  // Parent body performs SSTORE(0, 7), then CALL(gas, child, 0, 0, 0, 0, 0).
+  const Bytes parentRuntime{
+    0x60, 0x07, 0x60, 0x00, 0x55,
+    0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00,
+    0x73, 0x95,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0xe2,
+    0x61, 0xff, 0xff,
+    0xf1, 0x50,
+    0x00
+  };
+  installEvm(env, parent, parentRuntime);
+  installEvm(env, child, childRuntime);
+
+  Gas gas(1'000'000);
+  EncodedCallMessage message(ORIGIN_ADDRESS, parent, gas, uint256_t(0), Bytes{});
+  env.executor.execute(message);
+
+  // The mutable eth_call-style body really executed both writes first.
+  CHECK(env.executor.get_storage(addressOf(parent), slot) == word(7));
+  CHECK(env.executor.get_storage(addressOf(child), slot) == word(9));
+
+  // Discard the temporary transaction exactly like an eth_call simulation.
+  env.context.revert();
+
+  // Canonical Storage and the journal/current view are back to the pre-call
+  // state: the parent keeps its durable 5, the child's temporary 9 is gone.
+  CHECK(env.executor.get_storage(addressOf(parent), slot) == word(5));
+  CHECK(env.executor.get_storage(addressOf(child), slot) == evmc::bytes32{});
+  CHECK(env.storage.size() == 1);
+
+  // Transaction-original metadata is discarded as well. The child slot now has
+  // a fresh original of 0, so a new 0 -> 9 write is ADDED; the earlier
+  // baseline reports MODIFIED unconditionally.
+  CHECK(env.executor.set_storage(addressOf(child), slot, word(9)) == EVMC_STORAGE_ADDED);
+
+  // Change the parent's canonical word behind the journal to 9. If the
+  // simulation's original 5 had leaked, classifying 9 -> 5 would report
+  // MODIFIED_RESTORED; a cleared map captures 9 and reports MODIFIED.
+  env.storage.insert_or_assign(StorageKey{parent, Hash{}}, Hash(uint256_t(9)));
+  CHECK(env.executor.set_storage(addressOf(parent), slot, word(5)) == EVMC_STORAGE_MODIFIED);
+}
+
+
+

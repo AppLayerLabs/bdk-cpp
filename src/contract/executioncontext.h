@@ -20,7 +20,25 @@ public:
   // checkpoint journal as persistent storage so nested frames roll back in
   // order, and the whole map is cleared on root commit and root abort.
   using TransientStorage = boost::unordered_flat_map<StorageKey, Hash, SafeHash, SafeCompare>;
+  // Transaction-scoped canonical values captured lazily at the first SSTORE
+  // touch of each slot. The values mirror EVMC's original/current/new status
+  // classification and never escape into State, snapshots or Storage.
+  using OriginalStorage = boost::unordered_flat_map<StorageKey, Hash, SafeHash, SafeCompare>;
   using Accounts = boost::unordered_flat_map<Address, NonNullUniquePtr<Account>, SafeHash, SafeCompare>;
+
+  // Numeric values match evmc_storage_status exactly; the executor maps them
+  // one-to-one and asserts the correspondence at compile time.
+  enum class StorageStatus : int {
+    Assigned = 0,
+    Added = 1,
+    Deleted = 2,
+    Modified = 3,
+    DeletedAdded = 4,
+    ModifiedDeleted = 5,
+    DeletedRestored = 6,
+    AddedDeleted = 7,
+    ModifiedRestored = 8
+  };
   using Contracts = boost::unordered_flat_map<Address, std::unique_ptr<BaseContract>, SafeHash, SafeCompare>;
 
   class Checkpoint;
@@ -128,6 +146,23 @@ public:
 
   bool hasTransientFault() const noexcept { return transientFault_.load(std::memory_order_relaxed); }
 
+  // SSTORE journal/allocation failures use the same nonthrowing whole-body
+  // poison contract as transient storage. They must never cross the EVMC C ABI
+  // as an ordinary EVM revert that an enclosing frame could catch.
+  void latchStorageFault() const noexcept { storageFault_.store(true, std::memory_order_relaxed); }
+
+  bool hasStorageFault() const noexcept { return storageFault_.load(std::memory_order_relaxed); }
+
+  enum class StorageFaultPoint { None = 0, OriginalMap = 1, JournalPush = 2, MapAssign = 3 };
+
+  void armStorageFault(StorageFaultPoint point) const noexcept {
+    storageFaultPoint_.store(static_cast<int>(point), std::memory_order_relaxed);
+  }
+
+  void clearStorageFaultInjection() const noexcept {
+    storageFaultPoint_.store(0, std::memory_order_relaxed);
+  }
+
   // Deterministic, test-only fault injection points. They are inert unless
   // armed and are consumed by the next matching transient operation, so a
   // regression can prove the no-partial-write and nonthrowing EVMC paths.
@@ -152,6 +187,12 @@ public:
   void transferBalance(View<Address> fromAddress, View<Address> toAddress, const uint256_t& amount);
 
   void store(View<Address> addr, View<Hash> slot, View<Hash> data);
+
+  // Transaction-original SSTORE. Captures the canonical value at the first
+  // touch of a slot, classifies the transition before mutation, elides writes
+  // whose value is unchanged and journals every real change under the current
+  // MessageDispatcher checkpoint.
+  StorageStatus storeStorage(View<Address> addr, View<Hash> slot, View<Hash> data);
 
   Hash retrieve(View<Address> addr, View<Hash> slot) const;
 
@@ -189,6 +230,14 @@ private:
   TransientStorage transientStorage_;
   mutable std::atomic<bool> transientFault_{false};
   mutable std::atomic<int> transientFaultPoint_{0};
+  OriginalStorage originalStorage_;
+  mutable std::atomic<bool> storageFault_{false};
+  mutable std::atomic<int> storageFaultPoint_{0};
+
+  bool consumeStorageFault(StorageFaultPoint point) const noexcept {
+    int expected = static_cast<int>(point);
+    return storageFaultPoint_.compare_exchange_strong(expected, 0, std::memory_order_relaxed);
+  }
 
   bool consumeTransientFault(TransientFaultPoint point) const noexcept {
     int expected = static_cast<int>(point);
