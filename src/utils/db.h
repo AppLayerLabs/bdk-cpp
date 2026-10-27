@@ -13,6 +13,7 @@ See the LICENSE.txt file in the project root for more information.
 #include <atomic>
 #include <cstdint>
 #include <mutex>
+#include <optional>
 
 #include "utils.h" // libs/json.hpp -> (cstring, filesystem, string, vector)
 #include "dynamicexception.h"
@@ -156,11 +157,13 @@ class DB {
      * The hook is bound to exactly one DB instance: arming it cannot affect any
      * other handle, cannot leak across test cases, and attributes a failure to
      * the handle and path that produced it. Production code never constructs
-     * one; `applyInjectedStatus` then performs one relaxed atomic load and
-     * returns. While armed, an operation whose exact name matches receives the
-     * supplied status at the same call site that inspects the real RocksDB
-     * status, proving the wrapper propagates contextual failures instead of
-     * collapsing them into absence or success.
+     * one; the call sites then perform one relaxed atomic load and return.
+     * While armed, an operation whose exact name matches is intercepted
+     * *before* the real RocksDB call, so the supplied status is surfaced at the
+     * same wrapper boundary that inspects real statuses and the intercepted
+     * call cannot leave behind the side effect it reports as failed. This
+     * proves the wrapper propagates contextual failures instead of collapsing
+     * them into absence or success.
      */
     class StatusInjection {
       public:
@@ -213,11 +216,24 @@ class DB {
     void checkIteratorStatus(const std::string& operation, const rocksdb::Iterator& it) const;
 
     /**
-     * Replace `status` with an armed test injection when the operation matches.
+     * Fetch this handle's armed synthetic status for an operation, if any.
+     * The hook is per-instance, so no other handle can observe it.
      * @param operation Exact operation label used by the call site.
-     * @param status Status to inspect and, if injected, overwrite.
+     * @return The armed status, or `std::nullopt` when not armed for `operation`.
      */
-    void applyInjectedStatus(const std::string& operation, rocksdb::Status& status) const;
+    std::optional<rocksdb::Status> injectedStatusFor(const std::string& operation) const;
+
+    /**
+     * Surface an armed synthetic failure before the real RocksDB call runs.
+     *
+     * Arming an operation intercepts that operation on this handle only, so an
+     * injected write failure cannot leave the side effect of the call it
+     * reports as failed. No status is synthesized when nothing is armed.
+     * @param operation Exact operation label used by the call site.
+     * @return `true` if the operation was intercepted (throwing if non-OK).
+     * @throw DynamicException if the armed status is not OK.
+     */
+    bool failIfInjected(const std::string& operation) const;
 
     /**
      * Choose a default open mode without creating any filesystem entry.
@@ -319,8 +335,10 @@ class DB {
       keyTmp.insert(keyTmp.end(), key.cbegin(), key.cend());
       rocksdb::Slice keySlice(reinterpret_cast<const char*>(keyTmp.data()), keyTmp.size());
       std::string ret; // std::string is used to avoid copying the value.
-      rocksdb::Status status = this->db_->Get(rocksdb::ReadOptions(), keySlice, &ret);
-      this->applyInjectedStatus("get", status);
+      const std::optional<rocksdb::Status> injected = this->injectedStatusFor("get");
+      rocksdb::Status status = injected
+        ? *injected
+        : this->db_->Get(rocksdb::ReadOptions(), keySlice, &ret);
       if (status.IsNotFound()) return {};
       this->checkStatus("get", status);
       return Bytes(ret.begin(), ret.end());
@@ -343,7 +361,9 @@ class DB {
       keyTmp.insert(keyTmp.end(), key.begin(), key.end());
       rocksdb::Slice keySlice(reinterpret_cast<const char*>(keyTmp.data()), keyTmp.size());
       rocksdb::Slice valueSlice(reinterpret_cast<const char*>(value.data()), value.size());
-      this->checkStatus("put", this->db_->Put(rocksdb::WriteOptions(), keySlice, valueSlice));
+      if (!this->failIfInjected("put")) {
+        this->checkStatus("put", this->db_->Put(rocksdb::WriteOptions(), keySlice, valueSlice));
+      }
       return true;
     }
 
@@ -360,7 +380,9 @@ class DB {
       keyTmp.reserve(pfx.size() + key.size());
       keyTmp.insert(keyTmp.end(), key.begin(), key.end());
       rocksdb::Slice keySlice(reinterpret_cast<const char*>(keyTmp.data()), keyTmp.size());
-      this->checkStatus("delete", this->db_->Delete(rocksdb::WriteOptions(), keySlice));
+      if (!this->failIfInjected("delete")) {
+        this->checkStatus("delete", this->db_->Delete(rocksdb::WriteOptions(), keySlice));
+      }
       return true;
     }
 

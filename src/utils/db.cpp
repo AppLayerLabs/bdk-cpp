@@ -51,13 +51,19 @@ DB::StatusInjection::~StatusInjection() {
   }
 }
 
-void DB::applyInjectedStatus(const std::string& operation, rocksdb::Status& status) const {
-  if (!this->injectionArmed_.load(std::memory_order_acquire)) return;
+std::optional<rocksdb::Status> DB::injectedStatusFor(const std::string& operation) const {
+  if (!this->injectionArmed_.load(std::memory_order_acquire)) return std::nullopt;
   std::lock_guard lock(this->injectionLock_);
-  if (this->injectionArmed_.load(std::memory_order_relaxed) &&
-      this->injectedOperation_ == operation) {
-    status = this->injectedStatus_;
-  }
+  if (!this->injectionArmed_.load(std::memory_order_relaxed)) return std::nullopt;
+  if (this->injectedOperation_ != operation) return std::nullopt;
+  return this->injectedStatus_;
+}
+
+bool DB::failIfInjected(const std::string& operation) const {
+  const std::optional<rocksdb::Status> injected = this->injectedStatusFor(operation);
+  if (!injected) return false;
+  this->checkStatus(operation, *injected);
+  return true;
 }
 
 DB::DB(const std::filesystem::path& path, bool compress)
@@ -158,8 +164,14 @@ bool DB::close() const {
     this->closed_ = true;
     return true;
   }
+  const std::optional<rocksdb::Status> injected = this->injectedStatusFor("close");
+  if (injected && !injected->ok()) {
+    const std::string message =
+      "RocksDB close failed for database '" + this->path_.string() + "': " + injected->ToString();
+    LOGERROR(message.c_str());
+    return false;
+  }
   rocksdb::Status status = this->db_->Close();
-  this->applyInjectedStatus("close", status);
   this->closed_ = true;
   if (!status.ok()) {
     const std::string message =
@@ -173,23 +185,26 @@ bool DB::close() const {
 void DB::flush(bool sync) {
   rocksdb::FlushOptions flushOptions;
   flushOptions.wait = true;
-  this->checkStatus("flush", this->db_->Flush(flushOptions));
+  if (!this->failIfInjected("flush")) {
+    this->checkStatus("flush", this->db_->Flush(flushOptions));
+  }
   if (sync) {
-    this->checkStatus("sync WAL", this->db_->SyncWAL());
+    if (!this->failIfInjected("sync WAL")) {
+      this->checkStatus("sync WAL", this->db_->SyncWAL());
+    }
   }
 }
 
 void DB::checkStatus(const std::string& operation, const rocksdb::Status& status) const {
-  rocksdb::Status effective = status;
-  this->applyInjectedStatus(operation, effective);
-  if (effective.ok()) return;
+  if (status.ok()) return;
   const std::string message =
-    "RocksDB " + operation + " failed for database '" + this->path_.string() + "': " + effective.ToString();
+    "RocksDB " + operation + " failed for database '" + this->path_.string() + "': " + status.ToString();
   LOGERROR(message.c_str());
   throw DynamicException(message);
 }
 
 void DB::checkIteratorStatus(const std::string& operation, const rocksdb::Iterator& it) const {
+  if (this->failIfInjected(operation)) return;
   this->checkStatus(operation, it.status());
 }
 
@@ -201,8 +216,11 @@ bool DB::putBatch(const DBBatch& batch) {
   for (const auto& puts : batch.getPuts())
     wb.Put(rocksdb::Slice(reinterpret_cast<const char*>(puts.key.data()), puts.key.size()),
            rocksdb::Slice(reinterpret_cast<const char*>(puts.value.data()), puts.value.size()));
-  rocksdb::Status s = this->db_->Write(rocksdb::WriteOptions(), &wb);
-  this->checkStatus("batch write", s);
+  rocksdb::Status s;
+  if (!this->failIfInjected("batch write")) {
+    s = this->db_->Write(rocksdb::WriteOptions(), &wb);
+    this->checkStatus("batch write", s);
+  }
   return true;
 }
 
