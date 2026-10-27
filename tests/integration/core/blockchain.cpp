@@ -16,6 +16,7 @@ See the LICENSE.txt file in the project root for more information.
 #include <array>
 #include <filesystem>
 #include <limits>
+#include <optional>
 #include <tuple>
 
 TEST_CASE("Discarded account simulation preserves snapshot keys",
@@ -1488,6 +1489,38 @@ namespace {
       base64::encode_into<std::string>(randomness.begin(), randomness.end()));
     return block;
   }
+
+  // Single source of truth for both the cache path and the direct
+  // FinalizedBlock::fromRPC() path, so the two oracles cannot drift apart.
+  struct TimestampFixture {
+    const char* time;
+    bool accepted;
+    uint64_t micros;
+  };
+
+  const std::array<TimestampFixture, 16> timestampFixtures{{
+    // Accepted values, including exact-second, short/long fractions,
+    // the epoch, the 2000 century leap day and the uint64 nanosecond limit.
+    {"2025-01-15T16:46:34.326703208Z", true, 1736959594326703ULL},
+    {"2025-01-15T16:46:34Z", true, 1736959594000000ULL},
+    {"2025-01-15T16:46:34.1Z", true, 1736959594100000ULL},
+    {"2025-01-15T16:46:34.000000001Z", true, 1736959594000000ULL},
+    {"1970-01-01T00:00:00Z", true, 0ULL},
+    {"2000-02-29T00:00:00Z", true, 951782400000000ULL},
+    {"2554-07-21T23:34:33.709551615Z", true, 18446744073709551ULL},
+    // Rejected values: pre-epoch (whole and fractional), nanosecond
+    // overflow, malformed fraction/trailing data, invalid calendar dates
+    // (including the non-leap century 2100) and a wrong date/time separator.
+    {"1969-12-31T23:59:59Z", false, 0ULL},
+    {"1969-12-31T23:59:59.999999999Z", false, 0ULL},
+    {"2554-07-21T23:34:33.709551616Z", false, 0ULL},
+    {"2554-07-21T23:34:34Z", false, 0ULL},
+    {"2025-01-15T16:46:34.1234567890Z", false, 0ULL},
+    {"2025-01-15T16:46:34Zjunk", false, 0ULL},
+    {"2023-02-29T00:00:00Z", false, 0ULL},
+    {"2100-02-29T00:00:00Z", false, 0ULL},
+    {"2025-01-15 16:46:34Z", false, 0ULL},
+  }};
 }
 
 // Exposes the protected cacheBlock()/fbCache_ surface so the regression can
@@ -1508,83 +1541,63 @@ TEST_CASE("RPC timestamps are fully validated before cache insertion",
   const Options options = SDKTestSuite::getOptionsForTest(path);
   FinalizedBlockCacheProbe probe(options, path);
 
-  SECTION("valid timestamp is parsed and cached") {
-    const json block = makeCometRpcBlock(1, "2025-01-15T16:46:34.326703208Z");
-    std::shared_ptr<const FinalizedBlock> cached;
-    REQUIRE_NOTHROW(cached = probe.cacheBlock(block));
-    REQUIRE(cached != nullptr);
-    REQUIRE(cached->getNHeight() == 1);
-    REQUIRE(cached->getTimestamp() == 1736959594326703ULL); // nanoseconds / 1000
-    REQUIRE(probe.cachedAt(1) == cached);
+  SECTION("cache path uses the shared fixture table and never inserts rejects") {
+    for (std::size_t i = 0; i < timestampFixtures.size(); ++i) {
+      const TimestampFixture& fixture = timestampFixtures[i];
+      const uint64_t height = 100 + i; // Distinct heights avoid ring-buffer eviction.
+      const json block = makeCometRpcBlock(height, fixture.time);
+
+      bool threw = false;
+      std::shared_ptr<const FinalizedBlock> cached;
+      try {
+        cached = probe.cacheBlock(block);
+      } catch (const DynamicException&) {
+        threw = true;
+      }
+
+      if (fixture.accepted) {
+        CHECK_FALSE(threw);
+        CHECK(cached != nullptr);
+        if (cached != nullptr) {
+          CHECK(cached->getNHeight() == height);
+          CHECK(cached->getTimestamp() == fixture.micros); // nanoseconds / 1000
+          CHECK(probe.cachedAt(height) == cached);
+        }
+      } else {
+        // Unconditional so the cache-non-insertion oracle always runs.
+        CHECK(threw);
+        CHECK(cached == nullptr);
+        CHECK(probe.cachedAt(height) == nullptr);
+      }
+    }
   }
 
-  SECTION("pre-epoch timestamp is rejected before insertion") {
-    const json block = makeCometRpcBlock(2, "1969-12-31T23:59:59Z");
-    REQUIRE_THROWS_AS(probe.cacheBlock(block), DynamicException);
-    REQUIRE(probe.cachedAt(2) == nullptr);
-  }
+  SECTION("direct fromRPC applies the same fixture table without the cache") {
+    for (std::size_t i = 0; i < timestampFixtures.size(); ++i) {
+      const TimestampFixture& fixture = timestampFixtures[i];
+      const uint64_t height = 200 + i;
+      const json block = makeCometRpcBlock(height, fixture.time);
 
-  SECTION("nanosecond overflow is rejected before insertion") {
-    const json block = makeCometRpcBlock(3, "2554-07-21T23:34:33.709551616Z");
-    REQUIRE_THROWS_AS(probe.cacheBlock(block), DynamicException);
-    REQUIRE(probe.cachedAt(3) == nullptr);
-  }
+      bool threw = false;
+      std::optional<FinalizedBlock> parsed;
+      try {
+        parsed = FinalizedBlock::fromRPC(block);
+      } catch (const DynamicException&) {
+        threw = true;
+      }
 
-  SECTION("just-below uint64 nanosecond limit is accepted and floored") {
-    const json block = makeCometRpcBlock(15, "2554-07-21T23:34:33.709551615Z");
-    std::shared_ptr<const FinalizedBlock> cached;
-    REQUIRE_NOTHROW(cached = probe.cacheBlock(block));
-    REQUIRE(cached != nullptr);
-    REQUIRE(cached->getNHeight() == 15);
-    REQUIRE(cached->getTimestamp() == 18446744073709551ULL); // UINT64_MAX nanos / 1000
-    REQUIRE(probe.cachedAt(15) == cached);
-  }
-
-  SECTION("calendar overflow is rejected before insertion") {
-    const json block = makeCometRpcBlock(4, "2554-07-21T23:34:34Z");
-    REQUIRE_THROWS_AS(probe.cacheBlock(block), DynamicException);
-    REQUIRE(probe.cachedAt(4) == nullptr);
-  }
-
-  SECTION("malformed fraction, trailing garbage and invalid calendar date are rejected") {
-    REQUIRE_THROWS_AS(
-      probe.cacheBlock(makeCometRpcBlock(5, "2025-01-15T16:46:34.1234567890Z")),
-      DynamicException);
-    REQUIRE(probe.cachedAt(5) == nullptr);
-    REQUIRE_THROWS_AS(
-      probe.cacheBlock(makeCometRpcBlock(6, "2025-01-15T16:46:34Zjunk")),
-      DynamicException);
-    REQUIRE(probe.cachedAt(6) == nullptr);
-    REQUIRE_THROWS_AS(
-      probe.cacheBlock(makeCometRpcBlock(7, "2023-02-29T00:00:00Z")),
-      DynamicException);
-    REQUIRE(probe.cachedAt(7) == nullptr);
-  }
-
-  SECTION("direct fromRPC applies the same validation without the cache") {
-    const FinalizedBlock valid = FinalizedBlock::fromRPC(
-      makeCometRpcBlock(8, "2025-01-15T16:46:34.326703208Z"));
-    REQUIRE(valid.getNHeight() == 8);
-    REQUIRE(valid.getTimestamp() == 1736959594326703ULL); // nanoseconds / 1000
-
-    REQUIRE_THROWS_AS(
-      FinalizedBlock::fromRPC(makeCometRpcBlock(9, "1969-12-31T23:59:59Z")),
-      DynamicException);
-    REQUIRE_THROWS_AS(
-      FinalizedBlock::fromRPC(makeCometRpcBlock(10, "2554-07-21T23:34:33.709551616Z")),
-      DynamicException);
-    REQUIRE_THROWS_AS(
-      FinalizedBlock::fromRPC(makeCometRpcBlock(11, "2554-07-21T23:34:34Z")),
-      DynamicException);
-    REQUIRE_THROWS_AS(
-      FinalizedBlock::fromRPC(makeCometRpcBlock(12, "2025-01-15T16:46:34.1234567890Z")),
-      DynamicException);
-    REQUIRE_THROWS_AS(
-      FinalizedBlock::fromRPC(makeCometRpcBlock(13, "2025-01-15T16:46:34Zjunk")),
-      DynamicException);
-    REQUIRE_THROWS_AS(
-      FinalizedBlock::fromRPC(makeCometRpcBlock(14, "2023-02-29T00:00:00Z")),
-      DynamicException);
+      if (fixture.accepted) {
+        CHECK_FALSE(threw);
+        CHECK(parsed.has_value());
+        if (parsed.has_value()) {
+          CHECK(parsed->getNHeight() == height);
+          CHECK(parsed->getTimestamp() == fixture.micros); // nanoseconds / 1000
+        }
+      } else {
+        CHECK(threw);
+        CHECK_FALSE(parsed.has_value());
+      }
+    }
   }
 }
 

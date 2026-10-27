@@ -136,6 +136,8 @@ namespace TUtils {
       REQUIRE(Utils::stringToNanos("2025-01-15T16:46:34.000000001Z") == 1736959594000000001ULL);
       REQUIRE(Utils::stringToNanos("1970-01-01T00:00:00Z") == 0ULL);
       REQUIRE(Utils::stringToNanos("2024-02-29T00:00:00Z") == 1709164800000000000ULL);
+      // 2100 is not a leap year, but 2000 is (century leap rule).
+      REQUIRE(Utils::stringToNanos("2000-02-29T00:00:00Z") == 951782400000000000ULL);
     }
 
     SECTION("valid values retain exact nanosecond-to-microsecond flooring") {
@@ -153,6 +155,8 @@ namespace TUtils {
 
     SECTION("pre-epoch dates are rejected") {
       REQUIRE_THROWS_AS(Utils::stringToNanos("1969-12-31T23:59:59Z"), DynamicException);
+      // Subsecond precision must not let a pre-epoch instant slip through.
+      REQUIRE_THROWS_AS(Utils::stringToNanos("1969-12-31T23:59:59.999999999Z"), DynamicException);
       REQUIRE_THROWS_AS(Utils::stringToNanos("1900-01-01T00:00:00Z"), DynamicException);
     }
 
@@ -173,9 +177,19 @@ namespace TUtils {
       REQUIRE_THROWS_AS(Utils::stringToNanos("2023-02-29T00:00:00Z"), DynamicException);
       REQUIRE_THROWS_AS(Utils::stringToNanos("2024-02-30T00:00:00Z"), DynamicException);
       REQUIRE_THROWS_AS(Utils::stringToNanos("2025-13-01T00:00:00Z"), DynamicException);
+      // 2100 is not a leap year even though it is divisible by 4.
+      REQUIRE_THROWS_AS(Utils::stringToNanos("2100-02-29T00:00:00Z"), DynamicException);
       REQUIRE_THROWS_AS(Utils::stringToNanos("2025-01-15T24:00:00Z"), DynamicException);
       REQUIRE_THROWS_AS(Utils::stringToNanos("2025-01-15T16:60:00Z"), DynamicException);
       REQUIRE_THROWS_AS(Utils::stringToNanos("2025-01-15T16:46:60Z"), DynamicException);
+    }
+
+    SECTION("non-digit and out-of-range fixed fields are rejected") {
+      REQUIRE_THROWS_AS(Utils::stringToNanos("20x5-01-15T16:46:34Z"), DynamicException);
+      REQUIRE_THROWS_AS(Utils::stringToNanos("2025-0a-15T16:46:34Z"), DynamicException);
+      REQUIRE_THROWS_AS(Utils::stringToNanos("2025-00-15T16:46:34Z"), DynamicException);
+      REQUIRE_THROWS_AS(Utils::stringToNanos("2025-01-00T16:46:34Z"), DynamicException);
+      REQUIRE_THROWS_AS(Utils::stringToNanos("2025-01-32T16:46:34Z"), DynamicException);
     }
   }
 }
