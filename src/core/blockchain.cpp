@@ -918,6 +918,30 @@ void Blockchain::persistState(uint64_t& height) {
   }
 }
 
+namespace {
+  /**
+   * Accept only an exact canonical nonoverflowing decimal generation name.
+   * Signs, whitespace, leading zeros, numeric prefixes/suffixes and values
+   * outside uint64_t are rejected. Nothing is created or normalized here.
+   */
+  bool parseCanonicalSnapshotHeight(const std::string& name, uint64_t& out) {
+    if (name.empty()) return false;
+    for (const char c : name) {
+      if (c < '0' || c > '9') return false;
+    }
+    if (name.size() > 1 && name.front() == '0') return false;
+    try {
+      std::size_t consumed = 0;
+      const unsigned long long value = std::stoull(name, &consumed, 10);
+      if (consumed != name.size()) return false;
+      out = static_cast<uint64_t>(value);
+      return true;
+    } catch (const std::exception&) {
+      return false;
+    }
+  }
+}
+
 void Blockchain::currentCometBFTHeight(const uint64_t height, const json& lastBlock) {
   LOGINFO("Blockchain::currentCometBFTHeight(): " + std::to_string(height));
 
@@ -936,18 +960,19 @@ void Blockchain::currentCometBFTHeight(const uint64_t height, const json& lastBl
       std::vector<uint64_t> availableHeights;
       for (const auto& entry : std::filesystem::directory_iterator(snapshotsRoot)) {
         if (entry.is_directory()) {
-          std::string dirname = entry.path().filename().string();
-          try {
-            uint64_t snapshotHeight = std::stoull(dirname);
-            // app state cannot be ahead cometbft's block store, otherwise cometbft panics.
-            // ALSO, it cannot be == to height (so <, not <= below), since CometBFT may attempt
-            // to replay the block that produces "height" due to how it works internally, in which
-            // case loading app state exactly at "height" would cause it to panic since it would
-            // be in the "future" then (considering the -1 height rollback CometBFT may do).
-            if (snapshotHeight < height) {
-              availableHeights.push_back(snapshotHeight);
-            }
-          } catch (const std::exception& ex) {
+          const std::string dirname = entry.path().filename().string();
+          uint64_t snapshotHeight = 0;
+          // Only an exact canonical decimal directory name is a generation.
+          // Numeric-prefix artifacts (e.g. "123junk", "007", "+9", " 12", "9x")
+          // must never be reinterpreted as the path of another generation.
+          if (!parseCanonicalSnapshotHeight(dirname, snapshotHeight)) continue;
+          // app state cannot be ahead cometbft's block store, otherwise cometbft panics.
+          // ALSO, it cannot be == to height (so <, not <= below), since CometBFT may attempt
+          // to replay the block that produces "height" due to how it works internally, in which
+          // case loading app state exactly at "height" would cause it to panic since it would
+          // be in the "future" then (considering the -1 height rollback CometBFT may do).
+          if (snapshotHeight < height) {
+            availableHeights.push_back(snapshotHeight);
           }
         }
       }

@@ -9,17 +9,188 @@ See the LICENSE.txt file in the project root for more information.
 
 #include "dynamicexception.h"
 
-DB::DB(const std::filesystem::path& path, bool compress) {
-  this->opts_.create_if_missing = true; // Create database folder in disk if it doesn't exist
+#include <system_error>
+#include <atomic>
+#include <mutex>
+#include <utility>
+
+namespace {
+  const char* openModeName(const DB::OpenMode mode) {
+    switch (mode) {
+      case DB::OpenMode::CreateForWrite: return "CreateForWrite";
+      case DB::OpenMode::OpenExisting: return "OpenExisting";
+      case DB::OpenMode::ReadOnly: return "ReadOnly";
+    }
+    return "Unknown";
+  }
+}
+
+DB::StatusInjection::StatusInjection(DB& db, std::string operation, rocksdb::Status status)
+  : db_(db), operation_(std::move(operation)), status_(status) {
+  std::lock_guard lock(this->db_.injectionLock_);
+  this->hadPrevious_ = this->db_.injectionArmed_.load(std::memory_order_relaxed);
+  if (this->hadPrevious_) {
+    this->previousOperation_ = this->db_.injectedOperation_;
+    this->previousStatus_ = this->db_.injectedStatus_;
+  }
+  this->db_.injectedOperation_ = this->operation_;
+  this->db_.injectedStatus_ = this->status_;
+  this->db_.injectionArmed_.store(true, std::memory_order_release);
+}
+
+DB::StatusInjection::~StatusInjection() {
+  std::lock_guard lock(this->db_.injectionLock_);
+  if (this->hadPrevious_) {
+    this->db_.injectedOperation_ = this->previousOperation_;
+    this->db_.injectedStatus_ = this->previousStatus_;
+    this->db_.injectionArmed_.store(true, std::memory_order_release);
+  } else {
+    this->db_.injectedOperation_.clear();
+    this->db_.injectedStatus_ = rocksdb::Status();
+    this->db_.injectionArmed_.store(false, std::memory_order_release);
+  }
+}
+
+void DB::applyInjectedStatus(const std::string& operation, rocksdb::Status& status) const {
+  if (!this->injectionArmed_.load(std::memory_order_acquire)) return;
+  std::lock_guard lock(this->injectionLock_);
+  if (this->injectionArmed_.load(std::memory_order_relaxed) &&
+      this->injectedOperation_ == operation) {
+    status = this->injectedStatus_;
+  }
+}
+
+DB::DB(const std::filesystem::path& path, bool compress)
+  : DB(path, chooseMode(path), compress) {}
+
+DB::DB(const std::filesystem::path& path, OpenMode mode, bool compress) : path_(path) {
+  if (mode == OpenMode::CreateForWrite) {
+    this->opts_.create_if_missing = true; // Create database folder in disk if it doesn't exist
+    std::error_code ec;
+    const bool exists = std::filesystem::exists(path, ec);
+    if (ec) {
+      throw DynamicException(
+        "Failed to inspect DB path '" + path.string() + "': " + ec.message()
+      );
+    }
+    if (!exists) {
+      std::filesystem::create_directories(path, ec);
+      if (ec) {
+        throw DynamicException(
+          "Failed to create DB directory '" + path.string() + "': " + ec.message()
+        );
+      }
+    }
+  } else {
+    // OpenExisting and ReadOnly must never materialize the candidate path.
+    // RocksDB::Open itself calls CreateDirIfMissing unconditionally, so the
+    // existence check must happen before the handle is opened; relying on
+    // create_if_missing alone would still create the directory on failure.
+    this->opts_.create_if_missing = false;
+    std::error_code ec;
+    const bool exists = std::filesystem::exists(path, ec);
+    if (ec) {
+      const std::string message =
+        "Failed to open DB '" + path.string() + "' (" + openModeName(mode) + "): " + ec.message();
+      LOGERROR(message.c_str());
+      throw DynamicException(message);
+    }
+    if (!exists) {
+      const std::string message =
+        "Failed to open DB '" + path.string() + "' (" + openModeName(mode) +
+        "): path does not exist and this mode does not create it";
+      LOGERROR(message.c_str());
+      throw DynamicException(message);
+    }
+  }
   if (compress) this->opts_.compression = rocksdb::kLZ4Compression; // Activate LZ4 compression for database entries if requested
-  if (!std::filesystem::exists(path)) { // Ensure the database path can actually be found
-    std::filesystem::create_directories(path);
+
+  rocksdb::Status status;
+  if (mode == OpenMode::ReadOnly) {
+    status = rocksdb::DB::OpenForReadOnly(this->opts_, path.string(), &this->db_);
+  } else {
+    status = rocksdb::DB::Open(this->opts_, path.string(), &this->db_);
   }
-  auto status = rocksdb::DB::Open(this->opts_, path, &this->db_);
   if (!status.ok()) {
-    LOGERROR("Failed to open DB: " + status.ToString());
-    throw DynamicException("Failed to open DB: " + status.ToString());
+    const std::string message =
+      "Failed to open DB '" + path.string() + "' (" + openModeName(mode) + "): " + status.ToString();
+    LOGERROR(message.c_str());
+    throw DynamicException(message);
   }
+}
+
+DB::OpenMode DB::chooseMode(const std::filesystem::path& path) {
+  std::error_code ec;
+  const bool exists = std::filesystem::exists(path, ec);
+  if (ec) {
+    throw DynamicException(
+      "Failed to inspect DB path '" + path.string() + "': " + ec.message()
+    );
+  }
+  if (!exists) return OpenMode::CreateForWrite;
+
+  const bool isDir = std::filesystem::is_directory(path, ec);
+  if (ec) {
+    throw DynamicException(
+      "Failed to inspect DB path '" + path.string() + "': " + ec.message()
+    );
+  }
+  if (!isDir) {
+    // Let RocksDB report the open failure; never replace the path.
+    return OpenMode::OpenExisting;
+  }
+
+  const bool empty = std::filesystem::is_empty(path, ec);
+  if (ec) {
+    throw DynamicException(
+      "Failed to inspect DB path '" + path.string() + "': " + ec.message()
+    );
+  }
+  // Empty directories are legacy fixtures for the create-on-open constructor.
+  // A populated directory is treated as an existing database and is never
+  // created or reinitialized by this constructor.
+  return empty ? OpenMode::CreateForWrite : OpenMode::OpenExisting;
+}
+
+bool DB::close() const {
+  if (this->closed_) return true;
+  if (this->db_ == nullptr) {
+    this->closed_ = true;
+    return true;
+  }
+  rocksdb::Status status = this->db_->Close();
+  this->applyInjectedStatus("close", status);
+  this->closed_ = true;
+  if (!status.ok()) {
+    const std::string message =
+      "RocksDB close failed for database '" + this->path_.string() + "': " + status.ToString();
+    LOGERROR(message.c_str());
+    return false;
+  }
+  return true;
+}
+
+void DB::flush(bool sync) {
+  rocksdb::FlushOptions flushOptions;
+  flushOptions.wait = true;
+  this->checkStatus("flush", this->db_->Flush(flushOptions));
+  if (sync) {
+    this->checkStatus("sync WAL", this->db_->SyncWAL());
+  }
+}
+
+void DB::checkStatus(const std::string& operation, const rocksdb::Status& status) const {
+  rocksdb::Status effective = status;
+  this->applyInjectedStatus(operation, effective);
+  if (effective.ok()) return;
+  const std::string message =
+    "RocksDB " + operation + " failed for database '" + this->path_.string() + "': " + effective.ToString();
+  LOGERROR(message.c_str());
+  throw DynamicException(message);
+}
+
+void DB::checkIteratorStatus(const std::string& operation, const rocksdb::Iterator& it) const {
+  this->checkStatus(operation, it.status());
 }
 
 bool DB::putBatch(const DBBatch& batch) {
@@ -31,7 +202,8 @@ bool DB::putBatch(const DBBatch& batch) {
     wb.Put(rocksdb::Slice(reinterpret_cast<const char*>(puts.key.data()), puts.key.size()),
            rocksdb::Slice(reinterpret_cast<const char*>(puts.value.data()), puts.value.size()));
   rocksdb::Status s = this->db_->Write(rocksdb::WriteOptions(), &wb);
-  return s.ok();
+  this->checkStatus("batch write", s);
+  return true;
 }
 
 std::vector<DBEntry> DB::getBatch(
@@ -49,6 +221,7 @@ std::vector<DBEntry> DB::getBatch(
       keySlice.remove_prefix(pfx.size());
       ret.emplace_back(Bytes(keySlice.data(), keySlice.data() + keySlice.size()), Bytes(it->value().data(), it->value().data() + it->value().size()));
     }
+    this->checkIteratorStatus("getBatch scan", *it);
     it.reset();
     return ret;
   }
@@ -62,6 +235,7 @@ std::vector<DBEntry> DB::getBatch(
       keySlice.remove_prefix(bytesPfx.size());
       ret.emplace_back(Bytes(keySlice.data(), keySlice.data() + keySlice.size()), Bytes(it->value().data(), it->value().data() + it->value().size()));
     }
+    this->checkIteratorStatus("getBatch specific-key scan", *it);
   }
   it.reset();
   return ret;
@@ -84,6 +258,7 @@ std::vector<Bytes> DB::getKeys(const Bytes& pfx, const Bytes& start, const Bytes
     keySlice.remove_prefix(pfx.size());
     ret.emplace_back(keySlice.data(), keySlice.data() + keySlice.size());
   }
+  this->checkIteratorStatus("getKeys scan", *it);
   it.reset();
   return ret;
 }
@@ -102,6 +277,7 @@ Bytes DB::getLastByPrefix(const Bytes& pfx) const {
   } else [[likely]] {
     it->SeekForPrev(rocksdb::Slice(reinterpret_cast<const char*>(nextPfx.data()), nextPfx.size()));
   }
+  this->checkIteratorStatus("getLastByPrefix seek", *it);
 
   if (!it->Valid()) return {};
 
@@ -109,4 +285,3 @@ Bytes DB::getLastByPrefix(const Bytes& pfx) const {
 
   return Bytes(it->value().data(), it->value().data() + it->value().size());
 }
-

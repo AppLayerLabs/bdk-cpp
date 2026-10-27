@@ -550,4 +550,155 @@ namespace TDB {
     REQUIRE(db.get(fullKey) == value);
     REQUIRE_FALSE(db.has(doublePrefixedKey));
   }
+
+  namespace {
+    /**
+     * Shared baseline/final oracle body. The baseline DB has no explicit open
+     * modes, so the constexpr branch degrades to SUCCEED there and the final
+     * branch exercises the current API. The body is byte-identical for both
+     * versions of the code.
+     */
+    template <typename T>
+    void checkExplicitOpenModes(
+      const std::filesystem::path& existingDir, const std::filesystem::path& missingDir
+    ) {
+      if constexpr (requires { typename T::OpenMode; }) {
+        // Opening a missing path for existing-only access must fail and must
+        // not create the candidate directory.
+        bool openThrew = false;
+        std::string openMessage;
+        try {
+          T unopened(missingDir, T::OpenMode::OpenExisting);
+        } catch (const std::exception& ex) {
+          openThrew = true;
+          openMessage = ex.what();
+        }
+        CHECK(openThrew);
+        CHECK(openMessage.find("open") != std::string::npos);
+        CHECK(openMessage.find(missingDir.string()) != std::string::npos);
+        CHECK_FALSE(std::filesystem::exists(missingDir));
+
+        // A read-only handle reads existing data and surfaces write rejection
+        // with operation/path context instead of silently succeeding.
+        T writer(existingDir, T::OpenMode::CreateForWrite);
+        REQUIRE(writer.put(std::string("mode-key"), std::string("mode-value"), Bytes{0x00, 0x01}));
+        REQUIRE(writer.close());
+
+        T reader(existingDir, T::OpenMode::ReadOnly);
+        CHECK(StrConv::bytesToString(reader.get(std::string("mode-key"), Bytes{0x00, 0x01})) == "mode-value");
+        bool writeThrew = false;
+        std::string writeMessage;
+        try {
+          reader.put(std::string("mode-key"), std::string("other"), Bytes{0x00, 0x01});
+        } catch (const std::exception& ex) {
+          writeThrew = true;
+          writeMessage = ex.what();
+        }
+        CHECK(writeThrew);
+        CHECK(writeMessage.find("put") != std::string::npos);
+        CHECK(writeMessage.find(existingDir.string()) != std::string::npos);
+        CHECK(reader.close());
+      } else {
+        SUCCEED("baseline DB has no explicit open modes; discovery regression covers the fix");
+      }
+    }
+
+    /**
+     * Shared baseline/final oracle body for status propagation.
+     *
+     * The baseline DB has no injection seam, so the constexpr branch degrades
+     * to SUCCEED there; the final branch injects one non-OK RocksDB status per
+     * operation and requires the wrapper to surface the operation, path and
+     * status instead of returning absence or success.
+     */
+    template <typename T>
+    void checkStatusPropagation(const std::filesystem::path& dir) {
+      if constexpr (requires { typename T::StatusInjection; }) {
+        T db(dir, T::OpenMode::CreateForWrite);
+        const Bytes pfx{0x00, 0x02};
+        REQUIRE(db.put(std::string("key"), std::string("value"), pfx));
+        REQUIRE(StrConv::bytesToString(db.get(std::string("key"), pfx)) == "value");
+        // Absence stays a normal empty result, not an error.
+        CHECK(db.get(std::string("absent"), pfx).empty());
+
+        // An injected NotFound is absence too: it must not become an exception,
+        // so the wrapper keeps absence distinguishable from a real failure.
+        {
+          typename T::StatusInjection injection(db, "get", rocksdb::Status::NotFound("injected-not-found"));
+          CHECK_NOTHROW(db.get(std::string("key"), pfx));
+          CHECK(db.get(std::string("key"), pfx).empty());
+        }
+
+        auto expectError = [&](const std::string& operation, const std::string& marker, auto&& call) {
+          bool threw = false;
+          std::string message;
+          {
+            typename T::StatusInjection injection(db, operation, rocksdb::Status::IOError(marker));
+            try {
+              call();
+            } catch (const std::exception& ex) {
+              threw = true;
+              message = ex.what();
+            }
+          }
+          INFO("operation " << operation << " must surface its injected status");
+          CHECK(threw);
+          CHECK(message.find(operation) != std::string::npos);
+          CHECK(message.find(dir.string()) != std::string::npos);
+          CHECK(message.find(marker) != std::string::npos);
+        };
+
+        expectError("get", "injected-get-error", [&] { (void)db.get(std::string("key"), pfx); });
+        expectError("has seek", "injected-has-error", [&] { (void)db.has(std::string("key"), pfx); });
+        expectError("hasPrefix seek", "injected-has-prefix-error", [&] { (void)db.hasPrefix(pfx); });
+        expectError("getBatch scan", "injected-getbatch-error", [&] { (void)db.getBatch(pfx); });
+        expectError("getKeys scan", "injected-getkeys-error", [&] { (void)db.getKeys(pfx); });
+        expectError("getLastByPrefix seek", "injected-last-error", [&] { (void)db.getLastByPrefix(pfx); });
+        expectError("put", "injected-put-error", [&] { (void)db.put(std::string("key"), std::string("other"), pfx); });
+        expectError("delete", "injected-delete-error", [&] { (void)db.del(std::string("key"), pfx); });
+
+        DBBatch batch;
+        batch.push_back(StrConv::stringToBytes("batch-key"), StrConv::stringToBytes("batch-value"), pfx);
+        expectError("batch write", "injected-batch-error", [&] { (void)db.putBatch(batch); });
+
+        expectError("flush", "injected-flush-error", [&] { db.flush(); });
+        expectError("sync WAL", "injected-sync-error", [&] { db.flush(true); });
+
+        // Disarming the injection restores real behavior.
+        CHECK(StrConv::bytesToString(db.get(std::string("key"), pfx)) == "value");
+
+        // The hook is bound to one handle: arming it on `db` must not affect a
+        // sibling handle, even for the same operation name.
+        const std::filesystem::path siblingDir = dir / "sibling";
+        std::filesystem::create_directories(siblingDir);
+        T sibling(siblingDir, T::OpenMode::CreateForWrite);
+        REQUIRE(sibling.put(std::string("key"), std::string("value"), pfx));
+        {
+          typename T::StatusInjection injection(db, "get", rocksdb::Status::IOError("handle-bound-error"));
+          CHECK(StrConv::bytesToString(sibling.get(std::string("key"), pfx)) == "value");
+        }
+        CHECK(StrConv::bytesToString(db.get(std::string("key"), pfx)) == "value");
+
+        // Close reports failure through its boolean result, not success.
+        bool closeResult = true;
+        {
+          typename T::StatusInjection injection(db, "close", rocksdb::Status::IOError("injected-close-error"));
+          closeResult = db.close();
+        }
+        CHECK_FALSE(closeResult);
+      } else {
+        SUCCEED("baseline DB has no status-injection seam; discovery regression covers the fix");
+      }
+    }
+  }
+
+  TEST_CASE("DB status failures are contextual and distinguishable", "[unit][utils][db][snapshot-db-status]") {
+    ScopedDbDir dir("db-snapshot-status-propagation");
+    checkStatusPropagation<DB>(dir.path());
+  }
+
+  TEST_CASE("DB explicit open modes never create or write", "[unit][utils][db][snapshot-db-status]") {
+    ScopedDbDir dir("db-snapshot-status");
+    checkExplicitOpenModes<DB>(dir.path(), dir.path() / "missing-open-existing");
+  }
 }

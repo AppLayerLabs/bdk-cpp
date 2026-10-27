@@ -10,7 +10,12 @@ See the LICENSE.txt file in the project root for more information.
 
 #include <rocksdb/db.h> // rocksdb/transaction_log.h -> rocksdb/write_batch.h, includes mutex somewhere in there too
 
+#include <atomic>
+#include <cstdint>
+#include <mutex>
+
 #include "utils.h" // libs/json.hpp -> (cstring, filesystem, string, vector)
+#include "dynamicexception.h"
 
 /// Namespace for accessing database prefixes.
 namespace DBPrefix {
@@ -131,10 +136,99 @@ class DBBatch {
  * Keys begin with prefixes that separate entries in several categories. @see DBPrefix
  */
 class DB {
+  public:
+    /**
+     * How a database instance is allowed to open its path.
+     *
+     * `CreateForWrite` is the only mode that may create a filesystem entry.
+     * `OpenExisting` and `ReadOnly` never create the database directory, so
+     * discovery and snapshot loading cannot materialize a candidate path.
+     */
+    enum class OpenMode {
+      CreateForWrite, ///< Create the database directory if it does not exist.
+      OpenExisting,   ///< Open an existing database for writing; never create it.
+      ReadOnly        ///< Open an existing database read-only; never create it.
+    };
+
+    /**
+     * Deterministic per-handle RocksDB status injection for focused tests.
+     *
+     * The hook is bound to exactly one DB instance: arming it cannot affect any
+     * other handle, cannot leak across test cases, and attributes a failure to
+     * the handle and path that produced it. Production code never constructs
+     * one; `applyInjectedStatus` then performs one relaxed atomic load and
+     * returns. While armed, an operation whose exact name matches receives the
+     * supplied status at the same call site that inspects the real RocksDB
+     * status, proving the wrapper propagates contextual failures instead of
+     * collapsing them into absence or success.
+     */
+    class StatusInjection {
+      public:
+        /**
+         * Arm one operation name on one handle.
+         * @param db The exact handle whose next matching operation fails.
+         * @param operation Exact operation label used by the DB call site.
+         * @param status Synthetic status to surface.
+         */
+        StatusInjection(DB& db, std::string operation, rocksdb::Status status);
+        /// Disarm this injection, restoring the handle's previous state.
+        ~StatusInjection();
+        StatusInjection(const StatusInjection&) = delete;
+        StatusInjection& operator=(const StatusInjection&) = delete;
+
+      private:
+        DB& db_;                          ///< Handle this injection is bound to.
+        std::string operation_;           ///< Operation label to override.
+        rocksdb::Status status_;          ///< Synthetic status to surface.
+        bool hadPrevious_ = false;        ///< Whether a prior injection is restored.
+        std::string previousOperation_;   ///< Prior operation label.
+        rocksdb::Status previousStatus_;  ///< Prior synthetic status.
+    };
+
   private:
-    rocksdb::DB* db_;               ///< Pointer to the database object itself.
+    rocksdb::DB* db_ = nullptr;     ///< Pointer to the database object itself.
     rocksdb::Options opts_;         ///< Struct with options for managing the database.
     mutable std::mutex batchLock_;  ///< Mutex for managing read/write access to batch operations.
+    std::filesystem::path path_;    ///< Filesystem path used for contextual error messages.
+    mutable bool closed_ = false;   ///< Whether Close() has already been issued.
+    mutable std::mutex injectionLock_;            ///< Guards this handle's injection hook fields.
+    mutable std::atomic<bool> injectionArmed_{false}; ///< Fast-path flag for this handle only.
+    mutable std::string injectedOperation_;       ///< Operation label currently overridden.
+    mutable rocksdb::Status injectedStatus_;      ///< Status currently surfaced.
+
+    /**
+     * Throw a contextual exception for a failed RocksDB status.
+     * @param operation The operation that produced the status.
+     * @param status The RocksDB status to inspect.
+     * @throw DynamicException if the status is not OK.
+     */
+    void checkStatus(const std::string& operation, const rocksdb::Status& status) const;
+
+    /**
+     * Throw a contextual exception for a failed iterator status.
+     * @param operation The operation that produced the iterator.
+     * @param it The iterator whose status should be inspected.
+     * @throw DynamicException if the iterator status is not OK.
+     */
+    void checkIteratorStatus(const std::string& operation, const rocksdb::Iterator& it) const;
+
+    /**
+     * Replace `status` with an armed test injection when the operation matches.
+     * @param operation Exact operation label used by the call site.
+     * @param status Status to inspect and, if injected, overwrite.
+     */
+    void applyInjectedStatus(const std::string& operation, rocksdb::Status& status) const;
+
+    /**
+     * Choose a default open mode without creating any filesystem entry.
+     * Nonexistent or empty existing directories use `CreateForWrite` to retain
+     * the historical constructor behavior; populated directories use
+     * `OpenExisting` so loading a snapshot cannot create a missing candidate.
+     * @param path The database path to inspect.
+     * @return The selected open mode.
+     * @throw DynamicException if the path cannot be inspected.
+     */
+    static OpenMode chooseMode(const std::filesystem::path& path);
 
   public:
     /**
@@ -145,11 +239,30 @@ class DB {
      */
     explicit DB(const std::filesystem::path& path, bool compress = false);
 
+    /**
+     * Constructor with an explicit open mode.
+     * @param path The database's filesystem path.
+     * @param mode The open mode; only `CreateForWrite` may create the path.
+     * @param compress (optional) If `true`, activates compression on the database. Defaults to `false`.
+     * @throw DynamicException if the path cannot be opened in the requested mode.
+     */
+    DB(const std::filesystem::path& path, OpenMode mode, bool compress = false);
+
     /// Destructor. Automatically closes the database so it doesn't leave a LOCK file behind.
     ~DB() { this->close(); delete this->db_; this->db_ = nullptr; }
 
-    /// Close the database connection.
-    inline bool close() const { this->db_->Close(); return true; }
+    /**
+     * Close the database connection.
+     * @return `true` if the database was closed successfully, `false` otherwise.
+     */
+    bool close() const;
+
+    /**
+     * Flush pending writes to the database.
+     * @param sync (optional) If `true`, also sync the write-ahead log. Defaults to `false`.
+     * @throw DynamicException if the flush or sync fails.
+     */
+    void flush(bool sync = false);
 
     /**
      * Check if a key exists in the database.
@@ -165,6 +278,7 @@ class DB {
       keyTmp.insert(keyTmp.end(), key.begin(), key.end());
       rocksdb::Slice keySlice(reinterpret_cast<const char*>(keyTmp.data()), keyTmp.size());
       it->Seek(keySlice);
+      this->checkIteratorStatus("has seek", *it);
       if (it->Valid()) {
         if (it->key() == keySlice) { it.reset(); return true; }
       }
@@ -182,6 +296,7 @@ class DB {
       std::unique_ptr<rocksdb::Iterator> it(this->db_->NewIterator(rocksdb::ReadOptions()));
       rocksdb::Slice pfxSlice(reinterpret_cast<const char*>(pfx.data()), pfx.size());
       it->Seek(pfxSlice);
+      this->checkIteratorStatus("hasPrefix seek", *it);
       if (it->Valid()) {
         if (it->key().starts_with(pfxSlice)) { it.reset(); return true; }
       }
@@ -196,6 +311,7 @@ class DB {
      * @param key The key to search for.
      * @param pfx (optional) The prefix to search for. Defaults to none.
      * @return The requested value, or an empty Bytes object if the key doesn't exist.
+     * @throw DynamicException if RocksDB reports a status other than NotFound.
      */
     template <typename BytesContainer> Bytes get(const BytesContainer& key, const Bytes& pfx = {}) const {
       Bytes keyTmp = pfx;
@@ -203,7 +319,10 @@ class DB {
       keyTmp.insert(keyTmp.end(), key.cbegin(), key.cend());
       rocksdb::Slice keySlice(reinterpret_cast<const char*>(keyTmp.data()), keyTmp.size());
       std::string ret; // std::string is used to avoid copying the value.
-      this->db_->Get(rocksdb::ReadOptions(), keySlice, &ret);
+      rocksdb::Status status = this->db_->Get(rocksdb::ReadOptions(), keySlice, &ret);
+      this->applyInjectedStatus("get", status);
+      if (status.IsNotFound()) return {};
+      this->checkStatus("get", status);
       return Bytes(ret.begin(), ret.end());
     }
 
@@ -214,7 +333,8 @@ class DB {
      * @param key The key to insert.
      * @param value The value to insert.
      * @param pfx (optional) The prefix to insert the key into. Defaults to none.
-     * @return `true` if the insert is successful, `false` otherwise.
+     * @return `true` if the insert is successful.
+     * @throw DynamicException if RocksDB reports a write failure.
      */
     template <typename BytesContainerKey, typename BytesContainerValue>
     bool put(const BytesContainerKey& key, const BytesContainerValue& value, const Bytes& pfx = {}) {
@@ -223,10 +343,7 @@ class DB {
       keyTmp.insert(keyTmp.end(), key.begin(), key.end());
       rocksdb::Slice keySlice(reinterpret_cast<const char*>(keyTmp.data()), keyTmp.size());
       rocksdb::Slice valueSlice(reinterpret_cast<const char*>(value.data()), value.size());
-      if (auto status = this->db_->Put(rocksdb::WriteOptions(), keySlice, valueSlice); !status.ok()) {
-        LOGERROR("Failed to put key: " + Hex::fromBytes(keyTmp).get());
-        return false;
-      }
+      this->checkStatus("put", this->db_->Put(rocksdb::WriteOptions(), keySlice, valueSlice));
       return true;
     }
 
@@ -235,17 +352,15 @@ class DB {
      * @tparam BytesContainer Any container that stores Bytes.
      * @param key The key to delete.
      * @param pfx (optional) The prefix to delete the key from. Defaults to none.
-     * @return `true` if the deletion is successful, `false` otherwise.
+     * @return `true` if the deletion is successful.
+     * @throw DynamicException if RocksDB reports a write failure.
      */
     template <typename BytesContainer> bool del(const BytesContainer& key, const Bytes& pfx = {}) {
       auto keyTmp = pfx;
       keyTmp.reserve(pfx.size() + key.size());
       keyTmp.insert(keyTmp.end(), key.begin(), key.end());
       rocksdb::Slice keySlice(reinterpret_cast<const char*>(keyTmp.data()), keyTmp.size());
-      if (auto status = this->db_->Delete(rocksdb::WriteOptions(), keySlice); !status.ok()) {
-        LOGERROR("Failed to delete key: " + Hex::fromBytes(keyTmp).get());
-        return false;
-      }
+      this->checkStatus("delete", this->db_->Delete(rocksdb::WriteOptions(), keySlice));
       return true;
     }
 
@@ -253,6 +368,7 @@ class DB {
      * Get the last value of a given prefix.
      * @param pfx The prefix to query.
      * @return The last value found in that prefix.
+     * @throw DynamicException if the iterator reports a read failure.
      */
     Bytes getLastByPrefix(const Bytes& pfx) const;
 
@@ -272,7 +388,8 @@ class DB {
      * Delete an entry from the database (overload for C-style strings).
      * @param key The key to delete.
      * @param pfx (optional) The prefix to delete the key from. Defaults to none.
-     * @return `true` if the deletion is successful, `false` otherwise.
+     * @return `true` if the deletion is successful.
+     * @throw DynamicException if RocksDB reports a write failure.
      */
     bool del(const char* key, const Bytes& pfx = {}) { return this->del(std::string(key), pfx); }
 
@@ -280,7 +397,8 @@ class DB {
      * Do several put and/or delete operations in one go.
      * Prefix is already included in DBBatch keys.
      * @param batch The batch object with the put/del operations to be done.
-     * @return `true` if all operations were successful, `false` otherwise.
+     * @return `true` if all operations were successful.
+     * @throw DynamicException if RocksDB reports a write failure.
      */
     bool putBatch(const DBBatch& batch);
 
@@ -289,6 +407,7 @@ class DB {
      * @param bytesPfx The prefix to search for.
      * @param keys (optional) A list of keys to search for, WITHOUT the prefixes. Defaults to an empty list.
      * @return A list of found entries.
+     * @throw DynamicException if the iterator reports a read failure.
      */
     std::vector<DBEntry> getBatch(
       const Bytes& bytesPfx, const std::vector<Bytes>& keys = {}
@@ -303,6 +422,7 @@ class DB {
      * @param start (optional) The first key to start searching from, WITHOUT the prefix. Defaults to none.
      * @param end (optional) The last key to end searching at, WITHOUT the prefix. Defaults to none.
      * @return A list of found keys, WITHOUT their prefixes.
+     * @throw DynamicException if the iterator reports a read failure.
      */
     std::vector<Bytes> getKeys(const Bytes& pfx, const Bytes& start = {}, const Bytes& end = {}) const;
 

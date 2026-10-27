@@ -63,6 +63,124 @@ TEST_CASE("Discarded account simulation preserves snapshot keys",
   REQUIRE(state.getNativeBalance(absent) == uint256_t(0));
 }
 
+namespace {
+  // Seed a genesis validator set so a snapshot written by State::saveSnapshot()
+  // in this process is structurally loadable. No CometBFT node, RPC listener or
+  // P2P endpoint is started: initChain() only initializes the machine state.
+  void initSnapshotDiscoveryChain(Blockchain& blockchain, const Options& options) {
+    const Bytes validatorKeyBytes = base64::decode_into<Bytes>(cometTestKeys[0].priv_key);
+    const PrivKey validatorKey(validatorKeyBytes);
+    const Bytes validatorPubKey = Secp256k1::toPub(validatorKey).asBytes();
+    Bytes appHash;
+    blockchain.initChain(
+      0, std::to_string(options.getChainID()), {}, 1,
+      {{validatorPubKey, 10}}, appHash
+    );
+  }
+}
+
+TEST_CASE("Snapshot discovery selects only canonical generations [snapshot-db-status]",
+          "[integration][core][snapshot-db-status]") {
+  // No Comet/RPC/P2P process is started; discovery is exercised directly.
+  const std::string path = SDKTestSuite::createTestDumpPath("snapshotDiscoveryStatus");
+  const Options options = SDKTestSuite::getOptionsForTest(path);
+  Blockchain blockchain(options, path);
+  initSnapshotDiscoveryChain(blockchain, options);
+
+  const std::filesystem::path snapshots = std::filesystem::path(path) / "snapshots";
+  std::filesystem::create_directories(snapshots);
+
+  State& state = blockchain.state();
+  const Address marker = bytes::hex("0x4200000000000000000000000000000000000042");
+
+  // A numeric-prefix alias that is itself a complete, loadable snapshot. A
+  // parser that accepts the numeric prefix must not install this generation.
+  state.setBalance(marker, uint256_t(123123));
+  const std::filesystem::path alias = snapshots / "123junk";
+  state.saveSnapshot(alias.string());
+  REQUIRE(std::filesystem::is_directory(alias));
+
+  // Positive half of the oracle: a canonical final generation must be
+  // discovered and loaded, not merely tolerated alongside rejected artifacts.
+  state.setBalance(marker, uint256_t(4242));
+  const std::filesystem::path canonical = snapshots / "42";
+  state.saveSnapshot(canonical.string());
+  REQUIRE(std::filesystem::is_directory(canonical));
+  // Mutate after saving so a successful load is observable.
+  state.setBalance(marker, uint256_t(1));
+  REQUIRE(state.getNativeBalance(marker) == uint256_t(1));
+
+  // Each artifact is a real directory whose numeric prefix could be parsed as
+  // another generation by the historical std::stoull path. The overflowing
+  // name aborts that collection entirely. A nested marker directory proves the
+  // artifact itself was not rewritten.
+  const std::vector<std::string> artifacts = {
+    "007", "+9", " 12", "18446744073709551616", "9x"
+  };
+  for (const std::string& name : artifacts) {
+    std::filesystem::create_directories(snapshots / name / "marker");
+  }
+
+  const std::vector<std::string> aliases = {"123", "7", "9", "12"};
+  for (const std::string& aliasName : aliases) {
+    REQUIRE_FALSE(std::filesystem::exists(snapshots / aliasName));
+  }
+
+  blockchain.currentCometBFTHeight(1000, json::object());
+
+  // The canonical generation was selected and loaded: the snapshot value
+  // replaces the post-save mutation, and the alias generation was not loaded.
+  CHECK(state.getNativeBalance(marker) == uint256_t(4242));
+  CHECK(state.getNativeBalance(marker) != uint256_t(123123));
+  CHECK(std::filesystem::is_directory(canonical));
+  CHECK(std::filesystem::is_directory(alias));
+
+  // Only exact canonical nonoverflowing final directory names may be selected.
+  for (const std::string& aliasName : aliases) {
+    INFO("discovery must not reinterpret an artifact as generation " << aliasName);
+    CHECK_FALSE(std::filesystem::exists(snapshots / aliasName));
+  }
+  for (const std::string& name : artifacts) {
+    INFO("artifact directory must remain untouched: " << name);
+    CHECK(std::filesystem::is_directory(snapshots / name));
+    CHECK(std::filesystem::is_directory(snapshots / name / "marker"));
+  }
+}
+
+TEST_CASE("Snapshot discovery rejects a lone numeric-prefix alias [snapshot-db-status]",
+          "[integration][core][snapshot-db-status]") {
+  // No canonical sibling exists, so the only way to reach a load is to
+  // reinterpret the alias name. No Comet/RPC/P2P process is started.
+  const std::string path = SDKTestSuite::createTestDumpPath("snapshotDiscoveryAliasOnly");
+  const Options options = SDKTestSuite::getOptionsForTest(path);
+  Blockchain blockchain(options, path);
+  initSnapshotDiscoveryChain(blockchain, options);
+
+  const std::filesystem::path snapshots = std::filesystem::path(path) / "snapshots";
+  std::filesystem::create_directories(snapshots);
+
+  State& state = blockchain.state();
+  const Address marker = bytes::hex("0x4200000000000000000000000000000000000042");
+
+  state.setBalance(marker, uint256_t(123123));
+  const std::filesystem::path alias = snapshots / "123junk";
+  state.saveSnapshot(alias.string());
+  REQUIRE(std::filesystem::is_directory(alias));
+
+  // Mutate after saving so a load is observable: loading the alias would
+  // restore 123123, while rejecting it leaves 7.
+  state.setBalance(marker, uint256_t(7));
+  REQUIRE(state.getNativeBalance(marker) == uint256_t(7));
+
+  blockchain.currentCometBFTHeight(1000, json::object());
+
+  CHECK(state.getNativeBalance(marker) == uint256_t(7));
+  CHECK(std::filesystem::is_directory(alias));
+  // The parsed prefix must never be reconstructed as the load path: opening
+  // snapshots/123 would create that directory even when the load then fails.
+  CHECK_FALSE(std::filesystem::exists(snapshots / "123"));
+}
+
 TEST_CASE("State admits only signed-representable type-2 gas [gas-width-edge]", "[gas-width-edge]") {
   // Use the local State admission path without starting Comet or RPC services.
   const std::string path = SDKTestSuite::createTestDumpPath("edgeGasWidth");
