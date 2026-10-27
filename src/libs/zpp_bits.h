@@ -2564,6 +2564,21 @@ private:
             if (sizeof(item) > size - m_position) [[unlikely]] {
                 return std::errc::result_out_of_range;
             }
+            if constexpr (std::is_same_v<type, bool>) {
+                // A bool has exactly one valid object representation per value
+                // (0 for false, 1 for true). Reading a byte such as 0x02 into a
+                // bool is undefined behavior, so validate the canonical byte
+                // before constructing the bool. This rejects corrupt persisted
+                // scalars deterministically at the codec boundary.
+                static_assert(sizeof(item) == 1);
+                auto raw = static_cast<unsigned char>(m_data[m_position]);
+                if (raw > 1) [[unlikely]] {
+                    return std::errc::illegal_byte_sequence;
+                }
+                item = (raw != 0);
+                m_position += sizeof(item);
+                return {};
+            }
             if (std::is_constant_evaluated()) {
                 std::array<std::remove_const_t<byte_type>, sizeof(item)>
                     value;

@@ -18,6 +18,7 @@ if(BUILD_TESTS)
     ${CMAKE_SOURCE_DIR}/tests/unit/contract/executioncontext.cpp
     ${CMAKE_SOURCE_DIR}/tests/unit/net/httperror.cpp
     ${CMAKE_SOURCE_DIR}/tests/unit/net/jsonrpcparser.cpp
+    ${CMAKE_SOURCE_DIR}/tests/unit/core/storage.cpp
     ${CMAKE_SOURCE_DIR}/tests/unit/utils/clargs.cpp
     ${CMAKE_SOURCE_DIR}/tests/unit/utils/db.cpp
     ${CMAKE_SOURCE_DIR}/tests/unit/utils/dynamicexception.cpp
