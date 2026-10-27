@@ -126,5 +126,57 @@ namespace TUtils {
       REQUIRE(j["seedNodes"][3] == "127.0.0.1:8089");
     }
   }
+
+  TEST_CASE("Comet RPC timestamp strings are parsed with complete validation",
+            "[unit][utils][rpc-timestamp-string-nanos]") {
+    SECTION("valid ordinary, exact-second and subsecond values preserve exact nanos") {
+      REQUIRE(Utils::stringToNanos("2025-01-15T16:46:34.326703208Z") == 1736959594326703208ULL);
+      REQUIRE(Utils::stringToNanos("2025-01-15T16:46:34Z") == 1736959594000000000ULL);
+      REQUIRE(Utils::stringToNanos("2025-01-15T16:46:34.1Z") == 1736959594100000000ULL);
+      REQUIRE(Utils::stringToNanos("2025-01-15T16:46:34.000000001Z") == 1736959594000000001ULL);
+      REQUIRE(Utils::stringToNanos("1970-01-01T00:00:00Z") == 0ULL);
+      REQUIRE(Utils::stringToNanos("2024-02-29T00:00:00Z") == 1709164800000000000ULL);
+    }
+
+    SECTION("valid values retain exact nanosecond-to-microsecond flooring") {
+      REQUIRE(Utils::stringToNanos("2025-01-15T16:46:34.326703208Z") / 1000 == 1736959594326703ULL);
+      REQUIRE(Utils::stringToNanos("2025-01-15T16:46:34.326703999Z") / 1000 == 1736959594326703ULL);
+      REQUIRE(Utils::stringToNanos("2025-01-15T16:46:34.326704000Z") / 1000 == 1736959594326704ULL);
+    }
+
+    SECTION("uint64 nanosecond boundary is checked before conversion") {
+      REQUIRE(Utils::stringToNanos("2554-07-21T23:34:33Z") == 18446744073000000000ULL);
+      REQUIRE(Utils::stringToNanos("2554-07-21T23:34:33.709551615Z") == 18446744073709551615ULL);
+      REQUIRE_THROWS_AS(Utils::stringToNanos("2554-07-21T23:34:33.709551616Z"), DynamicException);
+      REQUIRE_THROWS_AS(Utils::stringToNanos("2554-07-21T23:34:34Z"), DynamicException);
+    }
+
+    SECTION("pre-epoch dates are rejected") {
+      REQUIRE_THROWS_AS(Utils::stringToNanos("1969-12-31T23:59:59Z"), DynamicException);
+      REQUIRE_THROWS_AS(Utils::stringToNanos("1900-01-01T00:00:00Z"), DynamicException);
+    }
+
+    SECTION("fraction length and digits are checked without truncation") {
+      REQUIRE_THROWS_AS(Utils::stringToNanos("2025-01-15T16:46:34.1234567890Z"), DynamicException);
+      REQUIRE_THROWS_AS(Utils::stringToNanos("2025-01-15T16:46:34.12x"), DynamicException);
+      REQUIRE_THROWS_AS(Utils::stringToNanos("2025-01-15T16:46:34.Z"), DynamicException);
+    }
+
+    SECTION("trailing garbage and partial fields are rejected") {
+      REQUIRE_THROWS_AS(Utils::stringToNanos("2025-01-15T16:46:34Zjunk"), DynamicException);
+      REQUIRE_THROWS_AS(Utils::stringToNanos("2025-01-15T16:46:34.1Zx"), DynamicException);
+      REQUIRE_THROWS_AS(Utils::stringToNanos("2025-01-15T16:46:3Z"), DynamicException);
+      REQUIRE_THROWS_AS(Utils::stringToNanos("2025-01-15 16:46:34Z"), DynamicException);
+    }
+
+    SECTION("calendar normalization is rejected") {
+      REQUIRE_THROWS_AS(Utils::stringToNanos("2023-02-29T00:00:00Z"), DynamicException);
+      REQUIRE_THROWS_AS(Utils::stringToNanos("2024-02-30T00:00:00Z"), DynamicException);
+      REQUIRE_THROWS_AS(Utils::stringToNanos("2025-13-01T00:00:00Z"), DynamicException);
+      REQUIRE_THROWS_AS(Utils::stringToNanos("2025-01-15T24:00:00Z"), DynamicException);
+      REQUIRE_THROWS_AS(Utils::stringToNanos("2025-01-15T16:60:00Z"), DynamicException);
+      REQUIRE_THROWS_AS(Utils::stringToNanos("2025-01-15T16:46:60Z"), DynamicException);
+    }
+  }
 }
 

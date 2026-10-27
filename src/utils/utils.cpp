@@ -12,6 +12,9 @@ See the LICENSE.txt file in the project root for more information.
 
 #include <openssl/sha.h>
 
+#include <ctime>
+#include <limits>
+
 std::mutex log_lock;
 std::mutex debug_mutex;
 
@@ -132,37 +135,97 @@ View<Bytes> Utils::create_view_span(const std::string_view str, size_t start, si
   return View<Bytes>(reinterpret_cast<const uint8_t*>(str.data()) + start, size);
 }
 
+namespace {
+  [[noreturn]] void throwTimestampParseError(const std::string& timestamp, const char* reason) {
+    throw DynamicException("Invalid timestamp \"" + timestamp + "\": " + reason);
+  }
+
+  /// Parse exactly `count` ASCII decimal digits at `pos`.
+  int parseTimestampDigits(const std::string& value, size_t pos, size_t count, const std::string& timestamp) {
+    int result = 0;
+    for (size_t i = 0; i < count; ++i) {
+      const char c = value[pos + i];
+      if (c < '0' || c > '9') throwTimestampParseError(timestamp, "non-digit in numeric field");
+      result = result * 10 + (c - '0');
+    }
+    return result;
+  }
+
+  bool isLeapYear(int year) {
+    return (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+  }
+
+  int daysInMonth(int year, int month) {
+    static constexpr int days[] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+    if (month == 2 && isLeapYear(year)) return 29;
+    return days[month - 1];
+  }
+}
+
 uint64_t Utils::stringToNanos(const std::string& timestamp) {
-  // Converts an ISO 8601 timestamp string (with nanosecond precision) into
-  // nanoseconds since the epoch.
+  // Parse the exact RFC 3339 / CometBFT timestamp shape accepted here:
+  //   YYYY-MM-DDTHH:MM:SS[.fraction][Z]
+  // Everything must be consumed: trailing garbage, partial fields, calendar
+  // normalization, pre-epoch dates, more than 9 fractional digits and values
+  // above the uint64 nanosecond range are rejected instead of being silently
+  // truncated, normalized or wrapped.
   std::string timeStr = timestamp;
   if (!timeStr.empty() && timeStr.back() == 'Z') {
-    timeStr.pop_back(); // Remove trailing 'Z'
+    timeStr.pop_back(); // Remove the optional trailing 'Z'
   }
-  // Split the string into the part without fraction and the fractional part.
-  auto dotPos = timeStr.find('.');
-  std::string timeWithoutFraction = (dotPos == std::string::npos)
-    ? timeStr : timeStr.substr(0, dotPos);
-  std::string fraction = (dotPos == std::string::npos)
-    ? "0" : timeStr.substr(dotPos + 1);
-  // Parse the non-fractional date/time.
+  if (timeStr.size() < 19) throwTimestampParseError(timestamp, "timestamp too short");
+  if (timeStr[4] != '-' || timeStr[7] != '-' || timeStr[10] != 'T'
+      || timeStr[13] != ':' || timeStr[16] != ':') {
+    throwTimestampParseError(timestamp, "invalid date/time separators");
+  }
+
+  const int year = parseTimestampDigits(timeStr, 0, 4, timestamp);
+  const int month = parseTimestampDigits(timeStr, 5, 2, timestamp);
+  const int day = parseTimestampDigits(timeStr, 8, 2, timestamp);
+  const int hour = parseTimestampDigits(timeStr, 11, 2, timestamp);
+  const int minute = parseTimestampDigits(timeStr, 14, 2, timestamp);
+  const int second = parseTimestampDigits(timeStr, 17, 2, timestamp);
+
+  if (month < 1 || month > 12) throwTimestampParseError(timestamp, "month out of range");
+  if (day < 1 || day > daysInMonth(year, month)) throwTimestampParseError(timestamp, "day out of range");
+  if (hour > 23) throwTimestampParseError(timestamp, "hour out of range");
+  if (minute > 59) throwTimestampParseError(timestamp, "minute out of range");
+  if (second > 59) throwTimestampParseError(timestamp, "second out of range");
+
+  uint64_t fractionNanos = 0;
+  if (timeStr.size() > 19) {
+    if (timeStr[19] != '.') throwTimestampParseError(timestamp, "trailing garbage after seconds");
+    const size_t fractionSize = timeStr.size() - 20;
+    if (fractionSize == 0 || fractionSize > 9) {
+      throwTimestampParseError(timestamp, "fraction must contain 1 to 9 digits");
+    }
+    for (size_t i = 0; i < fractionSize; ++i) {
+      const char c = timeStr[20 + i];
+      if (c < '0' || c > '9') throwTimestampParseError(timestamp, "non-digit in fractional part");
+      fractionNanos = fractionNanos * 10 + static_cast<uint64_t>(c - '0');
+    }
+    for (size_t i = fractionSize; i < 9; ++i) fractionNanos *= 10; // Pad to nanoseconds
+  }
+
+  // Reject pre-epoch dates before converting the signed time_t to unsigned.
+  if (year < 1970) throwTimestampParseError(timestamp, "pre-epoch timestamp");
+
   std::tm tm = {};
-  std::istringstream ss(timeWithoutFraction);
-  ss >> std::get_time(&tm, "%Y-%m-%dT%H:%M:%S");
-  if (ss.fail()) {
-    throw DynamicException("Failed to parse time without fraction: " + timeWithoutFraction);
+  tm.tm_year = year - 1900;
+  tm.tm_mon = month - 1;
+  tm.tm_mday = day;
+  tm.tm_hour = hour;
+  tm.tm_min = minute;
+  tm.tm_sec = second;
+  const std::time_t seconds = timegm(&tm); // timegm interprets tm as UTC
+  if (seconds < 0) throwTimestampParseError(timestamp, "timestamp before Unix epoch");
+  const uint64_t secondsSinceEpoch = static_cast<uint64_t>(seconds);
+
+  const uint64_t maxUint64 = std::numeric_limits<uint64_t>::max();
+  if (secondsSinceEpoch > (maxUint64 - fractionNanos) / 1000000000ULL) {
+    throwTimestampParseError(timestamp, "timestamp overflows uint64 nanoseconds");
   }
-  // Convert to seconds since epoch.
-  std::time_t seconds = timegm(&tm);  // timegm interprets tm as UTC
-  uint64_t nanosecondsSinceEpoch = static_cast<uint64_t>(seconds) * 1000000000ULL;
-  // Process the fractional part:
-  // Pad the fractional part to 9 digits (nanosecond resolution)
-  if (fraction.size() > 9)
-    fraction = fraction.substr(0, 9);
-  else if (fraction.size() < 9)
-    fraction.append(9 - fraction.size(), '0');
-  nanosecondsSinceEpoch += std::stoull(fraction);
-  return nanosecondsSinceEpoch;
+  return secondsSinceEpoch * 1000000000ULL + fractionNanos;
 }
 
 std::string Utils::nanosToString(uint64_t nanosecondsSinceEpoch) {

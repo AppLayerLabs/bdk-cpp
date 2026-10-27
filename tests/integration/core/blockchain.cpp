@@ -1471,3 +1471,120 @@ namespace TBlockchain {
   }
 }
 
+namespace {
+  // Builds a minimal well-formed CometBFT `/block` RPC response. Only the
+  // fields consumed by FinalizedBlock::fromRPC() are populated; the last
+  // entry in data.txs is the 32-byte block randomness payload.
+  json makeCometRpcBlock(uint64_t height, const std::string& time) {
+    const Bytes randomness(32, 0x42);
+    json block;
+    block["result"]["block_id"]["hash"] = std::string(64, 'a');
+    block["result"]["block"]["header"]["height"] = std::to_string(height);
+    block["result"]["block"]["header"]["time"] = time;
+    block["result"]["block"]["header"]["proposer_address"] = std::string(40, 'b');
+    block["result"]["block"]["header"]["last_block_id"]["hash"] = std::string();
+    block["result"]["block"]["data"]["txs"] = json::array();
+    block["result"]["block"]["data"]["txs"].push_back(
+      base64::encode_into<std::string>(randomness.begin(), randomness.end()));
+    return block;
+  }
+}
+
+// Exposes the protected cacheBlock()/fbCache_ surface so the regression can
+// observe that a rejected timestamp never reaches the finalized block cache.
+class FinalizedBlockCacheProbe : public Blockchain {
+  public:
+    using Blockchain::Blockchain;
+    using Blockchain::cacheBlock;
+
+    std::shared_ptr<const FinalizedBlock> cachedAt(uint64_t height) {
+      return this->fbCache_.getByHeight(height);
+    }
+};
+
+TEST_CASE("RPC timestamps are fully validated before cache insertion",
+          "[integration][core][rpc-timestamp-finalizedblock-cache]") {
+  const std::string path = SDKTestSuite::createTestDumpPath("rpcTimestampCheckedParse");
+  const Options options = SDKTestSuite::getOptionsForTest(path);
+  FinalizedBlockCacheProbe probe(options, path);
+
+  SECTION("valid timestamp is parsed and cached") {
+    const json block = makeCometRpcBlock(1, "2025-01-15T16:46:34.326703208Z");
+    std::shared_ptr<const FinalizedBlock> cached;
+    REQUIRE_NOTHROW(cached = probe.cacheBlock(block));
+    REQUIRE(cached != nullptr);
+    REQUIRE(cached->getNHeight() == 1);
+    REQUIRE(cached->getTimestamp() == 1736959594326703ULL); // nanoseconds / 1000
+    REQUIRE(probe.cachedAt(1) == cached);
+  }
+
+  SECTION("pre-epoch timestamp is rejected before insertion") {
+    const json block = makeCometRpcBlock(2, "1969-12-31T23:59:59Z");
+    REQUIRE_THROWS_AS(probe.cacheBlock(block), DynamicException);
+    REQUIRE(probe.cachedAt(2) == nullptr);
+  }
+
+  SECTION("nanosecond overflow is rejected before insertion") {
+    const json block = makeCometRpcBlock(3, "2554-07-21T23:34:33.709551616Z");
+    REQUIRE_THROWS_AS(probe.cacheBlock(block), DynamicException);
+    REQUIRE(probe.cachedAt(3) == nullptr);
+  }
+
+  SECTION("just-below uint64 nanosecond limit is accepted and floored") {
+    const json block = makeCometRpcBlock(15, "2554-07-21T23:34:33.709551615Z");
+    std::shared_ptr<const FinalizedBlock> cached;
+    REQUIRE_NOTHROW(cached = probe.cacheBlock(block));
+    REQUIRE(cached != nullptr);
+    REQUIRE(cached->getNHeight() == 15);
+    REQUIRE(cached->getTimestamp() == 18446744073709551ULL); // UINT64_MAX nanos / 1000
+    REQUIRE(probe.cachedAt(15) == cached);
+  }
+
+  SECTION("calendar overflow is rejected before insertion") {
+    const json block = makeCometRpcBlock(4, "2554-07-21T23:34:34Z");
+    REQUIRE_THROWS_AS(probe.cacheBlock(block), DynamicException);
+    REQUIRE(probe.cachedAt(4) == nullptr);
+  }
+
+  SECTION("malformed fraction, trailing garbage and invalid calendar date are rejected") {
+    REQUIRE_THROWS_AS(
+      probe.cacheBlock(makeCometRpcBlock(5, "2025-01-15T16:46:34.1234567890Z")),
+      DynamicException);
+    REQUIRE(probe.cachedAt(5) == nullptr);
+    REQUIRE_THROWS_AS(
+      probe.cacheBlock(makeCometRpcBlock(6, "2025-01-15T16:46:34Zjunk")),
+      DynamicException);
+    REQUIRE(probe.cachedAt(6) == nullptr);
+    REQUIRE_THROWS_AS(
+      probe.cacheBlock(makeCometRpcBlock(7, "2023-02-29T00:00:00Z")),
+      DynamicException);
+    REQUIRE(probe.cachedAt(7) == nullptr);
+  }
+
+  SECTION("direct fromRPC applies the same validation without the cache") {
+    const FinalizedBlock valid = FinalizedBlock::fromRPC(
+      makeCometRpcBlock(8, "2025-01-15T16:46:34.326703208Z"));
+    REQUIRE(valid.getNHeight() == 8);
+    REQUIRE(valid.getTimestamp() == 1736959594326703ULL); // nanoseconds / 1000
+
+    REQUIRE_THROWS_AS(
+      FinalizedBlock::fromRPC(makeCometRpcBlock(9, "1969-12-31T23:59:59Z")),
+      DynamicException);
+    REQUIRE_THROWS_AS(
+      FinalizedBlock::fromRPC(makeCometRpcBlock(10, "2554-07-21T23:34:33.709551616Z")),
+      DynamicException);
+    REQUIRE_THROWS_AS(
+      FinalizedBlock::fromRPC(makeCometRpcBlock(11, "2554-07-21T23:34:34Z")),
+      DynamicException);
+    REQUIRE_THROWS_AS(
+      FinalizedBlock::fromRPC(makeCometRpcBlock(12, "2025-01-15T16:46:34.1234567890Z")),
+      DynamicException);
+    REQUIRE_THROWS_AS(
+      FinalizedBlock::fromRPC(makeCometRpcBlock(13, "2025-01-15T16:46:34Zjunk")),
+      DynamicException);
+    REQUIRE_THROWS_AS(
+      FinalizedBlock::fromRPC(makeCometRpcBlock(14, "2023-02-29T00:00:00Z")),
+      DynamicException);
+  }
+}
+

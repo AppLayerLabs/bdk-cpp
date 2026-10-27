@@ -589,8 +589,13 @@ namespace Utils {
   /**
    * Convert a timestamp string to nanoseconds since epoch.
    * Example: "2025-01-15T16:46:34.326703208Z" --> 1736959594326703208
+   * The complete input is validated: only the exact
+   * `YYYY-MM-DDTHH:MM:SS[.fraction][Z]` shape is accepted, the fractional part
+   * must contain 1 to 9 digits, calendar normalization is rejected, and the
+   * result must be a representable nonnegative uint64 nanosecond value.
    * @param timestamp ISO 8601 timestamp string (function assumes this is in UTC).
    * @return Equivalent nanoseconds since epoch.
+   * @throw DynamicException if the input is malformed, pre-epoch or overflows.
    */
   uint64_t stringToNanos(const std::string& timestamp);
 
