@@ -16,6 +16,8 @@
 
 #include <filesystem>
 #include <chrono>
+#include <future>
+#include <utility>
 
 namespace TORDERBOOK {
   std::string testDumpPath = Utils::getTestDumpPath();
@@ -1113,26 +1115,48 @@ namespace TORDERBOOK {
     const uint256_t makerABefore = sdk.callViewFunction(tokenA, &ERC20::balanceOf, maker.address);
     const uint256_t makerBBefore = sdk.callViewFunction(tokenB, &ERC20::balanceOf, maker.address);
     const size_t bidsBefore = sdk.callViewFunction(validBook, &OrderBook::getBids).size();
+    // Snapshot the published contract registry so a rejected deployment can be
+    // proven to leave no contract object or DB-backed row behind.
+    // getCppContracts() is the same registry deployContract() diffs to discover
+    // a newly created address, so a leaked object would change this snapshot.
+    const auto contractsBefore = sdk.getState().getCppContracts();
+    const size_t userContractsBefore = sdk.getState().getUserContractsSize();
 
     // Every scale below 8 or above 81 must be rejected for either asset, and
     // the rejection must name the decimal precondition. A failed deployment
     // throws instead of returning an empty address, so catch it and inspect
     // the reason; accepting an incidental overflow message would let the
     // precondition regress unnoticed.
-    const std::vector<uint8_t> invalidDecimals = {0, 3, 4, 7, 82, 255};
+    // 4 and 7 are listed first: an unvalidated baseline accepts them (the
+    // subtract-four exponent is in range), so the old code fails on the
+    // missing precondition immediately instead of first reaching 0/3, whose
+    // wrapped uint64_t exponent would spin. Coverage is unchanged.
+    const std::vector<uint8_t> invalidDecimals = {4, 7, 0, 3, 82, 255};
+    // Watchdog: each attempt runs behind a real deadline. wait_for() returns
+    // even if the deployment is stuck on an unrepresentable exponent, so the
+    // bound is enforced rather than checked only after the call returns. On
+    // timeout the future is intentionally leaked: destroying a future whose
+    // async task is still running would block on that task and defeat the
+    // bound, so the shared state is released instead.
     const auto deployInvalid = [&sdk, &tokenA, &tokenB](const uint8_t decA, const uint8_t decB) {
-      std::string reason;
-      bool rejected = false;
-      try {
-        (void)sdk.deployContract<OrderBook>(tokenA, std::string("A_Token"), decA,
-                                            tokenB, std::string("B_Token"), decB);
-      } catch (const std::exception& e) {
-        rejected = true;
-        reason = e.what();
+      auto task = std::async(std::launch::async, [&sdk, &tokenA, &tokenB, decA, decB]() {
+        std::string reason;
+        bool rejected = false;
+        try {
+          (void)sdk.deployContract<OrderBook>(tokenA, std::string("A_Token"), decA,
+                                              tokenB, std::string("B_Token"), decB);
+        } catch (const std::exception& e) {
+          rejected = true;
+          reason = e.what();
+        }
+        return std::make_pair(rejected, reason);
+      });
+      if (task.wait_for(std::chrono::seconds(5)) != std::future_status::ready) {
+        new std::future<std::pair<bool, std::string>>(std::move(task));
+        return std::make_pair(false, std::string("WATCHDOG_TIMEOUT"));
       }
-      return std::make_pair(rejected, reason);
+      return task.get();
     };
-    const auto start = std::chrono::steady_clock::now();
     for (const uint8_t dec : invalidDecimals) {
       for (const bool assetA : {true, false}) {
         INFO("unsupported decimals " << unsigned(dec) << (assetA ? " on asset A" : " on asset B"));
@@ -1140,12 +1164,15 @@ namespace TORDERBOOK {
         REQUIRE(outcome.first);
         REQUIRE(outcome.second.find("unsupported") != std::string::npos);
         REQUIRE(outcome.second.find("decimals") != std::string::npos);
+        // Each rejected attempt publishes nothing: the contract registry (and
+        // therefore its DB-backed contract row) is unchanged.
+        REQUIRE(sdk.getState().getCppContracts() == contractsBefore);
+        REQUIRE(sdk.getState().getUserContractsSize() == userContractsBefore);
       }
     }
-    const auto elapsed = std::chrono::steady_clock::now() - start;
-    // Watchdog: a rejected deployment must fail fast, never hang on an
-    // unrepresentable exponent.
-    REQUIRE(std::chrono::duration_cast<std::chrono::seconds>(elapsed).count() < 30);
+    // The rejected matrix as a whole also leaves the registry untouched.
+    REQUIRE(sdk.getState().getCppContracts() == contractsBefore);
+    REQUIRE(sdk.getState().getUserContractsSize() == userContractsBefore);
 
     // Failed deployments publish nothing and do not touch the existing book.
     REQUIRE(sdk.callViewFunction(validBook, &OrderBook::getBids).size() == bidsBefore);
