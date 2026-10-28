@@ -7,6 +7,8 @@
 
 #include "orderbook.h"
 
+#include <stdexcept>
+
 OrderBook::OrderBook(const Address& addA, const std::string& tickerA, const uint8_t decA,
                      const Address& addB, const std::string& tickerB, const uint8_t decB,
                      const Address& address, const Address& creator,
@@ -25,6 +27,16 @@ OrderBook::OrderBook(const Address& addA, const std::string& tickerA, const uint
     asks_(this),
     stops_(this)
 {
+  // Reject decimal scales whose tick/lot factor 10^(decimals - 4) cannot be
+  // represented by the 256-bit integer storage used below. Supported scales
+  // are 8..81 (10^4..10^77); anything else must fail before the contract is
+  // committed or registered, leaving no contract or token side effects.
+  if (decA < 8 || decA > 81) {
+    throw std::runtime_error("OrderBook: unsupported asset A decimals");
+  }
+  if (decB < 8 || decB > 81) {
+    throw std::runtime_error("OrderBook: unsupported asset B decimals");
+  }
   // set
   this->nextOrderID_ = 0;
   this->addressAssetA_ = addA;

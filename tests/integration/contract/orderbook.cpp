@@ -15,6 +15,7 @@
 #include "../../sdktestsuite.hpp"
 
 #include <filesystem>
+#include <chrono>
 
 namespace TORDERBOOK {
   std::string testDumpPath = Utils::getTestDumpPath();
@@ -1066,5 +1067,82 @@ namespace TORDERBOOK {
       REQUIRE(sdk.getEvents(0, 1000000, tokenB, {}).size() == eventsBBefore);
       REQUIRE(sdk.getEvents(0, 1000000, failingBook, {}).size() == eventsBookBefore);
     }
+  }
+
+  TEST_CASE("OrderBook rejects unsupported token decimals before publication",
+            "[contract][orderbook][orderbook-decimal-precondition]") {
+    const std::string dumpPath = testDumpPath + "/testOrderBookDecimalPrecondition";
+    TestAccount maker = TestAccount::newRandomAccount();
+    TestAccount taker = TestAccount::newRandomAccount();
+    std::vector<TestAccount> participants = { maker, taker };
+    SDKTestSuite sdk = SDKTestSuite::createNewEnvironment(dumpPath, participants);
+
+    Address tokenA = sdk.deployContract<ERC20>(std::string("A_Token"), std::string("TKN_A"),
+                                               uint8_t(18), uint256_t("10000000000000000000000"));
+    Address tokenB = sdk.deployContract<ERC20>(std::string("B_Token"), std::string("TKN_B"),
+                                               uint8_t(18), uint256_t("10000000000000000000000"));
+
+    // 8 decimals is the smallest supported scale: tick/lot factor 10^4.
+    Address validBook = sdk.deployContract<OrderBook>(tokenA, std::string("A_Token"), uint8_t(8),
+                                                      tokenB, std::string("B_Token"), uint8_t(8));
+    REQUIRE(validBook != Address());
+    REQUIRE(sdk.callViewFunction(validBook, &OrderBook::getTickSize) == uint256_t("10000"));
+    REQUIRE(sdk.callViewFunction(validBook, &OrderBook::getLotSize) == uint256_t("10000"));
+    REQUIRE(sdk.callViewFunction(validBook, &OrderBook::getPrecision) == uint256_t("10000"));
+
+    // A valid 8-decimal book still prices and escrows orders correctly:
+    // 100 lots at price 10 costs 100 * 10 * 10^4 / 10^4 = 1000 token B units.
+    const uint256_t funding = uint256_t("100000000000000000000");
+    for (const TestAccount& account : participants) {
+      sdk.callFunction(tokenA, &ERC20::transfer, account.address, funding);
+      sdk.callFunction(tokenB, &ERC20::transfer, account.address, funding);
+    }
+    sdk.callFunction(tokenA, &ERC20::approve, validBook, funding);
+    sdk.callFunction(tokenB, &ERC20::approve, validBook, funding);
+    sdk.callFunction(validBook, &OrderBook::addBidLimitOrder, uint256_t("100"), uint256_t("10"));
+    REQUIRE(sdk.callViewFunction(validBook, &OrderBook::getBids).size() == 1);
+    REQUIRE(sdk.callViewFunction(tokenB, &ERC20::balanceOf, validBook) == uint256_t("1000"));
+
+    // 81 decimals is the largest representable 256-bit scale (10^77).
+    Address upperBook = sdk.deployContract<OrderBook>(tokenA, std::string("A_Token"), uint8_t(81),
+                                                      tokenB, std::string("B_Token"), uint8_t(81));
+    REQUIRE(upperBook != Address());
+    REQUIRE(sdk.callViewFunction(upperBook, &OrderBook::getLotSize) == Utils::exp10<uint256_t>(77));
+    REQUIRE(sdk.callViewFunction(upperBook, &OrderBook::getTickSize) == Utils::exp10<uint256_t>(77));
+
+    const uint256_t makerABefore = sdk.callViewFunction(tokenA, &ERC20::balanceOf, maker.address);
+    const uint256_t makerBBefore = sdk.callViewFunction(tokenB, &ERC20::balanceOf, maker.address);
+    const size_t bidsBefore = sdk.callViewFunction(validBook, &OrderBook::getBids).size();
+
+    // Every scale below 8 or above 81 must be rejected for either asset.
+    const std::vector<uint8_t> invalidDecimals = {0, 3, 4, 7, 82, 255};
+    const auto start = std::chrono::steady_clock::now();
+    for (const uint8_t dec : invalidDecimals) {
+      const Address badA = sdk.deployContract<OrderBook>(tokenA, std::string("A_Token"), dec,
+                                                         tokenB, std::string("B_Token"), uint8_t(8));
+      REQUIRE(badA == Address());
+      const Address badB = sdk.deployContract<OrderBook>(tokenA, std::string("A_Token"), uint8_t(8),
+                                                         tokenB, std::string("B_Token"), dec);
+      REQUIRE(badB == Address());
+    }
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+    // Watchdog: a rejected deployment must fail fast, never hang on an
+    // unrepresentable exponent.
+    REQUIRE(std::chrono::duration_cast<std::chrono::seconds>(elapsed).count() < 30);
+
+    // Failed deployments publish nothing and do not touch the existing book.
+    REQUIRE(sdk.callViewFunction(validBook, &OrderBook::getBids).size() == bidsBefore);
+    REQUIRE(sdk.callViewFunction(validBook, &OrderBook::getTickSize) == uint256_t("10000"));
+    REQUIRE(sdk.callViewFunction(validBook, &OrderBook::getLotSize) == uint256_t("10000"));
+    REQUIRE(sdk.callViewFunction(tokenA, &ERC20::balanceOf, maker.address) == makerABefore);
+    REQUIRE(sdk.callViewFunction(tokenB, &ERC20::balanceOf, maker.address) == makerBBefore);
+    REQUIRE(sdk.callViewFunction(tokenB, &ERC20::balanceOf, validBook) == uint256_t("1000"));
+
+    // A valid deployment still works after the rejected attempts.
+    Address afterBook = sdk.deployContract<OrderBook>(tokenA, std::string("A_Token"), uint8_t(18),
+                                                      tokenB, std::string("B_Token"), uint8_t(18));
+    REQUIRE(afterBook != Address());
+    REQUIRE(afterBook != validBook);
+    REQUIRE(sdk.callViewFunction(afterBook, &OrderBook::getLotSize) == Utils::exp10<uint256_t>(14));
   }
 }
