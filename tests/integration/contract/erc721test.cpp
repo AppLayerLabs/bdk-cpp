@@ -81,15 +81,21 @@ namespace TERC721Test {
       canonicalBoolTrueWord.begin(), canonicalBoolTrueWord.end());
 
     // Discriminating oracle for a malformed word on the registered state-changing
-    // member. The malformed word must never reach setApprovalForAll: either the
-    // call is rejected before inclusion (nonce unchanged, exact reason), or the
-    // transaction is included and fails (outer nonce settles exactly
-    // once) while no ApprovalForAll log and no approval state survives rollback.
+    // member. The malformed word must never reach setApprovalForAll. Two
+    // outcomes are allowed and they stay distinguishable rather than merged:
+    //   (a) pre-inclusion rejection: the outer nonce is exactly unchanged; or
+    //   (b) included-and-failed: the outer nonce settles exactly once and the
+    //       included receipt carries no ApprovalForAll/Approval log.
+    // In both cases the approval sentinel is unchanged, so the registered body
+    // provably did not execute.
     auto assertMalformedApprovalRejected = [&](
-      const Bytes& calldata, const std::string& directReason, bool seededApproval) {
-      // The malformed literal must produce the deterministic canonicality
-      // rejection from the decoder that the registered dispatch path uses. If
-      // the native member body had run, no such reason would exist.
+      const Bytes& calldata, const std::string& directReason,
+      const std::string& expectedReason, bool seededApproval) {
+      // The malformed literal must produce the exact deterministic canonicality
+      // rejection from the same TypeDecoder specialization that the registered
+      // dispatch path uses. If the native member body had run, no such reason
+      // would exist.
+      REQUIRE(directReason == expectedReason);
       REQUIRE(isNoncanonical(directReason));
 
       // Registered-member-execution sentinel: seed the approval mapping with the
@@ -112,10 +118,12 @@ namespace TERC721Test {
         REQUIRE(isNoncanonical(failure));
         REQUIRE(sdk.getNativeNonce(owner) == nonceBeforeMalformed);
       } else {
-        // Included-and-failed: the outer nonce settles exactly once and no
-        // ApprovalForAll log is committed, so the registered body never wrote.
+        // Included-and-failed: the outer nonce settles exactly once and
+        // neither an ApprovalForAll nor an Approval log is committed, so the
+        // registered body never wrote.
         REQUIRE(sdk.getNativeNonce(owner) == nonceBeforeMalformed + 1);
         REQUIRE(sdk.getEventsEmittedByTx(tx.hash(), &ERC721::ApprovalForAll).empty());
+        REQUIRE(sdk.getEventsEmittedByTx(tx.hash(), &ERC721::Approval).empty());
       }
       // The sentinel is unchanged: the member body did not run, and any partial
       // write was rolled back with the failed transaction.
@@ -126,21 +134,24 @@ namespace TERC721Test {
       const std::string directReason = captureFailure([&] {
         (void)ABI::Decoder::decodeData<bool>(malformedBoolTwoWord);
       });
-      assertMalformedApprovalRejected(malformedBoolCalldata, directReason, true);
+      assertMalformedApprovalRejected(
+        malformedBoolCalldata, directReason, "ABI: noncanonical bool word", true);
     }
 
     SECTION("setApprovalForAll bool word with high bit set") {
       const std::string directReason = captureFailure([&] {
         (void)ABI::Decoder::decodeData<bool>(malformedBoolHighBitWord);
       });
-      assertMalformedApprovalRejected(malformedBoolHighBitCalldata, directReason, true);
+      assertMalformedApprovalRejected(
+        malformedBoolHighBitCalldata, directReason, "ABI: noncanonical bool word", true);
     }
 
     SECTION("setApprovalForAll address word with nonzero high byte") {
       const std::string directReason = captureFailure([&] {
         (void)ABI::Decoder::decodeData<Address>(malformedAddressWord);
       });
-      assertMalformedApprovalRejected(malformedAddressCalldata, directReason, false);
+      assertMalformedApprovalRejected(
+        malformedAddressCalldata, directReason, "ABI: noncanonical address word", false);
     }
 
     SECTION("canonical setApprovalForAll still dispatches and emits once") {
@@ -160,7 +171,8 @@ namespace TERC721Test {
         (void)ABI::Decoder::decodeData<Bytes4>(malformedWord);
       });
       REQUIRE(isNoncanonical(directReason));
-      EncodedStaticCallMessage msg(owner, erc721Address, Gas(10'000'000), malformedCalldata);
+      Gas staticCallGas(10'000'000);
+      EncodedStaticCallMessage msg(owner, erc721Address, staticCallGas, malformedCalldata);
       const std::string reason = captureFailure([&] {
         (void)sdk.getState().ethCall(msg);
       });
@@ -171,7 +183,8 @@ namespace TERC721Test {
       Bytes canonicalWord = Hex::toBytes("0x01ffc9a7");
       canonicalWord.resize(32, 0);
       const Bytes canonicalCalldata = makeCalldata("0x01ffc9a7", canonicalWord);
-      EncodedStaticCallMessage msg(owner, erc721Address, Gas(10'000'000), canonicalCalldata);
+      Gas canonicalCallGas(10'000'000);
+      EncodedStaticCallMessage msg(owner, erc721Address, canonicalCallGas, canonicalCalldata);
       const Bytes result = sdk.getState().ethCall(msg);
       REQUIRE(std::get<0>(ABI::Decoder::decodeData<bool>(result)) == true);
     }
