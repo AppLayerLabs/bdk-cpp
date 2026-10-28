@@ -1114,16 +1114,33 @@ namespace TORDERBOOK {
     const uint256_t makerBBefore = sdk.callViewFunction(tokenB, &ERC20::balanceOf, maker.address);
     const size_t bidsBefore = sdk.callViewFunction(validBook, &OrderBook::getBids).size();
 
-    // Every scale below 8 or above 81 must be rejected for either asset.
+    // Every scale below 8 or above 81 must be rejected for either asset, and
+    // the rejection must name the decimal precondition. A failed deployment
+    // throws instead of returning an empty address, so catch it and inspect
+    // the reason; accepting an incidental overflow message would let the
+    // precondition regress unnoticed.
     const std::vector<uint8_t> invalidDecimals = {0, 3, 4, 7, 82, 255};
+    const auto deployInvalid = [&sdk, &tokenA, &tokenB](const uint8_t decA, const uint8_t decB) {
+      std::string reason;
+      bool rejected = false;
+      try {
+        (void)sdk.deployContract<OrderBook>(tokenA, std::string("A_Token"), decA,
+                                            tokenB, std::string("B_Token"), decB);
+      } catch (const std::exception& e) {
+        rejected = true;
+        reason = e.what();
+      }
+      return std::make_pair(rejected, reason);
+    };
     const auto start = std::chrono::steady_clock::now();
     for (const uint8_t dec : invalidDecimals) {
-      const Address badA = sdk.deployContract<OrderBook>(tokenA, std::string("A_Token"), dec,
-                                                         tokenB, std::string("B_Token"), uint8_t(8));
-      REQUIRE(badA == Address());
-      const Address badB = sdk.deployContract<OrderBook>(tokenA, std::string("A_Token"), uint8_t(8),
-                                                         tokenB, std::string("B_Token"), dec);
-      REQUIRE(badB == Address());
+      for (const bool assetA : {true, false}) {
+        INFO("unsupported decimals " << unsigned(dec) << (assetA ? " on asset A" : " on asset B"));
+        const auto outcome = assetA ? deployInvalid(dec, uint8_t(8)) : deployInvalid(uint8_t(8), dec);
+        REQUIRE(outcome.first);
+        REQUIRE(outcome.second.find("unsupported") != std::string::npos);
+        REQUIRE(outcome.second.find("decimals") != std::string::npos);
+      }
     }
     const auto elapsed = std::chrono::steady_clock::now() - start;
     // Watchdog: a rejected deployment must fail fast, never hang on an
