@@ -1581,7 +1581,9 @@ TEST_CASE("RPC timestamps are fully validated before cache insertion",
       bool threw = false;
       std::optional<FinalizedBlock> parsed;
       try {
-        parsed = FinalizedBlock::fromRPC(block);
+        // FinalizedBlock has const members, so it is move-constructible but not
+        // move-assignable; construct the optional in place instead of assigning.
+        parsed.emplace(FinalizedBlock::fromRPC(block));
       } catch (const DynamicException&) {
         threw = true;
       }
