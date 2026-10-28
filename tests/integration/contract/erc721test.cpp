@@ -20,6 +20,10 @@ namespace TERC721Test {
         fn();
       } catch (const std::exception& error) {
         return std::string(error.what());
+      } catch (...) {
+        // Never let a non-std exception escape the oracle: an escape would abort
+        // the section instead of producing a discriminating failure.
+        return std::string("non-std exception");
       }
       return std::string();
     }
@@ -89,15 +93,7 @@ namespace TERC721Test {
     // In both cases the approval sentinel is unchanged, so the registered body
     // provably did not execute.
     auto assertMalformedApprovalRejected = [&](
-      const Bytes& calldata, const std::string& directReason,
-      const std::string& expectedReason, bool seededApproval) {
-      // The malformed literal must produce the exact deterministic canonicality
-      // rejection from the same TypeDecoder specialization that the registered
-      // dispatch path uses. If the native member body had run, no such reason
-      // would exist.
-      REQUIRE(directReason == expectedReason);
-      REQUIRE(isNoncanonical(directReason));
-
+      const Bytes& calldata, const std::string& expectedReason, bool seededApproval) {
       // Registered-member-execution sentinel: seed the approval mapping with the
       // value opposite to what the malformed word would write if it reached
       // setApprovalForAll, then require that exact value afterwards.
@@ -109,21 +105,31 @@ namespace TERC721Test {
       }
       const uint64_t nonceBeforeMalformed = sdk.getNativeNonce(owner);
 
-      auto tx = sdk.createNewTx(sdk.getChainOwnerAccount(), erc721Address, 0, calldata);
+      // createNewTx() estimates gas by executing the call, so a decoder rejection
+      // can surface from transaction construction rather than from inclusion.
+      // Both stages sit inside the capture so this oracle observes the
+      // pre-invocation rejection instead of aborting the section.
+      std::unique_ptr<TxBlock> malformedTx;
       const std::string failure = captureFailure([&] {
-        sdk.advanceChain(std::vector<TxBlock>{tx});
+        malformedTx = std::make_unique<TxBlock>(sdk.createNewTx(
+          sdk.getChainOwnerAccount(), erc721Address, 0, calldata));
+        sdk.advanceChain(std::vector<TxBlock>{*malformedTx});
       });
       if (!failure.empty()) {
-        // Rejected before inclusion: exact reason and exactly unchanged nonce.
+        // Rejected before inclusion: exact deterministic canonicality reason from
+        // the same TypeDecoder specialization the registered dispatch path uses,
+        // and exactly unchanged nonce.
         REQUIRE(isNoncanonical(failure));
+        REQUIRE(failure.find(expectedReason) != std::string::npos);
         REQUIRE(sdk.getNativeNonce(owner) == nonceBeforeMalformed);
       } else {
+        REQUIRE(malformedTx != nullptr);
         // Included-and-failed: the outer nonce settles exactly once and
         // neither an ApprovalForAll nor an Approval log is committed, so the
         // registered body never wrote.
         REQUIRE(sdk.getNativeNonce(owner) == nonceBeforeMalformed + 1);
-        REQUIRE(sdk.getEventsEmittedByTx(tx.hash(), &ERC721::ApprovalForAll).empty());
-        REQUIRE(sdk.getEventsEmittedByTx(tx.hash(), &ERC721::Approval).empty());
+        REQUIRE(sdk.getEventsEmittedByTx(malformedTx->hash(), &ERC721::ApprovalForAll).empty());
+        REQUIRE(sdk.getEventsEmittedByTx(malformedTx->hash(), &ERC721::Approval).empty());
       }
       // The sentinel is unchanged: the member body did not run, and any partial
       // write was rolled back with the failed transaction.
@@ -131,27 +137,36 @@ namespace TERC721Test {
     };
 
     SECTION("setApprovalForAll malformed bool word 0x...02") {
+      // Dispatch evidence first: a tree that accepts noncanonical scalars reaches
+      // setApprovalForAll, so the nonce/event/sentinel assertions fail here
+      // instead of the section aborting on a direct-decode assertion.
+      assertMalformedApprovalRejected(
+        malformedBoolCalldata, "ABI: noncanonical bool word", true);
       const std::string directReason = captureFailure([&] {
         (void)ABI::Decoder::decodeData<bool>(malformedBoolTwoWord);
       });
-      assertMalformedApprovalRejected(
-        malformedBoolCalldata, directReason, "ABI: noncanonical bool word", true);
+      REQUIRE(directReason == "ABI: noncanonical bool word");
+      REQUIRE(isNoncanonical(directReason));
     }
 
     SECTION("setApprovalForAll bool word with high bit set") {
+      assertMalformedApprovalRejected(
+        malformedBoolHighBitCalldata, "ABI: noncanonical bool word", true);
       const std::string directReason = captureFailure([&] {
         (void)ABI::Decoder::decodeData<bool>(malformedBoolHighBitWord);
       });
-      assertMalformedApprovalRejected(
-        malformedBoolHighBitCalldata, directReason, "ABI: noncanonical bool word", true);
+      REQUIRE(directReason == "ABI: noncanonical bool word");
+      REQUIRE(isNoncanonical(directReason));
     }
 
     SECTION("setApprovalForAll address word with nonzero high byte") {
+      assertMalformedApprovalRejected(
+        malformedAddressCalldata, "ABI: noncanonical address word", false);
       const std::string directReason = captureFailure([&] {
         (void)ABI::Decoder::decodeData<Address>(malformedAddressWord);
       });
-      assertMalformedApprovalRejected(
-        malformedAddressCalldata, directReason, "ABI: noncanonical address word", false);
+      REQUIRE(directReason == "ABI: noncanonical address word");
+      REQUIRE(isNoncanonical(directReason));
     }
 
     SECTION("canonical setApprovalForAll still dispatches and emits once") {
@@ -167,16 +182,20 @@ namespace TERC721Test {
       malformedWord.resize(32, 0);
       malformedWord[4] = 0x01;
       const Bytes malformedCalldata = makeCalldata("0x01ffc9a7", malformedWord);
-      const std::string directReason = captureFailure([&] {
-        (void)ABI::Decoder::decodeData<Bytes4>(malformedWord);
-      });
-      REQUIRE(isNoncanonical(directReason));
+      // Dispatch evidence first: a tree that accepts dirty bytes4 padding runs
+      // supportsInterface and returns normally here, so this assertion fails
+      // instead of the section aborting on a direct-decode assertion.
       Gas staticCallGas(10'000'000);
       EncodedStaticCallMessage msg(owner, erc721Address, staticCallGas, malformedCalldata);
       const std::string reason = captureFailure([&] {
         (void)sdk.getState().ethCall(msg);
       });
       REQUIRE(isNoncanonical(reason));
+      const std::string directReason = captureFailure([&] {
+        (void)ABI::Decoder::decodeData<Bytes4>(malformedWord);
+      });
+      REQUIRE(directReason == "ABI: noncanonical fixed-bytes word");
+      REQUIRE(isNoncanonical(directReason));
     }
 
     SECTION("supportsInterface canonical bytes4 still returns true") {
