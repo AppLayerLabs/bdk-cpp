@@ -20,6 +20,75 @@ See the LICENSE.txt file in the project root for more information.
 using Catch::Matchers::Equals;
 
 namespace TABI {
+namespace {
+template <typename Fn>
+void requireNoncanonical(Fn&& fn) {
+  bool rejected = false;
+  try {
+    fn();
+  } catch (const std::invalid_argument& error) {
+    rejected = true;
+    REQUIRE(std::string(error.what()).find("noncanonical") != std::string::npos);
+  }
+  REQUIRE(rejected);
+}
+}
+
+TEST_CASE("ABI scalar canonicality literal words", "[abi-scalar-canonicality]") {
+  // Independently authored wire words. These are not encoder output.
+  const Bytes boolZero = Hex::toBytes(
+    "0000000000000000000000000000000000000000000000000000000000000000");
+  const Bytes boolOne = Hex::toBytes(
+    "0000000000000000000000000000000000000000000000000000000000000001");
+  const Bytes boolTwo = Hex::toBytes(
+    "0000000000000000000000000000000000000000000000000000000000000002");
+  const Bytes boolHighByte = Hex::toBytes(
+    "8000000000000000000000000000000000000000000000000000000000000000");
+  const Bytes boolHighAndLow = Hex::toBytes(
+    "0100000000000000000000000000000000000000000000000000000000000001");
+  const Bytes addressCanonical = Hex::toBytes(
+    "0000000000000000000000001111111111111111111111111111111111111111");
+  const Bytes addressByte0 = Hex::toBytes(
+    "0100000000000000000000001111111111111111111111111111111111111111");
+  const Bytes addressByte8 = Hex::toBytes(
+    "0000000000000000010000001111111111111111111111111111111111111111");
+  const Bytes bytes4Canonical = Hex::toBytes(
+    "1122334400000000000000000000000000000000000000000000000000000000");
+  const Bytes bytes4Padding = Hex::toBytes(
+    "1122334401000000000000000000000000000000000000000000000000000000");
+  const Bytes bytes32Full = Hex::toBytes(
+    "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff");
+  const Address expectedAddress(Hex::toBytes("0x1111111111111111111111111111111111111111"));
+
+  SECTION("bool accepts exactly zero and one") {
+    REQUIRE(std::get<0>(ABI::Decoder::decodeData<bool>(boolZero)) == false);
+    REQUIRE(std::get<0>(ABI::Decoder::decodeData<bool>(boolOne)) == true);
+  }
+  SECTION("bool rejects noncanonical low and upper bytes") {
+    requireNoncanonical([&] { (void)ABI::Decoder::decodeData<bool>(boolTwo); });
+    requireNoncanonical([&] { (void)ABI::Decoder::decodeData<bool>(boolHighByte); });
+    requireNoncanonical([&] { (void)ABI::Decoder::decodeData<bool>(boolHighAndLow); });
+  }
+  SECTION("address accepts twelve zero high bytes") {
+    REQUIRE(std::get<0>(ABI::Decoder::decodeData<Address>(addressCanonical)) == expectedAddress);
+  }
+  SECTION("address rejects high-byte mutations") {
+    requireNoncanonical([&] { (void)ABI::Decoder::decodeData<Address>(addressByte0); });
+    requireNoncanonical([&] { (void)ABI::Decoder::decodeData<Address>(addressByte8); });
+  }
+  SECTION("bytes4 accepts data plus zero right padding") {
+    REQUIRE(std::get<0>(ABI::Decoder::decodeData<Bytes4>(bytes4Canonical)) ==
+      Bytes4(Hex::toBytes("0x11223344")));
+  }
+  SECTION("bytes4 rejects first padding-byte mutation") {
+    requireNoncanonical([&] { (void)ABI::Decoder::decodeData<Bytes4>(bytes4Padding); });
+  }
+  SECTION("bytes32 accepts arbitrary full-width data") {
+    REQUIRE(std::get<0>(ABI::Decoder::decodeData<FixedBytes<32>>(bytes32Full)) ==
+      FixedBytes<32>(Hex::toBytes("0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff")));
+  }
+}
+
 TEST_CASE("ABI Namespace", "[unit][contract][abi]") {
   // This should cover all types for functor, including nested.
   SECTION("Encode Functor for FunnsiesFunc(std::tuple<std::vector<std::tuple<uint256_t, uint256_t, uint256_t, uint256_t>>, std::string, uint256_t, std::vector<std::tuple<std::string, std::tuple<uint256_t, uint256_t>, std::string>>> arg)")

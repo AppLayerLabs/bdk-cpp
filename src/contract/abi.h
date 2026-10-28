@@ -1072,6 +1072,11 @@ namespace ABI {
         requireRange(bytes, index, 32);
         context.chargeBytes(32);
         context.chargeWork();
+        for (size_t i = 0; i < 12; ++i) {
+          if (bytes[index + i] != 0x00) {
+            throw std::invalid_argument("ABI: noncanonical address word");
+          }
+        }
         auto result = Address(bytes.subspan(index + 12, 20));
         index += 32;
         return result;
@@ -1094,6 +1099,14 @@ namespace ABI {
         requireRange(bytes, index, 32);
         context.chargeBytes(32);
         context.chargeWork();
+        for (size_t i = 0; i < 31; ++i) {
+          if (bytes[index + i] != 0x00) {
+            throw std::invalid_argument("ABI: noncanonical bool word");
+          }
+        }
+        if (bytes[index + 31] > 0x01) {
+          throw std::invalid_argument("ABI: noncanonical bool word");
+        }
         bool result = (bytes[index + 31] == 0x01);
         index += 32;
         return result;
@@ -1120,6 +1133,13 @@ namespace ABI {
         requireRange(bytes, index, 32);
         context.chargeBytes(32);
         context.chargeWork();
+        if constexpr (N < 32) {
+          for (size_t i = N; i < 32; ++i) {
+            if (bytes[index + i] != 0x00) {
+              throw std::invalid_argument("ABI: noncanonical fixed-bytes word");
+            }
+          }
+        }
         FixedBytes<N> result;
         std::ranges::copy(bytes.subspan(index, N), result.begin());
         index += 32;

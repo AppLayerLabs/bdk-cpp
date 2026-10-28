@@ -13,6 +13,170 @@
 #include "../../sdktestsuite.hpp"
 
 namespace TERC721Test {
+  namespace {
+    template <typename Fn>
+    std::string captureFailure(Fn&& fn) {
+      try {
+        fn();
+      } catch (const std::exception& error) {
+        return std::string(error.what());
+      }
+      return std::string();
+    }
+
+    bool isNoncanonical(const std::string& reason) {
+      return reason.find("noncanonical") != std::string::npos;
+    }
+  }
+
+  TEST_CASE("ABI scalar canonicality rejects malformed raw calldata", "[abi-scalar-dispatch]") {
+    // Raw selectors followed by independently authored literal words. These
+    // literals are not produced by BDK's encoder.
+    // setApprovalForAll(address,bool) = 0xa22cb465
+    // supportsInterface(bytes4)       = 0x01ffc9a7
+    const Bytes canonicalOperatorWord = Hex::toBytes(
+      "0000000000000000000000001111111111111111111111111111111111111111");
+    const Bytes canonicalBoolTrueWord = Hex::toBytes(
+      "0000000000000000000000000000000000000000000000000000000000000001");
+    const Bytes malformedBoolTwoWord = Hex::toBytes(
+      "0000000000000000000000000000000000000000000000000000000000000002");
+    const Bytes malformedBoolHighBitWord = Hex::toBytes(
+      "8000000000000000000000000000000000000000000000000000000000000000");
+    const Bytes malformedAddressWord = Hex::toBytes(
+      "0100000000000000000000001111111111111111111111111111111111111111");
+
+    auto makeCalldata = [](const char* selector, const Bytes& word) {
+      Bytes calldata = Hex::toBytes(selector);
+      calldata.insert(calldata.end(), word.begin(), word.end());
+      return calldata;
+    };
+    // setApprovalForAll takes (address operator, bool approved); place each
+    // malformed literal in its real argument slot and keep the other word
+    // canonical so the rejection is attributable to the scalar under test.
+    auto makeApprovalCalldata = [](const Bytes& operatorWord, const Bytes& boolWord) {
+      Bytes calldata = Hex::toBytes("0xa22cb465");
+      calldata.insert(calldata.end(), operatorWord.begin(), operatorWord.end());
+      calldata.insert(calldata.end(), boolWord.begin(), boolWord.end());
+      return calldata;
+    };
+    const Bytes malformedBoolCalldata =
+      makeApprovalCalldata(canonicalOperatorWord, malformedBoolTwoWord);
+    const Bytes malformedBoolHighBitCalldata =
+      makeApprovalCalldata(canonicalOperatorWord, malformedBoolHighBitWord);
+    const Bytes malformedAddressCalldata =
+      makeApprovalCalldata(malformedAddressWord, canonicalBoolTrueWord);
+
+    SDKTestSuite sdk = SDKTestSuite::createNewEnvironment("testERC721AbiScalarDispatch");
+    auto erc721Address = sdk.deployContract<ERC721Test>(
+      std::string("My Test NFT!"), std::string("NFT"), uint64_t(100));
+    const Address owner = sdk.getChainOwnerAccount().address;
+    const Address operatorAddress(Hex::toBytes("0x1111111111111111111111111111111111111111"));
+    const uint64_t nonceBefore = sdk.getNativeNonce(owner);
+
+    // Canonical control calldata: operator word followed by bool true.
+    Bytes canonicalApprovalCalldata = Hex::toBytes("0xa22cb465");
+    canonicalApprovalCalldata.insert(canonicalApprovalCalldata.end(),
+      canonicalOperatorWord.begin(), canonicalOperatorWord.end());
+    canonicalApprovalCalldata.insert(canonicalApprovalCalldata.end(),
+      canonicalBoolTrueWord.begin(), canonicalBoolTrueWord.end());
+
+    // Discriminating oracle for a malformed word on the registered state-changing
+    // member. The malformed word must never reach setApprovalForAll: either the
+    // call is rejected before inclusion (nonce unchanged, exact reason), or the
+    // transaction is included and fails (outer nonce settles exactly
+    // once) while no ApprovalForAll log and no approval state survives rollback.
+    auto assertMalformedApprovalRejected = [&](
+      const Bytes& calldata, const std::string& directReason, bool seededApproval) {
+      // The malformed literal must produce the deterministic canonicality
+      // rejection from the decoder that the registered dispatch path uses. If
+      // the native member body had run, no such reason would exist.
+      REQUIRE(isNoncanonical(directReason));
+
+      // Registered-member-execution sentinel: seed the approval mapping with the
+      // value opposite to what the malformed word would write if it reached
+      // setApprovalForAll, then require that exact value afterwards.
+      if (seededApproval) {
+        auto seedTx = sdk.createNewTx(
+          sdk.getChainOwnerAccount(), erc721Address, 0, canonicalApprovalCalldata);
+        REQUIRE_NOTHROW(sdk.advanceChain(std::vector<TxBlock>{seedTx}));
+        REQUIRE(sdk.callViewFunction(erc721Address, &ERC721::isApprovedForAll, owner, operatorAddress));
+      }
+      const uint64_t nonceBeforeMalformed = sdk.getNativeNonce(owner);
+
+      auto tx = sdk.createNewTx(sdk.getChainOwnerAccount(), erc721Address, 0, calldata);
+      const std::string failure = captureFailure([&] {
+        sdk.advanceChain(std::vector<TxBlock>{tx});
+      });
+      if (!failure.empty()) {
+        // Rejected before inclusion: exact reason and exactly unchanged nonce.
+        REQUIRE(isNoncanonical(failure));
+        REQUIRE(sdk.getNativeNonce(owner) == nonceBeforeMalformed);
+      } else {
+        // Included-and-failed: the outer nonce settles exactly once and no
+        // ApprovalForAll log is committed, so the registered body never wrote.
+        REQUIRE(sdk.getNativeNonce(owner) == nonceBeforeMalformed + 1);
+        REQUIRE(sdk.getEventsEmittedByTx(tx.hash(), &ERC721::ApprovalForAll).empty());
+      }
+      // The sentinel is unchanged: the member body did not run, and any partial
+      // write was rolled back with the failed transaction.
+      REQUIRE(sdk.callViewFunction(erc721Address, &ERC721::isApprovedForAll, owner, operatorAddress) == seededApproval);
+    };
+
+    SECTION("setApprovalForAll malformed bool word 0x...02") {
+      const std::string directReason = captureFailure([&] {
+        (void)ABI::Decoder::decodeData<bool>(malformedBoolTwoWord);
+      });
+      assertMalformedApprovalRejected(malformedBoolCalldata, directReason, true);
+    }
+
+    SECTION("setApprovalForAll bool word with high bit set") {
+      const std::string directReason = captureFailure([&] {
+        (void)ABI::Decoder::decodeData<bool>(malformedBoolHighBitWord);
+      });
+      assertMalformedApprovalRejected(malformedBoolHighBitCalldata, directReason, true);
+    }
+
+    SECTION("setApprovalForAll address word with nonzero high byte") {
+      const std::string directReason = captureFailure([&] {
+        (void)ABI::Decoder::decodeData<Address>(malformedAddressWord);
+      });
+      assertMalformedApprovalRejected(malformedAddressCalldata, directReason, false);
+    }
+
+    SECTION("canonical setApprovalForAll still dispatches and emits once") {
+      auto tx = sdk.createNewTx(sdk.getChainOwnerAccount(), erc721Address, 0, canonicalApprovalCalldata);
+      REQUIRE_NOTHROW(sdk.advanceChain(std::vector<TxBlock>{tx}));
+      REQUIRE(sdk.getNativeNonce(owner) == nonceBefore + 1);
+      REQUIRE(sdk.getEventsEmittedByTx(tx.hash(), &ERC721::ApprovalForAll).size() == 1);
+      REQUIRE(sdk.callViewFunction(erc721Address, &ERC721::isApprovedForAll, owner, operatorAddress));
+    }
+
+    SECTION("supportsInterface rejects nonzero bytes4 padding before member invocation") {
+      Bytes malformedWord = Hex::toBytes("0x01ffc9a7");
+      malformedWord.resize(32, 0);
+      malformedWord[4] = 0x01;
+      const Bytes malformedCalldata = makeCalldata("0x01ffc9a7", malformedWord);
+      const std::string directReason = captureFailure([&] {
+        (void)ABI::Decoder::decodeData<Bytes4>(malformedWord);
+      });
+      REQUIRE(isNoncanonical(directReason));
+      EncodedStaticCallMessage msg(owner, erc721Address, Gas(10'000'000), malformedCalldata);
+      const std::string reason = captureFailure([&] {
+        (void)sdk.getState().ethCall(msg);
+      });
+      REQUIRE(isNoncanonical(reason));
+    }
+
+    SECTION("supportsInterface canonical bytes4 still returns true") {
+      Bytes canonicalWord = Hex::toBytes("0x01ffc9a7");
+      canonicalWord.resize(32, 0);
+      const Bytes canonicalCalldata = makeCalldata("0x01ffc9a7", canonicalWord);
+      EncodedStaticCallMessage msg(owner, erc721Address, Gas(10'000'000), canonicalCalldata);
+      const Bytes result = sdk.getState().ethCall(msg);
+      REQUIRE(std::get<0>(ABI::Decoder::decodeData<bool>(result)) == true);
+    }
+  }
+
   TEST_CASE("ERC721Test Class", "[integration][contract][erc721test]") {
     SECTION("ERC721Test Creation + Dump") {
       Address ERC721Address;
