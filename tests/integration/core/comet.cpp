@@ -1892,6 +1892,7 @@ namespace TComet {
     const json goodOverrides = json::parse(R"JSON({
       "p2p": { "max_num_inbound_peers": 42 },
       "consensus": { "timeout_commit": 2 },
+      "rpc": { "timeout_broadcast_tx_commit": 5 },
       "moniker": "bdk-config-numeric-probe",
       "bdk_probe_int": 9007199254740993,
       "bdk_probe_float": 1.25,
@@ -1917,6 +1918,9 @@ namespace TComet {
       toml::table& consensusTable = *emitted["consensus"].as_table();
       REQUIRE(consensusTable["timeout_commit"].is_string());
       REQUIRE(consensusTable["timeout_commit"].value<std::string>() == "2s");
+      toml::table& rpcTable = *emitted["rpc"].as_table();
+      REQUIRE(rpcTable["timeout_broadcast_tx_commit"].is_string());
+      REQUIRE(rpcTable["timeout_broadcast_tx_commit"].value<std::string>() == "5s");
       REQUIRE(emitted["moniker"].is_string());
       REQUIRE(emitted["moniker"].value<std::string>() == "bdk-config-numeric-probe");
       REQUIRE(emitted["bdk_probe_int"].is_integer());
@@ -1993,6 +1997,9 @@ namespace TComet {
       toml::table& restartedConsensus = *restarted["consensus"].as_table();
       REQUIRE(restartedConsensus["timeout_commit"].is_string());
       REQUIRE(restartedConsensus["timeout_commit"].value<std::string>() == "2s");
+      toml::table& restartedRpc = *restarted["rpc"].as_table();
+      REQUIRE(restartedRpc["timeout_broadcast_tx_commit"].is_string());
+      REQUIRE(restartedRpc["timeout_broadcast_tx_commit"].value<std::string>() == "5s");
       REQUIRE(restarted["moniker"].is_string());
       REQUIRE(restarted["moniker"].value<std::string>() == "bdk-config-numeric-probe");
       REQUIRE(restarted["bdk_probe_int"].is_integer());
@@ -2020,6 +2027,126 @@ namespace TComet {
     expectConfigRejection(json::parse(R"JSON({
       "bdk_probe_bool": 1
     })JSON"));
+  }
+
+  inline uint64_t configNumericNowMs() {
+    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+      std::chrono::steady_clock::now().time_since_epoch()).count());
+  }
+
+  // Independent pinned-node acceptance run. The emitted config.toml from the
+  // numeric overrides is handed to the real pinned cometbft-bdk
+  // 0.38.19-keccak256 binary, so this proves vendor decoding of the real
+  // integer/duration fields rather than only BDK's TOML rendering.
+  TEST_CASE("Comet config.toml numeric overrides accepted by pinned node", "[comet-config-numeric-pinned]") {
+    std::string testDumpPath = createTestDumpPath("CometConfigNumericPinned");
+    const int p2pPort = SDKTestSuite::getTestPort();
+    const int rpcPort = SDKTestSuite::getTestPort();
+    const Options options = SDKTestSuite::getOptionsForTest(testDumpPath, false, "", p2pPort, rpcPort);
+    const std::string configTomlPath = options.getRootPath() + "/comet/config/config.toml";
+    const std::string genesisPath = options.getRootPath() + "/comet/config/genesis.json";
+
+    auto readFile = [](const std::string& path) {
+      std::ifstream in(path, std::ios::binary);
+      std::ostringstream out;
+      out << in.rdbuf();
+      return out.str();
+    };
+
+    class BlockListener : public CometListener {
+      public:
+        std::atomic<bool> gotInitChain{false};
+        std::atomic<uint64_t> height{0};
+        std::atomic<uint64_t> blockCount{0};
+        std::atomic<uint64_t> firstBlockMs{0};
+        std::atomic<uint64_t> thirdBlockMs{0};
+        void initChain(
+          const uint64_t, const std::string&, const Bytes&, const uint64_t,
+          const std::vector<CometValidatorUpdate>&, Bytes& appHash
+        ) override {
+          appHash.clear();
+          gotInitChain = true;
+        }
+        void incomingBlock(
+          std::unique_ptr<CometBlock> block, Bytes& appHash,
+          std::vector<CometExecTxResult>& txResults, std::vector<CometValidatorUpdate>&
+        ) override {
+          appHash.clear();
+          txResults.resize(block->txs.size());
+          const uint64_t count = blockCount.fetch_add(1) + 1;
+          if (count == 1) firstBlockMs = configNumericNowMs();
+          if (count == 3) thirdBlockMs = configNumericNowMs();
+          height = block->height;
+        }
+    };
+
+    // Only real CometBFT fields here: the pinned binary must decode every one.
+    const json pinnedOverrides = json::parse(R"JSON({
+      "p2p": { "max_num_inbound_peers": 42 },
+      "consensus": { "timeout_commit": 2 },
+      "rpc": { "timeout_broadcast_tx_commit": 5 },
+      "moniker": "bdk-config-numeric-pinned"
+    })JSON");
+
+    BlockListener listener;
+    Comet comet(&listener, "", options, pinnedOverrides);
+
+    auto waitFor = [](auto predicate, int timeoutSecs) {
+      const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(timeoutSecs);
+      while (!predicate() && std::chrono::steady_clock::now() < end) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+      }
+      return predicate();
+    };
+
+    comet.start();
+    comet.setPauseState(CometState::CONFIGURED);
+    REQUIRE(comet.waitPauseState(20000) == "");
+    REQUIRE(comet.getState() == CometState::CONFIGURED);
+
+    // The pinned binary has to accept the emitted real-field types before it can
+    // reach InitChain and finalize blocks.
+    comet.setPauseState(CometState::STARTED_ABCI);
+    REQUIRE(comet.waitPauseState(20000) == "");
+    comet.setPauseState(CometState::STARTED_COMET);
+    REQUIRE(comet.waitPauseState(20000) == "");
+    comet.setPauseState(CometState::TESTED_COMET);
+    REQUIRE(comet.waitPauseState(20000) == "");
+
+    REQUIRE(waitFor([&]() { return listener.gotInitChain.load(); }, 30));
+    REQUIRE(waitFor([&]() { return listener.blockCount.load() >= 3; }, 90));
+    REQUIRE(listener.height.load() >= 3);
+
+    // consensus.timeout_commit=2 must be decoded as two seconds, not two
+    // nanoseconds; two committed-block intervals therefore span seconds.
+    const uint64_t firstMs = listener.firstBlockMs.load();
+    const uint64_t thirdMs = listener.thirdBlockMs.load();
+    REQUIRE(thirdMs > firstMs);
+    const uint64_t twoBlockIntervalMs = thirdMs - firstMs;
+    REQUIRE(twoBlockIntervalMs >= 1500);
+    REQUIRE(twoBlockIntervalMs <= 20000);
+
+    REQUIRE(comet.getStatus());
+    const std::string firstConfig = readFile(configTomlPath);
+    const std::string firstGenesis = readFile(genesisPath);
+    const uint64_t heightBeforeRestart = listener.height.load();
+    comet.stop();
+    REQUIRE(comet.getState() == CometState::STOPPED);
+
+    // Restart the same temporary home with the same operator overrides. The
+    // persisted configuration must not migrate and chain state must resume and
+    // keep advancing from the height reached before the stop.
+    comet.setPauseState(CometState::RUNNING);
+    comet.start();
+    REQUIRE(comet.waitPauseState(90000) == "");
+    REQUIRE(waitFor([&]() { return listener.height.load() > heightBeforeRestart; }, 90));
+    REQUIRE(listener.height.load() > heightBeforeRestart);
+    REQUIRE(comet.getStatus());
+    comet.stop();
+    REQUIRE(comet.getState() == CometState::STOPPED);
+
+    REQUIRE(readFile(configTomlPath) == firstConfig);
+    REQUIRE(readFile(genesisPath) == firstGenesis);
   }
 }
 
