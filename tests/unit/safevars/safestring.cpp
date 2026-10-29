@@ -188,11 +188,16 @@ namespace TSafeString {
       str.commit();
       REQUIRE(str == "HELLO WORLD");
       str = "Hello World"; str.commit(); // always reset for next test
-      // alter from end to begin (on purpose, end also copies the string)
-      for (auto it = str.end() - 1; it != str.begin() - 1; it--) *it = std::toupper(*it);
+      // alter from end to begin using only valid endpoints (end also copies the string)
+      // each character must be visited exactly once; no begin() - 1 sentinel is formed
+      std::size_t backVisited = 0;
+      for (auto it = str.end(); it != str.begin(); ) { --it; *it = std::toupper(*it); ++backVisited; }
+      REQUIRE(backVisited == str.size());
       str.revert();
       REQUIRE(str == "Hello World");
-      for (auto it = str.end() - 1; it != str.begin() - 1; it--) *it = std::toupper(*it);
+      backVisited = 0;
+      for (auto it = str.end(); it != str.begin(); ) { --it; *it = std::toupper(*it); ++backVisited; }
+      REQUIRE(backVisited == str.size());
       str.commit();
       REQUIRE(str == "HELLO WORLD");
       str = "Hello World"; str.commit();
@@ -204,11 +209,16 @@ namespace TSafeString {
       str.commit();
       REQUIRE(str == "HELLO WORLD");
       str = "Hello World"; str.commit();
-      // alter from rend to rbegin (on purpose, rend also copies the string)
-      for (auto it = str.rend() - 1; it != str.rbegin() - 1; it--) *it = std::toupper(*it);
+      // alter from rend to rbegin using only valid endpoints (rend also copies the string)
+      // each character must be visited exactly once; no rbegin() - 1 sentinel is formed
+      std::size_t reverseVisited = 0;
+      for (auto it = str.rend(); it != str.rbegin(); ) { --it; *it = std::toupper(*it); ++reverseVisited; }
+      REQUIRE(reverseVisited == str.size());
       str.revert();
       REQUIRE(str == "Hello World");
-      for (auto it = str.rend() - 1; it != str.rbegin() - 1; it--) *it = std::toupper(*it);
+      reverseVisited = 0;
+      for (auto it = str.rend(); it != str.rbegin(); ) { --it; *it = std::toupper(*it); ++reverseVisited; }
+      REQUIRE(reverseVisited == str.size());
       str.commit();
       REQUIRE(str == "HELLO WORLD");
     }
