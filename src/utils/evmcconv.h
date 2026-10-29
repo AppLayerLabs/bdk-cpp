@@ -34,6 +34,19 @@ namespace EVMCConv {
   uint256_t evmcUint256ToUint256(const evmc::uint256be& x);
   evmc::uint256be uint256ToEvmcUint256(const uint256_t& x);
   BytesArr<32> evmcUint256ToBytes(const evmc::uint256be& x);
+  /**
+   * Convert a fixed-width big-endian byte view to an EVMC uint256.
+   *
+   * Width contract: `x` MUST contain exactly 32 bytes. Every other width
+   * (including 0, 1, 31, 33 and 64 bytes) is rejected deterministically with
+   * `std::invalid_argument` before any output byte is written, so a partially
+   * initialized value is never exposed and no out-of-bounds copy occurs.
+   * Accepted input keeps its exact big-endian byte order, byte-for-byte.
+   *
+   * @param x The exact 32-byte big-endian input view.
+   * @return The converted EVMC uint256 value.
+   * @throw std::invalid_argument if `x.size() != 32`.
+   */
   evmc::uint256be bytesToEvmcUint256(const View<Bytes> x);
   ///@}
 

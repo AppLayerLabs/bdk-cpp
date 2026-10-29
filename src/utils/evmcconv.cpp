@@ -8,6 +8,9 @@ See the LICENSE.txt file in the project root for more information.
 #include "evmcconv.h"
 #include "uintconv.h"
 
+#include <stdexcept>
+#include <string>
+
 uint256_t EVMCConv::evmcUint256ToUint256(const evmc::uint256be& x) {
   // We can use the uint256ToBytes directly as it is std::span and we can create a span from an array
   return UintConv::bytesToUint256(View<Bytes>(x.bytes, 32));
@@ -29,6 +32,15 @@ BytesArr<32> EVMCConv::evmcUint256ToBytes(const evmc::uint256be& x) {
 }
 
 evmc::uint256be EVMCConv::bytesToEvmcUint256(const View<Bytes> x) {
+  // Exact-32-byte width contract. Reject every
+  // other width before constructing or touching `ret`, so a short view can
+  // never expose uninitialized suffix bytes and a long view can never write
+  // past the fixed 32-byte destination.
+  if (x.size() != 32) {
+    throw std::invalid_argument(
+      "EVMCConv::bytesToEvmcUint256 requires exactly 32 bytes, but " +
+      std::to_string(x.size()) + " were given");
+  }
   evmc::uint256be ret;
   std::copy(x.begin(), x.end(), ret.bytes);
   return ret;
