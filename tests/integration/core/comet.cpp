@@ -2072,7 +2072,12 @@ namespace TComet {
     // The previous value-syntax heuristic silently rewrote this to moniker = "7s".
     {
       const std::string before = readFile(configTomlPath);
-      REQUIRE(before.find("\"2s\"") != std::string::npos);
+      // toml++'s default formatter may serialize a simple string as a literal
+      // single-quoted string (for example moniker = '2s'), so assert the
+      // persisted value semantically rather than by raw double-quote text.
+      toml::table beforeToml = toml::parse_file(configTomlPath);
+      REQUIRE(beforeToml["moniker"].is_string());
+      REQUIRE(beforeToml["moniker"].value<std::string>() == "2s");
       CometListener listener;
       Comet comet(&listener, "", options, json::parse(R"JSON({"moniker": 7})JSON"));
       comet.setPauseState(CometState::CONFIGURED);
