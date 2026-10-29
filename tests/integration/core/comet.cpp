@@ -2034,6 +2034,74 @@ namespace TComet {
     })JSON"));
   }
 
+  // Regression oracle for the duration-key identity rule: acceptance of an
+  // integer override of an existing TOML string is decided by the key's identity,
+  // not by whether the persisted value happens to parse as a duration literal.
+  // The single unique tag is used as the exact Catch2 filter for this check.
+  TEST_CASE("Comet config.toml duration override requires duration key identity", "[comet-config-numeric-duration-key]") {
+    std::string testDumpPath = createTestDumpPath("CometConfigNumericDurationKey");
+    const int p2pPort = SDKTestSuite::getTestPort();
+    const int rpcPort = SDKTestSuite::getTestPort();
+    const Options options = SDKTestSuite::getOptionsForTest(testDumpPath, false, "", p2pPort, rpcPort);
+    const std::string configTomlPath = options.getRootPath() + "/comet/config/config.toml";
+
+    auto readFile = [](const std::string& path) {
+      std::ifstream in(path, std::ios::binary);
+      std::ostringstream out;
+      out << in.rdbuf();
+      return out.str();
+    };
+
+    // Phase 1: persist a duration-like value on a real non-duration string key.
+    {
+      CometListener listener;
+      Comet comet(&listener, "", options, json::parse(R"JSON({"moniker": "2s"})JSON"));
+      comet.setPauseState(CometState::CONFIGURED);
+      REQUIRE(comet.start());
+      REQUIRE(comet.waitPauseState(20000) == "");
+      REQUIRE(comet.getState() == CometState::CONFIGURED);
+      toml::table emitted = toml::parse_file(configTomlPath);
+      REQUIRE(emitted["moniker"].is_string());
+      REQUIRE(emitted["moniker"].value<std::string>() == "2s");
+      comet.stop();
+      REQUIRE(comet.getState() == CometState::STOPPED);
+    }
+
+    // Phase 2: an integer override of that now-duration-like non-duration string
+    // key must fail with CometError::CONFIG and leave config.toml byte-identical.
+    // The previous value-syntax heuristic silently rewrote this to moniker = "7s".
+    {
+      const std::string before = readFile(configTomlPath);
+      REQUIRE(before.find("\"2s\"") != std::string::npos);
+      CometListener listener;
+      Comet comet(&listener, "", options, json::parse(R"JSON({"moniker": 7})JSON"));
+      comet.setPauseState(CometState::CONFIGURED);
+      REQUIRE(comet.start());
+      REQUIRE(comet.waitPauseState(20000) != "");
+      REQUIRE(comet.getState() != CometState::CONFIGURED);
+      REQUIRE(comet.getErrorCode() == CometError::CONFIG);
+      comet.stop();
+      REQUIRE(readFile(configTomlPath) == before);
+    }
+
+    // Phase 3: positive control. A real CometBFT duration key still accepts an
+    // integer override and emits the vendor-native "<integer>s" string.
+    {
+      CometListener listener;
+      Comet comet(&listener, "", options, json::parse(R"JSON({"consensus": {"peer_gossip_sleep_duration": 2}})JSON"));
+      comet.setPauseState(CometState::CONFIGURED);
+      REQUIRE(comet.start());
+      REQUIRE(comet.waitPauseState(20000) == "");
+      REQUIRE(comet.getState() == CometState::CONFIGURED);
+      toml::table emitted = toml::parse_file(configTomlPath);
+      toml::table& consensusTable = *emitted["consensus"].as_table();
+      REQUIRE(consensusTable["peer_gossip_sleep_duration"].is_string());
+      REQUIRE(consensusTable["peer_gossip_sleep_duration"].value<std::string>() == "2s");
+      comet.stop();
+      REQUIRE(comet.getState() == CometState::STOPPED);
+    }
+  }
+
   inline uint64_t configNumericNowMs() {
     return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
       std::chrono::steady_clock::now().time_since_epoch()).count());
