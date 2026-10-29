@@ -95,6 +95,25 @@ template <int Size> class SafeInt_t : public SafeBase {
       return lhs * rhs;
     }
 
+    /**
+     * Checked modulus helper.
+     * Returns the exact truncation-toward-zero remainder. The divisor-zero
+     * rejection stays at each call site so its existing messages and the
+     * before-mutation ordering are preserved. The only native trap left is
+     * min % -1, whose mathematical remainder is exactly zero; answering it
+     * here avoids evaluating the undefined native quotient and gives the same
+     * defined result for native and signed-magnitude Boost widths.
+     * @param lhs The dividend.
+     * @param rhs The divisor.
+     * @throw std::domain_error if the divisor is zero.
+     * @return The exact remainder.
+     */
+    inline static int_t checkedModulo(const int_t& lhs, const int_t& rhs) {
+      if (rhs == 0) throw std::domain_error("Modulus by zero");
+      if (rhs == -1) return int_t(0);
+      return lhs % rhs;
+    }
+
   public:
     static_assert(Size >= 8 && Size <= 256 && Size % 8 == 0, "Size must be between 8 and 256 and a multiple of 8.");
 
@@ -224,11 +243,11 @@ template <int Size> class SafeInt_t : public SafeBase {
      */
     inline SafeInt_t<Size> operator%(const int_t& other) const {
       if (other == 0) throw std::domain_error("Modulus by zero");
-      return SafeInt_t<Size>(this->value_ % other);
+      return SafeInt_t<Size>(checkedModulo(this->value_, other));
     }
     inline SafeInt_t<Size> operator%(const SafeInt_t<Size>& other) const {
       if (other.get() == 0) throw std::domain_error("Modulus by zero");
-      return SafeInt_t<Size>(this->value_ % other.get());
+      return SafeInt_t<Size>(checkedModulo(this->value_, other.get()));
     }
     ///@}
 
@@ -479,11 +498,13 @@ template <int Size> class SafeInt_t : public SafeBase {
      */
     inline SafeInt_t<Size>& operator%=(const int_t& other) {
       if (other == 0) throw std::domain_error("Modulus assignment by zero.");
-      markAsUsed(); this->value_ %= other; return *this;
+      const int_t result = checkedModulo(this->value_, other);
+      markAsUsed(); this->value_ = result; return *this;
     }
     inline SafeInt_t<Size>& operator%=(const SafeInt_t<Size>& other) {
       if (other.get() == 0) throw std::domain_error("Modulus assignment by zero.");
-      markAsUsed(); this->value_ %= other.get(); return *this;
+      const int_t result = checkedModulo(this->value_, other.get());
+      markAsUsed(); this->value_ = result; return *this;
     }
     ///@}
 

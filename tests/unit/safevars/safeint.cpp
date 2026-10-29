@@ -1123,3 +1123,176 @@ TEST_CASE("SafeInt multiplication results are owner-detached", "[unit][safevars]
   REQUIRE_NOTHROW(intResult.enableRegister());
 }
 
+namespace {
+
+// Independent arbitrary-precision remainder oracle: C++ integer division
+// truncates toward zero, so the exact remainder is lhs - trunc(lhs / rhs) * rhs.
+// Every intermediate is computed in cpp_int, never in the type under test, so
+// the oracle cannot share a native signed-division trap.
+template <typename T>
+T oracleRemainder(const T& lhs, const T& rhs) {
+  const cpp_int dividend(lhs);
+  const cpp_int divisor(rhs);
+  const cpp_int quotient = dividend / divisor;
+  const cpp_int remainder = dividend - quotient * divisor;
+  return static_cast<T>(remainder);
+}
+
+// Covers both operand overloads and both compound overloads for one width.
+template <int Size>
+void checkSafeIntModuloOracle() {
+  using T = typename UnderlyingType<Size>::type;
+  const T minimum = std::numeric_limits<T>::min();
+  const T maximum = std::numeric_limits<T>::max();
+  const T values[] = {
+    T(0), T(1), T(-1), T(2), T(-2), T(3), T(-3), T(7), T(-7), T(9), T(-9),
+    T(42), T(-42), maximum, minimum,
+    T(maximum - 1), T(minimum + 1), T(maximum / 2), T(minimum / 2)
+  };
+  for (const T& lhs : values) {
+    for (const T& rhs : values) {
+      if (rhs == T(0)) continue;
+      const T expected = oracleRemainder<T>(lhs, rhs);
+      SafeInt_t<Size> safeLhs(lhs);
+      SafeInt_t<Size> safeRhs(rhs);
+      REQUIRE((safeLhs % rhs) == expected);
+      REQUIRE((safeLhs % safeRhs) == expected);
+      SafeInt_t<Size> compoundInt(lhs);
+      compoundInt.commit();
+      SafeInt_t<Size> compoundSafe(lhs);
+      compoundSafe.commit();
+      compoundInt %= rhs;
+      compoundSafe %= safeRhs;
+      REQUIRE(compoundInt == expected);
+      REQUIRE(compoundSafe == expected);
+    }
+  }
+}
+
+// Native asymmetric widths keep their existing division overflow guard; the
+// modulo checks must not change division semantics.
+template <int Size>
+void checkNativeDivisionMinNegOne() {
+  using T = typename UnderlyingType<Size>::type;
+  const T minimum = std::numeric_limits<T>::min();
+  SafeInt_t<Size> value(minimum);
+  value.commit();
+  REQUIRE_THROWS_AS(value / T(-1), std::overflow_error);
+  REQUIRE_THROWS_AS(value / SafeInt_t<Size>(T(-1)), std::overflow_error);
+  REQUIRE_THROWS_AS(value /= T(-1), std::overflow_error);
+  REQUIRE_THROWS_AS(value /= SafeInt_t<Size>(T(-1)), std::overflow_error);
+  REQUIRE(value == minimum);
+}
+
+} // namespace
+
+TEST_CASE("SafeInt native min modulo negative one is defined", "[safeint-modulo-min-neg1]") {
+  // Exact public signatures: no ABI or return-type change.
+  static_assert(std::is_same_v<decltype(std::declval<const SafeInt32_t&>() % std::declval<int32_t>()), SafeInt32_t>);
+  static_assert(std::is_same_v<decltype(std::declval<const SafeInt32_t&>() % std::declval<const SafeInt32_t&>()), SafeInt32_t>);
+  static_assert(std::is_same_v<decltype(std::declval<SafeInt32_t&>() %= std::declval<int32_t>()), SafeInt32_t&>);
+  static_assert(std::is_same_v<decltype(std::declval<SafeInt32_t&>() %= std::declval<const SafeInt32_t&>()), SafeInt32_t&>);
+
+  // Native 8/16-bit remainders are computed after integer promotion and are
+  // covered for completeness; the 32/64-bit widths are where min % -1 is
+  // undefined. Representative signed-magnitude Boost widths are included
+  // without assuming they share the native trap.
+  checkSafeIntModuloOracle<8>();
+  checkSafeIntModuloOracle<16>();
+  checkSafeIntModuloOracle<24>();
+  checkSafeIntModuloOracle<32>();
+  checkSafeIntModuloOracle<40>();
+  checkSafeIntModuloOracle<64>();
+  checkSafeIntModuloOracle<128>();
+  checkSafeIntModuloOracle<256>();
+
+  // min % -1 is the mathematical zero at every width and never evaluates the
+  // overflowing native quotient.
+  {
+    using T = int32_t;
+    const T minimum = std::numeric_limits<T>::min();
+    SafeInt32_t value(minimum);
+    value.commit();
+    REQUIRE((value % T(-1)) == T(0));
+    REQUIRE((value % SafeInt32_t(T(-1))) == T(0));
+    REQUIRE((value % T(-1)).get() == T(0));
+    value %= T(-1);
+    REQUIRE(value == T(0));
+    value.revert();
+    REQUIRE(value == minimum);
+  }
+  {
+    using T = int64_t;
+    const T minimum = std::numeric_limits<T>::min();
+    SafeInt64_t value(minimum);
+    value.commit();
+    REQUIRE((value % T(-1)) == T(0));
+    REQUIRE((value % SafeInt64_t(T(-1))) == T(0));
+    value %= T(-1);
+    REQUIRE(value == T(0));
+    value.revert();
+    REQUIRE(value == minimum);
+  }
+  {
+    using T = int256_t;
+    const T minimum = std::numeric_limits<T>::min();
+    SafeInt256_t value(minimum);
+    value.commit();
+    REQUIRE((value % T(-1)) == T(0));
+    REQUIRE((value % SafeInt256_t(T(-1))) == T(0));
+    value %= T(-1);
+    REQUIRE(value == T(0));
+    value.revert();
+    REQUIRE(value == minimum);
+  }
+
+  // Truncation toward zero keeps the sign of the dividend.
+  REQUIRE((SafeInt32_t(int32_t(-42)) % int32_t(9)) == int32_t(-6));
+  REQUIRE((SafeInt32_t(int32_t(42)) % int32_t(-9)) == int32_t(6));
+  REQUIRE((SafeInt32_t(int32_t(-42)) % int32_t(-9)) == int32_t(-6));
+
+  // Zero divisor is rejected before any mutation, for both operand forms.
+  {
+    SafeInt32_t value(int32_t(-42));
+    value.commit();
+    REQUIRE_THROWS_AS(value % int32_t(0), std::domain_error);
+    REQUIRE_THROWS_AS(value % SafeInt32_t(int32_t(0)), std::domain_error);
+    REQUIRE_THROWS_AS(value %= int32_t(0), std::domain_error);
+    REQUIRE_THROWS_AS(value %= SafeInt32_t(int32_t(0)), std::domain_error);
+    REQUIRE(value == int32_t(-42));
+    value.revert();
+    REQUIRE(value == int32_t(-42));
+  }
+
+  // Validation precedes enrollment: an owned variable rejects a zero divisor
+  // with domain_error (not the contract mutability check that markAsUsed
+  // performs) and keeps its original value.
+  {
+    DynamicContract owner(
+      "SafeIntModuloOwner", Address(Utils::randBytes(20)),
+      Address(Utils::randBytes(20)), uint64_t(1)
+    );
+    SafeInt32_t owned(&owner, int32_t(-42));
+    REQUIRE_THROWS_AS(owned %= int32_t(0), std::domain_error);
+    REQUIRE(owned == int32_t(-42));
+  }
+
+  // Self-alias is safe and revertible; a detached result stays detached.
+  {
+    SafeInt32_t self(int32_t(-9));
+    self.commit();
+    self %= self;
+    REQUIRE(self == int32_t(0));
+    self.revert();
+    REQUIRE(self == int32_t(-9));
+    SafeInt32_t detached = self % int32_t(2);
+    REQUIRE_NOTHROW(detached.enableRegister());
+  }
+
+  // Division keeps its separate native overflow guard.
+  checkNativeDivisionMinNegOne<8>();
+  checkNativeDivisionMinNegOne<16>();
+  checkNativeDivisionMinNegOne<32>();
+  checkNativeDivisionMinNegOne<64>();
+}
+
