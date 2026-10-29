@@ -2177,8 +2177,20 @@ namespace TComet {
     const auto isDataPath = [](const std::string& relative) {
       return relative.rfind("data/", 0) == 0;
     };
+    // addrbook.json is volatile P2P peer bookkeeping, not replay-relevant
+    // configuration or consensus state: the pinned node assigns a fresh random
+    // address-book ID on startup and rewrites the file on shutdown, so its bytes
+    // legitimately differ across a restart of the same home. It is therefore
+    // excluded from both the layout and byte comparisons below; every other
+    // non-data file (config.toml, genesis.json, node_key.json,
+    // priv_validator_key.json, ...) is still required to be byte-identical.
+    const auto isVolatilePeerBook = [](const std::string& relative) {
+      return relative == "config/addrbook.json";
+    };
     const std::vector<std::string> homeLayoutBefore =
-      configNumericListTree(cometHome, [&](const std::string& relative) { return !isDataPath(relative); });
+      configNumericListTree(cometHome, [&](const std::string& relative) {
+        return !isDataPath(relative) && !isVolatilePeerBook(relative);
+      });
     const std::vector<std::string> dataEntriesBefore = configNumericListDataEntries(cometHome);
     std::map<std::string, std::string> durableHomeBefore;
     for (const std::string& relative : homeLayoutBefore) {
@@ -2210,7 +2222,9 @@ namespace TComet {
     // layout and every non-volatile file are byte-identical, while the height
     // above shows the chain resumed rather than restarting from a migrated state.
     const std::vector<std::string> homeLayoutAfter =
-      configNumericListTree(cometHome, [&](const std::string& relative) { return !isDataPath(relative); });
+      configNumericListTree(cometHome, [&](const std::string& relative) {
+        return !isDataPath(relative) && !isVolatilePeerBook(relative);
+      });
     REQUIRE(homeLayoutAfter == homeLayoutBefore);
     REQUIRE(configNumericListDataEntries(cometHome) == dataEntriesBefore);
     for (const auto& [relative, content] : durableHomeBefore) {
