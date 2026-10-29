@@ -9,8 +9,13 @@ See the LICENSE.txt file in the project root for more information.
 #include "libs/base64.hpp" // To decode the base64-encoded key strings
 #include "libs/toml.hpp"   // To inspect the emitted config.toml types independently
 
+#include <algorithm>
+#include <filesystem>
 #include <fstream>
+#include <functional>
+#include <map>
 #include <sstream>
+#include <vector>
 
 #include "core/comet.h"
 
@@ -2034,6 +2039,37 @@ namespace TComet {
       std::chrono::steady_clock::now().time_since_epoch()).count());
   }
 
+  // Recursively list the regular files under `root` as sorted paths relative to
+  // `root`. `includePath` lets a caller exclude volatile files whose content or
+  // presence legitimately changes while the node is running.
+  inline std::vector<std::string> configNumericListTree(
+    const std::string& root, const std::function<bool(const std::string&)>& includePath
+  ) {
+    std::vector<std::string> paths;
+    if (!std::filesystem::exists(root)) return paths;
+    for (const auto& entry : std::filesystem::recursive_directory_iterator(root)) {
+      if (!entry.is_regular_file()) continue;
+      const std::string relative = std::filesystem::relative(entry.path(), root).generic_string();
+      if (includePath(relative)) paths.push_back(relative);
+    }
+    std::sort(paths.begin(), paths.end());
+    return paths;
+  }
+
+  // Sorted names of the entries directly under `<cometHome>/data`. LevelDB and
+  // WAL internals change file names/content as the node runs, so only the
+  // top-level data artifacts are compared across a restart.
+  inline std::vector<std::string> configNumericListDataEntries(const std::string& cometHome) {
+    std::vector<std::string> names;
+    const std::string dataPath = cometHome + "/data";
+    if (!std::filesystem::exists(dataPath)) return names;
+    for (const auto& entry : std::filesystem::directory_iterator(dataPath)) {
+      names.push_back(entry.path().filename().generic_string());
+    }
+    std::sort(names.begin(), names.end());
+    return names;
+  }
+
   // Independent pinned-node acceptance run. The emitted config.toml from the
   // numeric overrides is handed to the real pinned cometbft-bdk
   // 0.38.19-keccak256 binary, so this proves vendor decoding of the real
@@ -2082,9 +2118,10 @@ namespace TComet {
 
     // Only real CometBFT fields here: the pinned binary must decode every one.
     const json pinnedOverrides = json::parse(R"JSON({
-      "p2p": { "max_num_inbound_peers": 42 },
+      "p2p": { "max_num_inbound_peers": 42, "pex": false },
       "consensus": { "timeout_commit": 2 },
       "rpc": { "timeout_broadcast_tx_commit": 5 },
+      "mempool": { "recheck": false },
       "moniker": "bdk-config-numeric-pinned"
     })JSON");
 
@@ -2130,6 +2167,27 @@ namespace TComet {
     const std::string firstConfig = readFile(configTomlPath);
     const std::string firstGenesis = readFile(genesisPath);
     const uint64_t heightBeforeRestart = listener.height.load();
+
+    // Snapshot the temporary home before the second start. Volatile database/WAL
+    // bytes legitimately change as the chain advances, so the comparison covers
+    // the durable file layout (every relative path, so an unintended migration
+    // that adds or removes files is detected) plus the bytes of every
+    // non-volatile file.
+    const std::string cometHome = options.getRootPath() + "/comet";
+    const auto isDataPath = [](const std::string& relative) {
+      return relative.rfind("data/", 0) == 0;
+    };
+    const std::vector<std::string> homeLayoutBefore =
+      configNumericListTree(cometHome, [&](const std::string& relative) { return !isDataPath(relative); });
+    const std::vector<std::string> dataEntriesBefore = configNumericListDataEntries(cometHome);
+    std::map<std::string, std::string> durableHomeBefore;
+    for (const std::string& relative : homeLayoutBefore) {
+      durableHomeBefore[relative] = readFile(cometHome + "/" + relative);
+    }
+    REQUIRE(!homeLayoutBefore.empty());
+    REQUIRE(!durableHomeBefore.empty());
+    REQUIRE(!dataEntriesBefore.empty());
+
     comet.stop();
     REQUIRE(comet.getState() == CometState::STOPPED);
 
@@ -2147,6 +2205,57 @@ namespace TComet {
 
     REQUIRE(readFile(configTomlPath) == firstConfig);
     REQUIRE(readFile(genesisPath) == firstGenesis);
+
+    // No unintended configuration/state migration on restart: the durable file
+    // layout and every non-volatile file are byte-identical, while the height
+    // above shows the chain resumed rather than restarting from a migrated state.
+    const std::vector<std::string> homeLayoutAfter =
+      configNumericListTree(cometHome, [&](const std::string& relative) { return !isDataPath(relative); });
+    REQUIRE(homeLayoutAfter == homeLayoutBefore);
+    REQUIRE(configNumericListDataEntries(cometHome) == dataEntriesBefore);
+    for (const auto& [relative, content] : durableHomeBefore) {
+      REQUIRE(readFile(cometHome + "/" + relative) == content);
+    }
+  }
+
+  // Negative pinned-node oracle. BDK's own merge validation is covered by the
+  // socket-free case; here a deliberately mistyped real CometBFT field is
+  // injected after BDK's config.toml rewrite (at the CONFIGURED pause) so the
+  // pinned binary itself must reject the file. If the vendor silently accepted
+  // the mistyped value the worker would reach STARTED_ABCI and this oracle fails.
+  TEST_CASE("Pinned CometBFT rejects mistyped real config field", "[comet-config-numeric-pinned-negative]") {
+    std::string testDumpPath = createTestDumpPath("CometConfigNumericPinnedNegative");
+    const int p2pPort = SDKTestSuite::getTestPort();
+    const int rpcPort = SDKTestSuite::getTestPort();
+    const Options options = SDKTestSuite::getOptionsForTest(testDumpPath, false, "", p2pPort, rpcPort);
+    const std::string configTomlPath = options.getRootPath() + "/comet/config/config.toml";
+
+    CometListener listener;
+    Comet comet(&listener, "", options, json::parse(R"JSON({
+      "p2p": { "max_num_inbound_peers": 42 }
+    })JSON"));
+    comet.setPauseState(CometState::CONFIGURED);
+    REQUIRE(comet.start());
+    REQUIRE(comet.waitPauseState(20000) == "");
+    REQUIRE(comet.getState() == CometState::CONFIGURED);
+    REQUIRE(std::filesystem::exists(configTomlPath));
+
+    {
+      toml::table tampered = toml::parse_file(configTomlPath);
+      toml::table* p2pTable = tampered["p2p"].as_table();
+      REQUIRE(p2pTable != nullptr);
+      p2pTable->insert_or_assign("max_num_inbound_peers", toml::value(std::string("not-an-integer")));
+      std::ofstream out(configTomlPath, std::ios::binary | std::ios::trunc);
+      REQUIRE(out.is_open());
+      out << tampered;
+      out.close();
+      REQUIRE(!out.fail());
+    }
+
+    comet.setPauseState(CometState::STARTED_ABCI);
+    REQUIRE(comet.waitPauseState(30000) != "");
+    REQUIRE(comet.getState() != CometState::STARTED_ABCI);
+    comet.stop();
   }
 }
 
