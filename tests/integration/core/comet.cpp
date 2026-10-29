@@ -7,6 +7,10 @@ See the LICENSE.txt file in the project root for more information.
 
 #include "libs/catch2/catch_amalgamated.hpp"
 #include "libs/base64.hpp" // To decode the base64-encoded key strings
+#include "libs/toml.hpp"   // To inspect the emitted config.toml types independently
+
+#include <fstream>
+#include <sstream>
 
 #include "core/comet.h"
 
@@ -1866,6 +1870,156 @@ namespace TComet {
         GLOGDEBUG("TEST: SUCCESS, failed to connect to cometbft inspect RPC port, which was expected: " + std::string(e.what()));
       }
     }
+  }
+
+  // Regression oracle for numeric type preservation in the JSON -> config.toml merge.
+  // The single unique tag is used as the exact Catch2 filter for the focused check.
+  TEST_CASE("Comet config.toml numeric override type preservation", "[comet-config-numeric]") {
+    std::string testDumpPath = createTestDumpPath("CometConfigNumericOverride");
+    const int p2pPort = SDKTestSuite::getTestPort();
+    const int rpcPort = SDKTestSuite::getTestPort();
+    const Options options = SDKTestSuite::getOptionsForTest(testDumpPath, false, "", p2pPort, rpcPort);
+    const std::string configTomlPath = options.getRootPath() + "/comet/config/config.toml";
+
+    auto readFile = [](const std::string& path) {
+      std::ifstream in(path, std::ios::binary);
+      std::ostringstream out;
+      out << in.rdbuf();
+      return out.str();
+    };
+
+    // Phase 1: supported overrides keep their JSON scalar types in the emitted TOML.
+    const json goodOverrides = json::parse(R"JSON({
+      "p2p": { "max_num_inbound_peers": 42 },
+      "consensus": { "timeout_commit": 2 },
+      "moniker": "bdk-config-numeric-probe",
+      "bdk_probe_int": 9007199254740993,
+      "bdk_probe_float": 1.25,
+      "bdk_probe_bool": true
+    })JSON");
+
+    {
+      CometListener listener;
+      Comet comet(&listener, "", options, goodOverrides);
+      comet.setPauseState(CometState::CONFIGURED);
+      REQUIRE(comet.start());
+      REQUIRE(comet.waitPauseState(20000) == "");
+      REQUIRE(comet.getState() == CometState::CONFIGURED);
+      REQUIRE(std::filesystem::exists(configTomlPath));
+
+      const std::string emittedText = readFile(configTomlPath);
+      REQUIRE(emittedText.find("9007199254740993") != std::string::npos);
+
+      toml::table emitted = toml::parse_file(configTomlPath);
+      toml::table& p2pTable = *emitted["p2p"].as_table();
+      REQUIRE(p2pTable["max_num_inbound_peers"].is_integer());
+      REQUIRE(p2pTable["max_num_inbound_peers"].value<int64_t>() == 42);
+      toml::table& consensusTable = *emitted["consensus"].as_table();
+      REQUIRE(consensusTable["timeout_commit"].is_string());
+      REQUIRE(consensusTable["timeout_commit"].value<std::string>() == "2s");
+      REQUIRE(emitted["moniker"].is_string());
+      REQUIRE(emitted["moniker"].value<std::string>() == "bdk-config-numeric-probe");
+      REQUIRE(emitted["bdk_probe_int"].is_integer());
+      REQUIRE(emitted["bdk_probe_int"].value<int64_t>() == 9007199254740993LL);
+      REQUIRE(emitted["bdk_probe_float"].is_floating_point());
+      REQUIRE(emitted["bdk_probe_float"].value<double>() == 1.25);
+      REQUIRE(emitted["bdk_probe_bool"].is_boolean());
+      REQUIRE(emitted["bdk_probe_bool"].value<bool>() == true);
+
+      REQUIRE(comet.getStatus());
+      comet.stop();
+      REQUIRE(comet.getState() == CometState::STOPPED);
+    }
+
+    const std::string baselineToml = readFile(configTomlPath);
+    REQUIRE(!baselineToml.empty());
+
+    // Each negative case snapshots config.toml immediately before its own attempt,
+    // so the byte comparison proves that this specific failed run did not replace
+    // the file (a prior successful run may already have rewritten it once).
+    auto expectConfigRejection = [&](const json& overrides) {
+      const std::string before = readFile(configTomlPath);
+      CometListener listener;
+      Comet comet(&listener, "", options, overrides);
+      comet.setPauseState(CometState::CONFIGURED);
+      REQUIRE(comet.start());
+      REQUIRE(comet.waitPauseState(20000) != "");
+      REQUIRE(comet.getState() != CometState::CONFIGURED);
+      REQUIRE(comet.getErrorCode() == CometError::CONFIG);
+      comet.stop();
+      REQUIRE(readFile(configTomlPath) == before);
+    };
+
+    // Phase 2: an out-of-range unsigned override fails with CONFIG before the
+    // existing config.toml is replaced (the file must stay byte-identical).
+    expectConfigRejection(json::parse(R"JSON({
+      "p2p": { "max_num_inbound_peers": 18446744073709551615 }
+    })JSON"));
+
+    // Phase 3: a numeric override of a real non-duration string key is rejected
+    // before the write instead of silently changing its TOML type.
+    expectConfigRejection(json::parse(R"JSON({
+      "moniker": 7
+    })JSON"));
+
+    // Phase 4: restarting the same temporary home with the same operator-supplied
+    // overrides must not migrate or otherwise change the persisted configuration
+    // values or types. BDK's options are authoritative on every start, so a real
+    // restart with unchanged options re-supplies the same overrides; an empty
+    // override set would instead legitimately re-apply the sdktestsuite default
+    // consensus.timeout_commit="0s" from tests/sdktestsuite.cpp.
+    // (A rewrite through toml++ may legitimately re-render comments/formatting, so
+    // this compares the parsed semantics and exact numeric tokens, not raw bytes.)
+    {
+      CometListener listener;
+      Comet comet(&listener, "", options, goodOverrides);
+      comet.setPauseState(CometState::CONFIGURED);
+      REQUIRE(comet.start());
+      REQUIRE(comet.waitPauseState(20000) == "");
+      REQUIRE(comet.getState() == CometState::CONFIGURED);
+      comet.stop();
+      REQUIRE(comet.getState() == CometState::STOPPED);
+    }
+    const std::string postRestartToml = readFile(configTomlPath);
+    REQUIRE(postRestartToml.find("9007199254740993") != std::string::npos);
+    {
+      toml::table restarted = toml::parse_file(configTomlPath);
+      // Whole-file semantic comparison against the pre-restart configuration: no
+      // key was added, removed or re-typed by the restart.
+      REQUIRE(restarted == toml::parse(baselineToml));
+      toml::table& restartedP2P = *restarted["p2p"].as_table();
+      REQUIRE(restartedP2P["max_num_inbound_peers"].is_integer());
+      REQUIRE(restartedP2P["max_num_inbound_peers"].value<int64_t>() == 42);
+      toml::table& restartedConsensus = *restarted["consensus"].as_table();
+      REQUIRE(restartedConsensus["timeout_commit"].is_string());
+      REQUIRE(restartedConsensus["timeout_commit"].value<std::string>() == "2s");
+      REQUIRE(restarted["moniker"].is_string());
+      REQUIRE(restarted["moniker"].value<std::string>() == "bdk-config-numeric-probe");
+      REQUIRE(restarted["bdk_probe_int"].is_integer());
+      REQUIRE(restarted["bdk_probe_int"].value<int64_t>() == 9007199254740993LL);
+      REQUIRE(restarted["bdk_probe_float"].is_floating_point());
+      REQUIRE(restarted["bdk_probe_float"].value<double>() == 1.25);
+      REQUIRE(restarted["bdk_probe_bool"].is_boolean());
+      REQUIRE(restarted["bdk_probe_bool"].value<bool>() == true);
+    }
+
+    // Phase 5: a fractional override of an existing integer-typed key must fail
+    // explicitly before the write rather than silently becoming a TOML float.
+    expectConfigRejection(json::parse(R"JSON({
+      "p2p": { "max_num_inbound_peers": 42.5 }
+    })JSON"));
+
+    // Phase 6: an integer override of an existing floating-typed key must fail
+    // explicitly before the write rather than silently becoming a TOML integer.
+    expectConfigRejection(json::parse(R"JSON({
+      "bdk_probe_float": 7
+    })JSON"));
+
+    // Phase 7: a numeric override of an existing boolean key must fail explicitly
+    // before the write rather than silently changing its TOML type.
+    expectConfigRejection(json::parse(R"JSON({
+      "bdk_probe_bool": 1
+    })JSON"));
   }
 }
 

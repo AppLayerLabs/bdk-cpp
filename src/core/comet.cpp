@@ -23,6 +23,11 @@ See the LICENSE.txt file in the project root for more information.
 #include <cryptopp/ripemd.h>
 #include <cryptopp/cryptlib.h>
 
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <limits>
+
 /*
   NOTE: CometBFT keys
 
@@ -1843,8 +1848,87 @@ void CometImpl::workerLoopInner() {
             configType = "boolean";
             currentTable->insert_or_assign(key, toml::value(value.get<bool>()));
           } else if (value.is_number()) {
-            configType = "number";
-            currentTable->insert_or_assign(key, toml::value(value.get<double>()));
+            // Preserve the JSON scalar type in the emitted TOML, but only where the
+            // target key's existing TOML type can accept it. Rendering every number
+            // through get<double>() silently turns integer overrides into TOML
+            // floats (which integer-typed CometBFT keys cannot decode) and loses
+            // precision above 2^53. The decision is made per existing TOML node so
+            // an incompatible numeric override is rejected before the config.toml
+            // rewrite instead of silently changing that node's type.
+            const bool keyExists = currentTable->contains(key);
+            const toml::node* existingNode = keyExists ? &currentTable->at(key) : nullptr;
+            const bool existingIsString = existingNode != nullptr && existingNode->is_string();
+            const bool existingIsInteger = existingNode != nullptr && existingNode->is_integer();
+            const bool existingIsFloating = existingNode != nullptr && existingNode->is_floating_point();
+            static const std::array<std::string_view, 2> durationKeys = {
+              "consensus.timeout_commit",
+              "consensus.peer_gossip_sleep_duration"
+            };
+            const bool isDurationKey =
+              std::find(durationKeys.begin(), durationKeys.end(), logKey) != durationKeys.end();
+            if (value.is_number_unsigned() || value.is_number_integer()) {
+              int64_t intValue = 0;
+              if (value.is_number_unsigned()) {
+                const uint64_t unsignedValue = value.get<uint64_t>();
+                if (unsignedValue > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+                  setErrorCode(CometError::CONFIG);
+                  throw DynamicException(
+                    "CometBFT config.toml numeric override out of int64 range for key: " + logKey
+                  );
+                }
+                intValue = static_cast<int64_t>(unsignedValue);
+              } else {
+                intValue = value.get<int64_t>();
+              }
+              // CometBFT duration fields are TOML strings (e.g. "2s"), not floats and
+              // not raw nanosecond integers. For these known keys, accept an integer
+              // override but emit the vendor-native duration string.
+              if (existingIsString) {
+                if (!isDurationKey) {
+                  // Never silently change the TOML type of an existing string value.
+                  setErrorCode(CometError::CONFIG);
+                  throw DynamicException(
+                    "Refusing integer override of existing string config.toml key: " + logKey
+                  );
+                }
+                configType = "duration-string";
+                currentTable->insert_or_assign(key, toml::value(std::to_string(intValue) + "s"));
+              } else if (existingNode != nullptr && !existingIsInteger) {
+                // An integer override cannot replace a floating, boolean, table,
+                // array or datetime node without silently changing its type.
+                setErrorCode(CometError::CONFIG);
+                throw DynamicException(
+                  "Refusing integer override of incompatible existing config.toml key type: " + logKey
+                );
+              } else {
+                configType = "integer";
+                currentTable->insert_or_assign(key, toml::value(intValue));
+              }
+            } else {
+              const double doubleValue = value.get<double>();
+              if (!std::isfinite(doubleValue)) {
+                setErrorCode(CometError::CONFIG);
+                throw DynamicException(
+                  "CometBFT config.toml numeric override is not finite for key: " + logKey
+                );
+              }
+              if (existingIsInteger) {
+                // A fractional override of an integer-typed key would otherwise be
+                // written as a TOML float and fail later inside CometBFT.
+                setErrorCode(CometError::CONFIG);
+                throw DynamicException(
+                  "Refusing fractional override of existing integer config.toml key: " + logKey
+                );
+              }
+              if (existingNode != nullptr && !existingIsFloating) {
+                setErrorCode(CometError::CONFIG);
+                throw DynamicException(
+                  "Refusing fractional override of incompatible existing config.toml key type: " + logKey
+                );
+              }
+              configType = "float";
+              currentTable->insert_or_assign(key, toml::value(doubleValue));
+            }
           } else if (value.is_string()) {
             configType = "string";
             currentTable->insert_or_assign(key, toml::value(value.get<std::string>()));
