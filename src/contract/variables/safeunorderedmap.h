@@ -245,23 +245,32 @@ template <typename Key, typename T> class SafeUnorderedMap : public SafeBase {
 
     /**
      * Insert a range of values into the map.
+     *
+     * The source is consumed exactly once. Each entry is staged into a stable
+     * value, its transaction-start state is journaled, and only then is it
+     * inserted. A single-pass source can therefore never be traversed twice,
+     * while existing keys still retain their values and absent keys are
+     * journaled for rollback before they appear in the live map.
      * @tparam InputIt Any type of iterator.
      * @param first An iterator to the first value of the range.
      * @param last An iterator to the last value of the range.
      */
     template <class InputIt> void insert(InputIt first, InputIt last) {
       requireMutableAccess();
-      // On this insert, we copy everything because we cannot check the insert
-      // return to see what keys were inserted.
+      // Enroll before consuming the source or allocating journal state so a
+      // failure cannot leave partial undo state outside host finalization.
+      markAsUsed();
       for (auto it = first; it != last; ++it) {
-        auto valueIt = this->value_.find(it->first);
-        if (valueIt != this->value_.end()) {
-          this->copy_.try_emplace(it->first, std::in_place, valueIt->second);
+        // Stage one stable entry: a single-pass iterator may invalidate the
+        // referenced value as soon as the source advances.
+        typename boost::unordered_flat_map<Key, T, SafeHash>::init_type entry(*it);
+        if (auto valueIt = this->value_.find(entry.first); valueIt != this->value_.end()) {
+          this->copy_.try_emplace(entry.first, std::in_place, valueIt->second);
         } else {
-          this->copy_.try_emplace(it->first, std::nullopt);
+          this->copy_.try_emplace(entry.first, std::nullopt);
         }
+        this->value_.insert(std::move(entry));
       }
-      markAsUsed(); this->value_.insert(first, last);
     }
 
     /**

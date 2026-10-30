@@ -11,6 +11,9 @@ See the LICENSE.txt file in the project root for more information.
 #include "contract/dynamiccontract.h"
 
 #include <functional>
+#include <iterator>
+#include <limits>
+#include <optional>
 #include <random>
 #include <stdexcept>
 #include <unordered_map>
@@ -1310,6 +1313,220 @@ namespace TSafeUnorderedMapRegression {
     REQUIRE(failureInjected);
     REQUIRE(map == before);
     REQUIRE_FALSE(map.contains("created"));
+  }
+
+  // Minimal single-pass pair source. Copies share one traversal position, so a
+  // second pass over the same range observes only the end sentinel. This models
+  // stream/socket-style sources whose entries cannot be replayed.
+  class SinglePassPairSource {
+   public:
+    using value_type = std::pair<std::string, uint64_t>;
+    using difference_type = std::ptrdiff_t;
+    using pointer = const value_type*;
+    using reference = const value_type&;
+    using iterator_category = std::input_iterator_tag;
+
+    struct State {
+      std::vector<value_type> values;
+      size_t index = 0;
+      size_t dereferences = 0;
+      size_t throwAtIndex = std::numeric_limits<size_t>::max();
+    };
+
+    class Iterator {
+     public:
+      Iterator() = default;
+      explicit Iterator(std::shared_ptr<State> state) : state_(std::move(state)) {}
+
+      reference operator*() const {
+        if (held_) return *held_;
+        if (state_->index >= state_->throwAtIndex) {
+          throw std::runtime_error("injected single-pass iterator failure");
+        }
+        ++state_->dereferences;
+        return state_->values[state_->index];
+      }
+      pointer operator->() const { return &**this; }
+      Iterator& operator++() { ++state_->index; return *this; }
+      Iterator operator++(int) {
+        Iterator previous(*this);
+        previous.held_ = **this;
+        ++*this;
+        return previous;
+      }
+      bool operator==(const Iterator& other) const {
+        if (!state_ || !other.state_) return !state_ && !other.state_;
+        return state_ == other.state_ && state_->index == state_->values.size();
+      }
+      bool operator!=(const Iterator& other) const { return !(*this == other); }
+
+     private:
+      std::shared_ptr<State> state_;
+      std::optional<value_type> held_;
+    };
+
+    explicit SinglePassPairSource(
+      std::vector<value_type> values,
+      size_t throwAtIndex = std::numeric_limits<size_t>::max()
+    ) : state_(std::make_shared<State>()) {
+      state_->values = std::move(values);
+      state_->throwAtIndex = throwAtIndex;
+    }
+
+    Iterator begin() const { return Iterator(state_); }
+    Iterator end() const { return Iterator(state_); }
+    size_t dereferences() const { return state_->dereferences; }
+
+   private:
+    std::shared_ptr<State> state_;
+  };
+
+  TEST_CASE(
+    "SafeUnorderedMap consumes a single-pass pair range exactly once",
+    "[safeunorderedmap-single-pass-range]"
+  ) {
+    Map map({{"existing", 7}, {"other", 9}});
+    const auto before = map.get();
+    std::unordered_map<std::string, uint64_t> beforeReference{
+      {"existing", 7}, {"other", 9}
+    };
+    std::unordered_map<std::string, uint64_t> reference{
+      {"existing", 7}, {"other", 9}, {"created-a", 1}, {"created-b", 2}
+    };
+    SinglePassPairSource source({
+      {"created-a", 1}, {"existing", 99}, {"created-b", 2}
+    });
+
+    map.insert(source.begin(), source.end());
+
+    requireMapEquals(map, reference); // independent live-state reference
+    REQUIRE(source.dereferences() == 3); // one dereference per source entry
+    map.revert();
+    requireMapEquals(map, beforeReference);
+    REQUIRE(map == before);
+  }
+
+  TEST_CASE(
+    "SafeUnorderedMap range duplicates retain first values and journal absent aliases",
+    "[safeunorderedmap-single-pass-range]"
+  ) {
+    Map map({{"existing", 7}});
+    const auto before = map.get();
+    SinglePassPairSource source({
+      {"existing", 99}, {"existing", 98}, {"created", 1}, {"created", 2}
+    });
+
+    map.insert(source.begin(), source.end());
+
+    REQUIRE(map.size() == 2);
+    REQUIRE(std::as_const(map).at("existing") == 7); // duplicates keep current value
+    REQUIRE(std::as_const(map).at("created") == 1); // first alias wins
+    map.revert();
+    REQUIRE(map == before);
+    REQUIRE_FALSE(map.contains("created"));
+  }
+
+  TEST_CASE(
+    "SafeUnorderedMap range iterator failure leaves only journaled keys",
+    "[safeunorderedmap-single-pass-range]"
+  ) {
+    Map map({{"existing", 7}});
+    const auto before = map.get();
+    SinglePassPairSource source(
+      {{"created-a", 1}, {"created-b", 2}, {"created-c", 3}}, 2
+    );
+    bool caught = false;
+    try {
+      map.insert(source.begin(), source.end());
+    } catch (const std::runtime_error&) {
+      caught = true;
+    }
+    REQUIRE(caught);
+    REQUIRE(map.size() == 3); // existing plus the two staged entries
+    REQUIRE(std::as_const(map).at("created-a") == 1);
+    REQUIRE(std::as_const(map).at("created-b") == 2);
+    REQUIRE_FALSE(map.contains("created-c"));
+    map.revert();
+    REQUIRE(map == before);
+    REQUIRE_FALSE(map.contains("created-a"));
+  }
+
+  TEST_CASE(
+    "SafeUnorderedMap range insertion still accepts multipass iterators",
+    "[safeunorderedmap-single-pass-range]"
+  ) {
+    Map map({{"existing", 7}});
+    const auto before = map.get();
+    std::vector<RawMap::init_type> entries{
+      {"multi-a", 1}, {"existing", 99}, {"multi-b", 2}
+    };
+
+    map.insert(entries.begin(), entries.end());
+
+    REQUIRE(map.size() == 3);
+    REQUIRE(std::as_const(map).at("existing") == 7);
+    REQUIRE(std::as_const(map).at("multi-a") == 1);
+    REQUIRE(std::as_const(map).at("multi-b") == 2);
+    map.revert();
+    REQUIRE(map == before);
+  }
+
+  TEST_CASE(
+    "SafeUnorderedMap initializer-list insertion remains rollback-safe",
+    "[safeunorderedmap-single-pass-range]"
+  ) {
+    Map map({{"existing", 7}});
+    const auto before = map.get();
+
+    map.insert({{"list-a", 1}, {"existing", 99}, {"list-b", 2}});
+
+    REQUIRE(map.size() == 3);
+    REQUIRE(std::as_const(map).at("existing") == 7);
+    REQUIRE(std::as_const(map).at("list-a") == 1);
+    REQUIRE(std::as_const(map).at("list-b") == 2);
+    map.revert();
+    REQUIRE(map == before);
+  }
+
+  TEST_CASE(
+    "SafeUnorderedMap empty and committed range insertions stay consistent",
+    "[safeunorderedmap-single-pass-range]"
+  ) {
+    SECTION("empty source is a no-op") {
+      Map map({{"only", 1}});
+      const auto before = map.get();
+      SinglePassPairSource source({});
+      map.insert(source.begin(), source.end());
+      REQUIRE(map == before);
+      map.revert();
+      REQUIRE(map == before);
+    }
+
+    SECTION("empty map accepts three single-pass entries") {
+      Map map;
+      SinglePassPairSource source({{"one", 1}, {"two", 2}, {"three", 3}});
+      map.insert(source.begin(), source.end());
+      REQUIRE(map.size() == 3);
+      REQUIRE(std::as_const(map).at("three") == 3);
+      map.revert();
+      REQUIRE(map.empty());
+    }
+
+    SECTION("commit makes a single-pass insertion durable") {
+      Map map({{"existing", 7}});
+      SinglePassPairSource source(
+        {{"committed-a", 1}, {"existing", 99}, {"committed-b", 2}}
+      );
+      map.insert(source.begin(), source.end());
+      REQUIRE(map.size() == 3);
+      map.commit();
+      const auto committed = map.get();
+      map.revert();
+      REQUIRE(map == committed);
+      REQUIRE(std::as_const(map).at("committed-a") == 1);
+      REQUIRE(std::as_const(map).at("committed-b") == 2);
+      REQUIRE(std::as_const(map).at("existing") == 7);
+    }
   }
 }
 
