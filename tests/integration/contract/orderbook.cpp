@@ -409,10 +409,14 @@ namespace TORDERBOOK {
     const uint64_t askTimestamp2 = std::get<1>(asks[1]);
     const uint64_t bidTimestamp1 = std::get<1>(bids[0]);
     const uint64_t bidTimestamp2 = std::get<1>(bids[1]);
-    REQUIRE((askTimestamp1 < askTimestamp2) ||
-            (askTimestamp1 == askTimestamp2 && askId1 < askId2));
-    REQUIRE((bidTimestamp1 < bidTimestamp2) ||
-            (bidTimestamp1 == bidTimestamp2 && bidId1 < bidId2));
+    const bool askOrderedByTimeOrId =
+      (askTimestamp1 < askTimestamp2) ||
+      (askTimestamp1 == askTimestamp2 && askId1 < askId2);
+    const bool bidOrderedByTimeOrId =
+      (bidTimestamp1 < bidTimestamp2) ||
+      (bidTimestamp1 == bidTimestamp2 && bidId1 < bidId2);
+    REQUIRE(askOrderedByTimeOrId);
+    REQUIRE(bidOrderedByTimeOrId);
     // Record which owner each sequential ID received. Same-block transaction
     // execution order is not the argument order, so the owner must be read
     // back from the resting book rather than inferred from creation order.
@@ -1230,7 +1234,7 @@ namespace TORDERBOOK {
   }
 
   TEST_CASE("OrderBook header documents microsecond timestamps",
-            "[contract][orderbook][orderbook-timestamp-units]") {
+            "[contract][orderbook][orderbook-timestamp-units][orderbook-timestamp-header]") {
     // Locate the checked-out header from this source file's own path so the
     // regression reads the exact tree under test, not an installed copy.
     std::filesystem::path sourceRoot = std::filesystem::path(__FILE__).parent_path();
