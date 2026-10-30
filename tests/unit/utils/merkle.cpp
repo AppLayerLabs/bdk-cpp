@@ -89,5 +89,167 @@ namespace TMerkle {
       REQUIRE(!Merkle::verify(proof, badLeaf, root));
     }
   }
+
+  namespace {
+
+    /// Deterministic raw leaf material; the tree hashes this again in its constructor.
+    Hash rawLeaf(const size_t index) {
+      Bytes raw(HASH_SIZE, 0);
+      raw[0] = static_cast<uint8_t>(index + 1);
+      raw[HASH_SIZE - 1] = static_cast<uint8_t>(index);
+      return Hash(raw);
+    }
+
+    /// Sorted-pair hash, written independently from the production helper.
+    Hash pairHash(const Hash& left, const Hash& right) {
+      return Utils::sha3(Bytes([&]() {
+        return Utils::makeBytes(bytes::join(std::min(left, right), std::max(left, right)));
+      }()));
+    }
+
+    /// Literal carry-and-sorted-pair layer construction.
+    std::vector<std::vector<Hash>> buildOracleLayers(const std::vector<Hash>& leaves) {
+      std::vector<std::vector<Hash>> layers;
+      layers.push_back(leaves);
+      while (layers.back().size() > 1) {
+        const std::vector<Hash> current = layers.back();
+        std::vector<Hash> next;
+        for (size_t i = 0; i < current.size(); i += 2) {
+          if (i + 1 < current.size()) next.push_back(pairHash(current[i], current[i + 1]));
+          else next.push_back(current[i]);  // carry the unpaired node unchanged
+        }
+        layers.push_back(std::move(next));
+      }
+      return layers;
+    }
+
+    /// Expected proof: skip a level when the sibling index does not exist.
+    std::vector<Hash> buildOracleProof(const std::vector<std::vector<Hash>>& layers, const size_t index) {
+      std::vector<Hash> proof;
+      if (layers.empty() || layers.front().empty() || index >= layers.front().size()) return proof;
+      size_t pos = index;
+      for (const std::vector<Hash>& layer : layers) {
+        if (layer.size() <= 1) break;
+        const size_t sibling = pos ^ 1;
+        if (sibling < layer.size()) proof.push_back(layer[sibling]);
+        pos /= 2;
+      }
+      return proof;
+    }
+
+    void requireSameHash(const Hash& actual, const Hash& expected, const char* label) {
+      INFO(label);
+      REQUIRE(actual == expected);
+    }
+
+    /// Deterministic literal fixture: raw leaves, their hashes, oracle layers and root.
+    struct OracleTree {
+      std::vector<Hash> rawLeaves;
+      std::vector<Hash> hashedLeaves;
+      std::vector<std::vector<Hash>> layers;
+      Hash root;
+    };
+
+    OracleTree makeOracleTree(const size_t leafCount) {
+      OracleTree oracle;
+      for (size_t i = 0; i < leafCount; ++i) {
+        const Hash raw = rawLeaf(i);
+        oracle.rawLeaves.push_back(raw);
+        oracle.hashedLeaves.push_back(Utils::sha3(raw));
+      }
+      oracle.layers = buildOracleLayers(oracle.hashedLeaves);
+      oracle.root = oracle.layers.back().empty() ? Hash() : oracle.layers.back().front();
+      return oracle;
+    }
+
+    /// Compare one proof against the literal oracle, including raw-leaf rejection.
+    void requireProofMatchesOracle(
+      const Merkle& tree, const OracleTree& oracle, const size_t index
+    ) {
+      INFO("leaf index " << index);
+      const std::vector<Hash> proof = tree.getProof(index);
+      const std::vector<Hash> expected = buildOracleProof(oracle.layers, index);
+      REQUIRE(proof.size() == expected.size());
+      for (size_t j = 0; j < expected.size(); ++j) {
+        requireSameHash(proof[j], expected[j], "proof hash");
+      }
+      REQUIRE(Merkle::verify(proof, oracle.hashedLeaves[index], oracle.root));
+      // verify() consumes the hashed leaf; the raw leaf must not be accepted.
+      REQUIRE(!Merkle::verify(proof, oracle.rawLeaves[index], oracle.root));
+    }
+
+    void checkTreeOracle(const size_t leafCount) {
+      const OracleTree oracle = makeOracleTree(leafCount);
+      Merkle tree(oracle.rawLeaves);
+      REQUIRE(tree.getLeaves().size() == leafCount);
+      for (size_t i = 0; i < leafCount; ++i) {
+        requireSameHash(tree.getLeaves()[i], oracle.hashedLeaves[i], "tree leaf hash");
+      }
+      requireSameHash(tree.getRoot(), oracle.root, "tree root hash");
+
+      for (size_t i = 0; i < leafCount; ++i) requireProofMatchesOracle(tree, oracle, i);
+
+      // First invalid index and a far-out index both yield the empty proof.
+      REQUIRE(tree.getProof(leafCount).empty());
+      REQUIRE(tree.getProof(leafCount + 1).empty());
+    }
+
+  }  // namespace
+
+  TEST_CASE("Merkle proof bounds oracle", "[unit][utils][merkle][merkle-bounds]") {
+    SECTION("Empty tree has no proof and an empty root") {
+      checkTreeOracle(0);
+      Merkle tree(std::vector<Hash>{});
+      REQUIRE(tree.getTree().size() == 1);
+      REQUIRE(tree.getLeaves().empty());
+      REQUIRE(tree.getRoot() == Hash());
+      REQUIRE(tree.getProof(0).empty());
+    }
+
+    SECTION("Single leaf") { checkTreeOracle(1); }
+    SECTION("Two leaves") { checkTreeOracle(2); }
+    SECTION("Three leaves") { checkTreeOracle(3); }
+    SECTION("Five leaves") { checkTreeOracle(5); }
+    SECTION("Seven leaves") { checkTreeOracle(7); }
+    SECTION("Twelve leaves") { checkTreeOracle(12); }
+  }
+
+  // Identity tests: only cases that reach a normal Catch2 result on
+  // the old code are tagged here. Paired leaves (a real sibling exists) must
+  // pass before and after; the unpaired final leaf of a 5- or 7-leaf tree must
+  // fail before and pass after. The empty-tree section is deliberately kept
+  // out of this tag because the old code dereferences an empty layer and
+  // aborts the process, which would truncate the before/after selection.
+  TEST_CASE("Merkle proof bounds paired leaf controls", "[unit][utils][merkle][merkle-odd-final]") {
+    for (const size_t leafCount : {size_t{5}, size_t{7}}) {
+      INFO("leaf count " << leafCount);
+      const OracleTree oracle = makeOracleTree(leafCount);
+      Merkle tree(oracle.rawLeaves);
+      requireSameHash(tree.getRoot(), oracle.root, "tree root hash");
+      for (size_t i = 0; i + 1 < leafCount; ++i) {
+        requireProofMatchesOracle(tree, oracle, i);
+      }
+    }
+  }
+
+  TEST_CASE("Merkle proof bounds unpaired final leaf", "[unit][utils][merkle][merkle-odd-final]") {
+    for (const size_t leafCount : {size_t{5}, size_t{7}}) {
+      INFO("unpaired final leaf of " << leafCount << "-leaf tree");
+      const OracleTree oracle = makeOracleTree(leafCount);
+      Merkle tree(oracle.rawLeaves);
+      const size_t last = leafCount - 1;
+      const std::vector<Hash> proof = tree.getProof(last);
+      const std::vector<Hash> expected = buildOracleProof(oracle.layers, last);
+      // The promoted final leaf has no sibling at its own level, so the proof
+      // must skip that level rather than read past the layer.
+      CHECK(proof.size() == expected.size());
+      for (size_t j = 0; j < expected.size() && j < proof.size(); ++j) {
+        INFO("proof element " << j);
+        CHECK(proof[j] == expected[j]);
+      }
+      CHECK(Merkle::verify(proof, oracle.hashedLeaves[last], oracle.root));
+      CHECK(!Merkle::verify(proof, oracle.rawLeaves[last], oracle.root));
+    }
+  }
 }
 

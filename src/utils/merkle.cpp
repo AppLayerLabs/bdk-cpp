@@ -38,16 +38,21 @@ Merkle::Merkle(const std::vector<Hash>& leaves) {
 }
 
 std::vector<Hash> Merkle::getProof(const uint64_t leafIndex) const {
-  if (leafIndex > this->tree_.front().size() - 1) return {};
+  // An empty tree has no leaves, and an out-of-range index has no proof.
+  // Comparing against size() directly avoids underflowing size() - 1.
+  if (this->tree_.empty() || this->tree_.front().empty()) return {};
+  if (leafIndex >= this->tree_.front().size()) return {};
   std::vector<Hash> ret;
   uint64_t pos = leafIndex;
-  // Check if left (even) or right (odd) child, pick its sibling,
-  // move to the next layer, repeat until root layer then skip it
-  for (std::vector<Hash> layer : this->tree_) {
-    if (layer.size() == 1) break;
-    pos = (pos % 2 == 0) ? pos + 1 : pos - 1;
-    ret.push_back(layer[pos]);
-    pos = std::ceil(pos / 2);
+  // Walk from the leaf layer upwards. When a layer has an unpaired final
+  // node, newLayer() carries that node to the next layer unchanged, so it
+  // has no sibling: skip the level without pushing a hash and keep
+  // advancing. Otherwise include the sibling and move to its parent.
+  for (const std::vector<Hash>& layer : this->tree_) {
+    if (layer.size() <= 1) break;
+    const uint64_t sibling = pos ^ 1;
+    if (sibling < layer.size()) ret.push_back(layer[sibling]);
+    pos /= 2;
   }
   return ret;
 }
