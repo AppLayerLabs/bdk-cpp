@@ -1208,10 +1208,16 @@ namespace TORDERBOOK {
                                         std::vector<StopOrderMirror>>;
     // The deployed contract registers "getUserOrders" under its historical
     // selector name, so encode that exact name directly.
-    const Bytes userOrdersCall = encodeCallData<Address>("getUserOrders", maker.address);
+    Bytes userOrdersCall = encodeCallData<Address>("getUserOrders", maker.address);
     Gas userOrdersGas(10'000'000);
+    // `TestAccount::address` is const and `getChainOwnerAccount()` returns the
+    // account by value, so reading the member directly yields a const rvalue.
+    // `FromField` requires a borrowed byte range, which a non-reference rvalue
+    // does not satisfy; bind the owner address to a named lvalue first, as the
+    // shared `callViewFunction` helpers do.
+    const Address userOrdersFrom = sdk.getChainOwnerAccount().address;
     EncodedStaticCallMessage userOrdersMsg(
-      sdk.getChainOwnerAccount().address, orderBook, userOrdersGas, userOrdersCall);
+      userOrdersFrom, orderBook, userOrdersGas, userOrdersCall);
     const Bytes userOrdersBytes = sdk.getState().ethCall(userOrdersMsg);
     const auto userOrders =
       std::get<0>(ABI::Decoder::decodeData<UserOrdersMirror>(userOrdersBytes));
