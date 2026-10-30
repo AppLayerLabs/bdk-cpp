@@ -8,6 +8,7 @@ See the LICENSE.txt file in the project root for more information.
 #include "libs/catch2/catch_amalgamated.hpp"
 
 #include "contract/variables/safebool.h"
+#include "contract/dynamiccontract.h"
 
 namespace TSafeBool {
   TEST_CASE("SafeBool class", "[unit][safevars][safebool]") {
@@ -65,3 +66,85 @@ namespace TSafeBool {
   }
 }
 
+// Copy construction must create an independent, ownerless local value whose
+// rollback baseline is the source's CURRENT value at copy time. The baseline
+// bug copied the source's stale transaction-start snapshot instead, so a copy
+// taken after an uncommitted mutation reverted to a value it never held.
+TEST_CASE("SafeBool copy snapshots the copied current value", "[unit][safevars][safebool][safebool-copy-snapshot]") {
+  SECTION("copy after an uncommitted mutation reverts to the copied current value") {
+    SafeBool source(false);
+    source = true; // value_ is true while the uncommitted baseline stays false
+    SafeBool copy(source); // ownerless local copy
+    copy = false;
+    copy.revert();
+    REQUIRE(copy == true); // baseline bug yields false here
+    REQUIRE(source == true);
+    source.revert();
+    REQUIRE(source == false);
+  }
+
+  SECTION("pristine copy baseline") {
+    SafeBool source(false);
+    SafeBool copy(source);
+    copy = true;
+    copy.revert();
+    REQUIRE(copy == false);
+    REQUIRE(source == false);
+  }
+
+  SECTION("copy after source commit") {
+    SafeBool source(false);
+    source = true;
+    source.commit();
+    SafeBool copy(source);
+    copy = false;
+    copy.revert();
+    REQUIRE(copy == true);
+    REQUIRE(source == true);
+  }
+
+  SECTION("copy after source revert") {
+    SafeBool source(false);
+    source = true;
+    source.revert();
+    SafeBool copy(source);
+    copy = true;
+    copy.revert();
+    REQUIRE(copy == false);
+    REQUIRE(source == false);
+  }
+
+  SECTION("local copy commit and revert") {
+    SafeBool source(false);
+    source = true;
+    SafeBool copy(source);
+    copy = false;
+    copy.commit();
+    REQUIRE(copy == false);
+    copy = true;
+    copy.revert();
+    REQUIRE(copy == false);
+    REQUIRE(source == true);
+  }
+
+  SECTION("owner-backed original commit and revert") {
+    DynamicContract owner(
+      "SafeBoolCopySnapshotOwner", Address(Utils::randBytes(20)),
+      Address(Utils::randBytes(20)), uint64_t(1)
+    );
+    SafeBool owned(&owner, false);
+    owned = true;
+    owned.commit();
+    REQUIRE(owned == true);
+    owned = false;
+    owned.revert();
+    REQUIRE(owned == true);
+    // The copy of an owner-backed value is independent and ownerless.
+    SafeBool copy(owned);
+    REQUIRE(copy == true);
+    copy = false;
+    copy.commit();
+    REQUIRE(copy == false);
+    REQUIRE(owned == true);
+  }
+}

@@ -33,8 +33,10 @@ class SafeBool : public SafeBase {
      */
     explicit SafeBool(bool value = false) : SafeBase(nullptr), value_(value), copy_(value) {}
 
-    /// Copy constructor.
-    SafeBool(const SafeBool& other) : SafeBase(nullptr), value_(other.value_), copy_(other.copy_) {}
+    /// Copy constructor. The ownerless local copy starts from the source's
+    /// current value for both its value and its rollback baseline, so it never
+    /// inherits a stale transaction-start snapshot it did not itself hold.
+    SafeBool(const SafeBool& other) : SafeBase(nullptr), value_(other.value_), copy_(other.value_) {}
 
     /// Getter for the CURRENT value.
     inline const bool& get() const { return this->value_; }
