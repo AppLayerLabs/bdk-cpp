@@ -283,23 +283,36 @@ std::vector<Bytes> DB::getKeys(const Bytes& pfx, const Bytes& start, const Bytes
 
 Bytes DB::getLastByPrefix(const Bytes& pfx) const {
   std::unique_ptr<rocksdb::Iterator> it(this->db_->NewIterator(rocksdb::ReadOptions()));
-  Bytes nextPfx = pfx;
 
-  bool overflow;
-  int i = static_cast<int>(nextPfx.size()) - 1;
-  // increment the given prefix by 1
-  do { overflow = (++nextPfx[i--]) == 0; } while (overflow && i >= 0);
-
-  if (overflow) [[unlikely]] {
+  if (pfx.empty()) {
+    // An empty prefix denotes the whole keyspace. There is no byte to
+    // increment, so the carry loop below must not run: entering it with
+    // index -1 would access nextPfx[-1] out of bounds.
     it->SeekToLast();
-  } else [[likely]] {
-    it->SeekForPrev(rocksdb::Slice(reinterpret_cast<const char*>(nextPfx.data()), nextPfx.size()));
+  } else {
+    Bytes nextPfx = pfx;
+
+    bool overflow;
+    int i = static_cast<int>(nextPfx.size()) - 1;
+    // increment the given prefix by 1
+    do { overflow = (++nextPfx[i--]) == 0; } while (overflow && i >= 0);
+
+    if (overflow) [[unlikely]] {
+      it->SeekToLast();
+    } else [[likely]] {
+      it->SeekForPrev(rocksdb::Slice(reinterpret_cast<const char*>(nextPfx.data()), nextPfx.size()));
+    }
   }
   this->checkIteratorStatus("getLastByPrefix seek", *it);
 
   if (!it->Valid()) return {};
 
-  if (!it->key().starts_with(rocksdb::Slice(reinterpret_cast<const char*>(pfx.data()), pfx.size()))) return {};
+  // An empty prefix matches every key. Short-circuit before building a
+  // zero-length Slice from a possibly-null pfx.data() pointer.
+  if (!pfx.empty() &&
+      !it->key().starts_with(rocksdb::Slice(reinterpret_cast<const char*>(pfx.data()), pfx.size()))) {
+    return {};
+  }
 
   return Bytes(it->value().data(), it->value().data() + it->value().size());
 }

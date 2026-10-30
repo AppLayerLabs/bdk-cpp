@@ -701,4 +701,95 @@ namespace TDB {
     ScopedDbDir dir("db-snapshot-status");
     checkExplicitOpenModes<DB>(dir.path(), dir.path() / "missing-open-existing");
   }
+
+  /**
+   * Bounded regression for getLastByPrefix with an empty prefix.
+   *
+   * An empty prefix means the whole keyspace: the result is the value at
+   * RocksDB's lexicographically last key, or empty when the database has no
+   * key. The baseline helper enters its increment loop with index -1 for an
+   * empty Bytes prefix, which is an out-of-bounds access; this fixture fails
+   * behaviorally (crash/sanitizer report) before the fix and must pass with
+   * no invalid read/write after it. Nonempty prefix controls, including
+   * trailing-0xff carry, all-0xff carry and an absent prefix, pin the
+   * pre-existing behavior.
+   *
+   * Layout: the nonempty controls are separate leaves so the baseline executes
+   * and records them before any crash. Both empty-prefix scenarios (populated
+   * and empty DB) share the single final leaf because every empty-prefix call
+   * aborts the baseline process; keeping them together preserves a byte-for-
+   * byte identical before/after leaf set while the populated scenario still
+   * runs and fails on the baseline.
+   */
+  TEST_CASE("DB getLastByPrefix nonempty prefix controls", "[unit][utils][db][db-last-by-prefix-empty]") {
+    SECTION("nonempty prefix with trailing 0xff keeps its own keyspace") {
+      ScopedDbDir dir("db-last-trailing-ff");
+      DB db{dir.path()};
+      const Bytes pfx{0x10, 0xff};
+      REQUIRE(db.put(Bytes{0x10, 0xfe, 0x01}, StrConv::stringToBytes("below-adjacent")));
+      REQUIRE(db.put(Bytes{0x10, 0xff, 0x01}, StrConv::stringToBytes("trailing-a")));
+      REQUIRE(db.put(Bytes{0x10, 0xff, 0x7f}, StrConv::stringToBytes("trailing-m")));
+      REQUIRE(db.put(Bytes{0x10, 0xff, 0xff, 0xff}, StrConv::stringToBytes("trailing-max")));
+      REQUIRE(db.put(Bytes{0x11, 0x01}, StrConv::stringToBytes("above-adjacent")));
+      CHECK(db.getLastByPrefix(pfx) == StrConv::stringToBytes("trailing-max"));
+    }
+
+    SECTION("all-0xff prefix carries and returns the last value") {
+      ScopedDbDir dir("db-last-all-ff");
+      DB db{dir.path()};
+      const Bytes pfx{0xff, 0xff};
+      REQUIRE(db.put(Bytes{0x01}, StrConv::stringToBytes("before")));
+      REQUIRE(db.put(Bytes{0xff, 0xfe, 0x01}, StrConv::stringToBytes("near")));
+      REQUIRE(db.put(Bytes{0xff, 0xff, 0x01}, StrConv::stringToBytes("all-ff-a")));
+      REQUIRE(db.put(Bytes{0xff, 0xff, 0x02}, StrConv::stringToBytes("all-ff-z")));
+      CHECK(db.getLastByPrefix(pfx) == StrConv::stringToBytes("all-ff-z"));
+    }
+
+    SECTION("absent prefix returns empty without reading a neighbor") {
+      ScopedDbDir dir("db-last-absent-prefix");
+      DB db{dir.path()};
+      const Bytes pfx{0x42, 0x42};
+      REQUIRE(db.put(Bytes{0x42, 0x41, 0xff}, StrConv::stringToBytes("below")));
+      REQUIRE(db.put(Bytes{0x42, 0x43, 0x00}, StrConv::stringToBytes("above")));
+      CHECK(db.getLastByPrefix(pfx).empty());
+    }
+  }
+
+  TEST_CASE("DB getLastByPrefix empty prefix whole keyspace", "[unit][utils][db][db-last-by-prefix-empty]") {
+    SECTION("empty prefix returns the last value or empty") {
+      // Populated DB: the empty prefix denotes the whole keyspace, so the
+      // result is the value at the lexicographically last key. This scenario
+      // is placed first so the baseline still reaches and fails it before the
+      // process aborts on the empty-prefix increment.
+      {
+        ScopedDbDir dir("db-last-empty-prefix");
+        DB db{dir.path()};
+        REQUIRE(db.put(Bytes{0x00, 0x01, 0x02}, StrConv::stringToBytes("first")));
+        REQUIRE(db.put(Bytes{0x80}, StrConv::stringToBytes("middle")));
+        REQUIRE(db.put(Bytes{0xfe, 0x01}, StrConv::stringToBytes("last")));
+        CHECK(db.getLastByPrefix(Bytes{}) == StrConv::stringToBytes("last"));
+      }
+      // Empty DB: no key exists, so the whole-keyspace result is empty.
+      {
+        ScopedDbDir dir("db-last-empty-keyspace");
+        DB db{dir.path()};
+        CHECK(db.getLastByPrefix(Bytes{}).empty());
+      }
+    }
+  }
+
+  /**
+   * Isolated single-scenario regression for an empty prefix in an empty database.
+   *
+   * An empty prefix over a database that holds no key at all must return an
+   * empty result. The case lives in its own leaf with a unique tag so the
+   * baseline out-of-bounds prefix increment (nextPfx[-1] for an empty Bytes)
+   * is observed against an empty isolated DB without depending on the
+   * populated-DB fixture above, which aborts the baseline process first.
+   */
+  TEST_CASE("DB getLastByPrefix empty keyspace", "[unit][utils][db][db-last-by-prefix-empty-keyspace]") {
+    ScopedDbDir dir("db-last-empty-keyspace-only");
+    DB db{dir.path()};
+    CHECK(db.getLastByPrefix(Bytes{}).empty());
+  }
 }

@@ -388,8 +388,14 @@ class DB {
 
     /**
      * Get the last value of a given prefix.
-     * @param pfx The prefix to query.
-     * @return The last value found in that prefix.
+     *
+     * An empty prefix denotes the whole keyspace: the returned value is the
+     * one stored at the lexicographically last key in the database, or empty
+     * when the database has no key. For a nonempty prefix the lexicographic
+     * successor of the prefix is used as the seek target, including the
+     * trailing-0xff and all-0xff carry cases.
+     * @param pfx The prefix to query; empty means the whole keyspace.
+     * @return The last value found in that prefix, or empty when absent.
      * @throw DynamicException if the iterator reports a read failure.
      */
     Bytes getLastByPrefix(const Bytes& pfx) const;
