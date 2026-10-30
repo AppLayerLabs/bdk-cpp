@@ -101,17 +101,26 @@ void State::initChain(
 ) {
   LOGTRACE("State::initChain(): Height (BDK, -1) = " + std::to_string(initialHeight));
 
+  const uint64_t initialTimeMicros = initialTimeEpochSeconds * 1'000'000;
+
   // Reset the State (accounts, vmstorage, contracts) and set the genesis
   // starting height and timeMicros (time-in-microseconds) for this State.
   if (!loadedOldSnapshot_) {
-    resetState(initialHeight, initialTimeEpochSeconds * 1'000'000);
+    resetState(initialHeight, initialTimeMicros);
+  } else {
+    // Old-chain migration: loadOldSnapshot() already populated accounts_,
+    // vmStorage_ and contracts_. Only install the caller-supplied height/time
+    // pair here; resetting would discard the migrated containers.
+    std::unique_lock lock(stateMutex_);
+    height_ = initialHeight;
+    timeMicros_ = initialTimeMicros;
   }
   // If the genesis snapshot file param is set, load it.
   if (genesisSnapshot != "") {
-    // Genesis snapshots can be V1 snapshots without height_ and timeMicros_
-    // If these metadata fields are present, they will overwrite the height/time
-    //   params supplied to this call and that we set in resetState() above.
-    loadSnapshot(genesisSnapshot, true);
+    // Genesis snapshots can be V1 snapshots without height_ and timeMicros_.
+    // The caller pair is threaded explicitly so that a metadata-absent legacy
+    // snapshot restores exactly that pair; present metadata always wins.
+    loadSnapshot(genesisSnapshot, true, initialHeight, initialTimeMicros);
   }
 
   // If set in options, give the chain owner its initial balance
@@ -488,7 +497,10 @@ void State::loadOldSnapshot(const std::string& where) {
   this->loadedOldSnapshot_ = true;
 }
 
-void State::loadSnapshot(const std::string& where, bool genesisSnapshot) {
+void State::loadSnapshot(
+  const std::string& where, bool genesisSnapshot,
+  uint64_t fallbackHeight, uint64_t fallbackTimeMicros
+) {
   // NOTE: This method is called in a loop that tries the most recent snapshot first and catches exceptions,
   // then tries the second most recent one and so on, so it's fine to just throw on error.
 
@@ -497,40 +509,46 @@ void State::loadSnapshot(const std::string& where, bool genesisSnapshot) {
   // DB directory & instance (uncompressed)
   DB in(where);
 
+  // Read and validate the height/time metadata pair *before* wiping the state, so that a
+  // corrupt snapshot cannot leave this State half-reset. height_ and timeMicros_ are a
+  // single all-or-nothing pair: either both keys are present and decoded, or both are
+  // absent in a legacy genesis snapshot and the explicit caller pair is restored.
+  if (!in.has(std::string("__END__"), DBPrefix::snapshotMetadata)) {
+    throw DynamicException("Read corrupt snapshot; missing __END__ field (snapshot is likely truncated).");
+  }
+  const bool hasHeight = in.has(std::string("height_"), DBPrefix::snapshotMetadata);
+  const bool hasTimeMicros = in.has(std::string("timeMicros_"), DBPrefix::snapshotMetadata);
+  if (hasHeight != hasTimeMicros) {
+    throw DynamicException(
+      "Read corrupt snapshot; height_ and timeMicros_ metadata must be present together."
+    );
+  }
+  uint64_t snapshotHeight = 0;
+  uint64_t snapshotTimeMicros = 0;
+  if (hasHeight) {
+    snapshotHeight = UintConv::bytesToUint64(in.get(std::string("height_"), DBPrefix::snapshotMetadata));
+    snapshotTimeMicros = UintConv::bytesToUint64(in.get(std::string("timeMicros_"), DBPrefix::snapshotMetadata));
+  } else {
+    if (!genesisSnapshot) {
+      throw DynamicException("Read corrupt snapshot; missing height_ and timeMicros_ fields.");
+    }
+    LOGWARNING(
+      "Genesis snapshot has no height_/timeMicros_ metadata; restoring caller-supplied height " +
+      std::to_string(fallbackHeight) + " and timeMicros " + std::to_string(fallbackTimeMicros)
+    );
+    snapshotHeight = fallbackHeight;
+    snapshotTimeMicros = fallbackTimeMicros;
+  }
+
   // Wipe the state (keeps ContractManager only)
   // NOTE: already locks stateMutex_ internally
   resetState();
 
   std::unique_lock<std::shared_mutex> lock(stateMutex_);
-
-  // Load snapshot metadata.
-  // We tolerate snapshots in the old format which did not have snapshot metadata.
-  // Missing metadata fields are simply left unchanged.
-  if (!in.has(std::string("__END__"), DBPrefix::snapshotMetadata)) {
-    throw DynamicException("Read corrupt snapshot; missing __END__ field (snapshot is likely truncated).");
-  }
-  if (in.has(std::string("height_"), DBPrefix::snapshotMetadata)) {
-    Bytes heightBytes = in.get(std::string("height_"), DBPrefix::snapshotMetadata);
-    height_ = UintConv::bytesToUint64(heightBytes);
-    LOGXTRACE("Snapshot height: " + std::to_string(height_));
-  } else {
-    if (genesisSnapshot) {
-      LOGWARNING("Snapshot has no height field, leaving State height at " + std::to_string(height_));
-    } else {
-      throw DynamicException("Read corrupt snapshot; missing height_ field.");
-    }
-  }
-  if (in.has(std::string("timeMicros_"), DBPrefix::snapshotMetadata)) {
-    Bytes timeMicrosBytes = in.get(std::string("timeMicros_"), DBPrefix::snapshotMetadata);
-    timeMicros_ = UintConv::bytesToUint64(timeMicrosBytes);
-    LOGXTRACE("Snapshot timeMicros: " + std::to_string(timeMicros_));
-  } else {
-    if (genesisSnapshot) {
-      LOGWARNING("Snapshot has no timeMicros field, leaving State timeMicros at " + std::to_string(timeMicros_));
-    } else {
-      throw DynamicException("Read corrupt snapshot; missing timeMicros_ field.");
-    }
-  }
+  height_ = snapshotHeight;
+  timeMicros_ = snapshotTimeMicros;
+  LOGXTRACE("Snapshot height: " + std::to_string(height_));
+  LOGXTRACE("Snapshot timeMicros: " + std::to_string(timeMicros_));
 
   // Load the validator set schedule
   uint64_t vsetCount = 0;
@@ -1195,8 +1213,11 @@ void State::processBlock(
     txIndex++;
   }
 
-  // Update the state height after processing
+  // Update the state height/time pair after processing. Both advance at the same
+  // transition boundary, even when an individual transaction was poisoned.
+  // FinalizedBlock timestamps are already native microseconds; no unit conversion.
   height_ = block.getNHeight();
+  timeMicros_ = block.getTimestamp();
 
   // Check if SystemContract has validator set updates for this block
   std::vector<std::pair<PubKey, uint64_t>> validatorDeltas;

@@ -9,6 +9,9 @@ See the LICENSE.txt file in the project root for more information.
 #include "libs/base64.hpp"
 
 #include "core/blockchain.h"
+#include "utils/intconv.h"
+#include "utils/strconv.h"
+#include "utils/uintconv.h"
 #include "contract/templates/systemcontract.h"
 
 #include "../../sdktestsuite.hpp"
@@ -1599,6 +1602,363 @@ TEST_CASE("RPC timestamps are fully validated before cache insertion",
         CHECK(threw);
         CHECK_FALSE(parsed.has_value());
       }
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Regression oracle for the height/time metadata pair of State.
+//
+// Assertions use the public State surface only. In the old code,
+// processBlock() advances height_ but not timeMicros_, loadSnapshot() treats the
+// two metadata keys independently, and the old-chain migration branch of
+// initChain() wipes migrated containers. No CometBFT/RPC/P2P endpoint starts.
+// ---------------------------------------------------------------------------
+namespace {
+  Bytes stmValidatorPubKey() {
+    const Bytes keyBytes = base64::decode_into<Bytes>(cometTestKeys[0].priv_key);
+    return Secp256k1::toPub(PrivKey(keyBytes)).asBytes();
+  }
+
+  Bytes stmProposerAddress() {
+    return Comet::getCometAddressFromPubKey(stmValidatorPubKey());
+  }
+
+  Bytes stmSerializedValidatorSet(int64_t power) {
+    Bytes serialized;
+    Utils::appendBytes(serialized, stmValidatorPubKey());
+    Utils::appendBytes(serialized, IntConv::int64ToBytes(power));
+    return serialized;
+  }
+
+  void stmInitChain(Blockchain& blockchain, const Options& options, uint64_t height, uint64_t timeSeconds) {
+    // Drive State::initChain() directly: this is the explicit caller-supplied
+    // (height, timeMicros) genesis surface under test. Blockchain::initChain()
+    // intentionally forwards initialHeight - 1 for the ABCI Init skew, which
+    // would conflate that unrelated convention with this pair's semantics.
+    (void)options;
+    blockchain.state().initChain(height, timeSeconds, {{stmValidatorPubKey(), 10}});
+  }
+
+  void stmProcessEmptyBlock(State& state, uint64_t height, uint64_t timestamp) {
+    FinalizedBlock block(
+      Address(stmProposerAddress()), Hash(), Hash(), timestamp, height,
+      std::vector<std::shared_ptr<TxBlock>>(), Hash(), Hash()
+    );
+    std::vector<bool> succeeded;
+    std::vector<uint64_t> gasUsed;
+    std::vector<CometValidatorUpdate> validatorUpdates;
+    state.processBlock(block, succeeded, gasUsed, validatorUpdates);
+    REQUIRE(succeeded.empty());
+  }
+
+  // A legacy V1 genesis snapshot: valid __END__ marker and a current validator
+  // set, but optionally without the height_/timeMicros_ metadata pair.
+  void stmWriteLegacyGenesisSnapshot(const std::string& path, bool withHeight, bool withTime) {
+    DB db(path);
+    DBBatch meta;
+    meta.push_back(StrConv::stringToBytes("__END__"), Bytes(), DBPrefix::snapshotMetadata);
+    if (withHeight) {
+      meta.push_back(
+        StrConv::stringToBytes("height_"), UintConv::uint64ToBytes(55), DBPrefix::snapshotMetadata
+      );
+    }
+    if (withTime) {
+      meta.push_back(
+        StrConv::stringToBytes("timeMicros_"), UintConv::uint64ToBytes(66), DBPrefix::snapshotMetadata
+      );
+    }
+    db.putBatch(meta);
+
+    DBBatch vsets;
+    vsets.push_back(
+      UintConv::uint64ToBytes(0), stmSerializedValidatorSet(10), DBPrefix::validatorSets
+    );
+    db.putBatch(vsets);
+  }
+}
+
+TEST_CASE("State advances and restores the block height/time metadata pair",
+          "[integration][core][state-time-metadata]") {
+  SECTION("accepted block advances height and time at the same boundary") {
+    const std::string path = SDKTestSuite::createTestDumpPath("stateTimeAcceptedBlock");
+    const Options options = SDKTestSuite::getOptionsForTest(path);
+    Blockchain blockchain(options, path);
+    State& state = blockchain.state();
+    stmInitChain(blockchain, options, 10, 1000);
+    REQUIRE(state.getHeight() == 10);
+    REQUIRE(state.getTimeMicros() == 1'000'000'000ULL);
+
+    stmProcessEmptyBlock(state, 11, 1'234'567'890ULL);
+
+    CHECK(state.getHeight() == 11);
+    CHECK(state.getTimeMicros() == 1'234'567'890ULL);
+  }
+
+  SECTION("wrong-height block is rejected without moving either half of the pair") {
+    const std::string path = SDKTestSuite::createTestDumpPath("stateTimeWrongHeight");
+    const Options options = SDKTestSuite::getOptionsForTest(path);
+    Blockchain blockchain(options, path);
+    State& state = blockchain.state();
+    stmInitChain(blockchain, options, 20, 2000);
+    REQUIRE(state.getHeight() == 20);
+    REQUIRE(state.getTimeMicros() == 2'000'000'000ULL);
+
+    FinalizedBlock block(
+      Address(stmProposerAddress()), Hash(), Hash(), 9'999'999'999ULL, 22,
+      std::vector<std::shared_ptr<TxBlock>>(), Hash(), Hash()
+    );
+    std::vector<bool> succeeded;
+    std::vector<uint64_t> gasUsed;
+    std::vector<CometValidatorUpdate> validatorUpdates;
+    REQUIRE_THROWS_AS(
+      state.processBlock(block, succeeded, gasUsed, validatorUpdates), DynamicException
+    );
+
+    CHECK(state.getHeight() == 20);
+    CHECK(state.getTimeMicros() == 2'000'000'000ULL);
+  }
+
+  SECTION("save and non-genesis load round-trip the native-microsecond pair") {
+    const std::string path = SDKTestSuite::createTestDumpPath("stateTimeSaveLoad");
+    const Options options = SDKTestSuite::getOptionsForTest(path);
+    Blockchain blockchain(options, path);
+    State& state = blockchain.state();
+    stmInitChain(blockchain, options, 5, 100);
+    const Address marker = bytes::hex("0x42000000000000000000000000000000000000aa");
+    state.setBalance(marker, uint256_t(777));
+    const std::string snapshotPath = path + "/state-time-snapshot";
+    state.saveSnapshot(snapshotPath);
+
+    // Move both halves of the live pair away from the saved values.
+    stmProcessEmptyBlock(state, 6, 200'000'000ULL);
+    REQUIRE(state.getHeight() == 6);
+    REQUIRE(state.getTimeMicros() == 200'000'000ULL);
+
+    state.loadSnapshot(snapshotPath, false);
+
+    CHECK(state.getHeight() == 5);
+    CHECK(state.getTimeMicros() == 100'000'000ULL);
+    CHECK(state.getNativeBalance(marker) == uint256_t(777));
+
+    // Replay after a restore must advance the pair again from the loaded values.
+    stmProcessEmptyBlock(state, 6, 600'000'000ULL);
+    CHECK(state.getHeight() == 6);
+    CHECK(state.getTimeMicros() == 600'000'000ULL);
+  }
+
+  SECTION("snapshot metadata keeps its key names, uint64 encoding and microsecond units") {
+    const std::string path = SDKTestSuite::createTestDumpPath("stateTimeMetadataEncoding");
+    const Options options = SDKTestSuite::getOptionsForTest(path);
+    Blockchain blockchain(options, path);
+    State& state = blockchain.state();
+    stmInitChain(blockchain, options, 5, 100);
+    const std::string snapshotPath = path + "/state-time-encoding";
+    state.saveSnapshot(snapshotPath);
+
+    {
+      DB snapshot(snapshotPath);
+      REQUIRE(snapshot.has(std::string("__END__"), DBPrefix::snapshotMetadata));
+      REQUIRE(snapshot.has(std::string("height_"), DBPrefix::snapshotMetadata));
+      REQUIRE(snapshot.has(std::string("timeMicros_"), DBPrefix::snapshotMetadata));
+
+      const Bytes heightBytes = snapshot.get(std::string("height_"), DBPrefix::snapshotMetadata);
+      const Bytes timeBytes = snapshot.get(std::string("timeMicros_"), DBPrefix::snapshotMetadata);
+      CHECK(heightBytes.size() == 8);
+      CHECK(timeBytes.size() == 8);
+      CHECK(UintConv::bytesToUint64(heightBytes) == 5);
+      // 100 seconds of genesis time is stored as native microseconds, with no
+      // second/microsecond conversion at the persistence boundary.
+      CHECK(UintConv::bytesToUint64(timeBytes) == 100'000'000ULL);
+
+      // Overwrite both keys through the public DB surface. A loader that reads
+      // only one key, or converts units, cannot observe this exact pair.
+      snapshot.put(
+        std::string("height_"), UintConv::uint64ToBytes(33), DBPrefix::snapshotMetadata
+      );
+      snapshot.put(
+        std::string("timeMicros_"), UintConv::uint64ToBytes(44), DBPrefix::snapshotMetadata
+      );
+    }
+
+    state.loadSnapshot(snapshotPath, false);
+    CHECK(state.getHeight() == 33);
+    CHECK(state.getTimeMicros() == 44);
+  }
+
+  SECTION("legacy genesis snapshot restores the explicit caller height/time fallback") {
+    const std::string path = SDKTestSuite::createTestDumpPath("stateTimeLegacyGenesis");
+    const Options options = SDKTestSuite::getOptionsForTest(path);
+    Blockchain blockchain(options, path);
+    State& state = blockchain.state();
+    const std::string legacyPath = path + "/legacy-genesis";
+    stmWriteLegacyGenesisSnapshot(legacyPath, false, false);
+
+    // Drive the explicit caller-supplied fallback through the public genesis
+    // path: initChain(genesisSnapshot=...) threads the (height, timeMicros)
+    // pair into loadSnapshot(). The legacy DB has neither metadata key.
+    state.initChain(7, 42, {{stmValidatorPubKey(), 10}}, legacyPath);
+
+    CHECK(state.getHeight() == 7);
+    CHECK(state.getTimeMicros() == 42'000'000ULL);
+
+    stmProcessEmptyBlock(state, 8, 8'500'000ULL);
+    CHECK(state.getHeight() == 8);
+    CHECK(state.getTimeMicros() == 8'500'000ULL);
+  }
+
+  SECTION("genesis snapshot metadata overrides the explicit caller fallback") {
+    const std::string path = SDKTestSuite::createTestDumpPath("stateTimePresentMetadataTarget");
+    const Options options = SDKTestSuite::getOptionsForTest(path);
+    Blockchain blockchain(options, path);
+    State& state = blockchain.state();
+    const std::string snapshotPath = path + "/present-metadata-genesis";
+    // A handcrafted legacy-format genesis snapshot (no SystemContract) that
+    // nevertheless carries both metadata keys: height 55 and timeMicros 66.
+    stmWriteLegacyGenesisSnapshot(snapshotPath, true, true);
+
+    // The snapshot's own pair must win over the explicit (7, 42) caller pair.
+    state.initChain(7, 42, {{stmValidatorPubKey(), 10}}, snapshotPath);
+
+    CHECK(state.getHeight() == 55);
+    CHECK(state.getTimeMicros() == 66);
+  }
+
+  SECTION("partial metadata is rejected instead of silently keeping one stale field") {
+    const std::string path = SDKTestSuite::createTestDumpPath("stateTimePartialMetadata");
+    const Options options = SDKTestSuite::getOptionsForTest(path);
+    Blockchain blockchain(options, path);
+    State& state = blockchain.state();
+    stmInitChain(blockchain, options, 3, 3);
+    REQUIRE(state.getHeight() == 3);
+    REQUIRE(state.getTimeMicros() == 3'000'000ULL);
+
+    const std::string heightOnlyPath = path + "/height-only";
+    stmWriteLegacyGenesisSnapshot(heightOnlyPath, true, false);
+    REQUIRE_THROWS_AS(state.loadSnapshot(heightOnlyPath, true), DynamicException);
+    CHECK(state.getHeight() == 3);
+    CHECK(state.getTimeMicros() == 3'000'000ULL);
+
+    const std::string timeOnlyPath = path + "/time-only";
+    stmWriteLegacyGenesisSnapshot(timeOnlyPath, false, true);
+    REQUIRE_THROWS_AS(state.loadSnapshot(timeOnlyPath, true), DynamicException);
+    CHECK(state.getHeight() == 3);
+    CHECK(state.getTimeMicros() == 3'000'000ULL);
+  }
+
+  SECTION("non-genesis snapshot without metadata pair is rejected and preserves the pair") {
+    const std::string path = SDKTestSuite::createTestDumpPath("stateTimeNonGenesisMissingMetadata");
+    const Options options = SDKTestSuite::getOptionsForTest(path);
+    Blockchain blockchain(options, path);
+    State& state = blockchain.state();
+    stmInitChain(blockchain, options, 3, 3);
+    REQUIRE(state.getHeight() == 3);
+    REQUIRE(state.getTimeMicros() == 3'000'000ULL);
+
+    // A __END__-complete, non-genesis snapshot that has validator sets but
+    // neither metadata key is corrupt: it must be rejected before the live
+    // pair is touched, not silently loaded with a stale/zero half.
+    const std::string noMetadataPath = path + "/non-genesis-no-metadata";
+    stmWriteLegacyGenesisSnapshot(noMetadataPath, false, false);
+    REQUIRE_THROWS_AS(state.loadSnapshot(noMetadataPath, false), DynamicException);
+    CHECK(state.getHeight() == 3);
+    CHECK(state.getTimeMicros() == 3'000'000ULL);
+  }
+
+  SECTION("poisoned reverting create still advances the height/time pair") {
+    const std::string path = SDKTestSuite::createTestDumpPath("stateTimePoisonedTx");
+    const Options options = SDKTestSuite::getOptionsForTest(path);
+    Blockchain blockchain(options, path);
+    State& state = blockchain.state();
+    stmInitChain(blockchain, options, 1, 1);
+    const TestAccount sender(PrivKey(Hex::toBytes(
+      "ce974dad85cf9593db9d5c3e89ca8c67ca0f841dc97c2c58c6ea2038e4fa6d8d")));
+    state.setBalance(sender.address, uint256_t(1'000'000'000));
+
+    std::vector<std::shared_ptr<TxBlock>> txs;
+    txs.push_back(std::make_shared<TxBlock>(
+      Address(), sender.address, Hex::toBytes("60006000fd"), options.getChainID(),
+      uint256_t(0), uint256_t(0), uint256_t(0), uint256_t(0), uint256_t(1'000'000), sender.privKey
+    ));
+    FinalizedBlock block(
+      Address(stmProposerAddress()), Hash(), Hash(), 2'000'000ULL, 2,
+      std::move(txs), Hash(), Hash()
+    );
+    std::vector<bool> succeeded;
+    std::vector<uint64_t> gasUsed;
+    std::vector<CometValidatorUpdate> validatorUpdates;
+    REQUIRE_NOTHROW(state.processBlock(block, succeeded, gasUsed, validatorUpdates));
+
+    REQUIRE(succeeded.size() == 1);
+    CHECK_FALSE(succeeded[0]);
+    CHECK(state.getHeight() == 2);
+    CHECK(state.getTimeMicros() == 2'000'000ULL);
+  }
+
+  SECTION("old-chain migration installs metadata without wiping migrated accounts") {
+    const std::string seedPath = SDKTestSuite::createTestDumpPath("stateTimeMigrationSeed");
+    const Options seedOptions = SDKTestSuite::getOptionsForTest(seedPath);
+    Blockchain seedChain(seedOptions, seedPath);
+    const Address sentinel = bytes::hex("0x42000000000000000000000000000000000000bb");
+    seedChain.state().setBalance(sentinel, uint256_t(999));
+    const std::string seedSnapshot = seedPath + "/old-snapshot";
+    seedChain.state().saveSnapshot(seedSnapshot);
+
+    const std::string targetPath = SDKTestSuite::createTestDumpPath("stateTimeMigrationTarget");
+    const std::string oldSnapshotPath = targetPath + "/old-snapshot";
+    // A migrated EVM storage slot: 20-byte address + 32-byte slot key. The
+    // migration branch of initChain() must not clear vmStorage_.
+    Bytes vmKey(52, 0x5a);
+    // vmStorage_ values are 32-byte EVM words. The persisted value must decode
+    // as a Hash; an 8-byte value is rejected by loadOldSnapshot() before the
+    // migration behavior under test is ever exercised.
+    Bytes vmValue(32, 0xa5);
+    {
+      DB seedDb(seedSnapshot);
+      DB targetDb(oldSnapshotPath);
+      DBBatch accounts;
+      for (const DBEntry& entry : seedDb.getBatch(DBPrefix::nativeAccounts)) {
+        // Copy only the sentinel EOA. Protocol contract accounts belong to the
+        // destination chain's freshly constructed ContractManager.
+        if (Address(entry.key) == sentinel) {
+          accounts.push_back(entry.key, entry.value, DBPrefix::nativeAccounts);
+        }
+      }
+      targetDb.putBatch(accounts);
+
+      DBBatch vmStorage;
+      vmStorage.push_back(vmKey, vmValue, DBPrefix::vmStorage);
+      targetDb.putBatch(vmStorage);
+    }
+
+    const Options targetOptions = SDKTestSuite::getOptionsForTest(targetPath);
+    Blockchain targetChain(targetOptions, targetPath);
+    State& state = targetChain.state();
+    state.loadOldSnapshot(oldSnapshotPath);
+    REQUIRE(state.getNativeBalance(sentinel) == uint256_t(999));
+
+    state.initChain(9, 1234, {{stmValidatorPubKey(), 10}}, "");
+
+    CHECK(state.getHeight() == 9);
+    CHECK(state.getTimeMicros() == 1'234'000'000ULL);
+    CHECK(state.getNativeBalance(sentinel) == uint256_t(999));
+
+    // Re-snapshot the migrated state. A resetState() on the migration branch
+    // would have cleared vmStorage_ (and contracts_), so the sentinel slot and
+    // the persisted contract table must still be present.
+    const std::string resavedPath = targetPath + "/resaved-migrated";
+    state.saveSnapshot(resavedPath);
+    {
+      DB resaved(resavedPath);
+      bool foundVmSentinel = false;
+      for (const DBEntry& entry : resaved.getBatch(DBPrefix::vmStorage)) {
+        if (entry.key == vmKey) {
+          foundVmSentinel = true;
+          CHECK(entry.value == vmValue);
+        }
+      }
+      CHECK(foundVmSentinel);
+      CHECK_FALSE(resaved.getBatch(DBPrefix::contractManager).empty());
     }
   }
 }

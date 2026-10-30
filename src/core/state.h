@@ -294,8 +294,13 @@ class State : public Log::LogicalLocationProvider {
      * May throw on errors.
      * @param where Existing DB directory name the snapshot will be read from.
      * @param genesisSnapshot `true` if loading a genesis snapshot, `false` otherwise.
+     * @param fallbackHeight Caller-supplied height to restore when a legacy genesis snapshot has no metadata pair.
+     * @param fallbackTimeMicros Caller-supplied native-microsecond time to restore when a legacy genesis snapshot has no metadata pair.
      */
-    void loadSnapshot(const std::string& where, bool genesisSnapshot = false);
+    void loadSnapshot(
+      const std::string& where, bool genesisSnapshot = false,
+      uint64_t fallbackHeight = 0, uint64_t fallbackTimeMicros = 0
+    );
 
     /*
      * Read the entire consensus machine state held in a persistent storage to RAM.
