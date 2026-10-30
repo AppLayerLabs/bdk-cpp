@@ -45,7 +45,7 @@ enum OrderField {
 /**
  * Tuple for a given stop order in the book.
  * 0 - const uint256_t  - id          - Sequential unique ID of the order.
- * 1 - const uint       - timestamp   - The epoch timestamp of the order's creation.
+ * 1 - const uint       - timestamp   - The epoch timestamp of the order's creation, in microseconds.
  * 2 - const Address    - owner       - The address that made the order.
  * 3 - uint256_t        - tokenAmount - The amount of the asset the order has to offer (tokenA for bids, tokenB for asks).
  * 4 - const uint256_t  - tokenPrice  - The unit price of the asset the order has to offer in WEI of tokenB.
@@ -95,7 +95,7 @@ inline bool operator>(const StopOrder& lhs, const StopOrder& rhs) {
 /**
  * Tuple for a given order in the book.
  * 0 - const uint256_t  - id          - Sequential unique ID of the order.
- * 1 - const uint       - timestamp   - The epoch timestamp of the order's creation.
+ * 1 - const uint       - timestamp   - The epoch timestamp of the order's creation, in microseconds.
  * 2 - const Address    - owner       - The address that made the order.
  * 3 - uint256_t        - tokenAmount - The amount of the asset the order has to offer (tokenA for bids, tokenB for asks).
  * 4 - const uint256_t  - tokenPrice  - The unit price of the asset the order has to offer in WEI of tokenB.
@@ -339,7 +339,7 @@ private:
   void updateSpreadAndMidPrice();
 
   /**
-   * Get the current epoch timestamp, in milliseconds.
+   * Get the current epoch timestamp, in microseconds.
    */
   uint64_t getCurrentTimestamp() const;
 
@@ -448,32 +448,38 @@ public:
 
   /**
    * Getter for all bids.
-   * @return A vector with all bids.
+   * @return A vector with all bids. Each order's timestamp field is the epoch
+   * creation time in microseconds.
    */
   std::vector<Order> getBids() const;
 
   /**
    * Get the first bid order.
-   * @return The bid order.
+   * @return The bid order. Its timestamp field is the epoch creation time in
+   * microseconds.
    */
   Order getFirstBid() const;
 
   /**
    * Get the first ask order.
-   * @return The ask order
+   * @return The ask order. Its timestamp field is the epoch creation time in
+   * microseconds.
    */
   Order getFirstAsk() const;
 
   /**
    * Getter for all asks.
-   * @return A vector with all asks.
+   * @return A vector with all asks. Each order's timestamp field is the epoch
+   * creation time in microseconds.
    */
   std::vector<Order> getAsks() const;
 
   /**
    * Getter for all users orders
    * @param user The user to get orders from.
-   * @return A tuple with a vector of bids, a vector of asks and a vector of stops.
+   * @return A tuple with a vector of bids, a vector of asks and a vector of
+   * stops. Every order's timestamp field is the epoch creation time in
+   * microseconds.
    */
   std::tuple<std::vector<Order>,
              std::vector<Order>,

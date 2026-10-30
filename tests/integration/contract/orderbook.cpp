@@ -16,7 +16,10 @@
 
 #include <filesystem>
 #include <chrono>
+#include <fstream>
 #include <future>
+#include <iterator>
+#include <string>
 #include <utility>
 
 namespace TORDERBOOK {
@@ -376,69 +379,19 @@ namespace TORDERBOOK {
       sdk.callFunction(tokenB, account, &ERC20::approve, orderBook, funding);
     }
 
-    // Two equivalent bids and two equivalent asks. Each pair must be committed
-    // in one block so the pair shares one price/timestamp equivalence class.
-    // The test chain commits with a zero consensus timeout, so two
-    // back-to-back transactions are not guaranteed to land in the same block.
-    // Retry the pair until both identities share one timestamp, cancelling any
-    // partial pair so the book is left with exactly the two equivalent orders.
-    auto cancelRestingAsks = [&]() {
-      for (const auto& order : sdk.callViewFunction(orderBook, &OrderBook::getAsks)) {
-        const Address owner = std::get<2>(order);
-        if (owner == askOwner1.address) {
-          sdk.callFunction(orderBook, 0, askOwner1,
-                           &OrderBook::delAskLimitOrder, std::get<0>(order));
-        } else if (owner == askOwner2.address) {
-          sdk.callFunction(orderBook, 0, askOwner2,
-                           &OrderBook::delAskLimitOrder, std::get<0>(order));
-        }
-      }
-    };
-    auto cancelRestingBids = [&]() {
-      for (const auto& order : sdk.callViewFunction(orderBook, &OrderBook::getBids)) {
-        const Address owner = std::get<2>(order);
-        if (owner == bidOwner1.address) {
-          sdk.callFunction(orderBook, 0, bidOwner1,
-                           &OrderBook::delBidLimitOrder, std::get<0>(order));
-        } else if (owner == bidOwner2.address) {
-          sdk.callFunction(orderBook, 0, bidOwner2,
-                           &OrderBook::delBidLimitOrder, std::get<0>(order));
-        }
-      }
-    };
-
-    // Bids must be committed before asks: with the existing matcher semantics a
-    // bid priced below the resting ask price is treated as a taker, fills at the
-    // higher ask price and reverts because its escrow was computed at its own
-    // price. That crossing behaviour is a separate defect and is deliberately
-    // not changed here, so the setup simply avoids triggering it.
-    bool haveEquivalentBids = false;
-    for (int attempt = 0; attempt < 12 && !haveEquivalentBids; ++attempt) {
-      TxBlock bid1Tx = sdk.createNewTx(bidOwner1, orderBook, 0,
-        encodeCallData("addBidLimitOrder", uint256_t("100"), uint256_t("10")));
-      TxBlock bid2Tx = sdk.createNewTx(bidOwner2, orderBook, 0,
-        encodeCallData("addBidLimitOrder", uint256_t("100"), uint256_t("10")));
-      sdk.advanceChain({bid1Tx, bid2Tx});
-      auto currentBids = sdk.callViewFunction(orderBook, &OrderBook::getBids);
-      haveEquivalentBids = currentBids.size() == 2 &&
-        std::get<1>(currentBids[0]) == std::get<1>(currentBids[1]);
-      if (!haveEquivalentBids) cancelRestingBids();
-    }
-    REQUIRE(haveEquivalentBids);
-
-    bool haveEquivalentAsks = false;
-    for (int attempt = 0; attempt < 12 && !haveEquivalentAsks; ++attempt) {
-      TxBlock ask1Tx = sdk.createNewTx(askOwner1, orderBook, 0,
-        encodeCallData("addAskLimitOrder", uint256_t("100"), uint256_t("20")));
-      TxBlock ask2Tx = sdk.createNewTx(askOwner2, orderBook, 0,
-        encodeCallData("addAskLimitOrder", uint256_t("100"), uint256_t("20")));
-      sdk.advanceChain({ask1Tx, ask2Tx});
-      auto currentAsks = sdk.callViewFunction(orderBook, &OrderBook::getAsks);
-      haveEquivalentAsks = currentAsks.size() == 2 &&
-        std::get<1>(currentAsks[0]) == std::get<1>(currentAsks[1]);
-      if (!haveEquivalentAsks) cancelRestingAsks();
-    }
-    REQUIRE(haveEquivalentAsks);
+    // Two equivalent bids and two equivalent asks, created once each. The test
+    // chain does not let a test control block time, so a pair may land in one
+    // block (equal timestamps) or in adjacent blocks (different timestamps).
+    // The documented ordering relation is therefore asserted directly below
+    // instead of retrying until both identities happen to share a timestamp.
+    sdk.callFunction(orderBook, bidOwner1, &OrderBook::addBidLimitOrder,
+                     uint256_t("100"), uint256_t("10"));
+    sdk.callFunction(orderBook, bidOwner2, &OrderBook::addBidLimitOrder,
+                     uint256_t("100"), uint256_t("10"));
+    sdk.callFunction(orderBook, askOwner1, &OrderBook::addAskLimitOrder,
+                     uint256_t("100"), uint256_t("20"));
+    sdk.callFunction(orderBook, askOwner2, &OrderBook::addAskLimitOrder,
+                     uint256_t("100"), uint256_t("20"));
 
     auto asks = sdk.callViewFunction(orderBook, &OrderBook::getAsks);
     auto bids = sdk.callViewFunction(orderBook, &OrderBook::getBids);
@@ -450,13 +403,16 @@ namespace TORDERBOOK {
     const uint256_t bidId2 = std::get<0>(bids[1]);
     REQUIRE(askId1 != askId2);
     REQUIRE(bidId1 != bidId2);
-    // Price/time priority with the sequential ID tie break: within each pair
-    // the earlier identity is ordered first.
-    REQUIRE(askId1 < askId2);
-    REQUIRE(bidId1 < bidId2);
-    // Each pair was created in one block, so each pair shares one timestamp.
-    REQUIRE(std::get<1>(asks[0]) == std::get<1>(asks[1]));
-    REQUIRE(std::get<1>(bids[0]) == std::get<1>(bids[1]));
+    // Price/time priority: at equal price the earlier timestamp is ordered
+    // first, and the lower sequential ID resolves an equal timestamp.
+    const uint64_t askTimestamp1 = std::get<1>(asks[0]);
+    const uint64_t askTimestamp2 = std::get<1>(asks[1]);
+    const uint64_t bidTimestamp1 = std::get<1>(bids[0]);
+    const uint64_t bidTimestamp2 = std::get<1>(bids[1]);
+    REQUIRE((askTimestamp1 < askTimestamp2) ||
+            (askTimestamp1 == askTimestamp2 && askId1 < askId2));
+    REQUIRE((bidTimestamp1 < bidTimestamp2) ||
+            (bidTimestamp1 == bidTimestamp2 && bidId1 < bidId2));
     // Record which owner each sequential ID received. Same-block transaction
     // execution order is not the argument order, so the owner must be read
     // back from the resting book rather than inferred from creation order.
@@ -1188,5 +1144,95 @@ namespace TORDERBOOK {
     REQUIRE(afterBook != Address());
     REQUIRE(afterBook != validBook);
     REQUIRE(sdk.callViewFunction(afterBook, &OrderBook::getLotSize) == Utils::exp10<uint256_t>(14));
+  }
+
+  TEST_CASE("OrderBook returned timestamps match finalized block microseconds",
+            "[contract][orderbook][orderbook-timestamp-units]") {
+    const std::string dumpPath = testDumpPath + "/testOrderBookTimestampUnits";
+    TestAccount maker = TestAccount::newRandomAccount();
+    std::vector<TestAccount> participants = { maker };
+    SDKTestSuite sdk = SDKTestSuite::createNewEnvironment(dumpPath, participants);
+
+    Address tokenA = sdk.deployContract<ERC20>(std::string("A_Token"), std::string("TKN_A"),
+                                               uint8_t(18), uint256_t("10000000000000000000000"));
+    Address tokenB = sdk.deployContract<ERC20>(std::string("B_Token"), std::string("TKN_B"),
+                                               uint8_t(18), uint256_t("10000000000000000000000"));
+    uint8_t decA = sdk.callViewFunction(tokenA, &ERC20::decimals);
+    uint8_t decB = sdk.callViewFunction(tokenB, &ERC20::decimals);
+    Address orderBook = sdk.deployContract<OrderBook>(tokenA, std::string("A_Token"), decA,
+                                                      tokenB, std::string("B_Token"), decB);
+
+    const uint256_t funding = uint256_t("100000000000000000000");
+    sdk.callFunction(tokenA, &ERC20::transfer, maker.address, funding);
+    sdk.callFunction(tokenB, &ERC20::transfer, maker.address, funding);
+    sdk.callFunction(tokenA, maker, &ERC20::approve, orderBook, funding);
+    sdk.callFunction(tokenB, maker, &ERC20::approve, orderBook, funding);
+
+    // A bid at price 10 and an ask at price 20 do not cross, so both rest and
+    // each creation transaction keeps its own finalized-block timestamp.
+    const Hash bidTx = sdk.callFunction(orderBook, maker, &OrderBook::addBidLimitOrder,
+                                        uint256_t("100"), uint256_t("10"));
+    const Hash askTx = sdk.callFunction(orderBook, maker, &OrderBook::addAskLimitOrder,
+                                        uint256_t("100"), uint256_t("20"));
+
+    const uint64_t bidTimestamp =
+      sdk.getBlock(sdk.getTx(bidTx).blockHeight, nullptr)->getTimestamp();
+    const uint64_t askTimestamp =
+      sdk.getBlock(sdk.getTx(askTx).blockHeight, nullptr)->getTimestamp();
+    // Native block time is epoch microseconds. A milliseconds interpretation
+    // would be roughly three orders of magnitude smaller than this bound.
+    REQUIRE(bidTimestamp > uint64_t(1000000000000000));
+    REQUIRE(askTimestamp > uint64_t(1000000000000000));
+
+    const auto bids = sdk.callViewFunction(orderBook, &OrderBook::getBids);
+    const auto asks = sdk.callViewFunction(orderBook, &OrderBook::getAsks);
+    REQUIRE(bids.size() == 1);
+    REQUIRE(asks.size() == 1);
+    REQUIRE(std::get<1>(bids[0]) == bidTimestamp);
+    REQUIRE(std::get<1>(asks[0]) == askTimestamp);
+
+    const Order firstBid = sdk.callViewFunction(orderBook, &OrderBook::getFirstBid);
+    const Order firstAsk = sdk.callViewFunction(orderBook, &OrderBook::getFirstAsk);
+    REQUIRE(std::get<1>(firstBid) == bidTimestamp);
+    REQUIRE(std::get<1>(firstAsk) == askTimestamp);
+
+    const auto userOrders =
+      sdk.callViewFunction(orderBook, &OrderBook::getUserOrders, maker.address);
+    const auto& userBids = std::get<0>(userOrders);
+    const auto& userAsks = std::get<1>(userOrders);
+    REQUIRE(userBids.size() == 1);
+    REQUIRE(userAsks.size() == 1);
+    REQUIRE(std::get<1>(userBids[0]) == bidTimestamp);
+    REQUIRE(std::get<1>(userAsks[0]) == askTimestamp);
+  }
+
+  TEST_CASE("OrderBook header documents microsecond timestamps",
+            "[contract][orderbook][orderbook-timestamp-units]") {
+    // Locate the checked-out header from this source file's own path so the
+    // regression reads the exact tree under test, not an installed copy.
+    std::filesystem::path sourceRoot = std::filesystem::path(__FILE__).parent_path();
+    std::filesystem::path headerPath;
+    for (int depth = 0; depth < 12; ++depth) {
+      const auto candidate =
+        sourceRoot / "src/contract/templates/orderbook/orderbook.h";
+      if (std::filesystem::exists(candidate)) {
+        headerPath = candidate;
+        break;
+      }
+      if (!sourceRoot.has_parent_path() || sourceRoot.parent_path() == sourceRoot) break;
+      sourceRoot = sourceRoot.parent_path();
+    }
+    REQUIRE_FALSE(headerPath.empty());
+    std::ifstream headerStream(headerPath);
+    REQUIRE(headerStream.good());
+    const std::string header((std::istreambuf_iterator<char>(headerStream)),
+                             std::istreambuf_iterator<char>());
+    // The getter and both tuple field-1 comments must name microseconds, and
+    // the stale milliseconds claim must be gone.
+    REQUIRE(header.find("Get the current epoch timestamp, in microseconds.") !=
+            std::string::npos);
+    REQUIRE(header.find("The epoch timestamp of the order's creation, in microseconds.") !=
+            std::string::npos);
+    REQUIRE(header.find("in milliseconds") == std::string::npos);
   }
 }
