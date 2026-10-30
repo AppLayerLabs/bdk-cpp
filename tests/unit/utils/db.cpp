@@ -792,4 +792,167 @@ namespace TDB {
     DB db{dir.path()};
     CHECK(db.getLastByPrefix(Bytes{}).empty());
   }
+
+  /**
+   * Bounded regression for exact specific-key reads.
+   *
+   * The specific-key overload accepts complete logical keys, not prefixes.
+   * Baseline behavior seeks `pfx || key` and accepts every key that starts
+   * with it, so a request for `A` also returns `A\0` and `AB`. This oracle
+   * fails behaviorally on that baseline and passes only when each unique
+   * requested key is matched byte-for-byte. The empty-list all-keys scan is
+   * pinned as a positive control: it must keep returning every entry under the
+   * prefix in lexicographic order.
+   */
+  TEST_CASE("DB specific-key getBatch returns only exact requested keys", "[unit][utils][db][db-specific-key-exactness]") {
+    const Bytes pfx{0x00, 0x00};
+    const Bytes adjacentPfx{0x00, 0x01};
+
+    // Fixed literal keys: A, A-NUL and AB all share the leading A byte.
+    const Bytes keyA = StrConv::stringToBytes("A");
+    const Bytes keyANul{0x41, 0x00};
+    const Bytes keyAB = StrConv::stringToBytes("AB");
+    const Bytes keyMissing = StrConv::stringToBytes("Z");
+    const Bytes valueA = StrConv::stringToBytes("value-A");
+    const Bytes valueANul = StrConv::stringToBytes("value-A-nul");
+    const Bytes valueAB = StrConv::stringToBytes("value-AB");
+    const Bytes valueAdjacent = StrConv::stringToBytes("value-adjacent-A");
+
+    ScopedDbDir dir("db-specific-key-exactness");
+    DB db{dir.path()};
+
+    DBBatch puts;
+    puts.push_back(keyA, valueA, pfx);
+    puts.push_back(keyANul, valueANul, pfx);
+    puts.push_back(keyAB, valueAB, pfx);
+    // Adjacent-prefix control: the same logical key under a different prefix.
+    puts.push_back(DBEntry(withPrefix(adjacentPfx, keyA), valueAdjacent));
+    REQUIRE(db.putBatch(puts));
+
+    SECTION("single requested key A is exact") {
+      const std::vector<DBEntry> got = db.getBatch(pfx, {keyA});
+      // Baseline prefix matching returns A, A-NUL and AB here.
+      REQUIRE(got.size() == 1);
+      CHECK(got[0].key == keyA);
+      CHECK(got[0].value == valueA);
+    }
+
+    SECTION("duplicate requested A is returned once") {
+      const std::vector<DBEntry> got = db.getBatch(pfx, {keyA, keyA, keyA});
+      REQUIRE(got.size() == 1);
+      CHECK(got[0].key == keyA);
+      CHECK(got[0].value == valueA);
+    }
+
+    SECTION("missing key contributes nothing") {
+      const std::vector<DBEntry> got = db.getBatch(pfx, {keyA, keyMissing});
+      REQUIRE(got.size() == 1);
+      CHECK(got[0].key == keyA);
+      CHECK(got[0].value == valueA);
+    }
+
+    SECTION("multiple exact requested keys exclude extension keys") {
+      const std::vector<DBEntry> got = db.getBatch(pfx, {keyA, keyAB});
+      REQUIRE(got.size() == 2);
+      std::map<Bytes, Bytes> byKey;
+      for (const DBEntry& entry : got) byKey[entry.key] = entry.value;
+      CHECK(byKey.size() == got.size());
+      CHECK(byKey.count(keyA) == 1);
+      CHECK(byKey[keyA] == valueA);
+      CHECK(byKey.count(keyAB) == 1);
+      CHECK(byKey[keyAB] == valueAB);
+      CHECK(byKey.count(keyANul) == 0);
+    }
+
+    SECTION("adjacent prefix key is not returned") {
+      const std::vector<DBEntry> got = db.getBatch(pfx, {keyA});
+      REQUIRE(got.size() == 1);
+      CHECK(got[0].value == valueA);
+      const std::vector<DBEntry> adjacent = db.getBatch(adjacentPfx, {keyA});
+      REQUIRE(adjacent.size() == 1);
+      CHECK(adjacent[0].key == keyA);
+      CHECK(adjacent[0].value == valueAdjacent);
+    }
+
+    SECTION("all-keys scan keeps lexicographic order") {
+      const std::vector<DBEntry> all = db.getBatch(pfx);
+      REQUIRE(all.size() == 3);
+      CHECK(all[0].key == keyA);
+      CHECK(all[1].key == keyANul);
+      CHECK(all[2].key == keyAB);
+      CHECK(all[0].value == valueA);
+      CHECK(all[1].value == valueANul);
+      CHECK(all[2].value == valueAB);
+    }
+
+    SECTION("specific-key iterator failure is propagated") {
+      bool threw = false;
+      std::string message;
+      {
+        DB::StatusInjection injection(
+          db, "getBatch specific-key scan", rocksdb::Status::IOError("injected-specific-key-error")
+        );
+        try {
+          (void)db.getBatch(pfx, {keyA});
+        } catch (const std::exception& ex) {
+          threw = true;
+          message = ex.what();
+        }
+      }
+      CHECK(threw);
+      CHECK(message.find("getBatch specific-key scan") != std::string::npos);
+      CHECK(message.find("injected-specific-key-error") != std::string::npos);
+    }
+  }
+
+  /**
+   * Bounded negative oracle for exact specific-key reads.
+   *
+   * The exactness guard (it->key() != fullKeySlice) is only reachable when an
+   * absent requested key seeks onto a longer stored extension. The fixture
+   * stores A (0x41), A-NUL (0x41 0x00) and AB (0x41 0x42) under the same
+   * prefix, so requesting AA (0x41 0x41) or 0x41 0x01 lands Seek on AB. The
+   * request must be rejected instead of returning AB as if it were an exact
+   * match. Baseline prefix matching already fails the mixed request below
+   * because it over-returns A's extensions; the extension-only requests
+   * additionally pin the equality-rejection branch itself, so deleting that
+   * guard cannot pass this case.
+   */
+  TEST_CASE("DB specific-key getBatch rejects longer extension at seek landing", "[unit][utils][db][db-specific-key-exactness-extension-reject]") {
+    const Bytes pfx{0x00, 0x00};
+    const Bytes adjacentPfx{0x00, 0x01};
+
+    // Fixed literal keys: A, A-NUL and AB all share the leading A byte.
+    const Bytes keyA = StrConv::stringToBytes("A");
+    const Bytes keyANul{0x41, 0x00};
+    const Bytes keyAB = StrConv::stringToBytes("AB");
+    // Both sort after A-NUL and before AB, so Seek lands on AB.
+    const Bytes keyAA{0x41, 0x41};
+    const Bytes keyA01{0x41, 0x01};
+    const Bytes valueA = StrConv::stringToBytes("value-A");
+    const Bytes valueANul = StrConv::stringToBytes("value-A-nul");
+    const Bytes valueAB = StrConv::stringToBytes("value-AB");
+
+    ScopedDbDir dir("db-specific-key-extension-reject");
+    DB db{dir.path()};
+
+    DBBatch puts;
+    puts.push_back(keyA, valueA, pfx);
+    puts.push_back(keyANul, valueANul, pfx);
+    puts.push_back(keyAB, valueAB, pfx);
+    // Adjacent-prefix control: the same logical key under a different prefix.
+    puts.push_back(DBEntry(withPrefix(adjacentPfx, keyA), StrConv::stringToBytes("value-adjacent-A")));
+    REQUIRE(db.putBatch(puts));
+
+    // Seek(pfx || AA) lands on pfx || AB, which is a longer extension, not an
+    // exact match for AA.
+    CHECK(db.getBatch(pfx, {keyAA}).empty());
+    // Seek(pfx || 0x41 0x01) also lands on pfx || AB; it must be rejected too.
+    CHECK(db.getBatch(pfx, {keyA01}).empty());
+    // Mixing an existing exact key with an absent extension returns only A.
+    const std::vector<DBEntry> mixed = db.getBatch(pfx, {keyA, keyAA});
+    REQUIRE(mixed.size() == 1);
+    CHECK(mixed[0].key == keyA);
+    CHECK(mixed[0].value == valueA);
+  }
 }

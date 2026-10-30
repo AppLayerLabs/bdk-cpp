@@ -12,6 +12,7 @@ See the LICENSE.txt file in the project root for more information.
 #include <system_error>
 #include <atomic>
 #include <mutex>
+#include <set>
 #include <utility>
 
 namespace {
@@ -243,17 +244,29 @@ std::vector<DBEntry> DB::getBatch(
     it.reset();
     return ret;
   }
-  // Search for specific entries from keys
-  for (const auto& key : keys) {
-    Bytes newPfx = bytesPfx;
-    Utils::appendBytes(newPfx, key);
-    rocksdb::Slice newPfxSlice(reinterpret_cast<const char*>(newPfx.data()), newPfx.size());
-    for (it->Seek(newPfxSlice); it->Valid() && it->key().starts_with(newPfxSlice); it->Next()) {
-      auto keySlice = it->key();
-      keySlice.remove_prefix(bytesPfx.size());
-      ret.emplace_back(Bytes(keySlice.data(), keySlice.data() + keySlice.size()), Bytes(it->value().data(), it->value().data() + it->value().size()));
-    }
+  // Search for specific entries from keys.
+  //
+  // A requested key is a complete logical key, not a prefix. After seeking to
+  // `bytesPfx || key`, only a byte-identical full key is accepted, so asking
+  // for `A` cannot return `AB`, `A\0` or any other extension.
+  //
+  // Duplicate requests are deduplicated: each unique requested key is looked
+  // up once and contributes at most one entry. Visiting the unique keys in
+  // lexicographic order keeps the result deterministic.
+  const std::set<Bytes> uniqueKeys(keys.begin(), keys.end());
+  for (const auto& key : uniqueKeys) {
+    Bytes fullKey = bytesPfx;
+    Utils::appendBytes(fullKey, key);
+    rocksdb::Slice fullKeySlice(reinterpret_cast<const char*>(fullKey.data()), fullKey.size());
+    it->Seek(fullKeySlice);
     this->checkIteratorStatus("getBatch specific-key scan", *it);
+    if (!it->Valid()) continue;
+    // Complete byte equality after the common prefix: extension keys are not
+    // exact matches for the requested full key.
+    if (it->key() != fullKeySlice) continue;
+    auto keySlice = it->key();
+    keySlice.remove_prefix(bytesPfx.size());
+    ret.emplace_back(Bytes(keySlice.data(), keySlice.data() + keySlice.size()), Bytes(it->value().data(), it->value().data() + it->value().size()));
   }
   it.reset();
   return ret;

@@ -431,10 +431,17 @@ class DB {
     bool putBatch(const DBBatch& batch);
 
     /**
-     * Get all entries from a given prefix.
+     * Get entries from a given prefix.
+     *
+     * With an empty `keys` list every entry under `bytesPfx` is returned in
+     * lexicographic order. With a nonempty `keys` list each requested key is a
+     * complete logical key (WITHOUT the prefix) and must match byte-for-byte:
+     * a request for `A` never returns `AB`, `A\0` or any other extension.
+     * Duplicate requested keys are deduplicated, so each unique existing key is
+     * returned at most once; unique keys are visited in lexicographic order.
      * @param bytesPfx The prefix to search for.
-     * @param keys (optional) A list of keys to search for, WITHOUT the prefixes. Defaults to an empty list.
-     * @return A list of found entries.
+     * @param keys (optional) Complete logical keys to search for, WITHOUT the prefixes. Defaults to an empty list (all keys under the prefix).
+     * @return A list of found entries, with keys WITHOUT the prefix.
      * @throw DynamicException if the iterator reports a read failure.
      */
     std::vector<DBEntry> getBatch(
