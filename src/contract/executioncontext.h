@@ -176,6 +176,21 @@ public:
     transientFaultPoint_.store(0, std::memory_order_relaxed);
   }
 
+  // Native publication allocation/journal failures use the same deterministic
+  // seam. Each armed point is consumed by the next matching step, so one
+  // bounded regression can prove addContract's strong exception guarantee.
+  enum class PublicationFaultPoint {
+    None = 0, EraseRecord = 1, MissingAccount = 2, NonceJournal = 3, ContractTypeJournal = 4
+  };
+
+  void armPublicationFault(PublicationFaultPoint point) const noexcept {
+    publicationFaultPoint_.store(static_cast<int>(point), std::memory_order_relaxed);
+  }
+
+  void clearPublicationFaultInjection() const noexcept {
+    publicationFaultPoint_.store(0, std::memory_order_relaxed);
+  }
+
   void requireMutable() const {
     capability_->requireMutable();
   }
@@ -233,6 +248,7 @@ private:
   OriginalStorage originalStorage_;
   mutable std::atomic<bool> storageFault_{false};
   mutable std::atomic<int> storageFaultPoint_{0};
+  mutable std::atomic<int> publicationFaultPoint_{0};
 
   bool consumeStorageFault(StorageFaultPoint point) const noexcept {
     int expected = static_cast<int>(point);
@@ -242,6 +258,11 @@ private:
   bool consumeTransientFault(TransientFaultPoint point) const noexcept {
     int expected = static_cast<int>(point);
     return transientFaultPoint_.compare_exchange_strong(expected, 0, std::memory_order_relaxed);
+  }
+
+  bool consumePublicationFault(PublicationFaultPoint point) const noexcept {
+    int expected = static_cast<int>(point);
+    return publicationFaultPoint_.compare_exchange_strong(expected, 0, std::memory_order_relaxed);
   }
 
   std::stack<transactional::AnyTransactional> transactions_;

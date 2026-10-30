@@ -11,6 +11,8 @@ See the LICENSE.txt file in the project root for more information.
 
 #include "bytes/hex.h"
 
+#include <new>
+
 namespace TExecutionContextFixtures {
   // Complete, explicitly neutral builder used by fixtures that do not assert
   // any particular environment value.
@@ -22,6 +24,114 @@ namespace TExecutionContextFixtures {
       .blockGasLimit(0).blockNumber(0).blockTimestamp(0).txIndex(0)
       .blockCoinbase(Address{}).txOrigin(Address{})
       .blockHash(Hash{}).txHash(Hash{}).chainId(uint256_t(0)).txGasPrice(uint256_t(0));
+  }
+}
+
+namespace TPublicationJournal {
+  // Dependent feature detection keeps this translation unit byte-identical
+  // against the earlier baseline, which has no publication fault seam.
+  template<typename Context>
+  concept HasPublicationFaultHooks = requires { typename Context::PublicationFaultPoint; };
+
+  template<typename Context>
+  void armPublicationFault(const Context& context, int point) {
+    if constexpr (HasPublicationFaultHooks<Context>) {
+      using Point = typename Context::PublicationFaultPoint;
+      context.armPublicationFault(static_cast<Point>(point));
+    }
+  }
+
+  constexpr int eraseRecordFault = 1;
+  constexpr int missingAccountFault = 2;
+  constexpr int nonceJournalFault = 3;
+  constexpr int contractTypeJournalFault = 4;
+
+  struct LifetimeProbe : BaseContract {
+    LifetimeProbe(const Address& address, int& destroyed)
+      : BaseContract("PublicationLifetimeProbe", address, Address{}, uint64_t(1)), destroyed_(destroyed) {}
+    ~LifetimeProbe() override { ++destroyed_; }
+    int& destroyed_;
+  };
+}
+
+TEST_CASE("Native publication erase record preserves a later occupant at the same address",
+          "[unit][contract][native-publication-journal][native-publication-journal-ownership]") {
+  using namespace TPublicationJournal;
+  ExecutionContext::Accounts accounts;
+  ExecutionContext::Storage storage;
+  ExecutionContext::Contracts contracts;
+  ExecutionContext::EVMContracts code;
+  const Address address = bytes::hex("0x93000000000000000000000000000000000000a1");
+  auto context = TExecutionContextFixtures::neutral(accounts, storage, contracts, code).build();
+
+  int originalDestroyed = 0;
+  int replacementDestroyed = 0;
+  {
+    auto outer = context.checkpoint();
+    context.addContract(address, std::make_unique<LifetimeProbe>(address, originalDestroyed));
+    REQUIRE(contracts.contains(address));
+    REQUIRE(accounts.contains(address));
+
+    // Replace the occupant while the first publication's erase record is live.
+    auto published = std::move(contracts.at(address));
+    contracts.erase(address);
+    auto replacement = std::make_unique<LifetimeProbe>(address, replacementDestroyed);
+    BaseContract* const replacementPtr = replacement.get();
+    contracts.emplace(address, std::move(replacement));
+
+    outer.revert();
+
+    // The earlier publication must erase only its own object, never this one.
+    REQUIRE(contracts.contains(address));
+    REQUIRE(contracts.at(address).get() == replacementPtr);
+    REQUIRE(replacementDestroyed == 0);
+    REQUIRE(published.get() != nullptr);
+    published.reset();
+    REQUIRE(originalDestroyed == 1);
+    REQUIRE(replacementDestroyed == 0);
+  }
+  REQUIRE(contracts.contains(address));
+  REQUIRE(replacementDestroyed == 0);
+  contracts.clear();
+  REQUIRE(replacementDestroyed == 1);
+}
+
+TEST_CASE("Native publication failure matrix restores map and account state",
+          "[unit][contract][native-publication-journal][native-publication-journal-exception-matrix]") {
+  using namespace TPublicationJournal;
+  if constexpr (!HasPublicationFaultHooks<ExecutionContext>) {
+    SUCCEED("baseline has no publication fault-injection seam");
+    return;
+  }
+
+  const int points[] = {eraseRecordFault, missingAccountFault, nonceJournalFault, contractTypeJournalFault};
+  for (const int point : points) {
+    ExecutionContext::Accounts accounts;
+    ExecutionContext::Storage storage;
+    ExecutionContext::Contracts contracts;
+    ExecutionContext::EVMContracts code;
+    const Address address = bytes::hex("0x93000000000000000000000000000000000000b1");
+    auto context = TExecutionContextFixtures::neutral(accounts, storage, contracts, code).build();
+    auto outer = context.checkpoint();
+
+    armPublicationFault(context, point);
+    CHECK_THROWS_AS(context.addContract(address,
+        std::make_unique<BaseContract>("PublicationFault", address, Address{}, uint64_t(1))), std::bad_alloc);
+
+    // Strong exception guarantee: no partial map or account publication.
+    CHECK_FALSE(contracts.contains(address));
+    CHECK_FALSE(accounts.contains(address));
+
+    // The armed point was consumed; the identical publication now succeeds.
+    context.addContract(address, std::make_unique<BaseContract>("PublicationFault", address, Address{}, uint64_t(1)));
+    CHECK(contracts.contains(address));
+    CHECK(accounts.contains(address));
+    CHECK(accounts.at(address)->nonce == uint64_t(1));
+    CHECK(accounts.at(address)->contractType == ContractType::CPP);
+
+    outer.revert();
+    CHECK_FALSE(contracts.contains(address));
+    CHECK_FALSE(accounts.contains(address));
   }
 }
 

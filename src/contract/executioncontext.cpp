@@ -20,6 +20,9 @@ ExecutionContext::AccountView ExecutionContext::getAccount(View<Address> account
 
 ExecutionContext::AccountPointer ExecutionContext::createAccount(View<Address> accountAddress) {
   requireMutable();
+  if (consumePublicationFault(PublicationFaultPoint::MissingAccount)) {
+    throw std::bad_alloc();
+  }
   const Address address(accountAddress);
   const auto [it, inserted] = accounts_.try_emplace(address);
   if (inserted) {
@@ -102,13 +105,22 @@ void ExecutionContext::addContract(View<Address> address, std::unique_ptr<BaseCo
     throw DynamicException("contract already exists");
   }
 
+  // Queue the self-cleaning erase record immediately after publication, before
+  // capability binding, account lookup or any field-journal allocation. The
+  // record is identity-scoped, so it never destroys a later occupant.
   try {
-    iterator->second->bindExecutionCapability(capability_);
     notifyNewContract(iterator->first, iterator->second.get());
   } catch (...) {
-    contracts_.erase(address);
+    // The record is either fully queued or already rolled itself back; this
+    // fallback covers an installation failure before any record is live.
+    const auto it = contracts_.find(address);
+    if (it != contracts_.end()) {
+      contracts_.erase(it);
+    }
     throw;
   }
+
+  iterator->second->bindExecutionCapability(capability_);
 
   auto account = createAccount(address);
   account.setNonce(1);
@@ -118,11 +130,20 @@ void ExecutionContext::addContract(View<Address> address, std::unique_ptr<BaseCo
 
 void ExecutionContext::notifyNewContract(View<Address> address, BaseContract* contract) {
   requireMutable();
-  using ContractsTuple = std::tuple<ExecutionContext::Contracts&, std::vector<std::pair<Address, BaseContract*>>&>;
+  if (consumePublicationFault(PublicationFaultPoint::EraseRecord)) {
+    throw std::bad_alloc();
+  }
 
-  transactions_.push(transactional::AnyTransactional(transactional::BasicTransactional(contracts_, [contractAddress = Address(address)] (auto& contracts) {
-    contracts.erase(contractAddress);
-  })));
+  const Address contractAddress(address);
+  auto undo = transactional::BasicTransactional(contracts_, [contractAddress, contract] (auto& contracts) {
+    const auto it = contracts.find(contractAddress);
+    // Erase only the object this record was installed for. A later occupant of
+    // the same address must survive the rollback of the earlier publication.
+    if (it != contracts.end() && it->second.get() == contract) {
+      contracts.erase(it);
+    }
+  });
+  transactions_.push(transactional::AnyTransactional(std::move(undo)));
 }
 
 void ExecutionContext::transferBalance(View<Address> fromAddress, View<Address> toAddress, const uint256_t& amount) {
@@ -385,6 +406,9 @@ void ExecutionContext::AccountPointer::setBalance(const uint256_t& amount) {
 
 void ExecutionContext::AccountPointer::setNonce(uint64_t nonce) {
   context_.requireMutable();
+  if (context_.consumePublicationFault(ExecutionContext::PublicationFaultPoint::NonceJournal)) {
+    throw std::bad_alloc();
+  }
   context_.transactions_.push(transactional::AnyTransactional(transactional::copy(account_.nonce)));
   account_.nonce = nonce;
 }
@@ -399,6 +423,9 @@ void ExecutionContext::AccountPointer::setCode(std::shared_ptr<Bytes> code, cons
 
 void ExecutionContext::AccountPointer::setContractType(ContractType type) {
   context_.requireMutable();
+  if (context_.consumePublicationFault(ExecutionContext::PublicationFaultPoint::ContractTypeJournal)) {
+    throw std::bad_alloc();
+  }
   context_.transactions_.push(transactional::AnyTransactional(transactional::copy(account_.contractType)));
   account_.contractType = type;
 }
