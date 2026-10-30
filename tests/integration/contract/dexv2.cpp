@@ -1936,5 +1936,715 @@ namespace TDEXV2 {
       );
     }
   }
+
+  namespace {
+
+    struct LiquidityMinContext {
+      Address tokenA;
+      Address tokenB;
+      Address factory;
+      Address router;
+      Address owner;
+      uint256_t deadline;
+    };
+
+    LiquidityMinContext deployLiquidityMinContext(SDKTestSuite& sdk, bool withPair) {
+      LiquidityMinContext context;
+      context.tokenA = sdk.deployContract<ERC20>(
+        std::string("LiquidityMinTokenA"), std::string("LMA"), uint8_t(18),
+        uint256_t("1000000000000000000000000")
+      );
+      context.tokenB = sdk.deployContract<ERC20>(
+        std::string("LiquidityMinTokenB"), std::string("LMB"), uint8_t(18),
+        uint256_t("1000000000000000000000000")
+      );
+      Address wrapped = sdk.deployContract<NativeWrapper>(
+        std::string("WSPARQ"), std::string("WSPARQ"), uint8_t(18)
+      );
+      context.factory = sdk.deployContract<DEXV2Factory>(Address());
+      context.router = sdk.deployContract<DEXV2Router02>(context.factory, wrapped);
+      context.owner = sdk.getChainOwnerAccount().address;
+      context.deadline = std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::system_clock::now().time_since_epoch()
+      ).count() + 60000000;
+      sdk.callFunction(
+        context.tokenA, &ERC20::approve, context.router,
+        uint256_t("1000000000000000000000000")
+      );
+      sdk.callFunction(
+        context.tokenB, &ERC20::approve, context.router,
+        uint256_t("1000000000000000000000000")
+      );
+      if (withPair) {
+        sdk.callFunction(
+          context.factory, &DEXV2Factory::createPair, context.tokenA, context.tokenB
+        );
+      }
+      return context;
+    }
+
+    struct LiquidityMinTokenSnapshot {
+      uint256_t ownerTokenA;
+      uint256_t ownerTokenB;
+      std::size_t tokenAEvents;
+      std::size_t tokenBEvents;
+    };
+
+    LiquidityMinTokenSnapshot snapshotLiquidityMinTokens(
+      SDKTestSuite& sdk, const LiquidityMinContext& context
+    ) {
+      LiquidityMinTokenSnapshot snapshot;
+      snapshot.ownerTokenA = sdk.callViewFunction(
+        context.tokenA, &ERC20::balanceOf, context.owner
+      );
+      snapshot.ownerTokenB = sdk.callViewFunction(
+        context.tokenB, &ERC20::balanceOf, context.owner
+      );
+      snapshot.tokenAEvents = sdk.getEventsEmittedByAddress<ERC20>(
+        context.tokenA, &ERC20::Transfer
+      ).size();
+      snapshot.tokenBEvents = sdk.getEventsEmittedByAddress<ERC20>(
+        context.tokenB, &ERC20::Transfer
+      ).size();
+      return snapshot;
+    }
+
+    void requireLiquidityMinTokens(
+      SDKTestSuite& sdk, const LiquidityMinContext& context,
+      const LiquidityMinTokenSnapshot& expected
+    ) {
+      REQUIRE(
+        sdk.callViewFunction(context.tokenA, &ERC20::balanceOf, context.owner)
+          == expected.ownerTokenA
+      );
+      REQUIRE(
+        sdk.callViewFunction(context.tokenB, &ERC20::balanceOf, context.owner)
+          == expected.ownerTokenB
+      );
+      REQUIRE(
+        sdk.getEventsEmittedByAddress<ERC20>(context.tokenA, &ERC20::Transfer).size()
+          == expected.tokenAEvents
+      );
+      REQUIRE(
+        sdk.getEventsEmittedByAddress<ERC20>(context.tokenB, &ERC20::Transfer).size()
+          == expected.tokenBEvents
+      );
+    }
+
+    struct LiquidityMinPairSnapshot {
+      uint256_t ownerTokenA;
+      uint256_t ownerTokenB;
+      uint256_t pairTokenA;
+      uint256_t pairTokenB;
+      uint256_t reserve0;
+      uint256_t reserve1;
+      uint256_t totalSupply;
+      uint256_t ownerLp;
+      std::size_t tokenAEvents;
+      std::size_t tokenBEvents;
+      std::size_t pairEvents;
+    };
+
+    LiquidityMinPairSnapshot snapshotLiquidityMinPair(
+      SDKTestSuite& sdk, const LiquidityMinContext& context, const Address& pair
+    ) {
+      LiquidityMinPairSnapshot snapshot;
+      snapshot.ownerTokenA = sdk.callViewFunction(
+        context.tokenA, &ERC20::balanceOf, context.owner
+      );
+      snapshot.ownerTokenB = sdk.callViewFunction(
+        context.tokenB, &ERC20::balanceOf, context.owner
+      );
+      snapshot.pairTokenA = sdk.callViewFunction(
+        context.tokenA, &ERC20::balanceOf, pair
+      );
+      snapshot.pairTokenB = sdk.callViewFunction(
+        context.tokenB, &ERC20::balanceOf, pair
+      );
+      std::tuple<uint256_t, uint256_t, uint256_t> reserves =
+        sdk.callViewFunction(pair, &DEXV2Pair::getReserves);
+      snapshot.reserve0 = std::get<0>(reserves);
+      snapshot.reserve1 = std::get<1>(reserves);
+      snapshot.totalSupply = sdk.callViewFunction(pair, &ERC20::totalSupply);
+      snapshot.ownerLp = sdk.callViewFunction(pair, &ERC20::balanceOf, context.owner);
+      snapshot.tokenAEvents = sdk.getEventsEmittedByAddress<ERC20>(
+        context.tokenA, &ERC20::Transfer
+      ).size();
+      snapshot.tokenBEvents = sdk.getEventsEmittedByAddress<ERC20>(
+        context.tokenB, &ERC20::Transfer
+      ).size();
+      snapshot.pairEvents = sdk.getEventsEmittedByAddress<ERC20>(
+        pair, &ERC20::Transfer
+      ).size();
+      return snapshot;
+    }
+
+    void requireLiquidityMinPair(
+      SDKTestSuite& sdk, const LiquidityMinContext& context, const Address& pair,
+      const LiquidityMinPairSnapshot& expected
+    ) {
+      REQUIRE(
+        sdk.callViewFunction(context.tokenA, &ERC20::balanceOf, context.owner)
+          == expected.ownerTokenA
+      );
+      REQUIRE(
+        sdk.callViewFunction(context.tokenB, &ERC20::balanceOf, context.owner)
+          == expected.ownerTokenB
+      );
+      REQUIRE(
+        sdk.callViewFunction(context.tokenA, &ERC20::balanceOf, pair)
+          == expected.pairTokenA
+      );
+      REQUIRE(
+        sdk.callViewFunction(context.tokenB, &ERC20::balanceOf, pair)
+          == expected.pairTokenB
+      );
+      std::tuple<uint256_t, uint256_t, uint256_t> reserves =
+        sdk.callViewFunction(pair, &DEXV2Pair::getReserves);
+      REQUIRE(std::get<0>(reserves) == expected.reserve0);
+      REQUIRE(std::get<1>(reserves) == expected.reserve1);
+      REQUIRE(sdk.callViewFunction(pair, &ERC20::totalSupply) == expected.totalSupply);
+      REQUIRE(
+        sdk.callViewFunction(pair, &ERC20::balanceOf, context.owner) == expected.ownerLp
+      );
+      REQUIRE(
+        sdk.getEventsEmittedByAddress<ERC20>(context.tokenA, &ERC20::Transfer).size()
+          == expected.tokenAEvents
+      );
+      REQUIRE(
+        sdk.getEventsEmittedByAddress<ERC20>(context.tokenB, &ERC20::Transfer).size()
+          == expected.tokenBEvents
+      );
+      REQUIRE(
+        sdk.getEventsEmittedByAddress<ERC20>(pair, &ERC20::Transfer).size()
+          == expected.pairEvents
+      );
+    }
+
+    template <typename Invoke>
+    void requireLiquidityMinRejection(const std::string& expected, Invoke&& invoke) {
+      bool rejected = false;
+      std::string rejection;
+      try {
+        invoke();
+      } catch (const std::exception& e) {
+        rejected = true;
+        rejection = e.what();
+      }
+      CAPTURE(expected, rejection);
+      REQUIRE(rejected);
+      REQUIRE(rejection.find(expected) != std::string::npos);
+    }
+
+    // Assert that an accepted add of `selected` on each side moved owner and
+    // pair state by exactly the minted liquidity, starting from `before`.
+    void requireLiquidityMinSettled(
+      SDKTestSuite& sdk, const LiquidityMinContext& context, const Address& pair,
+      const LiquidityMinPairSnapshot& before, const uint256_t& selected
+    ) {
+      const uint256_t expectedLiquidity =
+        selected * before.totalSupply / before.reserve0;
+      REQUIRE(expectedLiquidity == selected);
+      REQUIRE(
+        sdk.callViewFunction(context.tokenA, &ERC20::balanceOf, context.owner)
+          == before.ownerTokenA - selected
+      );
+      REQUIRE(
+        sdk.callViewFunction(context.tokenB, &ERC20::balanceOf, context.owner)
+          == before.ownerTokenB - selected
+      );
+      REQUIRE(
+        sdk.callViewFunction(pair, &ERC20::totalSupply)
+          == before.totalSupply + expectedLiquidity
+      );
+      REQUIRE(
+        sdk.callViewFunction(pair, &ERC20::balanceOf, context.owner)
+          == before.ownerLp + expectedLiquidity
+      );
+      std::tuple<uint256_t, uint256_t, uint256_t> reserves =
+        sdk.callViewFunction(pair, &DEXV2Pair::getReserves);
+      REQUIRE(std::get<0>(reserves) == before.reserve0 + selected);
+      REQUIRE(std::get<1>(reserves) == before.reserve1 + selected);
+      REQUIRE(
+        sdk.getEventsEmittedByAddress<ERC20>(context.tokenA, &ERC20::Transfer).size()
+          == before.tokenAEvents + 1
+      );
+      REQUIRE(
+        sdk.getEventsEmittedByAddress<ERC20>(context.tokenB, &ERC20::Transfer).size()
+          == before.tokenBEvents + 1
+      );
+    }
+
+    // Populated pair: seed equal reserves, then reject a minimum one unit above
+    // the selected amount, and replay at the exact selected amount and one unit
+    // below it; both accepted replays must settle the same selected amounts.
+    void runPopulatedLiquidityMinSection(
+      SDKTestSuite& sdk, const LiquidityMinContext& context,
+      const uint256_t& amountADesired, const uint256_t& amountBDesired,
+      const uint256_t& amountAMin, const uint256_t& amountBMin,
+      const uint256_t& relaxedAMin, const uint256_t& relaxedBMin,
+      const std::string& expected
+    ) {
+      const uint256_t seed("10000");
+      const uint256_t selected("1000");
+      sdk.callFunction(
+        context.router, &DEXV2Router02::addLiquidity,
+        context.tokenA, context.tokenB, seed, seed, uint256_t(0), uint256_t(0),
+        context.owner, context.deadline
+      );
+      const Address pair = sdk.callViewFunction(
+        context.factory, &DEXV2Factory::getPair, context.tokenA, context.tokenB
+      );
+      REQUIRE(pair != Address());
+      const LiquidityMinPairSnapshot before = snapshotLiquidityMinPair(sdk, context, pair);
+      REQUIRE(before.totalSupply == seed);
+      REQUIRE(before.ownerLp == seed - uint256_t(1000));
+
+      requireLiquidityMinRejection(expected, [&] {
+        sdk.callFunction(
+          context.router, &DEXV2Router02::addLiquidity,
+          context.tokenA, context.tokenB, amountADesired, amountBDesired,
+          amountAMin, amountBMin, context.owner, context.deadline
+        );
+      });
+      requireLiquidityMinPair(sdk, context, pair, before);
+
+      // Minimum equal to the selected amount must accept.
+      sdk.callFunction(
+        context.router, &DEXV2Router02::addLiquidity,
+        context.tokenA, context.tokenB, amountADesired, amountBDesired,
+        relaxedAMin, relaxedBMin, context.owner, context.deadline
+      );
+      requireLiquidityMinSettled(sdk, context, pair, before, selected);
+
+      // Minimum one unit below the selected amount must also accept.
+      const LiquidityMinPairSnapshot afterEqual =
+        snapshotLiquidityMinPair(sdk, context, pair);
+      sdk.callFunction(
+        context.router, &DEXV2Router02::addLiquidity,
+        context.tokenA, context.tokenB, amountADesired, amountBDesired,
+        selected - uint256_t(1), selected - uint256_t(1),
+        context.owner, context.deadline
+      );
+      requireLiquidityMinSettled(sdk, context, pair, afterEqual, selected);
+    }
+
+    // Pair absent: an accepted first-liquidity minimum must create exactly one
+    // pair and settle the full desired amounts, locking 1000 LP at zero.
+    void runFirstLiquidityAcceptance(
+      SDKTestSuite& sdk, const LiquidityMinContext& context,
+      const uint256_t& acceptAMin, const uint256_t& acceptBMin
+    ) {
+      const uint256_t seed("10000");
+      const LiquidityMinTokenSnapshot before = snapshotLiquidityMinTokens(sdk, context);
+      sdk.callFunction(
+        context.router, &DEXV2Router02::addLiquidity,
+        context.tokenA, context.tokenB, seed, seed, acceptAMin, acceptBMin,
+        context.owner, context.deadline
+      );
+      const Address pair = sdk.callViewFunction(
+        context.factory, &DEXV2Factory::getPair, context.tokenA, context.tokenB
+      );
+      REQUIRE(pair != Address());
+      REQUIRE(
+        sdk.callViewFunction(context.tokenA, &ERC20::balanceOf, context.owner)
+          == before.ownerTokenA - seed
+      );
+      REQUIRE(
+        sdk.callViewFunction(context.tokenB, &ERC20::balanceOf, context.owner)
+          == before.ownerTokenB - seed
+      );
+      std::tuple<uint256_t, uint256_t, uint256_t> reserves =
+        sdk.callViewFunction(pair, &DEXV2Pair::getReserves);
+      REQUIRE(std::get<0>(reserves) == seed);
+      REQUIRE(std::get<1>(reserves) == seed);
+      REQUIRE(sdk.callViewFunction(pair, &ERC20::totalSupply) == seed);
+      REQUIRE(
+        sdk.callViewFunction(pair, &ERC20::balanceOf, context.owner)
+          == seed - uint256_t(1000)
+      );
+      REQUIRE(
+        sdk.callViewFunction(
+          pair, &ERC20::balanceOf,
+          Address(Hex::toBytes("0x0000000000000000000000000000000000000000"))
+        ) == uint256_t(1000)
+      );
+      REQUIRE(
+        sdk.getEventsEmittedByAddress<ERC20>(context.tokenA, &ERC20::Transfer).size()
+          == before.tokenAEvents + 1
+      );
+      REQUIRE(
+        sdk.getEventsEmittedByAddress<ERC20>(context.tokenB, &ERC20::Transfer).size()
+          == before.tokenBEvents + 1
+      );
+    }
+
+    // Pair absent: a first-liquidity minimum one unit above the desired amount
+    // must reject before pair/token/LP effects commit; the equal minimum must
+    // create exactly one pair and settle.
+    void runFirstLiquidityMinSection(
+      SDKTestSuite& sdk, const LiquidityMinContext& context,
+      const uint256_t& amountAMin, const uint256_t& amountBMin,
+      const std::string& expected
+    ) {
+      const uint256_t seed("10000");
+      const LiquidityMinTokenSnapshot before = snapshotLiquidityMinTokens(sdk, context);
+      requireLiquidityMinRejection(expected, [&] {
+        sdk.callFunction(
+          context.router, &DEXV2Router02::addLiquidity,
+          context.tokenA, context.tokenB, seed, seed, amountAMin, amountBMin,
+          context.owner, context.deadline
+        );
+      });
+      REQUIRE(
+        sdk.callViewFunction(
+          context.factory, &DEXV2Factory::getPair, context.tokenA, context.tokenB
+        ) == Address()
+      );
+      requireLiquidityMinTokens(sdk, context, before);
+
+      runFirstLiquidityAcceptance(sdk, context, seed, seed);
+    }
+
+    // Pair exists but has never been seeded (factory-created, reserves 0/0):
+    // the reserveA==0 && reserveB==0 first-liquidity branch must enforce both
+    // literal minima before any token/LP effect, then accept equal and
+    // one-below minima and settle exactly.
+    void runZeroReserveLiquidityMinSection(
+      SDKTestSuite& sdk, const LiquidityMinContext& context,
+      const uint256_t& amountAMin, const uint256_t& amountBMin,
+      const std::string& expected
+    ) {
+      const uint256_t seed("10000");
+      const Address pair = sdk.callViewFunction(
+        context.factory, &DEXV2Factory::getPair, context.tokenA, context.tokenB
+      );
+      REQUIRE(pair != Address());
+      const LiquidityMinPairSnapshot before =
+        snapshotLiquidityMinPair(sdk, context, pair);
+      REQUIRE(before.reserve0 == 0);
+      REQUIRE(before.reserve1 == 0);
+      REQUIRE(before.totalSupply == 0);
+      REQUIRE(before.ownerLp == 0);
+
+      requireLiquidityMinRejection(expected, [&] {
+        sdk.callFunction(
+          context.router, &DEXV2Router02::addLiquidity,
+          context.tokenA, context.tokenB, seed, seed, amountAMin, amountBMin,
+          context.owner, context.deadline
+        );
+      });
+      // The factory pair must still exist with untouched reserves/supply.
+      REQUIRE(
+        sdk.callViewFunction(
+          context.factory, &DEXV2Factory::getPair, context.tokenA, context.tokenB
+        ) == pair
+      );
+      requireLiquidityMinPair(sdk, context, pair, before);
+      REQUIRE(
+        sdk.callViewFunction(
+          pair, &ERC20::balanceOf,
+          Address(Hex::toBytes("0x0000000000000000000000000000000000000000"))
+        ) == 0
+      );
+
+      // Minimum equal to the selected first-liquidity amount must accept.
+      const LiquidityMinPairSnapshot afterRejection =
+        snapshotLiquidityMinPair(sdk, context, pair);
+      sdk.callFunction(
+        context.router, &DEXV2Router02::addLiquidity,
+        context.tokenA, context.tokenB, seed, seed, seed, seed,
+        context.owner, context.deadline
+      );
+      REQUIRE(
+        sdk.callViewFunction(context.tokenA, &ERC20::balanceOf, context.owner)
+          == afterRejection.ownerTokenA - seed
+      );
+      REQUIRE(
+        sdk.callViewFunction(context.tokenB, &ERC20::balanceOf, context.owner)
+          == afterRejection.ownerTokenB - seed
+      );
+      std::tuple<uint256_t, uint256_t, uint256_t> reserves =
+        sdk.callViewFunction(pair, &DEXV2Pair::getReserves);
+      REQUIRE(std::get<0>(reserves) == seed);
+      REQUIRE(std::get<1>(reserves) == seed);
+      REQUIRE(sdk.callViewFunction(pair, &ERC20::totalSupply) == seed);
+      REQUIRE(
+        sdk.callViewFunction(pair, &ERC20::balanceOf, context.owner)
+          == seed - uint256_t(1000)
+      );
+      REQUIRE(
+        sdk.callViewFunction(
+          pair, &ERC20::balanceOf,
+          Address(Hex::toBytes("0x0000000000000000000000000000000000000000"))
+        ) == uint256_t(1000)
+      );
+      REQUIRE(
+        sdk.getEventsEmittedByAddress<ERC20>(context.tokenA, &ERC20::Transfer).size()
+          == afterRejection.tokenAEvents + 1
+      );
+      REQUIRE(
+        sdk.getEventsEmittedByAddress<ERC20>(context.tokenB, &ERC20::Transfer).size()
+          == afterRejection.tokenBEvents + 1
+      );
+
+      // Minimum one unit below the selected amount must also accept; the pair
+      // is now populated so the standard branch settles the same amounts.
+      const LiquidityMinPairSnapshot afterEqual =
+        snapshotLiquidityMinPair(sdk, context, pair);
+      sdk.callFunction(
+        context.router, &DEXV2Router02::addLiquidity,
+        context.tokenA, context.tokenB, seed, seed,
+        seed - uint256_t(1), seed - uint256_t(1),
+        context.owner, context.deadline
+      );
+      requireLiquidityMinSettled(sdk, context, pair, afterEqual, seed);
+    }
+
+    // First-mint boundary characterization: a factory-created pair with zero
+    // reserves is funded through the router at exact sqrt(a0*a1) boundaries.
+    void requireFirstMintRejected(
+      SDKTestSuite& sdk, const LiquidityMinContext& context,
+      const uint256_t& seedA, const uint256_t& seedB,
+      const std::string& expected
+    ) {
+      const Address pair = sdk.callViewFunction(
+        context.factory, &DEXV2Factory::getPair, context.tokenA, context.tokenB
+      );
+      REQUIRE(pair != Address());
+      const LiquidityMinPairSnapshot before =
+        snapshotLiquidityMinPair(sdk, context, pair);
+      REQUIRE(before.reserve0 == 0);
+      REQUIRE(before.reserve1 == 0);
+      REQUIRE(before.totalSupply == 0);
+
+      if (expected.empty()) {
+        // 999x999: sqrt(999*999) < MINIMUM_LIQUIDITY, so the checked uint256
+        // subtraction in DEXV2Pair::mint underflows instead of returning zero.
+        // The rejection must still roll the whole add back with no effects.
+        bool rejected = false;
+        try {
+          sdk.callFunction(
+            context.router, &DEXV2Router02::addLiquidity,
+            context.tokenA, context.tokenB, seedA, seedB,
+            uint256_t(0), uint256_t(0), context.owner, context.deadline
+          );
+        } catch (const std::exception&) {
+          rejected = true;
+        }
+        REQUIRE(rejected);
+      } else {
+        requireLiquidityMinRejection(expected, [&] {
+          sdk.callFunction(
+            context.router, &DEXV2Router02::addLiquidity,
+            context.tokenA, context.tokenB, seedA, seedB,
+            uint256_t(0), uint256_t(0), context.owner, context.deadline
+          );
+        });
+      }
+
+      requireLiquidityMinPair(sdk, context, pair, before);
+      REQUIRE(
+        sdk.callViewFunction(
+          pair, &ERC20::balanceOf,
+          Address(Hex::toBytes("0x0000000000000000000000000000000000000000"))
+        ) == 0
+      );
+    }
+
+    void requireFirstMintAccepted(
+      SDKTestSuite& sdk, const LiquidityMinContext& context,
+      const uint256_t& seedA, const uint256_t& seedB,
+      const uint256_t& expectedLiquidity
+    ) {
+      const Address pair = sdk.callViewFunction(
+        context.factory, &DEXV2Factory::getPair, context.tokenA, context.tokenB
+      );
+      REQUIRE(pair != Address());
+      const LiquidityMinPairSnapshot before =
+        snapshotLiquidityMinPair(sdk, context, pair);
+      REQUIRE(before.reserve0 == 0);
+      REQUIRE(before.reserve1 == 0);
+      REQUIRE(before.totalSupply == 0);
+
+      sdk.callFunction(
+        context.router, &DEXV2Router02::addLiquidity,
+        context.tokenA, context.tokenB, seedA, seedB,
+        uint256_t(0), uint256_t(0), context.owner, context.deadline
+      );
+
+      REQUIRE(
+        sdk.callViewFunction(context.tokenA, &ERC20::balanceOf, context.owner)
+          == before.ownerTokenA - seedA
+      );
+      REQUIRE(
+        sdk.callViewFunction(context.tokenB, &ERC20::balanceOf, context.owner)
+          == before.ownerTokenB - seedB
+      );
+      const Address token0 = sdk.callViewFunction(pair, &DEXV2Pair::token0);
+      const uint256_t expectedReserve0 =
+        context.tokenA == token0 ? seedA : seedB;
+      const uint256_t expectedReserve1 =
+        context.tokenA == token0 ? seedB : seedA;
+      std::tuple<uint256_t, uint256_t, uint256_t> reserves =
+        sdk.callViewFunction(pair, &DEXV2Pair::getReserves);
+      REQUIRE(std::get<0>(reserves) == expectedReserve0);
+      REQUIRE(std::get<1>(reserves) == expectedReserve1);
+      REQUIRE(
+        sdk.callViewFunction(pair, &ERC20::totalSupply)
+          == uint256_t(1000) + expectedLiquidity
+      );
+      REQUIRE(
+        sdk.callViewFunction(pair, &ERC20::balanceOf, context.owner)
+          == expectedLiquidity
+      );
+      REQUIRE(
+        sdk.callViewFunction(
+          pair, &ERC20::balanceOf,
+          Address(Hex::toBytes("0x0000000000000000000000000000000000000000"))
+        ) == uint256_t(1000)
+      );
+      REQUIRE(
+        sdk.getEventsEmittedByAddress<ERC20>(context.tokenA, &ERC20::Transfer).size()
+          == before.tokenAEvents + 1
+      );
+      REQUIRE(
+        sdk.getEventsEmittedByAddress<ERC20>(context.tokenB, &ERC20::Transfer).size()
+          == before.tokenBEvents + 1
+      );
+    }
+
+  }
+
+  TEST_CASE("DEXV2 liquidity minima matrix",
+            "[integration][contract][dexv2][liquidity-min-matrix]") {
+    const uint256_t one("1");
+
+    SECTION("Populated B-optimized branch rejects token-B minimum above selected") {
+      SDKTestSuite sdk = SDKTestSuite::createNewEnvironment("testLiquidityMinPopulatedB");
+      LiquidityMinContext context = deployLiquidityMinContext(sdk, true);
+      runPopulatedLiquidityMinSection(
+        sdk, context, uint256_t(1000), uint256_t(2000),
+        uint256_t(0), uint256_t(1000) + one,
+        uint256_t(0), uint256_t(1000), "INSUFFICIENT_B_AMOUNT"
+      );
+    }
+
+    SECTION("Populated B-optimized branch rejects token-A minimum above selected") {
+      SDKTestSuite sdk = SDKTestSuite::createNewEnvironment("testLiquidityMinPopulatedBA");
+      LiquidityMinContext context = deployLiquidityMinContext(sdk, true);
+      runPopulatedLiquidityMinSection(
+        sdk, context, uint256_t(1000), uint256_t(2000),
+        uint256_t(1000) + one, uint256_t(0),
+        uint256_t(1000), uint256_t(0), "INSUFFICIENT_A_AMOUNT"
+      );
+    }
+
+    SECTION("Populated A-optimized branch rejects token-A minimum above selected") {
+      SDKTestSuite sdk = SDKTestSuite::createNewEnvironment("testLiquidityMinPopulatedA");
+      LiquidityMinContext context = deployLiquidityMinContext(sdk, true);
+      runPopulatedLiquidityMinSection(
+        sdk, context, uint256_t(2000), uint256_t(1000),
+        uint256_t(1000) + one, uint256_t(0),
+        uint256_t(1000), uint256_t(0), "INSUFFICIENT_A_AMOUNT"
+      );
+    }
+
+    SECTION("Populated A-optimized branch rejects token-B minimum above selected") {
+      SDKTestSuite sdk = SDKTestSuite::createNewEnvironment("testLiquidityMinPopulatedAB");
+      LiquidityMinContext context = deployLiquidityMinContext(sdk, true);
+      runPopulatedLiquidityMinSection(
+        sdk, context, uint256_t(2000), uint256_t(1000),
+        uint256_t(0), uint256_t(1000) + one,
+        uint256_t(0), uint256_t(1000), "INSUFFICIENT_B_AMOUNT"
+      );
+    }
+
+    SECTION("Pair-absent first liquidity rejects token-A minimum") {
+      SDKTestSuite sdk = SDKTestSuite::createNewEnvironment("testLiquidityMinFirstA");
+      LiquidityMinContext context = deployLiquidityMinContext(sdk, false);
+      runFirstLiquidityMinSection(
+        sdk, context, uint256_t(10000) + one, uint256_t(0),
+        "INSUFFICIENT_A_AMOUNT"
+      );
+    }
+
+    SECTION("Pair-absent first liquidity rejects token-B minimum") {
+      SDKTestSuite sdk = SDKTestSuite::createNewEnvironment("testLiquidityMinFirstB");
+      LiquidityMinContext context = deployLiquidityMinContext(sdk, false);
+      runFirstLiquidityMinSection(
+        sdk, context, uint256_t(0), uint256_t(10000) + one,
+        "INSUFFICIENT_B_AMOUNT"
+      );
+    }
+
+    SECTION("Pair-absent first liquidity accepts token-A minimum one unit below desired") {
+      SDKTestSuite sdk = SDKTestSuite::createNewEnvironment("testLiquidityMinFirstABelow");
+      LiquidityMinContext context = deployLiquidityMinContext(sdk, false);
+      runFirstLiquidityAcceptance(
+        sdk, context, uint256_t(10000) - one, uint256_t(0)
+      );
+    }
+
+    SECTION("Pair-absent first liquidity accepts token-B minimum one unit below desired") {
+      SDKTestSuite sdk = SDKTestSuite::createNewEnvironment("testLiquidityMinFirstBBelow");
+      LiquidityMinContext context = deployLiquidityMinContext(sdk, false);
+      runFirstLiquidityAcceptance(
+        sdk, context, uint256_t(0), uint256_t(10000) - one
+      );
+    }
+
+    SECTION("Zero-reserve first liquidity rejects token-A minimum") {
+      SDKTestSuite sdk = SDKTestSuite::createNewEnvironment("testLiquidityMinZeroReserveA");
+      LiquidityMinContext context = deployLiquidityMinContext(sdk, true);
+      runZeroReserveLiquidityMinSection(
+        sdk, context, uint256_t(10000) + one, uint256_t(0),
+        "INSUFFICIENT_A_AMOUNT"
+      );
+    }
+
+    SECTION("Zero-reserve first liquidity rejects token-B minimum") {
+      SDKTestSuite sdk = SDKTestSuite::createNewEnvironment("testLiquidityMinZeroReserveB");
+      LiquidityMinContext context = deployLiquidityMinContext(sdk, true);
+      runZeroReserveLiquidityMinSection(
+        sdk, context, uint256_t(0), uint256_t(10000) + one,
+        "INSUFFICIENT_B_AMOUNT"
+      );
+    }
+
+    SECTION("First mint 999x999 underflow rejects without effects") {
+      SDKTestSuite sdk = SDKTestSuite::createNewEnvironment("testLiquidityMinMint999");
+      LiquidityMinContext context = deployLiquidityMinContext(sdk, true);
+      requireFirstMintRejected(
+        sdk, context, uint256_t(999), uint256_t(999), std::string()
+      );
+    }
+
+    SECTION("First mint 1000x1000 rejects because floor liquidity equals minimum") {
+      SDKTestSuite sdk = SDKTestSuite::createNewEnvironment("testLiquidityMinMint1000");
+      LiquidityMinContext context = deployLiquidityMinContext(sdk, true);
+      requireFirstMintRejected(
+        sdk, context, uint256_t(1000), uint256_t(1000),
+        "INSUFFICIENT_LIQUIDITY_MINTED"
+      );
+    }
+
+    SECTION("First mint 1001x1000 rejects because floor liquidity equals minimum") {
+      SDKTestSuite sdk = SDKTestSuite::createNewEnvironment("testLiquidityMinMint1001x1000");
+      LiquidityMinContext context = deployLiquidityMinContext(sdk, true);
+      requireFirstMintRejected(
+        sdk, context, uint256_t(1001), uint256_t(1000),
+        "INSUFFICIENT_LIQUIDITY_MINTED"
+      );
+    }
+
+    SECTION("First mint 1001x1001 accepts and locks the minimum") {
+      SDKTestSuite sdk = SDKTestSuite::createNewEnvironment("testLiquidityMinMint1001");
+      LiquidityMinContext context = deployLiquidityMinContext(sdk, true);
+      requireFirstMintAccepted(
+        sdk, context, uint256_t(1001), uint256_t(1001), uint256_t(1)
+      );
+    }
+  }
 }
 

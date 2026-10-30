@@ -92,6 +92,16 @@ std::pair<uint256_t, uint256_t> DEXV2Router02::_addLiquidity(
   );
   if (!pairAddress) {
     Utils::safePrint("_addLiquidity: contract doesn't exist!");
+    // First liquidity: the pair is absent, so both selected amounts are the
+    // desired amounts. Enforce both literal minima before creating the pair or
+    // moving any token/LP value, so a rejected minimum has no factory effect
+    // to roll back.
+    if (amountADesired < amountAMin) throw DynamicException(
+      "DEXV2Router02::_addLiquidity: INSUFFICIENT_A_AMOUNT"
+    );
+    if (amountBDesired < amountBMin) throw DynamicException(
+      "DEXV2Router02::_addLiquidity: INSUFFICIENT_B_AMOUNT"
+    );
     pairAddress = this->callContractFunction(
       this->factory_.get(), &DEXV2Factory::createPair, tokenA, tokenB
     );
@@ -104,11 +114,22 @@ std::pair<uint256_t, uint256_t> DEXV2Router02::_addLiquidity(
     this->host_, this->factory_.get(), tokenA, tokenB
   );
   if (reserveA == 0 && reserveB == 0) {
+    // First liquidity: both selected amounts are the desired amounts, so both
+    // literal minima must be enforced before any token transfer or LP mint.
+    if (amountADesired < amountAMin) throw DynamicException(
+      "DEXV2Router02::_addLiquidity: INSUFFICIENT_A_AMOUNT"
+    );
+    if (amountBDesired < amountBMin) throw DynamicException(
+      "DEXV2Router02::_addLiquidity: INSUFFICIENT_B_AMOUNT"
+    );
     amountA = amountADesired;
     amountB = amountBDesired;
   } else {
     uint256_t amountBoptimal = DEXV2Library::quote(amountADesired, reserveA, reserveB);
     if (amountBoptimal <= amountBDesired) {
+      if (amountADesired < amountAMin) throw DynamicException(
+        "DEXV2Router02::_addLiquidity: INSUFFICIENT_A_AMOUNT"
+      );
       if (amountBoptimal < amountBMin) throw DynamicException(
         "DEXV2Router02::_addLiquidity: INSUFFICIENT_B_AMOUNT"
       );
@@ -119,6 +140,9 @@ std::pair<uint256_t, uint256_t> DEXV2Router02::_addLiquidity(
       if (amountAoptimal > amountADesired || amountAoptimal < amountAMin) {
         throw DynamicException("DEXV2Router02::_addLiquidity: INSUFFICIENT_A_AMOUNT");
       }
+      if (amountBDesired < amountBMin) throw DynamicException(
+        "DEXV2Router02::_addLiquidity: INSUFFICIENT_B_AMOUNT"
+      );
       amountA = amountAoptimal;
       amountB = amountBDesired;
     }
