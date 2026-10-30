@@ -670,13 +670,22 @@ namespace TDEXV2 {
       REQUIRE(rejected);
       REQUIRE(rejection.find("DEXV2Pair: INSUFFICIENT_LIQUIDITY") != std::string::npos);
       // The guard runs before either output transfer, so the pair and recipient
-      // token state must equal the pre-swap snapshot exactly. A guard rejection
-      // may be reported by pre-inclusion validation (no nonce/fee effect) or by
-      // an included-but-reverted transaction (exactly one nonce, some fee), so
-      // only the delta bounds are asserted here and the fee is never required.
-      CAPTURE(nonceBefore, nonceAfter);
-      REQUIRE((nonceAfter == nonceBefore || nonceAfter == nonceBefore + 1));
-      REQUIRE(nativeAfter <= nativeBefore);
+      // token state must equal the pre-swap snapshot exactly.
+      //
+      // Harness limitation (recorded, not hidden): this rejection is
+      // pre-inclusion. SDKTestSuite::createNewTx() calls State::estimateGas()
+      // before it signs or submits a TxBlock; the gas simulation runs the
+      // message in a throwaway ExecutionContext and rethrows the native failure
+      // as VMExecutionError. The rejected message therefore never becomes a
+      // transaction, so it cannot consume an outer nonce, debit a fee, persist
+      // an event or call trace, or settle anything. Assert exact equality
+      // instead of a permissive delta so any accidental inclusion/settlement,
+      // or any mutation of the outer account, fails this oracle. Legitimate
+      // outer settlement for an included message is covered separately by the
+      // exact nonce increment asserted on the successful swap control.
+      CAPTURE(nonceBefore, nonceAfter, nativeBefore, nativeAfter);
+      REQUIRE(nonceAfter == nonceBefore);
+      REQUIRE(nativeAfter == nativeBefore);
       REQUIRE(sdk.callViewFunction(context.token0, &ERC20::balanceOf, context.pair) == expectedBalance0);
       REQUIRE(sdk.callViewFunction(context.token1, &ERC20::balanceOf, context.pair) == expectedBalance1);
       REQUIRE(sdk.callViewFunction(context.token0, &ERC20::balanceOf, context.recipient) == recipient0Before);
@@ -745,6 +754,127 @@ namespace TDEXV2 {
       REQUIRE(std::get<0>(after) == expectedReserve0);
       REQUIRE(std::get<1>(after) == expectedReserve1);
       REQUIRE(std::get<2>(after) == std::get<2>(before));
+    }
+  }
+
+  // Registered DEX create-initialize-later-fail route. The pair is created and
+  // initialized inside one native message, reserves are seeded, and a later
+  // message fails its output guard. The failed frame must leave canonical
+  // lookup, balances, supply and reserves exactly at the pre-failure snapshot,
+  // and the same created pair must remain usable by a subsequent swap.
+  TEST_CASE("DEXV2 created pair keeps exact state after a later failing swap", "[integration][contract][dexv2][native-rollback-lifetime-dex]") {
+    SECTION("create-initialize-later-fail leaves canonical state intact") {
+      SDKTestSuite sdk = SDKTestSuite::createNewEnvironment("testRollbackLifetimeDexCreateFail");
+      Address factory = sdk.deployContract<DEXV2Factory>(sdk.getChainOwnerAccount().address);
+      OutputGuardContext context;
+      context.token0 = sdk.deployContract<ERC20>(
+        std::string("RollbackLifetimeToken0"), std::string("RLT0"), uint8_t(18), uint256_t("1000000000000000000000000")
+      );
+      context.token1 = sdk.deployContract<ERC20>(
+        std::string("RollbackLifetimeToken1"), std::string("RLT1"), uint8_t(18), uint256_t("1000000000000000000000000")
+      );
+      // Create + initialize the pair inside a single native message.
+      sdk.callFunction(factory, &DEXV2Factory::createPair, context.token0, context.token1);
+      context.pair = sdk.callViewFunction(factory, &DEXV2Factory::getPair, context.token0, context.token1);
+      REQUIRE(context.pair != Address());
+      // Canonical token order is owned by the pair itself.
+      context.token0 = sdk.callViewFunction(context.pair, &DEXV2Pair::token0);
+      context.token1 = sdk.callViewFunction(context.pair, &DEXV2Pair::token1);
+      context.recipient = Address(bytes::hex("0x00000000000000000000000000000000000000aa"));
+      const uint256_t reserves("2000");
+      seedOutputGuardReserves(sdk, context, reserves, reserves);
+
+      // Full pre-failure snapshot.
+      std::tuple<uint256_t, uint256_t, uint256_t> preReserves = outputGuardReserves(sdk, context.pair);
+      uint256_t prePair0 = sdk.callViewFunction(context.token0, &ERC20::balanceOf, context.pair);
+      uint256_t prePair1 = sdk.callViewFunction(context.token1, &ERC20::balanceOf, context.pair);
+      uint256_t preRecipient0 = sdk.callViewFunction(context.token0, &ERC20::balanceOf, context.recipient);
+      uint256_t preRecipient1 = sdk.callViewFunction(context.token1, &ERC20::balanceOf, context.recipient);
+      uint256_t preSupply0 = sdk.callViewFunction(context.token0, &ERC20::totalSupply);
+      uint256_t preSupply1 = sdk.callViewFunction(context.token1, &ERC20::totalSupply);
+      // Allowances, canonical state/dump keys, persisted events and the
+      // positive call-trace control are part of the same snapshot. The route
+      // emits no events and moves no allowance, so the no-event/no-allowance
+      // invariants below are asserted explicitly rather than omitted.
+      uint256_t preAllowanceRecipient0 = sdk.callViewFunction(context.token0, &ERC20::allowance, context.recipient, context.pair);
+      uint256_t preAllowanceRecipient1 = sdk.callViewFunction(context.token1, &ERC20::allowance, context.recipient, context.pair);
+      uint256_t preAllowancePair0 = sdk.callViewFunction(context.token0, &ERC20::allowance, context.pair, context.recipient);
+      uint256_t preAllowancePair1 = sdk.callViewFunction(context.token1, &ERC20::allowance, context.pair, context.recipient);
+      const auto preCppContracts = sdk.getState().getCppContracts();
+      const auto preEvmContracts = sdk.getState().getEvmContracts();
+      const Bytes prePairCode = sdk.getState().getContractCode(context.pair);
+      REQUIRE_FALSE(prePairCode.empty());
+      const std::size_t preEventRows = sdk.getStorage().events().getEvents({}, 10000).size();
+      Address preOwner = sdk.getChainOwnerAccount().address;
+      uint64_t preNonce = sdk.getNativeNonce(preOwner);
+      uint256_t preNativeBalance = sdk.getNativeBalance(preOwner);
+
+      // Later failing message: equality output violates the reserve guard.
+      requireOutputGuardRejection(sdk, context, reserves, uint256_t(0), reserves, reserves, reserves, reserves);
+
+      // Exact post-failure state: the failed frame rolled back completely.
+      std::tuple<uint256_t, uint256_t, uint256_t> postReserves = outputGuardReserves(sdk, context.pair);
+      REQUIRE(std::get<0>(postReserves) == std::get<0>(preReserves));
+      REQUIRE(std::get<1>(postReserves) == std::get<1>(preReserves));
+      REQUIRE(std::get<2>(postReserves) == std::get<2>(preReserves));
+      REQUIRE(sdk.callViewFunction(context.token0, &ERC20::balanceOf, context.pair) == prePair0);
+      REQUIRE(sdk.callViewFunction(context.token1, &ERC20::balanceOf, context.pair) == prePair1);
+      REQUIRE(sdk.callViewFunction(context.token0, &ERC20::balanceOf, context.recipient) == preRecipient0);
+      REQUIRE(sdk.callViewFunction(context.token1, &ERC20::balanceOf, context.recipient) == preRecipient1);
+      REQUIRE(sdk.callViewFunction(context.token0, &ERC20::totalSupply) == preSupply0);
+      REQUIRE(sdk.callViewFunction(context.token1, &ERC20::totalSupply) == preSupply1);
+      REQUIRE(sdk.callViewFunction(factory, &DEXV2Factory::getPair, context.token0, context.token1) == context.pair);
+      REQUIRE(sdk.callViewFunction(factory, &DEXV2Factory::allPairsLength) == 1);
+      // Allowances are byte-identical across the failed message.
+      REQUIRE(sdk.callViewFunction(context.token0, &ERC20::allowance, context.recipient, context.pair) == preAllowanceRecipient0);
+      REQUIRE(sdk.callViewFunction(context.token1, &ERC20::allowance, context.recipient, context.pair) == preAllowanceRecipient1);
+      REQUIRE(sdk.callViewFunction(context.token0, &ERC20::allowance, context.pair, context.recipient) == preAllowancePair0);
+      REQUIRE(sdk.callViewFunction(context.token1, &ERC20::allowance, context.pair, context.recipient) == preAllowancePair1);
+      // Canonical state and dump/snapshot keys are unchanged: the created pair
+      // remains present with identical code and no stale or dropped entry.
+      REQUIRE(sdk.getState().getCppContracts() == preCppContracts);
+      REQUIRE(sdk.getState().getEvmContracts() == preEvmContracts);
+      REQUIRE(sdk.getState().getContractCode(context.pair) == prePairCode);
+      // The failed message persisted no event rows (revert discards them).
+      REQUIRE(sdk.getStorage().events().getEvents({}, 10000).size() == preEventRows);
+      uint64_t postNonce = sdk.getNativeNonce(preOwner);
+      // The failed message is rejected pre-inclusion (see
+      // requireOutputGuardRejection above), so the outer account must be
+      // byte-identical: no nonce consumed and no native fee debited. Exact
+      // equality makes an erroneous outer settlement rollback or a partial
+      // include observable instead of accepting both outcomes.
+      REQUIRE(postNonce == preNonce);
+      REQUIRE(sdk.getNativeBalance(preOwner) == preNativeBalance);
+
+      // Success control: the same created pair is still canonical and usable.
+      // DEXV2Pair::swap pays the token0 output first and then requires the
+      // token1 balance to have grown past the stored reserve, so an un-funded
+      // swap would legitimately revert with INSUFFICIENT_INPUT_AMOUNT and prove
+      // nothing about the created pair. Donate the token1 input first, exactly
+      // like the ordinary valid-swap control below.
+      const uint256_t swapIn("1000");
+      const uint256_t swapOut("100");
+      donateOutputGuardToken(sdk, context.token1, context.pair, swapIn);
+      uint64_t successNonceBefore = sdk.getNativeNonce(preOwner);
+      const Hash swapTx = sdk.callFunction(context.pair, &DEXV2Pair::swap, swapOut, uint256_t(0), context.recipient);
+      // Legitimate outer settlement control: unlike the pre-inclusion guard
+      // rejection, this included message consumes exactly one outer nonce.
+      REQUIRE(sdk.getNativeNonce(preOwner) == successNonceBefore + 1);
+      // Positive trace control: the committed route persists a call trace.
+      // The failed route above cannot leave a trace row to compare: it was
+      // rejected inside State::estimateGas() before a TxBlock/hash existed, and
+      // Storage exposes only keyed getCallTrace(hash), with no trace
+      // enumeration. Its trace absence is therefore structural (the message was
+      // never included) and is bounded by the exact nonce/balance equality and
+      // unchanged canonical/event state asserted above.
+      REQUIRE(sdk.getStorage().getCallTrace(swapTx).has_value());
+      REQUIRE(sdk.callViewFunction(context.token0, &ERC20::balanceOf, context.recipient) == preRecipient0 + swapOut);
+      REQUIRE(sdk.callViewFunction(context.token1, &ERC20::balanceOf, context.recipient) == preRecipient1);
+      std::tuple<uint256_t, uint256_t, uint256_t> settled = outputGuardReserves(sdk, context.pair);
+      REQUIRE(std::get<0>(settled) == std::get<0>(preReserves) - swapOut);
+      REQUIRE(std::get<1>(settled) == std::get<1>(preReserves) + swapIn);
+      REQUIRE(sdk.callViewFunction(context.token0, &ERC20::balanceOf, context.pair) == prePair0 - swapOut);
+      REQUIRE(sdk.callViewFunction(context.token1, &ERC20::balanceOf, context.pair) == prePair1 + swapIn);
     }
   }
 

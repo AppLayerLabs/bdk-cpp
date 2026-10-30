@@ -22,16 +22,13 @@ uint256_t ContractHost::getRandomValue() {
 
 ContractHost::~ContractHost() {
   if (mustRevert_) {
-    // Revert all CPP contract state on tx revert
-    for (auto& var : this->stack_.getUsedVars()) {
-      var.get().revert();
-    }
+    // Finalize and clear all remaining transaction-global CPP contract state
+    // while its owners are still alive, then revert the context.
+    this->stack_.finalize(true);
     context_.revert();
   } else {
-    // Commit all CPP contract state on tx success
-    for (auto& var : this->stack_.getUsedVars()) {
-      var.get().commit();
-    }
+    // Commit all remaining transaction-global CPP contract state on tx success
+    this->stack_.finalize(false);
     // Metadata persistence: event logs
     // NOTE: With a bit of work, we could possibly get rid of event logging on our side
     //       and use CometBFT event/log DB and indexing for this. But it's fine as it is.

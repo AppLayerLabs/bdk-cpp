@@ -5,6 +5,7 @@
 #include "bytes/hex.h"
 #include "utils/utils.h"
 #include "concepts.h"
+#include "contractstack.h"
 #include "executioncontext.h"
 #include "evmcontractexecutor.h"
 #include "cppcontractexecutor.h"
@@ -12,22 +13,52 @@
 
 class MessageDispatcher {
 public:
-  MessageDispatcher(ExecutionContext& context, CppContractExecutor cppExecutor, EvmContractExecutor evmExecutor, PrecompiledContractExecutor precompiledExecutor)
-    : context_(context), cppExecutor_(std::move(cppExecutor)), evmExecutor_(std::move(evmExecutor)), precompiledExecutor_(std::move(precompiledExecutor)) {}
+  /**
+   * Pairs the ContractStack reference mark of one message frame with that
+   * frame's ExecutionContext checkpoint. It is declared after the checkpoint so
+   * that, on failure, its destructor finalizes and removes the frame's newly
+   * enrolled SafeBase references while their owning contracts are still alive;
+   * only afterwards does the checkpoint destructor revert the context and
+   * physically destroy those owners.
+   */
+  class ContractStackFrame {
+  public:
+    ContractStackFrame(ContractStack& stack, ContractStack::Size mark) noexcept
+      : stack_(stack), mark_(mark) {}
+    ContractStackFrame(const ContractStackFrame&) = delete;
+    ContractStackFrame& operator=(const ContractStackFrame&) = delete;
+    ~ContractStackFrame() {
+      if (!this->committed_) this->stack_.revertFrom(this->mark_);
+    }
+    void commit() noexcept {
+      this->committed_ = true;
+      this->stack_.promoteFrom(this->mark_);
+    }
+  private:
+    ContractStack& stack_;
+    ContractStack::Size mark_;
+    bool committed_ = false;
+  };
+
+  MessageDispatcher(ExecutionContext& context, ContractStack& stack, CppContractExecutor cppExecutor, EvmContractExecutor evmExecutor, PrecompiledContractExecutor precompiledExecutor)
+    : context_(context), stack_(stack), cppExecutor_(std::move(cppExecutor)), evmExecutor_(std::move(evmExecutor)), precompiledExecutor_(std::move(precompiledExecutor)) {}
 
   template<concepts::Message M, typename R = traits::MessageResult<M>>
   R onMessage(M&& msg) {
     ExecutionContext::ReadOnlyFrame readOnlyFrame(context_, concepts::StaticCallMessage<M>);
     if constexpr (concepts::CreateMessage<M>) context_.requireMutable();
     auto checkpoint = context_.checkpoint();
+    ContractStackFrame stackFrame(stack_, stack_.checkpoint());
 
     if constexpr (std::same_as<R, void>) {
       dispatchMessage(std::forward<M>(msg));
       checkCppContractReverted();
+      stackFrame.commit();
       checkpoint.commit();
     } else {
       R result = dispatchMessage(std::forward<M>(msg));
       checkCppContractReverted();
+      stackFrame.commit();
       checkpoint.commit();
       return result;
     }
@@ -131,6 +162,7 @@ private:
   }
 
   ExecutionContext& context_;
+  ContractStack& stack_;
   CppContractExecutor cppExecutor_;
   EvmContractExecutor evmExecutor_;
   PrecompiledContractExecutor precompiledExecutor_;

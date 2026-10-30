@@ -7,11 +7,16 @@ See the LICENSE.txt file in the project root for more information.
 
 #include "libs/catch2/catch_amalgamated.hpp"
 
+#include "contract/contractstack.h"
 #include "contract/executioncontext.h"
+#include "contract/messagedispatcher.h"
+#include "contract/variables/safebase.h"
 
 #include "bytes/hex.h"
 
 #include <new>
+#include <string>
+#include <vector>
 
 namespace TExecutionContextFixtures {
   // Complete, explicitly neutral builder used by fixtures that do not assert
@@ -900,6 +905,463 @@ TEST_CASE("ExecutionContext builder rejects every omitted field deterministicall
     builder.accounts(containers.accounts).storage(containers.storage)
       .contracts(containers.contracts).evmContracts(containers.evmContracts);
     requireFirstMissing("blockGasLimit", builder);
+  }
+}
+
+namespace TRollbackLifetime {
+  // Dependent feature detection keeps this translation unit byte-identical
+  // against the earlier baseline, which has no frame-pairing API.
+  // Dependent requirements only: the earlier ContractStack has no
+  // checkpoint()/revertFrom()/promoteFrom()/finalize() API, so this must
+  // evaluate to false rather than hard-error while compiling the baseline.
+  template<typename Stack>
+  concept HasFramePairing = requires(Stack& stack) {
+    stack.checkpoint();
+    stack.revertFrom(stack.checkpoint());
+    stack.promoteFrom(stack.checkpoint());
+    stack.finalize(true);
+  };
+
+  struct LifetimeVariable : SafeBase {
+    int commits_ = 0;
+    int reverts_ = 0;
+    void commit() override { ++this->commits_; }
+    void revert() override { ++this->reverts_; }
+  };
+
+  // Counts one logical callback in the observed order log. Used instead of an
+  // exact sequence so the oracle does not depend on whether a context
+  // checkpoint commit also journals the owning contract.
+  inline std::size_t countLog(const std::vector<std::string>& log, const std::string& entry) {
+    std::size_t count = 0;
+    for (const std::string& line : log) {
+      if (line == entry) ++count;
+    }
+    return count;
+  }
+
+  // Canonical lookup/persistence view: the ordered addresses exposed by the
+  // fixture's contract map, i.e. the dump/snapshot key set. A rolled-back child
+  // must be absent from this view immediately, not merely undispatchable.
+  inline std::vector<std::string> persistenceKeys(const ExecutionContext::Contracts& contracts) {
+    std::vector<std::string> keys;
+    keys.reserve(contracts.size());
+    for (const auto& entry : contracts) keys.push_back(entry.first.hex(true).get());
+    return keys;
+  }
+
+  inline bool persistenceContains(const std::vector<std::string>& keys, const Address& address) {
+    const std::string hex = address.hex(true).get();
+    for (const std::string& key : keys) if (key == hex) return true;
+    return false;
+  }
+
+  // Only instantiated when Stack exposes the frame-pairing API.
+  template<typename Stack>
+  void requirePairedFrameFinalization(Stack& stack) {
+    LifetimeVariable outer;
+    LifetimeVariable child;
+    stack.registerVariableUse(outer);
+    REQUIRE(stack.getUsedVars().size() == 1);
+    const typename Stack::Size outerMark = stack.checkpoint();
+
+    // A failing child frame finalizes and removes only its own references,
+    // before its paired context checkpoint destroys the child's owners.
+    {
+      const typename Stack::Size childMark = stack.checkpoint();
+      stack.registerVariableUse(child);
+      REQUIRE(stack.getUsedVars().size() == 2);
+      stack.revertFrom(childMark);
+      REQUIRE(child.reverts_ == 1);
+      REQUIRE(child.commits_ == 0);
+      REQUIRE(stack.getUsedVars().size() == 1);
+    }
+
+    // A successful frame promotes its references to the enclosing frame; host
+    // completion finalizes every remaining entry exactly once and clears it.
+    stack.promoteFrom(outerMark);
+    REQUIRE(stack.getUsedVars().size() == 1);
+    stack.finalize(true);
+    REQUIRE(stack.getUsedVars().empty());
+    REQUIRE(outer.reverts_ == 1);
+    REQUIRE(outer.commits_ == 0);
+    REQUIRE(child.reverts_ == 1);
+    stack.finalize(false);
+    REQUIRE(outer.commits_ == 0);
+  }
+
+  // Models the earlier host completion: references are finalized but the list is
+  // never cleared, so a rolled-back child remains referenced after its context
+  // checkpoint has destroyed the child's owners.
+  template<typename Stack>
+  void requireBaselineFinalization(Stack& stack) {
+    LifetimeVariable outer;
+    LifetimeVariable child;
+    stack.registerVariableUse(outer);
+    stack.registerVariableUse(child);
+    REQUIRE(stack.getUsedVars().size() == 2);
+    for (auto& used : stack.getUsedVars()) used.get().revert();
+    REQUIRE(outer.reverts_ == 1);
+    REQUIRE(child.reverts_ == 1);
+    REQUIRE(stack.getUsedVars().empty());
+  }
+}
+
+TEST_CASE("ContractStack frame pairing finalizes child references before rollback",
+          "[unit][contract][native-rollback-lifetime]") {
+  using namespace TRollbackLifetime;
+  ContractStack stack;
+  if constexpr (HasFramePairing<ContractStack>) {
+    requirePairedFrameFinalization(stack);
+  } else {
+    requireBaselineFinalization(stack);
+  }
+}
+
+namespace TRollbackLifetime {
+  struct OrderingVariable : SafeBase {
+    std::vector<std::string>& log_;
+    explicit OrderingVariable(std::vector<std::string>& log) : log_(log) {}
+    void commit() override { this->log_.push_back("commit"); }
+    void revert() override { this->log_.push_back("revert"); }
+  };
+
+  // A real ExecutionContext-owned contract holding the native variable. Before
+  // frame pairing, context rollback destroys this owner while the transaction-global
+  // ContractStack still references the member inside it.
+  struct OrderingOwner : BaseContract {
+    std::vector<std::string>& log_;
+    OrderingVariable variable_;
+    OrderingOwner(const Address& address, std::vector<std::string>& log)
+      : BaseContract("RollbackLifetimeOwner", address, Address{}, uint64_t(1)),
+        log_(log), variable_(log) {}
+    ~OrderingOwner() override { this->log_.push_back("destroy"); }
+  };
+
+  // Enrolls a context-owned native variable exactly as a message frame does:
+  // the owner is published through the ExecutionContext and its SafeBase member
+  // is registered on the transaction-global ContractStack.
+  template<typename Context, typename Stack>
+  void enrollOwnedVariable(Context& context, Stack& stack,
+      ExecutionContext::Contracts& contracts, const Address& address,
+      std::vector<std::string>& log) {
+    auto owner = std::make_unique<OrderingOwner>(address, log);
+    SafeBase* const variable = &owner->variable_;
+    context.addContract(address, std::move(owner));
+    stack.registerVariableUse(*variable);
+  }
+
+  // Only instantiated when Stack exposes the frame-pairing API.
+  template<typename Stack>
+  void requirePairedOwnerRollback(ExecutionContext& context, Stack& stack,
+      ExecutionContext::Accounts& accounts, ExecutionContext::Contracts& contracts,
+      const Address& address, std::vector<std::string>& log) {
+    auto frame = context.checkpoint();
+    const typename Stack::Size mark = stack.checkpoint();
+    const std::vector<std::string> preKeys = persistenceKeys(contracts);
+    enrollOwnedVariable(context, stack, contracts, address, log);
+    REQUIRE(contracts.contains(address));
+    REQUIRE(accounts.contains(address));
+    REQUIRE(persistenceContains(preKeys, address) == false);
+
+    // Paired frame exit finalizes references while the owner is still alive,
+    // and only then reverts the context that physically destroys the owner.
+    stack.revertFrom(mark);
+    REQUIRE(log == std::vector<std::string>{"revert"});
+    frame.revert();
+    REQUIRE(log == std::vector<std::string>{"revert", "destroy"});
+    REQUIRE(stack.getUsedVars().empty());
+    REQUIRE_FALSE(contracts.contains(address));
+    REQUIRE_FALSE(accounts.contains(address));
+    // Immediate canonical/persistence absence: the rolled-back child is gone
+    // from the dump/snapshot key set, not merely undispatchable.
+    REQUIRE(persistenceKeys(contracts) == preKeys);
+    REQUIRE_FALSE(persistenceContains(persistenceKeys(contracts), address));
+  }
+
+  // Models the earlier host completion: the context reverts first and destroys
+  // the owner, then the still-live reference list is walked. The second step
+  // dereferences a destroyed SafeBase member (ASan heap-use-after-free) and the
+  // list is never cleared, so the oracle fails deterministically.
+  template<typename Stack>
+  void requireBaselineOwnerRollback(ExecutionContext& context, Stack& stack,
+      ExecutionContext::Accounts& accounts, ExecutionContext::Contracts& contracts,
+      const Address& address, std::vector<std::string>& log) {
+    auto frame = context.checkpoint();
+    enrollOwnedVariable(context, stack, contracts, address, log);
+    REQUIRE(contracts.contains(address));
+
+    frame.revert();
+    REQUIRE(log == std::vector<std::string>{"destroy"});
+    // Deterministic failure of the baseline: its host completion walks the
+    // transaction-global reference list after the owner was destroyed, so the
+    // observed order is wrong ("destroy" before "revert") and the list is
+    // never cleared. CHECK records both defects without aborting.
+    CHECK(log == std::vector<std::string>({"revert", "destroy"}));
+#if defined(__SANITIZE_ADDRESS__)
+    // Also demonstrate the underlying heap-use-after-free: the stale
+    // transaction-global reference is dereferenced after the owner was freed.
+    for (auto& used : stack.getUsedVars()) used.get().revert();
+#endif
+    CHECK(stack.getUsedVars().empty());
+  }
+}
+
+TEST_CASE("Rolled-back native variables are finalized before their owning contract is destroyed",
+          "[unit][contract][native-rollback-lifetime]") {
+  using namespace TRollbackLifetime;
+  ExecutionContext::Accounts accounts;
+  ExecutionContext::Storage storage;
+  ExecutionContext::Contracts contracts;
+  ExecutionContext::EVMContracts code;
+  const Address address = bytes::hex("0x93000000000000000000000000000000000000c1");
+  auto context = TExecutionContextFixtures::neutral(accounts, storage, contracts, code).build();
+  ContractStack stack;
+  std::vector<std::string> log;
+  if constexpr (HasFramePairing<ContractStack>) {
+    requirePairedOwnerRollback(context, stack, accounts, contracts, address, log);
+  } else {
+    requireBaselineOwnerRollback(context, stack, accounts, contracts, address, log);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Production-wiring oracle. This drives the real
+// MessageDispatcher::ContractStackFrame RAII type (not a test re-implementation)
+// with a real ExecutionContext checkpoint declared before it, which is exactly
+// the declaration order used by MessageDispatcher::onMessage. On failure the
+// frame must finalize and remove the frame's references while their owners are
+// alive, and only then may the checkpoint destroy those owners. On success the
+// references are promoted to the transaction-global list and the host
+// completion path finalizes each remaining entry exactly once.
+namespace TRollbackLifetimeWiring {
+  using TRollbackLifetime::enrollOwnedVariable;
+
+  // Dependent requirements only: the earlier baseline has neither a frame
+  // type nor ContractStack::checkpoint(), so this must evaluate to false rather
+  // than hard-error while compiling the baseline. Stack is a template parameter
+  // so the checkpoint() probe is dependent and therefore SFINAE-friendly.
+  template<typename Dispatcher, typename Stack = ContractStack>
+  concept HasDispatcherStackFrame = requires(Stack& stack) {
+    (typename Dispatcher::ContractStackFrame(stack, stack.checkpoint()));
+    (typename Dispatcher::ContractStackFrame(stack, stack.checkpoint())).commit();
+  };
+
+  template<typename Dispatcher, typename Stack>
+  void requireFrameFailureOrdering(ExecutionContext& context, Stack& stack,
+      ExecutionContext::Accounts& accounts, ExecutionContext::Contracts& contracts,
+      const Address& address, std::vector<std::string>& log) {
+    {
+      auto checkpoint = context.checkpoint();
+      typename Dispatcher::ContractStackFrame frame(stack, stack.checkpoint());
+      enrollOwnedVariable(context, stack, contracts, address, log);
+      REQUIRE(contracts.contains(address));
+      REQUIRE(accounts.contains(address));
+      REQUIRE(stack.getUsedVars().size() == 1);
+    }
+    // Finalization of the SafeBase member strictly precedes owner destruction.
+    REQUIRE(log == std::vector<std::string>({"revert", "destroy"}));
+    REQUIRE(stack.getUsedVars().empty());
+    REQUIRE_FALSE(contracts.contains(address));
+    REQUIRE_FALSE(accounts.contains(address));
+  }
+
+  template<typename Dispatcher, typename Stack>
+  void requireFrameSuccessPromotion(ExecutionContext& context, Stack& stack,
+      ExecutionContext::Contracts& contracts, const Address& address,
+      std::vector<std::string>& log) {
+    // The failure and success phases share one observation log. Clear the
+    // failure-phase entries so every count below describes only this committed
+    // frame; otherwise the earlier "revert"/"destroy" entries would be
+    // miscounted as this frame's behavior.
+    log.clear();
+    {
+      auto checkpoint = context.checkpoint();
+      typename Dispatcher::ContractStackFrame frame(stack, stack.checkpoint());
+      enrollOwnedVariable(context, stack, contracts, address, log);
+      frame.commit();
+      checkpoint.commit();
+    }
+    REQUIRE(TRollbackLifetime::countLog(log, "revert") == 0);
+    REQUIRE(TRollbackLifetime::countLog(log, "destroy") == 0);
+    REQUIRE(contracts.contains(address));
+    REQUIRE(stack.getUsedVars().size() == 1);
+    stack.finalize(false);
+    REQUIRE(TRollbackLifetime::countLog(log, "commit") >= 1);
+    REQUIRE(stack.getUsedVars().empty());
+    stack.finalize(false);
+    REQUIRE(TRollbackLifetime::countLog(log, "revert") == 0);
+    // Physically retire the committed owner while the log is still alive.
+    contracts.erase(address);
+    REQUIRE(TRollbackLifetime::countLog(log, "destroy") == 1);
+  }
+}
+
+TEST_CASE("MessageDispatcher stack frame pairs reference lifetime with its context checkpoint",
+          "[unit][contract][native-rollback-lifetime-wiring]") {
+  using namespace TRollbackLifetimeWiring;
+  ExecutionContext::Accounts accounts;
+  ExecutionContext::Storage storage;
+  ExecutionContext::Contracts contracts;
+  ExecutionContext::EVMContracts code;
+  auto context = TExecutionContextFixtures::neutral(accounts, storage, contracts, code).build();
+  ContractStack stack;
+  std::vector<std::string> log;
+  const Address failing = bytes::hex("0x93000000000000000000000000000000000000d1");
+  if constexpr (HasDispatcherStackFrame<MessageDispatcher>) {
+    requireFrameFailureOrdering<MessageDispatcher>(context, stack, accounts, contracts, failing, log);
+    const Address committed = bytes::hex("0x93000000000000000000000000000000000000d2");
+    requireFrameSuccessPromotion<MessageDispatcher>(context, stack, contracts, committed, log);
+  } else {
+    // Earlier host completion order: context rollback destroys the owner
+    // first, then the still-live reference list is walked (ASan UAF / residue).
+    TRollbackLifetime::requireBaselineOwnerRollback(context, stack, accounts, contracts, failing, log);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Bounded sweep over nesting depth, child/reference count, failure
+// phase, allocator reuse and transaction poisoning. Every rolled-back child must be
+// immediately absent from canonical lookup, destroyed exactly once after its
+// member is finalized, and every surviving transaction-global entry must be
+// committed or reverted exactly once at host completion.
+namespace TRollbackLifetimeEdge {
+  using TRollbackLifetime::enrollOwnedVariable;
+
+  inline Address edgeAddress(unsigned group, unsigned index) {
+    const char* digits = "0123456789abcdef";
+    std::string hex(40, '0');
+    hex[0] = '9';
+    hex[1] = '3';
+    hex[36] = digits[(group >> 4) & 0xf];
+    hex[37] = digits[group & 0xf];
+    hex[38] = digits[(index >> 4) & 0xf];
+    hex[39] = digits[index & 0xf];
+    return Address(bytes::hex("0x" + hex));
+  }
+
+  // Best-effort allocator reuse: release same-sized blocks immediately before
+  // enrolling the failing frame's owners so a freed owner slot is a plausible
+  // reuse target for the next allocation. The sanitizer run keeps it poisoned.
+  inline void churnAllocator(std::size_t rounds) {
+    for (std::size_t i = 0; i < rounds; ++i) {
+      void* block = ::operator new(sizeof(TRollbackLifetime::OrderingOwner));
+      ::operator delete(block);
+    }
+  }
+
+  template<typename Dispatcher, typename Stack>
+  void runEdge(ExecutionContext& context, Stack& stack,
+      ExecutionContext::Contracts& contracts, std::vector<std::string>& log,
+      const Address& outer, const std::vector<Address>& promotedAddrs,
+      const std::vector<Address>& failedAddrs, bool poison) {
+    auto outerCheckpoint = context.checkpoint();
+    enrollOwnedVariable(context, stack, contracts, outer, log);
+
+    // Successful nested frames leave their references transaction-global.
+    for (const Address& address : promotedAddrs) {
+      auto checkpoint = context.checkpoint();
+      typename Dispatcher::ContractStackFrame frame(stack, stack.checkpoint());
+      enrollOwnedVariable(context, stack, contracts, address, log);
+      frame.commit();
+      checkpoint.commit();
+      REQUIRE(contracts.contains(address));
+    }
+    REQUIRE(stack.getUsedVars().size() == 1 + promotedAddrs.size());
+
+    // The failing frame finalizes its references while its owners are alive.
+    churnAllocator(failedAddrs.size());
+    {
+      auto checkpoint = context.checkpoint();
+      typename Dispatcher::ContractStackFrame frame(stack, stack.checkpoint());
+      for (const Address& address : failedAddrs) {
+        enrollOwnedVariable(context, stack, contracts, address, log);
+      }
+    }
+    REQUIRE(stack.getUsedVars().size() == 1 + promotedAddrs.size());
+    for (const Address& address : failedAddrs) {
+      REQUIRE_FALSE(contracts.contains(address));
+    }
+    const std::size_t promoted = promotedAddrs.size();
+    const std::size_t failed = failedAddrs.size();
+    const std::size_t survivors = 1 + promoted;
+    // The failing frame reverted each newly enrolled reference exactly once and
+    // its context checkpoint then destroyed each owner exactly once. Promoted
+    // frames contribute only commits, so these counts are independent of how a
+    // context checkpoint journals its own owners.
+    REQUIRE(TRollbackLifetime::countLog(log, "revert") == failed);
+    REQUIRE(TRollbackLifetime::countLog(log, "destroy") == failed);
+
+    if (poison) {
+      stack.finalize(true);
+      REQUIRE(TRollbackLifetime::countLog(log, "revert") == failed + survivors);
+      outerCheckpoint.revert();
+      REQUIRE(TRollbackLifetime::countLog(log, "destroy") == failed + survivors);
+      REQUIRE_FALSE(contracts.contains(outer));
+      for (const Address& address : promotedAddrs) REQUIRE_FALSE(contracts.contains(address));
+    } else {
+      stack.finalize(false);
+      REQUIRE(TRollbackLifetime::countLog(log, "commit") >= survivors);
+      outerCheckpoint.commit();
+      REQUIRE(contracts.contains(outer));
+      for (const Address& address : promotedAddrs) REQUIRE(contracts.contains(address));
+      // Committed owners are retired only once, and only later.
+      const std::size_t destroyedBefore = TRollbackLifetime::countLog(log, "destroy");
+      for (const Address& address : promotedAddrs) contracts.erase(address);
+      contracts.erase(outer);
+      REQUIRE(TRollbackLifetime::countLog(log, "destroy") == destroyedBefore + survivors);
+    }
+    REQUIRE(stack.getUsedVars().empty());
+  }
+}
+
+TEST_CASE("Nested native rollback lifetime edge cases",
+          "[unit][contract][native-rollback-lifetime-edge]") {
+  using namespace TRollbackLifetimeEdge;
+  if constexpr (!TRollbackLifetimeWiring::HasDispatcherStackFrame<MessageDispatcher>) {
+    ExecutionContext::Accounts accounts;
+    ExecutionContext::Storage storage;
+    ExecutionContext::Contracts contracts;
+    ExecutionContext::EVMContracts code;
+    auto context = TExecutionContextFixtures::neutral(accounts, storage, contracts, code).build();
+    ContractStack stack;
+    std::vector<std::string> log;
+    TRollbackLifetime::requireBaselineOwnerRollback(context, stack, accounts, contracts,
+        bytes::hex("0x93000000000000000000000000000000000000e1"), log);
+    return;
+  } else {
+    for (int depth = 1; depth <= 4; ++depth) {
+      for (int childCount = 1; childCount <= 5; ++childCount) {
+        for (int failurePhase = 0; failurePhase <= 2; ++failurePhase) {
+          for (bool poison : {false, true}) {
+            std::vector<std::string> log;
+            ExecutionContext::Accounts accounts;
+            ExecutionContext::Storage storage;
+            ExecutionContext::Contracts contracts;
+            ExecutionContext::EVMContracts code;
+            auto context = TExecutionContextFixtures::neutral(accounts, storage, contracts, code).build();
+            ContractStack stack;
+            const unsigned group = static_cast<unsigned>(depth * 16 + childCount);
+            const int promotedCount =
+              (failurePhase == 2) ? depth : ((failurePhase == 0) ? 0 : depth - 1);
+            std::vector<Address> promotedAddrs;
+            for (int i = 0; i < promotedCount; ++i) {
+              promotedAddrs.push_back(edgeAddress(group, static_cast<unsigned>(i)));
+            }
+            std::vector<Address> failedAddrs;
+            if (failurePhase != 2) {
+              for (int i = 0; i < childCount; ++i) {
+                failedAddrs.push_back(edgeAddress(group, static_cast<unsigned>(0x80 + i)));
+              }
+            }
+            const Address outer = edgeAddress(group, 0xf0);
+            CAPTURE(depth, childCount, failurePhase, poison);
+            runEdge<MessageDispatcher>(context, stack, contracts, log,
+                outer, promotedAddrs, failedAddrs, poison);
+          }
+        }
+      }
+    }
   }
 }
 
