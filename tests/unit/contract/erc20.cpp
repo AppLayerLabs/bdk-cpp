@@ -16,12 +16,16 @@ See the LICENSE.txt file in the project root for more information.
 #include "../../sdktestsuite.hpp"
 
 #include <algorithm>
+#include <cerrno>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <sys/wait.h>
 #include <tuple>
+#include <type_traits>
+#include <unistd.h>
 #include <utility>
 #include <vector>
 
@@ -152,6 +156,49 @@ namespace TERC20AUX {
         if (!found) output.values.emplace_back(uint256_t(i), target, uint256_t(1));
       }
       return output;
+    }
+
+    /// Compile-time detection of the production validator seam. The unpatched
+    /// regression checkout has no seam, so its translation unit must still
+    /// compile and fail at runtime instead of failing the baseline build.
+    template <typename Contract, typename = void>
+    struct HasAuxiliaryValidator : std::false_type {};
+    template <typename Contract>
+    struct HasAuxiliaryValidator<Contract, std::void_t<decltype(
+      Contract::validateAuxiliaryRecordsForTest(std::declval<const std::vector<DBEntry>&>()))>> : std::true_type {};
+
+    /// Rejection text from the production validator, or a deliberately
+    /// non-matching marker when the seam is absent. Contract stays dependent so
+    /// the discarded branch is not looked up in a build without the seam.
+    template <typename Contract>
+    std::string validatorRejection(const std::vector<DBEntry>& records) {
+      if constexpr (HasAuxiliaryValidator<Contract>::value) {
+        try {
+          Contract::validateAuxiliaryRecordsForTest(records);
+        } catch (const std::exception& error) {
+          return error.what();
+        }
+        return std::string();
+      } else {
+        (void)records;
+        return std::string("production validator seam is unavailable in this build");
+      }
+    }
+
+    /// True only when the production validator accepts the record sequence.
+    template <typename Contract>
+    bool validatorAccepts(const std::vector<DBEntry>& records) {
+      if constexpr (HasAuxiliaryValidator<Contract>::value) {
+        try {
+          Contract::validateAuxiliaryRecordsForTest(records);
+          return true;
+        } catch (...) {
+          return false;
+        }
+      } else {
+        (void)records;
+        return false;
+      }
     }
 
     /// Length-prefixed canonical serialization of one field.
@@ -332,6 +379,138 @@ namespace TERC20AUX {
       });
       return batch;
     }
+
+    /// Auxiliary records from a full dump batch, with keys relative to the prefix.
+    std::vector<DBEntry> relativeAuxRecords(const DBBatch& batch, const Bytes& auxPrefix) {
+      std::vector<DBEntry> records;
+      for (const auto& entry : batch.getPuts()) {
+        if (!hasPrefix(entry.key, auxPrefix)) continue;
+        records.emplace_back(Bytes(entry.key.begin() + auxPrefix.size(), entry.key.end()), entry.value);
+      }
+      return records;
+    }
+
+    /// Relation records (tag 'V') from a dump batch, sorted by relative key.
+    std::vector<DBEntry> relationRecords(const DBBatch& batch, const Bytes& auxPrefix) {
+      std::vector<DBEntry> records;
+      for (auto& entry : relativeAuxRecords(batch, auxPrefix)) {
+        if (entry.key.empty() || entry.key[0] != AUX_TAG_VALUE) continue;
+        records.push_back(std::move(entry));
+      }
+      std::sort(records.begin(), records.end(), [](const DBEntry& a, const DBEntry& b) {
+        return a.key < b.key;
+      });
+      return records;
+    }
+
+    /// Observed work of addall(): relation entries whose value changed or that
+    /// were newly created. For a fresh restore this equals counter_ iterations.
+    uint64_t countChangedRelations(const DBBatch& before, const DBBatch& after, const Bytes& auxPrefix) {
+      const std::vector<DBEntry> oldRecords = relationRecords(before, auxPrefix);
+      const std::vector<DBEntry> newRecords = relationRecords(after, auxPrefix);
+      std::size_t i = 0;
+      uint64_t changed = 0;
+      for (const auto& record : newRecords) {
+        while (i < oldRecords.size() && oldRecords[i].key < record.key) ++i;
+        if (i < oldRecords.size() && oldRecords[i].key == record.key) {
+          if (oldRecords[i].value != record.value) ++changed;
+          ++i;
+        } else {
+          ++changed;
+        }
+      }
+      return changed;
+    }
+
+    /// Restore from an existing DB directory and run the real addall() there.
+    /// Used only inside the fresh child process, so it must not use Catch macros.
+    struct RestoredRun {
+      Bytes afterDigest;
+      uint64_t observedWork;
+    };
+
+    RestoredRun runRestoredAddall(const Address& address, const std::string& dbPath, const Bytes& auxPrefix) {
+      DB db{dbPath};
+      ERC20 restored(address, db);
+      const DBBatch before = restored.dump();
+      HostHarness harness("erc20-aux-fresh-child");
+      DBBatch after;
+      restored.withHost(&harness.host, [&]() {
+        restored.addall();
+        after = restored.dump();
+      });
+      return RestoredRun{
+        canonicalAux(after, auxPrefix),
+        countChangedRelations(before, after, auxPrefix)
+      };
+    }
+
+    void writeAll(int fd, const Bytes& bytes) {
+      std::size_t offset = 0;
+      while (offset < bytes.size()) {
+        const ssize_t written = ::write(fd, bytes.data() + offset, bytes.size() - offset);
+        if (written < 0 && errno == EINTR) continue;
+        if (written <= 0) throw std::runtime_error("failed to write fresh-process result");
+        offset += static_cast<std::size_t>(written);
+      }
+    }
+
+    Bytes readAll(int fd) {
+      Bytes out;
+      uint8_t buffer[4096];
+      for (;;) {
+        const ssize_t got = ::read(fd, buffer, sizeof(buffer));
+        if (got == 0) break;
+        if (got < 0) {
+          if (errno == EINTR) continue;
+          throw std::runtime_error("failed to read fresh-process result");
+        }
+        out.insert(out.end(), buffer, buffer + got);
+      }
+      return out;
+    }
+
+    /// Perform the restore and addall in a genuinely separate process that opens
+    /// the same persisted DB directory. The child reports only an observed work
+    /// count and the auxiliary digest; the parent compares them to the
+    /// uninterrupted run.
+    RestoredRun freshProcessRestoredRun(
+      const std::string& dbPath, const Address& address, const Bytes& auxPrefix
+    ) {
+      int fds[2];
+      REQUIRE(::pipe(fds) == 0);
+      const pid_t child = ::fork();
+      REQUIRE(child >= 0);
+      if (child == 0) {
+        ::close(fds[0]);
+        try {
+          const RestoredRun result = runRestoredAddall(address, dbPath, auxPrefix);
+          Bytes payload = be64(result.observedWork);
+          append(payload, be64(static_cast<uint64_t>(result.afterDigest.size())));
+          append(payload, result.afterDigest);
+          writeAll(fds[1], payload);
+          ::close(fds[1]);
+          ::_exit(0);
+        } catch (...) {
+          ::close(fds[1]);
+          ::_exit(1);
+        }
+      }
+      ::close(fds[1]);
+      const Bytes payload = readAll(fds[0]);
+      ::close(fds[0]);
+      int status = 0;
+      pid_t waited;
+      do { waited = ::waitpid(child, &status, 0); } while (waited < 0 && errno == EINTR);
+      REQUIRE(waited == child);
+      REQUIRE(WIFEXITED(status));
+      REQUIRE(WEXITSTATUS(status) == 0);
+      REQUIRE(payload.size() >= 16);
+      const uint64_t work = readBe64(payload, 0);
+      const uint64_t digestLength = readBe64(payload, 8);
+      REQUIRE(payload.size() == 16 + digestLength);
+      return RestoredRun{Bytes(payload.begin() + 16, payload.end()), work};
+    }
   }
 
   TEST_CASE("ERC20 auxiliary snapshot roundtrip", "[erc20-aux-snapshot-roundtrip]") {
@@ -489,12 +668,44 @@ namespace TERC20AUX {
       REQUIRE(againMarker.valueCount == 0);
     }
 
-    SECTION("duplicate address index is rejected") {
-      expectRejected(seed, auxPrefix, {
+    SECTION("duplicate address index is rejected by the production loader rules") {
+      // RocksDB keys are unique, so two address records with index 0 cannot
+      // coexist in the database. Exercise the exact validator through an
+      // explicit record sequence and distinguish the duplicate branch from the
+      // count/missing-index checks with a control sequence.
+      const std::vector<DBEntry> duplicate{
         markerEntry(2, 2, 0),
         addressEntry(0, a1),
         addressEntry(0, a2)
-      }, "erc20-aux-duplicate-index");
+      };
+      const std::string message = validatorRejection<ERC20>(duplicate);
+      REQUIRE(message.find("duplicate address index") != std::string::npos);
+
+      const std::vector<DBEntry> distinct{
+        markerEntry(2, 2, 0),
+        addressEntry(0, a1),
+        addressEntry(1, a2)
+      };
+      REQUIRE(validatorAccepts<ERC20>(distinct));
+    }
+
+    SECTION("duplicate relation index is rejected by the production loader rules") {
+      const std::vector<DBEntry> duplicate{
+        markerEntry(1, 1, 2),
+        addressEntry(0, a1),
+        valueEntry(uint256_t(0), a1, uint256_t(0)),
+        valueEntry(uint256_t(0), a1, uint256_t(1))
+      };
+      const std::string message = validatorRejection<ERC20>(duplicate);
+      REQUIRE(message.find("duplicate value index") != std::string::npos);
+
+      const std::vector<DBEntry> distinct{
+        markerEntry(1, 1, 2),
+        addressEntry(0, a1),
+        valueEntry(uint256_t(0), a1, uint256_t(0)),
+        valueEntry(uint256_t(1), a1, uint256_t(0))
+      };
+      REQUIRE(validatorAccepts<ERC20>(distinct));
     }
 
     SECTION("missing address index is rejected") {
@@ -532,37 +743,49 @@ namespace TERC20AUX {
     }
 
     SECTION("fresh-process restore reproduces bounded addall work and digest") {
-      // A generate() of four addresses records counter 4 plus explicit outer-4
-      // zeros for each address. addall() then increments outer 0..3 for the
-      // ordered addresses (including the duplicate a1). The restored object must
-      // reproduce exactly this bounded work from the persisted counter/vector.
-      const AuxFixture beforeAddall{
-        4,
-        {a1, a2, a1, a3},
-        {{uint256_t(4), a1, uint256_t(0)},
-         {uint256_t(4), a2, uint256_t(0)},
-         {uint256_t(4), a3, uint256_t(0)}}
-      };
-      expectRestored(seed, auxPrefix, beforeAddall, "erc20-aux-addall-before");
+      // Positive oracle: a live object runs a real generate() (counter 4, ordered
+      // addresses a1,a2,a1,a3, explicit outer-4 zeros). Its dump is persisted
+      // before addall(). A genuinely separate child process reopens that DB
+      // directory, restores the snapshot, and runs the real addall(), reporting
+      // only the observed relation work and the auxiliary digest. The parent
+      // compares both against the uninterrupted live run.
+      ScopedDbDir dir("erc20-aux-fresh-process");
+      DBBatch beforeAddall;
+      DBBatch afterAddall;
+      {
+        ERC20 live("AuxToken", "AUX", 18, uint256_t(1000), contractAddress, creator, uint64_t(1));
+        HostHarness liveHarness("erc20-aux-fresh-live");
+        beforeAddall = dumpAfter(live, liveHarness.host, [&]() {
+          live.generate({a1, a2, a1, a3});
+        });
+        afterAddall = dumpAfter(live, liveHarness.host, [&]() {
+          live.addall();
+        });
+      }
 
-      ScopedDbDir dir("erc20-aux-addall-restore");
-      DB db{dir.path()};
-      DBBatch batch = baseOnlyBatch(seed, auxPrefix);
-      for (const auto& entry : encodeAux(beforeAddall)) batch.push_back(entry.key, entry.value, auxPrefix);
-      REQUIRE(db.putBatch(batch));
-      ERC20 restored(seed.getContractAddress(), db);
+      const AuxMarker beforeMarker = readMarker(beforeAddall, auxPrefix);
+      REQUIRE(beforeMarker.provenance == PROVENANCE_COMPLETE);
+      REQUIRE(beforeMarker.counter == 4);
+      REQUIRE(beforeMarker.addressCount == 4);
+      REQUIRE(beforeMarker.valueCount == 3);
+      const AuxMarker afterMarker = readMarker(afterAddall, auxPrefix);
+      REQUIRE(afterMarker.counter == 4);
+      REQUIRE(afterMarker.addressCount == 4);
+      REQUIRE(afterMarker.valueCount == 7);
 
-      const AuxMarker marker = readMarker(restored.dump(), auxPrefix);
-      REQUIRE(marker.provenance == PROVENANCE_COMPLETE);
-      REQUIRE(marker.counter == 4);
-      REQUIRE(marker.addressCount == 4);
-      REQUIRE(marker.valueCount == 3);
+      {
+        DB db{dir.path()};
+        REQUIRE(db.putBatch(beforeAddall));
+      }
 
-      // addall() is modelled independently from the persisted counter/vector, so
-      // the bounded work (four iterations) yields seven relation entries.
-      const AuxFixture afterAddall = applyAddall(beforeAddall);
-      REQUIRE(afterAddall.values.size() == 7);
-      expectRestored(seed, auxPrefix, afterAddall, "erc20-aux-addall-after");
+      const Bytes uninterrupted = canonicalAux(afterAddall, auxPrefix);
+      const RestoredRun observed = freshProcessRestoredRun(dir.path(), contractAddress, auxPrefix);
+
+      // addall() does exactly counter_ (four) iterations; each one changes or
+      // creates one relation entry, so the child must observe four changes.
+      REQUIRE(observed.observedWork == beforeMarker.counter);
+      REQUIRE(observed.observedWork == 4);
+      REQUIRE(observed.afterDigest == uninterrupted);
     }
 
     SECTION("mixed generate and addall state roundtrips with bounded work") {
@@ -611,7 +834,13 @@ namespace TERC20AUX {
       const DBEntry partialAddress = addressEntry(0, a1);
       malformed.push_back(partialAddress.key, partialAddress.value, auxPrefix);
       REQUIRE(db.putBatch(malformed));
+
+      // Byte-exact oracle: a rejected load must not add, drop, repair or reorder
+      // any persisted auxiliary record.
+      const Bytes rejectedBytes = canonicalEntries(db.getBatch(auxPrefix));
+      REQUIRE(rejectedBytes == canonicalEntries({partialAddress}));
       REQUIRE_THROWS(ERC20(seed.getContractAddress(), db));
+      REQUIRE(canonicalEntries(db.getBatch(auxPrefix)) == rejectedBytes);
 
       // The rejected load must leave no partially published auxiliary state: a
       // complete snapshot written afterwards restores exactly and keeps main state.
@@ -630,6 +859,68 @@ namespace TERC20AUX {
       REQUIRE(restored.decimals() == 18);
       REQUIRE(restored.totalSupply() == uint256_t(1000));
       REQUIRE(restored.balanceOf(creator) == uint256_t(1000));
+    }
+
+    SECTION("mixed generate and addall rejected reload preserves bytes and repair restores") {
+      // Real mixed history: generate() then addall() then a second generate()
+      // leaves the first generate's outer-2/outer-3 relations plus explicit
+      // zeros for the newly appended addresses. Persist that state, corrupt one
+      // address record, prove the rejected reload leaves every persisted byte
+      // untouched, repair the same key, then prove the repaired restore performs
+      // the same bounded addall() continuation as the uninterrupted object.
+      ScopedDbDir dir("erc20-aux-mixed-rollback");
+      DBBatch snapshot;
+      DBBatch continuation;
+      {
+        ERC20 live("AuxToken", "AUX", 18, uint256_t(1000), contractAddress, creator, uint64_t(1));
+        HostHarness liveHarness("erc20-aux-mixed-rollback-live");
+        live.withHost(&liveHarness.host, [&]() {
+          live.generate({a1, a2, a1, a3});
+          live.addall();
+          live.generate({b1, b2});
+        });
+        snapshot = live.dump();
+        live.withHost(&liveHarness.host, [&]() {
+          live.addall();
+        });
+        continuation = live.dump();
+      }
+
+      const AuxMarker snapshotMarker = readMarker(snapshot, auxPrefix);
+      REQUIRE(snapshotMarker.provenance == PROVENANCE_COMPLETE);
+      REQUIRE(snapshotMarker.counter == 2);
+      REQUIRE(snapshotMarker.addressCount == 6);
+      REQUIRE(snapshotMarker.valueCount == 9);
+
+      DB db{dir.path()};
+      REQUIRE(db.putBatch(snapshot));
+      const Bytes intactBytes = canonicalEntries(db.getBatch(auxPrefix));
+      REQUIRE(intactBytes == canonicalEntries(relativeAuxRecords(snapshot, auxPrefix)));
+
+      const DBEntry corrupted = addressEntryRaw(0, Bytes(19, 0x00));
+      DBBatch corruptBatch;
+      corruptBatch.push_back(corrupted.key, corrupted.value, auxPrefix);
+      REQUIRE(db.putBatch(corruptBatch));
+      const Bytes corruptedBytes = canonicalEntries(db.getBatch(auxPrefix));
+      REQUIRE(corruptedBytes != intactBytes);
+      REQUIRE_THROWS(ERC20(contractAddress, db));
+      REQUIRE(canonicalEntries(db.getBatch(auxPrefix)) == corruptedBytes);
+
+      const DBEntry repaired = addressEntry(0, a1);
+      DBBatch repairBatch;
+      repairBatch.push_back(repaired.key, repaired.value, auxPrefix);
+      REQUIRE(db.putBatch(repairBatch));
+      REQUIRE(canonicalEntries(db.getBatch(auxPrefix)) == intactBytes);
+
+      ERC20 restored(contractAddress, db);
+      HostHarness restoredHarness("erc20-aux-mixed-rollback-restored");
+      DBBatch restoredAfter = dumpAfter(restored, restoredHarness.host, [&]() {
+        restored.addall();
+      });
+
+      // Restored counter is two, so addall() only changes outer 0 and outer 1.
+      REQUIRE(countChangedRelations(snapshot, restoredAfter, auxPrefix) == 2);
+      REQUIRE(canonicalAux(restoredAfter, auxPrefix) == canonicalAux(continuation, auxPrefix));
     }
 
     SECTION("malformed address key length is rejected") {

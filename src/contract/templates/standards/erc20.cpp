@@ -13,6 +13,8 @@ See the LICENSE.txt file in the project root for more information.
 #include <algorithm>
 #include <iterator>
 #include <limits>
+#include <set>
+#include <tuple>
 #include <vector>
 
 namespace {
@@ -58,6 +60,97 @@ namespace {
 
   uint256_t auxReadBe256(const Bytes& bytes, std::size_t offset) {
     return Utils::fromBigEndian<uint256_t>(auxSlice(bytes, offset, 32));
+  }
+
+  /// Fully validated, not-yet-published auxiliary snapshot state.
+  struct AuxiliarySnapshot {
+    uint8_t provenance;
+    uint64_t counter;
+    std::vector<Address> addresses;
+    std::vector<std::tuple<uint256_t, Address, uint256_t>> values;
+  };
+
+  /**
+   * Validate an explicit auxiliary record sequence (keys relative to the aux
+   * prefix) and decode it. Every structural check happens here, before the
+   * caller publishes any member, so a rejected sequence cannot leave partial
+   * object state behind. RocksDB keys are unique; an explicit sequence also
+   * lets the duplicate-index rules be exercised directly.
+   */
+  AuxiliarySnapshot decodeAuxiliaryRecords(const std::vector<DBEntry>& entries) {
+    bool haveMarker = false;
+    uint8_t snapshotProvenance = AUX_PROVENANCE_COMPLETE;
+    uint64_t snapshotCounter = 0;
+    uint64_t snapshotAddressCount = 0;
+    uint64_t snapshotValueCount = 0;
+    std::vector<DBEntry> addressEntries;
+    std::vector<DBEntry> valueEntries;
+
+    // First pass: classify records and reject unknown tags or malformed lengths.
+    for (const auto& entry : entries) {
+      if (entry.key.empty()) throw DynamicException("ERC20 auxiliary snapshot has an empty key");
+      const uint8_t tag = entry.key[0];
+      if (tag == AUX_TAG_MARKER) {
+        if (haveMarker) throw DynamicException("ERC20 auxiliary snapshot has a duplicate marker");
+        if (entry.key.size() != 1) throw DynamicException("ERC20 auxiliary snapshot marker key has an invalid length");
+        if (entry.value.size() != AUX_MARKER_SIZE) throw DynamicException("ERC20 auxiliary snapshot marker has an invalid length");
+        if (auxSlice(entry.value, 0, 4) != AUX_MAGIC) throw DynamicException("ERC20 auxiliary snapshot marker has invalid magic");
+        if (entry.value[4] != AUX_VERSION) throw DynamicException("ERC20 auxiliary snapshot has an unsupported version");
+        const uint8_t provenance = entry.value[5];
+        if (provenance != AUX_PROVENANCE_COMPLETE && provenance != AUX_PROVENANCE_LEGACY) {
+          throw DynamicException("ERC20 auxiliary snapshot has an invalid provenance");
+        }
+        snapshotProvenance = provenance;
+        snapshotCounter = auxReadBe64(entry.value, 6);
+        snapshotAddressCount = auxReadBe64(entry.value, 14);
+        snapshotValueCount = auxReadBe64(entry.value, 22);
+        haveMarker = true;
+      } else if (tag == AUX_TAG_ADDRESS) {
+        if (entry.key.size() != 9) throw DynamicException("ERC20 auxiliary address key has an invalid length");
+        if (entry.value.size() != 20) throw DynamicException("ERC20 auxiliary address has an invalid length");
+        addressEntries.push_back(entry);
+      } else if (tag == AUX_TAG_VALUE) {
+        if (entry.key.size() != 53) throw DynamicException("ERC20 auxiliary value key has an invalid length");
+        if (entry.value.size() != 32) throw DynamicException("ERC20 auxiliary value has an invalid length");
+        valueEntries.push_back(entry);
+      } else {
+        throw DynamicException("ERC20 auxiliary snapshot has an unknown key tag");
+      }
+    }
+
+    // A present prefix without a marker is a partial/corrupt new snapshot,
+    // never a legacy snapshot: legacy snapshots have no entries under it.
+    if (!haveMarker) throw DynamicException("ERC20 auxiliary snapshot is partial: marker missing");
+    if (snapshotCounter > snapshotAddressCount) throw DynamicException("ERC20 auxiliary snapshot has an impossible counter/vector relation");
+    if (static_cast<uint64_t>(addressEntries.size()) != snapshotAddressCount) throw DynamicException("ERC20 auxiliary snapshot address count mismatch");
+    if (static_cast<uint64_t>(valueEntries.size()) != snapshotValueCount) throw DynamicException("ERC20 auxiliary snapshot value count mismatch");
+
+    // Allocation is bounded by the already-materialized records: the counts
+    // must match the record count before any vector is sized from them.
+    AuxiliarySnapshot snapshot{snapshotProvenance, snapshotCounter, {}, {}};
+    snapshot.addresses.resize(static_cast<std::size_t>(snapshotAddressCount));
+    std::vector<bool> seenAddresses(static_cast<std::size_t>(snapshotAddressCount), false);
+    for (const auto& entry : addressEntries) {
+      const uint64_t index = auxReadBe64(entry.key, 1);
+      if (index >= snapshotAddressCount) throw DynamicException("ERC20 auxiliary snapshot address index is out of range");
+      if (seenAddresses[static_cast<std::size_t>(index)]) throw DynamicException("ERC20 auxiliary snapshot has a duplicate address index");
+      seenAddresses[static_cast<std::size_t>(index)] = true;
+      snapshot.addresses[static_cast<std::size_t>(index)] = Address(entry.value);
+    }
+    for (bool seen : seenAddresses) {
+      if (!seen) throw DynamicException("ERC20 auxiliary snapshot has a missing address index");
+    }
+
+    std::set<Bytes> seenValueKeys;
+    snapshot.values.reserve(static_cast<std::size_t>(snapshotValueCount));
+    for (const auto& entry : valueEntries) {
+      if (!seenValueKeys.insert(entry.key).second) throw DynamicException("ERC20 auxiliary snapshot has a duplicate value index");
+      const uint256_t outer = auxReadBe256(entry.key, 1);
+      if (outer > static_cast<uint256_t>(snapshotAddressCount)) throw DynamicException("ERC20 auxiliary snapshot value index is out of range");
+      const Bytes addressBytes(entry.key.begin() + 33, entry.key.end());
+      snapshot.values.emplace_back(outer, Address(addressBytes), auxReadBe256(entry.value, 0));
+    }
+    return snapshot;
   }
 }
 
@@ -210,88 +303,18 @@ void ERC20::loadAuxiliarySnapshot_(const DB& db) {
     return;
   }
 
-  bool haveMarker = false;
-  uint8_t snapshotProvenance = AUX_PROVENANCE_COMPLETE;
-  uint64_t snapshotCounter = 0;
-  uint64_t snapshotAddressCount = 0;
-  uint64_t snapshotValueCount = 0;
-  std::vector<DBEntry> addressEntries;
-  std::vector<DBEntry> valueEntries;
-
-  // First pass: classify records and reject unknown tags or malformed lengths.
-  for (const auto& entry : entries) {
-    if (entry.key.empty()) throw DynamicException("ERC20 auxiliary snapshot has an empty key");
-    const uint8_t tag = entry.key[0];
-    if (tag == AUX_TAG_MARKER) {
-      if (haveMarker) throw DynamicException("ERC20 auxiliary snapshot has a duplicate marker");
-      if (entry.key.size() != 1) throw DynamicException("ERC20 auxiliary snapshot marker key has an invalid length");
-      if (entry.value.size() != AUX_MARKER_SIZE) throw DynamicException("ERC20 auxiliary snapshot marker has an invalid length");
-      if (auxSlice(entry.value, 0, 4) != AUX_MAGIC) throw DynamicException("ERC20 auxiliary snapshot marker has invalid magic");
-      if (entry.value[4] != AUX_VERSION) throw DynamicException("ERC20 auxiliary snapshot has an unsupported version");
-      const uint8_t provenance = entry.value[5];
-      if (provenance != AUX_PROVENANCE_COMPLETE && provenance != AUX_PROVENANCE_LEGACY) {
-        throw DynamicException("ERC20 auxiliary snapshot has an invalid provenance");
-      }
-      snapshotProvenance = provenance;
-      snapshotCounter = auxReadBe64(entry.value, 6);
-      snapshotAddressCount = auxReadBe64(entry.value, 14);
-      snapshotValueCount = auxReadBe64(entry.value, 22);
-      haveMarker = true;
-    } else if (tag == AUX_TAG_ADDRESS) {
-      if (entry.key.size() != 9) throw DynamicException("ERC20 auxiliary address key has an invalid length");
-      if (entry.value.size() != 20) throw DynamicException("ERC20 auxiliary address has an invalid length");
-      addressEntries.push_back(entry);
-    } else if (tag == AUX_TAG_VALUE) {
-      if (entry.key.size() != 53) throw DynamicException("ERC20 auxiliary value key has an invalid length");
-      if (entry.value.size() != 32) throw DynamicException("ERC20 auxiliary value has an invalid length");
-      valueEntries.push_back(entry);
-    } else {
-      throw DynamicException("ERC20 auxiliary snapshot has an unknown key tag");
-    }
-  }
-
-  // A present prefix without a marker is a partial/corrupt new snapshot, never
-  // a legacy snapshot: legacy snapshots have no entries under this prefix.
-  if (!haveMarker) throw DynamicException("ERC20 auxiliary snapshot is partial: marker missing");
-  if (snapshotCounter > snapshotAddressCount) throw DynamicException("ERC20 auxiliary snapshot has an impossible counter/vector relation");
-  if (static_cast<uint64_t>(addressEntries.size()) != snapshotAddressCount) throw DynamicException("ERC20 auxiliary snapshot address count mismatch");
-  if (static_cast<uint64_t>(valueEntries.size()) != snapshotValueCount) throw DynamicException("ERC20 auxiliary snapshot value count mismatch");
-
-  // Allocation is bounded by the already-materialized DB records: the counts
-  // must match the number of records before any vector is sized from them.
-  std::vector<Address> addresses(static_cast<std::size_t>(snapshotAddressCount));
-  std::vector<bool> seenAddresses(static_cast<std::size_t>(snapshotAddressCount), false);
-  for (const auto& entry : addressEntries) {
-    const uint64_t index = auxReadBe64(entry.key, 1);
-    if (index >= snapshotAddressCount) throw DynamicException("ERC20 auxiliary snapshot address index is out of range");
-    if (seenAddresses[static_cast<std::size_t>(index)]) throw DynamicException("ERC20 auxiliary snapshot has a duplicate address index");
-    seenAddresses[static_cast<std::size_t>(index)] = true;
-    addresses[static_cast<std::size_t>(index)] = Address(entry.value);
-  }
-  for (bool seen : seenAddresses) {
-    if (!seen) throw DynamicException("ERC20 auxiliary snapshot has a missing address index");
-  }
-
-  struct RestoredValue {
-    uint256_t outer;
-    Address address;
-    uint256_t value;
-  };
-  std::vector<RestoredValue> values;
-  values.reserve(static_cast<std::size_t>(snapshotValueCount));
-  for (const auto& entry : valueEntries) {
-    const uint256_t outer = auxReadBe256(entry.key, 1);
-    if (outer > static_cast<uint256_t>(snapshotAddressCount)) throw DynamicException("ERC20 auxiliary snapshot value index is out of range");
-    const Bytes addressBytes(entry.key.begin() + 33, entry.key.end());
-    values.push_back(RestoredValue{outer, Address(addressBytes), auxReadBe256(entry.value, 0)});
-  }
+  const AuxiliarySnapshot snapshot = decodeAuxiliaryRecords(entries);
 
   // Publish only after the complete snapshot has validated.
-  this->auxiliaryProvenance_ = snapshotProvenance;
-  this->counter_ = snapshotCounter;
-  this->addresses_.reserve(addresses.size());
-  for (const auto& address : addresses) this->addresses_.push_back(address);
-  for (const auto& value : values) this->values_[value.outer][value.address] = value.value;
+  this->auxiliaryProvenance_ = snapshot.provenance;
+  this->counter_ = snapshot.counter;
+  this->addresses_.reserve(snapshot.addresses.size());
+  for (const auto& address : snapshot.addresses) this->addresses_.push_back(address);
+  for (const auto& [outer, address, value] : snapshot.values) this->values_[outer][address] = value;
+}
+
+void ERC20::validateAuxiliaryRecordsForTest(const std::vector<DBEntry>& entries) {
+  (void)decodeAuxiliaryRecords(entries);
 }
 
 #endif

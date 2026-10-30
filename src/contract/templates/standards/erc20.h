@@ -147,6 +147,15 @@ class ERC20 : virtual public DynamicContract {
     #ifndef BUILD_TESTNET
       void generate(const std::vector<Address>& addresses);
       void addall();
+
+      /**
+       * Validate an explicit auxiliary record sequence with the exact loader
+       * rules. RocksDB keys are unique, so a duplicate index can only be
+       * observed through an explicit sequence; this seam runs the same
+       * validator as loadAuxiliarySnapshot_ and throws before publication.
+       * @param entries Auxiliary records with keys relative to the aux prefix.
+       */
+      static void validateAuxiliaryRecordsForTest(const std::vector<DBEntry>& entries);
     #endif
 
     /**
