@@ -165,13 +165,36 @@ void SystemContract::registerContractFunctions() {
   );
 }
 
+namespace {
+  /// Checked addition for the cumulative 64-bit system-contract ledgers.
+  /// The stored width remains uint64_t; a claim that would exceed it is rejected
+  /// deterministically instead of silently wrapping (the message checkpoint then
+  /// discards the value transfer and any native mutations for the rejected frame).
+  uint64_t checkedCumulativeAdd(const uint64_t& current, const uint64_t& delta) {
+    if (current > std::numeric_limits<uint64_t>::max() - delta) {
+      throw DynamicException("System contract cumulative amount limit exceeded");
+    }
+    return current + delta;
+  }
+}
+
 void SystemContract::stake() {
   // Tx native token value transferred is the staking amount, and tx sender is the depositor.
   uint64_t amount = encodeAmount(this->getValue());
   if (amount == 0) {
     throw DynamicException("cannot deposit dust or zero");
   }
-  stakes_[this->getCaller()] += amount;
+  const Address& caller = this->getCaller();
+  // Validate the cumulative liquid-stake claim before mutating the ledger: an
+  // over-width deposit is rejected deterministically and leaves the stored
+  // uint64_t claim untouched. The message checkpoint still discards the value
+  // transfer that the dispatcher performed before this call.
+  uint64_t currentStake = 0;
+  auto stakeIt = std::as_const(stakes_).find(caller);
+  if (stakeIt != stakes_.cend()) {
+    currentStake = stakeIt->second;
+  }
+  stakes_[caller] = checkedCumulativeAdd(currentStake, amount);
 }
 
 void SystemContract::unstake(const uint256_t& amount) {
@@ -208,10 +231,6 @@ void SystemContract::delegate(const std::string& validatorPubKey, const uint256_
   if (stakes_[caller] < amount64) {
     throw DynamicException("Insufficient balance");
   }
-  stakes_[caller] -= amount64;
-  if (stakes_[caller] == 0) {
-    stakes_.erase(caller);
-  }
   Address vAddr = Secp256k1::toAddress(validator); // Generate validator's eth address from validator pub key
   const auto& delegations = std::as_const(delegations_);
   auto validatorDelegations = delegations.find(vAddr);
@@ -225,8 +244,27 @@ void SystemContract::delegate(const std::string& validatorPubKey, const uint256_
       throw DynamicException("Unregistered validator");
     }
   }
-  delegations_[caller][validator] += amount64;
+  // Validate the cumulative per-user delegation claim and the aggregate vote delta
+  // before mutating any ledger. A claim that would exceed the stored uint64_t width is
+  // rejected deterministically and leaves the stake, delegation and vote ledgers
+  // untouched. Mutating first would erase the nested per-user delegation entry before
+  // the checked add throws, and that nested-map erase is not reliably restored by the
+  // message checkpoint.
+  uint64_t currentClaim = 0;
+  auto callerDelegations = delegations.find(caller);
+  if (callerDelegations != delegations.cend()) {
+    auto claim = callerDelegations->second.find(validator);
+    if (claim != callerDelegations->second.cend()) {
+      currentClaim = claim->second;
+    }
+  }
+  uint64_t newClaim = checkedCumulativeAdd(currentClaim, amount64);
   recordDelegationDelta(validator, amount64, true);
+  stakes_[caller] -= amount64;
+  if (stakes_[caller] == 0) {
+    stakes_.erase(caller);
+  }
+  delegations_[caller][validator] = newClaim;
 }
 
 void SystemContract::undelegate(const std::string& validatorPubKey, const uint256_t& amount) {
@@ -249,8 +287,24 @@ void SystemContract::undelegate(const std::string& validatorPubKey, const uint25
     throw DynamicException("Cannot undelegate zero tokens");
   }
   // If the undelegate amount is too large, then just undelegate everything
-  uint64_t effectiveAmount = std::min(delegations_[caller][validator], amount64);
-  delegations_[caller][validator] -= amount64;
+  // (excess-undelegation clamp). The clamped effective amount is the
+  // single source of truth for the claim debit, the liquid stake credit and the
+  // aggregate vote delta; subtracting the raw requested amount would wrap the
+  // per-user delegation and record an inconsistent validator delta.
+  uint64_t currentClaim = callerDelegations->second.find(validator)->second;
+  uint64_t effectiveAmount = std::min(currentClaim, amount64);
+  // Validate the cumulative liquid-stake credit and the aggregate vote delta before
+  // mutating any ledger. A wrap here would otherwise have to be rolled back after the
+  // nested per-user delegation entry (and possibly the outer caller entry) had already
+  // been erased, which the message checkpoint does not reliably restore.
+  uint64_t currentStake = 0;
+  auto stakeIt = std::as_const(stakes_).find(caller);
+  if (stakeIt != stakes_.cend()) {
+    currentStake = stakeIt->second;
+  }
+  uint64_t newStake = checkedCumulativeAdd(currentStake, effectiveAmount);
+  recordDelegationDelta(validator, effectiveAmount, false);
+  delegations_[caller][validator] -= effectiveAmount;
   if (delegations_[caller][validator] == 0) {
     delegations_[caller].erase(validator);
     if (delegations_[caller].empty()) {
@@ -258,9 +312,8 @@ void SystemContract::undelegate(const std::string& validatorPubKey, const uint25
     }
   }
   if (effectiveAmount > 0) {
-    stakes_[caller] += effectiveAmount;
+    stakes_[caller] = newStake;
   }
-  recordDelegationDelta(validator, amount64, false);
 }
 
 void SystemContract::voteSlots(const std::string& validatorPubKey, const uint64_t& slots) {

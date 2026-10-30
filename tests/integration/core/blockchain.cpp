@@ -1963,3 +1963,310 @@ TEST_CASE("State advances and restores the block height/time metadata pair",
   }
 }
 
+// ---------------------------------------------------------------------------
+// Regression oracle for the bounds of cumulative SystemContract claims.
+//
+// Drives State::processBlock() synchronously with manually built transactions;
+// no CometBFT/RPC/P2P endpoint starts, and rejected transactions set
+// succeeded=false instead of waiting on chain advancement. On the unfixed
+// baseline the uint64_t liquid-stake and per-user delegation accumulators wrap,
+// and an oversized undelegate debits the raw requested amount instead of the
+// clamped effective amount. All assertions use the public State/SystemContract
+// surface only.
+// ---------------------------------------------------------------------------
+namespace {
+  constexpr uint64_t sccbScale = 1000000000ULL;
+
+  Bytes sccbValidatorPubKey(const std::string& privKeyB64) {
+    return Secp256k1::toPub(PrivKey(base64::decode_into<Bytes>(privKeyB64))).asBytes();
+  }
+
+  std::string sccbPubKeyString(const Bytes& pubKey) {
+    return Hex::fromBytes(pubKey).get();
+  }
+
+  Bytes sccbStakeData() {
+    Bytes data;
+    Utils::appendBytes(data, UintConv::uint32ToBytes(ABI::FunctorEncoder::encode<>("stake").value));
+    return data;
+  }
+
+  Bytes sccbUnstakeData(const uint256_t& amount) {
+    Bytes data;
+    Utils::appendBytes(data, UintConv::uint32ToBytes(
+      ABI::FunctorEncoder::encode<uint256_t>("unstake").value));
+    Utils::appendBytes(data, ABI::Encoder::encodeData<uint256_t>(amount));
+    return data;
+  }
+
+  Bytes sccbDelegateData(const std::string& validatorPubKey, const uint256_t& amount) {
+    Bytes data;
+    Utils::appendBytes(data, UintConv::uint32ToBytes(
+      ABI::FunctorEncoder::encode<std::string, uint256_t>("delegate").value));
+    Utils::appendBytes(
+      data, ABI::Encoder::encodeData<std::string, uint256_t>(validatorPubKey, amount));
+    return data;
+  }
+
+  Bytes sccbUndelegateData(const std::string& validatorPubKey, const uint256_t& amount) {
+    Bytes data;
+    Utils::appendBytes(data, UintConv::uint32ToBytes(
+      ABI::FunctorEncoder::encode<std::string, uint256_t>("undelegate").value));
+    Utils::appendBytes(
+      data, ABI::Encoder::encodeData<std::string, uint256_t>(validatorPubKey, amount));
+    return data;
+  }
+
+  bool sccbRunTx(
+    State& state, const TestAccount& from, const Bytes& data, const uint256_t& value,
+    const uint64_t& chainId, const uint64_t& height, const uint64_t& timestamp
+  ) {
+    std::vector<std::shared_ptr<TxBlock>> txs;
+    txs.push_back(std::make_shared<TxBlock>(
+      ProtocolContractAddresses.at("SystemContract"), from.address, data, chainId,
+      uint256_t(state.getNativeNonce(from.address)), value,
+      uint256_t(0), uint256_t(0), uint256_t(1'000'000), from.privKey
+    ));
+    FinalizedBlock block(
+      Address(Comet::getCometAddressFromPubKey(sccbValidatorPubKey(cometTestKeys[0].priv_key))),
+      Hash(), Hash(), timestamp, height, std::move(txs), Hash(), Hash()
+    );
+    std::vector<bool> succeeded;
+    std::vector<uint64_t> gasUsed;
+    std::vector<CometValidatorUpdate> validatorUpdates;
+    state.processBlock(block, succeeded, gasUsed, validatorUpdates);
+    REQUIRE(succeeded.size() == 1);
+    return succeeded[0];
+  }
+
+  /// Read the committed aggregate vote total for one validator from the live
+  /// SystemContract singleton. State::processBlock() calls finishBlock() before
+  /// returning, so this block's delegation deltas are already applied.
+  uint64_t sccbValidatorVotes(State& state, const Bytes& validatorPubKey) {
+    SystemContract* systemContract = state.getSystemContract();
+    const PubKey target(validatorPubKey);
+    auto& validators = systemContract->getValidators();
+    auto& votes = systemContract->getValidatorVotes();
+    for (uint32_t i = 0; i < validators.size(); ++i) {
+      if (validators[i] == target) {
+        return votes[i];
+      }
+    }
+    return 0;
+  }
+
+  struct SccbEnv {
+    std::string path;
+    Options options;
+    Blockchain blockchain;
+    State& state;
+    uint64_t chainId;
+    TestAccount caller;
+
+    SccbEnv(const std::string& name, const PrivKey& callerKey)
+      : path(SDKTestSuite::createTestDumpPath(name)),
+        options(SDKTestSuite::getOptionsForTest(path)),
+        blockchain(options, path),
+        state(blockchain.state()),
+        chainId(options.getChainID()),
+        caller(callerKey) {}
+  };
+
+  const Bytes sccbValidatorA = sccbValidatorPubKey(cometTestKeys[0].priv_key);
+  const Bytes sccbValidatorB = sccbValidatorPubKey(cometTestKeys[1].priv_key);
+  const PrivKey sccbCallerKey = PrivKey(Hex::toBytes(
+    "ce974dad85cf9593db9d5c3e89ca8c67ca0f841dc97c2c58c6ea2038e4fa6d8d"));
+
+  void sccbInitChain(State& state) {
+    state.initChain(1, 1, {{sccbValidatorA, 10}, {sccbValidatorB, 10}});
+  }
+
+  const PrivKey sccbValidatorAKey = PrivKey(base64::decode_into<Bytes>(cometTestKeys[0].priv_key));
+  const PrivKey sccbValidatorBKey = PrivKey(base64::decode_into<Bytes>(cometTestKeys[1].priv_key));
+
+  /// delegate() only accepts a third-party delegation once that validator key already
+  /// holds a self-delegation entry of its own. Register that entry with the smallest
+  /// encodable amount so the caller-facing scenarios exercise the cumulative claim
+  /// arithmetic instead of the "Unregistered validator" guard. The registered amount
+  /// stays staked in the contract, which the expected reserve balances below account for.
+  void sccbRegisterSelfDelegation(
+    SccbEnv& env, const PrivKey& validatorKey, const std::string& validatorStr, const uint64_t& height
+  ) {
+    const TestAccount validator(validatorKey);
+    env.state.setBalance(validator.address, uint256_t(1'000) * uint256_t(sccbScale));
+    REQUIRE(sccbRunTx(env.state, validator, sccbStakeData(),
+                      uint256_t(1) * uint256_t(sccbScale), env.chainId, height, height));
+    REQUIRE(sccbRunTx(env.state, validator,
+                      sccbDelegateData(validatorStr, uint256_t(1) * uint256_t(sccbScale)),
+                      uint256_t(0), env.chainId, height + 1, height + 1));
+  }
+}
+
+TEST_CASE("Cumulative SystemContract claims stay within uint64 bounds [system-cumulative-claim-bounds]",
+          "[integration][core][system-cumulative-claim-bounds]") {
+  const Address systemContract = ProtocolContractAddresses.at("SystemContract");
+  const uint256_t unit(sccbScale);
+  const uint256_t maxEncoded(std::numeric_limits<uint64_t>::max());
+  const std::string validatorAStr = sccbPubKeyString(sccbValidatorA);
+  const std::string validatorBStr = sccbPubKeyString(sccbValidatorB);
+
+  SECTION("repeated individually encodable stakes cannot wrap the liquid claim") {
+    SccbEnv env("sccbStakeOverflow", sccbCallerKey);
+    sccbInitChain(env.state);
+    env.state.setBalance(env.caller.address, (maxEncoded + uint256_t(10)) * unit);
+
+    const uint64_t firstStake = std::numeric_limits<uint64_t>::max() / 2 + 1;
+    const uint64_t secondStake = firstStake; // firstStake + secondStake == UINT64_MAX + 1
+
+    REQUIRE(sccbRunTx(env.state, env.caller, sccbStakeData(),
+                      uint256_t(firstStake) * unit, env.chainId, 2, 2));
+    CHECK(env.state.getNativeBalance(systemContract) == uint256_t(firstStake) * unit);
+
+    const bool secondAccepted = sccbRunTx(
+      env.state, env.caller, sccbStakeData(), uint256_t(secondStake) * unit, env.chainId, 3, 3);
+    // Fixed: the over-width cumulative claim is rejected and the message checkpoint
+    // discards its value transfer. Baseline: the sum wraps to zero and the stake is kept.
+    CHECK_FALSE(secondAccepted);
+    CHECK(env.state.getNativeBalance(systemContract) == uint256_t(firstStake) * unit);
+    CHECK(env.state.getNativeBalance(env.caller.address)
+          == (maxEncoded + uint256_t(10) - uint256_t(firstStake)) * unit);
+
+    // Read back the stored uint64 liquid claim through one accepted top-up, one
+    // rejected over-width deposit and one accepted withdrawal. The native reserve
+    // alone can look consistent after a checkpoint rollback even if the stored
+    // stakes_ cell had already wrapped, so this sequence fails unless the rejected
+    // message left the claim exactly at firstStake.
+    const uint64_t topUp = std::numeric_limits<uint64_t>::max() - firstStake;
+    REQUIRE(sccbRunTx(env.state, env.caller, sccbStakeData(),
+                      uint256_t(topUp) * unit, env.chainId, 4, 4));
+    CHECK(env.state.getNativeBalance(systemContract) == maxEncoded * unit);
+
+    const bool overWidthAccepted = sccbRunTx(
+      env.state, env.caller, sccbStakeData(), uint256_t(1) * unit, env.chainId, 5, 5);
+    CHECK_FALSE(overWidthAccepted);
+    CHECK(env.state.getNativeBalance(systemContract) == maxEncoded * unit);
+
+    REQUIRE(sccbRunTx(env.state, env.caller, sccbUnstakeData(uint256_t(topUp) * unit),
+                      uint256_t(0), env.chainId, 6, 6));
+    CHECK(env.state.getNativeBalance(systemContract) == uint256_t(firstStake) * unit);
+  }
+
+  SECTION("exact uint64 boundary deposits are accepted without loss") {
+    SccbEnv env("sccbStakeBoundary", sccbCallerKey);
+    sccbInitChain(env.state);
+    env.state.setBalance(env.caller.address, (maxEncoded + uint256_t(10)) * unit);
+
+    const uint64_t firstStake = std::numeric_limits<uint64_t>::max() / 2;
+    const uint64_t secondStake = std::numeric_limits<uint64_t>::max() - firstStake;
+
+    REQUIRE(sccbRunTx(env.state, env.caller, sccbStakeData(),
+                      uint256_t(firstStake) * unit, env.chainId, 2, 2));
+    REQUIRE(sccbRunTx(env.state, env.caller, sccbStakeData(),
+                      uint256_t(secondStake) * unit, env.chainId, 3, 3));
+
+    CHECK(env.state.getNativeBalance(systemContract) == maxEncoded * unit);
+    CHECK(env.state.getNativeBalance(env.caller.address) == uint256_t(10) * unit);
+  }
+
+  SECTION("oversized undelegate debits only the clamped claim from delegation and votes") {
+    SccbEnv env("sccbUndelegateClamp", sccbCallerKey);
+    sccbInitChain(env.state);
+    env.state.setBalance(env.caller.address, uint256_t(10'000) * unit);
+    sccbRegisterSelfDelegation(env, sccbValidatorAKey, validatorAStr, 2);
+    sccbRegisterSelfDelegation(env, sccbValidatorBKey, validatorBStr, 4);
+
+    REQUIRE(sccbRunTx(env.state, env.caller, sccbStakeData(),
+                      uint256_t(1'000) * unit, env.chainId, 6, 6));
+    REQUIRE(sccbRunTx(env.state, env.caller,
+                      sccbDelegateData(validatorAStr, uint256_t(100) * unit), uint256_t(0),
+                      env.chainId, 7, 7));
+    REQUIRE(sccbRunTx(env.state, env.caller,
+                      sccbDelegateData(validatorBStr, uint256_t(200) * unit), uint256_t(0),
+                      env.chainId, 8, 8));
+    // Validator A's aggregate votes are its 1-unit self-delegation plus the
+    // caller's 100-unit claim.
+    REQUIRE(sccbValidatorVotes(env.state, sccbValidatorA) == 101);
+
+    // Caller delegation to A is 100 units. Requesting 101 (one above the claim but
+    // still inside A's 101 aggregate votes) is accepted by the unfixed code as
+    // well; that code subtracts the raw 101 from the 100-unit per-user destination,
+    // which wraps it to UINT64_MAX and records a 101 vote delta.
+    const bool clampedAccepted = sccbRunTx(
+      env.state, env.caller, sccbUndelegateData(validatorAStr, uint256_t(101) * unit),
+      uint256_t(0), env.chainId, 9, 9);
+    CHECK(clampedAccepted);
+
+    // The clamped 100-unit debit must erase the claim destination, so a follow-up
+    // undelegate has no destination and is rejected. A partial fix that clamps
+    // only the vote delta and the liquid credit but leaves the raw per-user
+    // subtraction would still accept this and mint another unit of stake.
+    const bool followUpAccepted = sccbRunTx(
+      env.state, env.caller, sccbUndelegateData(validatorAStr, uint256_t(1) * unit),
+      uint256_t(0), env.chainId, 10, 10);
+    CHECK_FALSE(followUpAccepted);
+
+    // The single effective amount is also the vote delta, so only the caller's
+    // 100-unit claim leaves A; the validator's own 1-unit self-delegation remains.
+    // The unfixed raw-101 delta would retire A to zero votes instead.
+    CHECK(sccbValidatorVotes(env.state, sccbValidatorA) == 1);
+
+    // Liquid claim after the clamp is 800 units, so withdrawing 750 must succeed.
+    const bool unstakeAccepted = sccbRunTx(
+      env.state, env.caller, sccbUnstakeData(uint256_t(750) * unit), uint256_t(0),
+      env.chainId, 11, 11);
+    CHECK(unstakeAccepted);
+    // 250 units of caller claim plus the two 1-unit validator self-stakes.
+    CHECK(env.state.getNativeBalance(systemContract) == uint256_t(252) * unit);
+    CHECK(env.state.getNativeBalance(env.caller.address) == uint256_t(9'750) * unit);
+  }
+
+  SECTION("returned multi-validator claim that would wrap is rejected atomically") {
+    SccbEnv env("sccbReturnedClaimOverflow", sccbCallerKey);
+    sccbInitChain(env.state);
+    env.state.setBalance(env.caller.address, (maxEncoded + uint256_t(1'000)) * unit);
+    sccbRegisterSelfDelegation(env, sccbValidatorAKey, validatorAStr, 2);
+    sccbRegisterSelfDelegation(env, sccbValidatorBKey, validatorBStr, 4);
+
+    REQUIRE(sccbRunTx(env.state, env.caller, sccbStakeData(),
+                      maxEncoded * unit, env.chainId, 6, 6));
+    REQUIRE(sccbRunTx(env.state, env.caller,
+                      sccbDelegateData(validatorAStr, uint256_t(100) * unit), uint256_t(0),
+                      env.chainId, 7, 7));
+    REQUIRE(sccbRunTx(env.state, env.caller,
+                      sccbDelegateData(validatorBStr, uint256_t(200) * unit), uint256_t(0),
+                      env.chainId, 8, 8));
+    REQUIRE(sccbRunTx(env.state, env.caller, sccbStakeData(),
+                      uint256_t(100) * unit, env.chainId, 9, 9));
+
+    // Return A's own 100-unit claim exactly: stakes_ becomes UINT64_MAX - 100 and
+    // A's aggregate votes drop from 101 to 1, so the unfixed vote check accepts
+    // this step and does not mask the returned-claim overflow below.
+    REQUIRE(sccbRunTx(env.state, env.caller,
+                      sccbUndelegateData(validatorAStr, uint256_t(100) * unit), uint256_t(0),
+                      env.chainId, 10, 10));
+
+    // Returning B's 200-unit claim would make stakes_ UINT64_MAX + 100: the
+    // checked credit must reject the whole message. The old code instead
+    // wraps the liquid claim to 99 and accepts, so this assertion isolates the
+    // cumulative liquid-stake overflow rather than a vote-delta underflow.
+    const bool returnedAccepted = sccbRunTx(
+      env.state, env.caller, sccbUndelegateData(validatorBStr, uint256_t(200) * unit),
+      uint256_t(0), env.chainId, 11, 11);
+    CHECK_FALSE(returnedAccepted);
+
+    // The message checkpoint must roll back the delegation debit that runs before
+    // the throwing credit: B's destination and aggregate votes survive the
+    // rejected message, and a smaller follow-up claim is still payable.
+    CHECK(sccbValidatorVotes(env.state, sccbValidatorB) == 201);
+    const bool followUpAccepted = sccbRunTx(
+      env.state, env.caller, sccbUndelegateData(validatorBStr, uint256_t(1) * unit),
+      uint256_t(0), env.chainId, 12, 12);
+    CHECK(followUpAccepted);
+    CHECK(sccbValidatorVotes(env.state, sccbValidatorB) == 200);
+
+    // Caller claims plus the two 1-unit validator self-stakes.
+    CHECK(env.state.getNativeBalance(systemContract) == (maxEncoded + uint256_t(102)) * unit);
+    CHECK(env.state.getNativeBalance(env.caller.address) == uint256_t(900) * unit);
+  }
+}
+
