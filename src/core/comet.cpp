@@ -1555,7 +1555,20 @@ void CometImpl::workerLoopInner() {
     if (opt.is_null()) {
       LOGWARNING("Configuration option cometBFT is null.");
     } else {
-      LOGTRACE("Configuration option cometBFT: " + opt.dump());
+      // Never log the full cometBFT options object: it contains node and
+      // validator private keys. Only the nonsecret top-level option names are
+      // logged so startup remains diagnosable.
+      std::string configuredOptionNames;
+      if (opt.is_object()) {
+        for (const auto& [optionName, optionValue] : opt.items()) {
+          (void)optionValue;
+          if (!configuredOptionNames.empty()) configuredOptionNames += ", ";
+          configuredOptionNames += optionName;
+        }
+      } else {
+        configuredOptionNames = "non-object value";
+      }
+      LOGTRACE("Configuration option cometBFT is set; keys: " + configuredOptionNames);
     }
 
     bool hasGenesis = opt.contains(COMET_OPTION_GENESIS_JSON);
@@ -1572,7 +1585,13 @@ void CometImpl::workerLoopInner() {
 
     // If configToml_ options to force isn't null, we need apply them here.
     if (!configToml_.is_null()) {
-      LOGTRACE("CometBFT config.toml overrides: " + configToml_.dump());
+      // The override object may contain arbitrary operator-supplied values, so
+      // log only its shape and never its contents.
+      LOGTRACE(
+        "CometBFT config.toml overrides are set (" +
+        std::to_string(configToml_.is_object() ? configToml_.size() : 0) +
+        " top-level keys)."
+      );
       // Need opt to not be null
       if (opt.is_null()) {
         opt = {};
@@ -1582,7 +1601,7 @@ void CometImpl::workerLoopInner() {
         opt[COMET_OPTION_CONFIG_TOML] = configToml_;
       } else {
         // Apply configToml_ on top of the existing "config.toml" config object
-        LOGXTRACE("Config.toml option before applying forced options: " + opt[COMET_OPTION_CONFIG_TOML].dump());
+        LOGXTRACE("Applying CometBFT config.toml overrides to the existing config.toml option.");
         std::function<void(json&, const json&)> mergeJsonObjectFn = [&](json& target, const json& source) {
           for (auto& [key, value] : source.items()) {
             if (target.contains(key) && target[key].is_object() && value.is_object()) {
@@ -1593,7 +1612,7 @@ void CometImpl::workerLoopInner() {
           }
         };
         mergeJsonObjectFn(opt[COMET_OPTION_CONFIG_TOML], configToml_);
-        LOGXTRACE("Config.toml option after applying forced options: " + opt[COMET_OPTION_CONFIG_TOML].dump());
+        LOGXTRACE("Applied CometBFT config.toml overrides to the existing config.toml option.");
       }
     }
 
@@ -1619,25 +1638,32 @@ void CometImpl::workerLoopInner() {
       setErrorCode(CometError::CONFIG);
       throw DynamicException("CometBFT config option " + COMET_OPTION_GENESIS_JSON + " is empty.");
     } else {
-      LOGINFO("CometBFT config option " + COMET_OPTION_GENESIS_JSON + ": " + genesisJSON.dump());
+      // Genesis JSON is not a secret, but it is large and may embed operator
+      // data; log presence only and keep the useful chain/validator status
+      // elsewhere (chain_id, validator public key, node ID).
+      LOGINFO("CometBFT config option " + COMET_OPTION_GENESIS_JSON + " is set.");
     }
 
     if (!hasPrivValidatorKey) {
       LOGINFO("CometBFT config option " + COMET_OPTION_PRIV_VALIDATOR_KEY_JSON + " is empty.");
     } else {
-      LOGINFO("CometBFT config option " + COMET_OPTION_PRIV_VALIDATOR_KEY_JSON + ": " + privValidatorKeyJSON.dump());
+      // Never dump the private validator key material.
+      LOGINFO("CometBFT config option " + COMET_OPTION_PRIV_VALIDATOR_KEY_JSON + " is set.");
     }
 
     if (!hasNodeKey) {
       LOGINFO("CometBFT config option " + COMET_OPTION_NODE_KEY_JSON + " is empty.");
     } else {
-      LOGINFO("CometBFT config option " + COMET_OPTION_NODE_KEY_JSON + ": " + nodeKeyJSON.dump());
+      // Never dump the node private key material.
+      LOGINFO("CometBFT config option " + COMET_OPTION_NODE_KEY_JSON + " is set.");
     }
 
     if (!hasConfigToml) {
       LOGINFO("CometBFT config option " + COMET_OPTION_CONFIG_TOML + " is empty.");
     } else {
-      LOGINFO("CometBFT config option " + COMET_OPTION_CONFIG_TOML + ": " + configTomlJSON.dump());
+      // Never dump the full config.toml option object; operators may put
+      // sensitive values in arbitrary fields.
+      LOGINFO("CometBFT config option " + COMET_OPTION_CONFIG_TOML + " is set.");
     }
 
     if (!hasP2PPort) {
@@ -1841,7 +1867,6 @@ void CometImpl::workerLoopInner() {
           }
           stack.push(Level(nestedTable, &value, logKey)); // push nested object onto the stack
         } else {
-          std::string valueStr = value.dump();
           std::string configType;
           bool unsupportedType = false;
           if (value.is_boolean()) {
@@ -1970,7 +1995,10 @@ void CometImpl::workerLoopInner() {
             setErrorCode(CometError::CONFIG);
             throw DynamicException("Unsupported config JSON value type '" + configType + "' for key: " + logKey);
           }
-          LOGTRACE("Setting " + configType + " config: " + logKey + " = " + valueStr);
+          // Log only the key and its resolved type: operator-supplied values may
+          // be secrets (for example credentials embedded in a moniker or an RPC
+          // address), so the value itself must never reach the logs.
+          LOGTRACE("Setting " + configType + " config: " + logKey);
         }
       }
     }

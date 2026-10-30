@@ -245,7 +245,9 @@ class SDKTestSuite : public Blockchain {
       const std::string cometBFTRoundTime = "1s",
       const std::string cometBFTTimeoutCommit = "0s",
       int bdkHttpPort = -1,
-      const json defaultConfigTomlOptions = {}
+      const json defaultConfigTomlOptions = {},
+      const std::string nodeKeySentinel = "",
+      const std::string privValidatorKeySentinel = ""
     );
 
     /**

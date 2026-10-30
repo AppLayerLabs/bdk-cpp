@@ -383,7 +383,9 @@ Options SDKTestSuite::getOptionsForTest(
   const std::string cometBFTRoundTime,
   const std::string cometBFTTimeoutCommit,
   int bdkHttpPort,
-  const json defaultConfigTomlOptions
+  const json defaultConfigTomlOptions,
+  const std::string nodeKeySentinel,
+  const std::string privValidatorKeySentinel
 ) {
   // Sanity check arguments
   if (numKeys < 1 || numKeys > cometTestKeys.size() || keyNumber < 0 || keyNumber > numKeys - 1) {
@@ -493,6 +495,12 @@ Options SDKTestSuite::getOptionsForTest(
 
   // Replace "priv_validator_key.json" with the key at index keyNumber
   const CometTestKeys& testKeys = cometTestKeys[keyNumber];
+  // Optional disposable sentinels let regression tests prove that private key
+  // material never reaches logs while the real public key/address stay valid.
+  const std::string validatorPrivKey =
+    privValidatorKeySentinel.empty() ? testKeys.priv_key : privValidatorKeySentinel;
+  const std::string nodePrivKey =
+    nodeKeySentinel.empty() ? testKeys.node_priv_key : nodeKeySentinel;
   defaultCometBFTOptions["priv_validator_key.json"] = {
     {"address", testKeys.address},
     {"pub_key", {
@@ -501,7 +509,7 @@ Options SDKTestSuite::getOptionsForTest(
     }},
     {"priv_key", {
         {"type", "tendermint/PrivKeySecp256k1"},
-        {"value", testKeys.priv_key}
+        {"value", validatorPrivKey}
     }}
   };
 
@@ -509,7 +517,7 @@ Options SDKTestSuite::getOptionsForTest(
   defaultCometBFTOptions["node_key.json"] = {
     {"priv_key", {
         {"type", "tendermint/PrivKeyEd25519"},
-        {"value", testKeys.node_priv_key}
+        {"value", nodePrivKey}
     }}
   };
 

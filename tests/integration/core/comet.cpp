@@ -10,11 +10,13 @@ See the LICENSE.txt file in the project root for more information.
 #include "libs/toml.hpp"   // To inspect the emitted config.toml types independently
 
 #include <algorithm>
+#include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <functional>
 #include <map>
 #include <sstream>
+#include <thread>
 #include <vector>
 
 #include "core/comet.h"
@@ -2343,6 +2345,131 @@ namespace TComet {
     REQUIRE(comet.waitPauseState(30000) != "");
     REQUIRE(comet.getState() != CometState::STARTED_ABCI);
     comet.stop();
+  }
+
+  // Behavioral regression oracle for secret redaction in CometBFT startup logs.
+  // Disposable unique sentinels are injected into the node key, validator key
+  // and config.toml. The unpatched baseline logs them at INFO/TRACE, while the
+  // fixed build must never emit them into active or rotated bdk.log files.
+  TEST_CASE("CometBFT config and key values stay out of logs", "[comet-config-secret-logging]") {
+    const std::string testDumpPath = createTestDumpPath("CometConfigSecretLogging");
+    const int p2pPort = SDKTestSuite::getTestPort();
+    const int rpcPort = SDKTestSuite::getTestPort();
+
+    const std::string uniqueSuffix =
+      std::to_string(std::chrono::system_clock::now().time_since_epoch().count());
+    const std::string nodeKeySentinel = "BDK_SECRET_NODE_KEY_" + uniqueSuffix;
+    const std::string validatorKeySentinel = "BDK_SECRET_VALIDATOR_KEY_" + uniqueSuffix;
+    const std::string configSentinel = "BDK_SECRET_CONFIG_" + uniqueSuffix;
+
+    const Options options = SDKTestSuite::getOptionsForTest(
+      testDumpPath, false, "", p2pPort, rpcPort, 0, 1, {}, 0, 1000, "1s", "0s", -1, {},
+      nodeKeySentinel, validatorKeySentinel
+    );
+
+    const std::string nodeKeyPath = options.getRootPath() + "/comet/config/node_key.json";
+    const std::string privValidatorKeyPath =
+      options.getRootPath() + "/comet/config/priv_validator_key.json";
+    const std::string configTomlPath = options.getRootPath() + "/comet/config/config.toml";
+
+    auto readFile = [](const std::string& path) {
+      std::ifstream in(path, std::ios::binary);
+      std::ostringstream out;
+      out << in.rdbuf();
+      return out.str();
+    };
+
+    auto allLogText = [&]() {
+      std::string text;
+      std::error_code ec;
+      for (const auto& entry : std::filesystem::directory_iterator(std::filesystem::current_path(), ec)) {
+        if (!entry.is_regular_file()) continue;
+        const std::string name = entry.path().filename().string();
+        if (name.rfind("bdk.log", 0) != 0) continue;
+        text += readFile(entry.path().string());
+        text += "\n";
+      }
+      return text;
+    };
+
+    auto waitForLog = [&](const std::string& marker, int timeoutSecs) {
+      for (int i = 0; i < timeoutSecs * 20; ++i) {
+        if (allLogText().find(marker) != std::string::npos) return true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+      }
+      return false;
+    };
+
+    const LogType previousLevel = Logger::getLogLevel();
+    Logger::setLogLevel(LogType::XTRACE);
+    Logger::setLogLineLimit(40);
+    Logger::setLogFileLimit(0);
+
+    const json overrides = json::parse(std::string("{\"moniker\":\"") + configSentinel + "\"}");
+
+    {
+      // Success path at the CONFIGURED pause: the files must receive the
+      // sentinel values, and startup logging must not.
+      CometListener listener;
+      Comet comet(&listener, "", options, overrides);
+      comet.setPauseState(CometState::CONFIGURED);
+      REQUIRE(comet.start());
+      REQUIRE(comet.waitPauseState(20000) == "");
+      REQUIRE(comet.getState() == CometState::CONFIGURED);
+      REQUIRE(readFile(nodeKeyPath).find(nodeKeySentinel) != std::string::npos);
+      REQUIRE(readFile(privValidatorKeyPath).find(validatorKeySentinel) != std::string::npos);
+      REQUIRE(readFile(configTomlPath).find(configSentinel) != std::string::npos);
+      REQUIRE(waitForLog("Validator public key: ", 20));
+      comet.stop();
+      REQUIRE(comet.getState() == CometState::STOPPED);
+    }
+
+    {
+      // Restart path: the same home and overrides are exercised again.
+      CometListener listener;
+      Comet comet(&listener, "", options, overrides);
+      comet.setPauseState(CometState::CONFIGURED);
+      REQUIRE(comet.start());
+      REQUIRE(comet.waitPauseState(20000) == "");
+      REQUIRE(comet.getState() == CometState::CONFIGURED);
+      comet.stop();
+      REQUIRE(comet.getState() == CometState::STOPPED);
+    }
+
+    {
+      // Failure path: BDK logs the supplied options before rejecting the
+      // oversized numeric override with CometError::CONFIG.
+      CometListener listener;
+      Comet comet(&listener, "", options, json::parse(
+        std::string("{\"moniker\":\"") + configSentinel +
+        "\",\"p2p\":{\"max_num_inbound_peers\":18446744073709551615}}"
+      ));
+      comet.setPauseState(CometState::CONFIGURED);
+      REQUIRE(comet.start());
+      REQUIRE(comet.waitPauseState(20000) != "");
+      REQUIRE(comet.getState() != CometState::CONFIGURED);
+      REQUIRE(comet.getErrorCode() == CometError::CONFIG);
+      comet.stop();
+    }
+
+    // Flush barrier: the logger queue is asynchronous, so wait for a unique
+    // nonsecret marker before scanning every active/rotated log file.
+    const std::string scanMarker = "BDK_SECRET_LOG_SCAN_COMPLETE_" + uniqueSuffix;
+    GLOGINFO(std::string(scanMarker));
+    REQUIRE(waitForLog(scanMarker, 20));
+
+    const std::string logs = allLogText();
+    REQUIRE(!logs.empty());
+    // The baseline build logs all three sentinels; the fixed build must not.
+    // Evaluate each category independently (CHECK, not REQUIRE) so a leaking
+    // baseline reports every sentinel it emits instead of stopping at the first.
+    CHECK(logs.find(nodeKeySentinel) == std::string::npos);
+    CHECK(logs.find(validatorKeySentinel) == std::string::npos);
+    CHECK(logs.find(configSentinel) == std::string::npos);
+
+    Logger::setLogLevel(previousLevel);
+    Logger::setLogLineLimit(500000);
+    Logger::setLogFileLimit(0);
   }
 }
 
