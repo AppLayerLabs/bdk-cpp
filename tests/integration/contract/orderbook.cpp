@@ -1196,8 +1196,25 @@ namespace TORDERBOOK {
     REQUIRE(std::get<1>(firstBid) == bidTimestamp);
     REQUIRE(std::get<1>(firstAsk) == askTimestamp);
 
+    // `OrderBook::getUserOrders` returns a tuple that also carries
+    // `StopOrder`s, whose tuple elements are declared `const`. The shared ABI
+    // decoder assigns decoded fields back into the tuple, which cannot compile
+    // for const elements, so decode the identical ABI layout into a mirror
+    // tuple with non-const fields. The encoded wire shape and the values
+    // returned by the deployed view are unchanged.
+    using StopOrderMirror = std::tuple<uint256_t, uint64_t, Address, uint256_t,
+                                       uint256_t, uint256_t, OrderSide, OrderType>;
+    using UserOrdersMirror = std::tuple<std::vector<Order>, std::vector<Order>,
+                                        std::vector<StopOrderMirror>>;
+    // The deployed contract registers "getUserOrders" under its historical
+    // selector name, so encode that exact name directly.
+    const Bytes userOrdersCall = encodeCallData<Address>("getUserOrders", maker.address);
+    Gas userOrdersGas(10'000'000);
+    EncodedStaticCallMessage userOrdersMsg(
+      sdk.getChainOwnerAccount().address, orderBook, userOrdersGas, userOrdersCall);
+    const Bytes userOrdersBytes = sdk.getState().ethCall(userOrdersMsg);
     const auto userOrders =
-      sdk.callViewFunction(orderBook, &OrderBook::getUserOrders, maker.address);
+      std::get<0>(ABI::Decoder::decodeData<UserOrdersMirror>(userOrdersBytes));
     const auto& userBids = std::get<0>(userOrders);
     const auto& userAsks = std::get<1>(userOrders);
     REQUIRE(userBids.size() == 1);
