@@ -1399,13 +1399,30 @@ json Blockchain::eth_getLogs(const json& request) {
   const uint64_t fromBlock = filters.fromBlock.value_or(0);
   const uint64_t toBlock = filters.toBlock.value_or(latestHeight);
 
-  if (!filters.blockHash.has_value() && toBlock - fromBlock + 1 > options_.getEventBlockCap()) {
-    throw Error(-32000, "too many blocks, requested from: " + std::to_string(fromBlock) +
-      " to: " + std::to_string(toBlock) + " max: " + std::to_string(options_.getEventBlockCap()));
+  // Inclusive span guard. The number of blocks in
+  // [fromBlock, toBlock] is (toBlock - fromBlock) + 1. Forming that expression first
+  // underflows for inverted endpoints, and the "+ 1" wraps to zero for the
+  // 0..UINT64_MAX range, which previously let an unbounded range reach EventsDB.
+  // Reject inverted endpoints explicitly, then compare the span without ever
+  // forming it: for fromBlock <= toBlock,
+  //   (toBlock - fromBlock) + 1 > cap  <=>  toBlock - fromBlock >= cap
+  // holds for every uint64_t endpoint and cap, including zero and UINT64_MAX.
+  // blockHash queries keep their existing special handling.
+  if (!filters.blockHash.has_value()) {
+    const uint64_t blockCap = options_.getEventBlockCap();
+    if (fromBlock > toBlock) {
+      throw Error(-32000, "invalid block range, requested from: " + std::to_string(fromBlock) +
+        " to: " + std::to_string(toBlock));
+    }
+    if (toBlock - fromBlock >= blockCap) {
+      throw Error(-32000, "too many blocks, requested from: " + std::to_string(fromBlock) +
+        " to: " + std::to_string(toBlock) + " max: " + std::to_string(blockCap));
+    }
   }
 
   json result = json::array();
 
+  ++this->eventsQueryCount_;
   for (const auto& event : storage_.events().getEvents(filters, options_.getEventLogCap())) {
     result.push_back(event.serializeForRPC());
   }

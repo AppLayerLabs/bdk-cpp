@@ -63,6 +63,9 @@ class Blockchain : public CometListener, public NodeRPCInterface, public Log::Lo
     // NOTE: Comet should be destructed (stopped) before State, hence it should be declared after it.
     Options options_; ///< Options singleton.
     Storage storage_; ///< BDK persistent store front-end.
+    /// Observation seam for eth_getLogs: number of accepted backend event queries.
+    /// Incremented only after the range is admitted, so rejected ranges must not change it.
+    uint64_t eventsQueryCount_ = 0;
     State state_;     ///< Blockchain state.
     Comet comet_;     ///< CometBFT consensus engine driver.
     HTTPServer http_; ///< HTTP server.
@@ -361,6 +364,8 @@ class Blockchain : public CometListener, public NodeRPCInterface, public Log::Lo
     Comet& comet() { return this->comet_; }
     State& state() { return this->state_; }
     Storage& storage() { return this->storage_; }
+    /// Observation seam for eth_getLogs: number of accepted backend event queries.
+    uint64_t getEventsQueryCount() const { return this->eventsQueryCount_; }
     HTTPServer& http() { return this->http_; }
     ///@}
 };

@@ -17,10 +17,107 @@ See the LICENSE.txt file in the project root for more information.
 #include "../../sdktestsuite.hpp"
 
 #include <array>
+#include <concepts>
+#include <cstdint>
 #include <filesystem>
 #include <limits>
 #include <optional>
+#include <sstream>
 #include <tuple>
+
+#include "net/http/jsonrpc/error.h"
+
+namespace {
+
+  // Detects the eth_getLogs backend-query observation seam. The discarded branch is
+  // dependent, so this translation unit also compiles against a tree without the seam.
+  template <class T>
+  concept HasEventsQueryCount = requires(T& chain) {
+    { chain.getEventsQueryCount() } -> std::convertible_to<uint64_t>;
+  };
+
+  template <class T>
+  uint64_t eventsQueryCountOf(T& chain) {
+    if constexpr (HasEventsQueryCount<T>) {
+      return chain.getEventsQueryCount();
+    } else {
+      return 0;
+    }
+  }
+
+  std::string hexBlockNumber(const uint64_t value) {
+    std::ostringstream out;
+    out << "0x" << std::hex << value;
+    return out.str();
+  }
+
+  json getLogsRangeRequest(const uint64_t fromBlock, const uint64_t toBlock) {
+    json filter = json::object();
+    filter["fromBlock"] = hexBlockNumber(fromBlock);
+    filter["toBlock"] = hexBlockNumber(toBlock);
+    return json{{"method", "eth_getLogs"}, {"params", json::array({filter})}};
+  }
+
+}
+
+// Overflow-safe log range: the inclusive block span of eth_getLogs must be
+// enforced for every uint64_t endpoint and cap without forming (to - from + 1).
+// Socket-free: the Blockchain object is constructed directly, as in the other core
+// tests, and no CometBFT node, RPC listener or P2P endpoint is started.
+TEST_CASE("eth_getLogs inclusive span cap rejects wrapping ranges [rpc-getlogs-range]",
+          "[rpc-getlogs-range]") {
+  const std::string path = SDKTestSuite::createTestDumpPath("getLogsSpanCap");
+  const Options options = SDKTestSuite::getOptionsForTest(path);
+  Blockchain blockchain(options, path);
+  EventsDB& events = blockchain.storage().events();
+
+  // Independent indexed local event fixture: one event in block 0 and one in block 1.
+  const Address emitter = bytes::hex("0x42000000000000000000000000000000000000a7");
+  const Event firstEvent(0, Hash{}, 0, Hash{}, 0, emitter, Bytes{}, std::vector<Hash>{}, false);
+  const Event secondEvent(0, Hash{}, 0, Hash{}, 1, emitter, Bytes{}, std::vector<Hash>{}, false);
+  events.putEvent(firstEvent);
+  events.putEvent(secondEvent);
+  REQUIRE(events.getEvents({.fromBlock = 0, .toBlock = 1}, 100).size() == 2);
+
+  const uint64_t blockCap = blockchain.opt().getEventBlockCap();
+  REQUIRE(blockCap >= 2);
+
+  // Valid control: exactly blockCap blocks (0..blockCap-1) is in-cap and returns the
+  // fixture events in serialized order.
+  const json inCapRequest = getLogsRangeRequest(0, blockCap - 1);
+  const json inCapResult = blockchain.eth_getLogs(inCapRequest);
+  REQUIRE(inCapResult.is_array());
+  REQUIRE(inCapResult.size() == 2);
+  REQUIRE(inCapResult.at(0) == firstEvent.serializeForRPC());
+  REQUIRE(inCapResult.at(1) == secondEvent.serializeForRPC());
+
+  // A single-block query at the top of the uint64 domain stays in-cap.
+  REQUIRE_NOTHROW(blockchain.eth_getLogs(getLogsRangeRequest(UINT64_MAX, UINT64_MAX)));
+
+  const uint64_t acceptedQueries = eventsQueryCountOf(blockchain);
+
+  auto expectRejected = [&](const json& request, const char* label) {
+    try {
+      blockchain.eth_getLogs(request);
+      FAIL("eth_getLogs accepted an out-of-cap range: " << label);
+    } catch (const jsonrpc::Error& error) {
+      CHECK(error.code() == -32000);
+    }
+  };
+
+  // blockCap + 1 blocks must be rejected.
+  expectRejected(getLogsRangeRequest(0, blockCap), "span == blockCap + 1");
+  // Full uint64 domain: the previous (to - from + 1) form wrapped to zero.
+  expectRejected(getLogsRangeRequest(0, UINT64_MAX), "0..UINT64_MAX");
+  // Inverted endpoints must be rejected explicitly.
+  expectRejected(getLogsRangeRequest(5, 3), "inverted 5..3");
+
+  // No backend query ran for any rejected range.
+  REQUIRE(eventsQueryCountOf(blockchain) == acceptedQueries);
+
+  // Rejected calls neither mutated state nor truncated valid results.
+  REQUIRE(blockchain.eth_getLogs(inCapRequest) == inCapResult);
+}
 
 TEST_CASE("Discarded account simulation preserves snapshot keys",
           "[integration][core][account-presence]") {
