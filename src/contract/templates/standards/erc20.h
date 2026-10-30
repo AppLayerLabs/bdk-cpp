@@ -74,6 +74,20 @@ class ERC20 : virtual public DynamicContract {
       SafeUnorderedMap<uint256_t, std::unordered_map<Address, uint256_t, SafeHash>> values_;
       SafeVector<Address> addresses_;
       SafeUint64_t counter_;
+
+      /// Provenance of the auxiliary snapshot: 0 = complete, 1 = legacy-restored.
+      uint8_t auxiliaryProvenance_ = 0;
+
+      /**
+       * Load and validate the versioned auxiliary snapshot, if present.
+       *
+       * A completely absent auxiliary prefix is the historical (legacy)
+       * snapshot shape and leaves the auxiliary members empty while recording
+       * legacy provenance. Any other shape must be a complete, versioned
+       * snapshot and is rejected before the restored object is published.
+       * @param db Reference to the database object.
+       */
+      void loadAuxiliarySnapshot_(const DB& db);
     #endif
 
   public:

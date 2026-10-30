@@ -13,6 +13,7 @@ if(BUILD_TESTS)
   list(APPEND TESTS_SOURCES
     ${CMAKE_SOURCE_DIR}/tests/unit/contract/abi.cpp
     ${CMAKE_SOURCE_DIR}/tests/unit/contract/contractabigenerator.cpp
+    ${CMAKE_SOURCE_DIR}/tests/unit/contract/erc20.cpp
     ${CMAKE_SOURCE_DIR}/tests/unit/contract/event.cpp
     ${CMAKE_SOURCE_DIR}/tests/unit/contract/evmcontractexecutor.cpp
     ${CMAKE_SOURCE_DIR}/tests/unit/contract/executioncontext.cpp
