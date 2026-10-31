@@ -71,10 +71,17 @@ TEST_CASE("eth_getLogs inclusive span cap rejects wrapping ranges [rpc-getlogs-r
   Blockchain blockchain(options, path);
   EventsDB& events = blockchain.storage().events();
 
-  // Independent indexed local event fixture: one event in block 0 and one in block 1.
+  // Independent indexed local event fixture: one event in block 0 and one in
+  // block 1. Distinct block hashes, emitters and topics make the blockHash and
+  // filtered control queries exact and distinguishable.
+  const Hash blockHash0(Hex::toBytes("0x00000000000000000000000000000000000000000000000000000000000000b0"));
+  const Hash blockHash1(Hex::toBytes("0x00000000000000000000000000000000000000000000000000000000000000b1"));
+  const Hash topicA(Hex::toBytes("0x00000000000000000000000000000000000000000000000000000000000000a0"));
+  const Hash topicB(Hex::toBytes("0x00000000000000000000000000000000000000000000000000000000000000a1"));
   const Address emitter = bytes::hex("0x42000000000000000000000000000000000000a7");
-  const Event firstEvent(0, Hash{}, 0, Hash{}, 0, emitter, Bytes{}, std::vector<Hash>{}, false);
-  const Event secondEvent(0, Hash{}, 0, Hash{}, 1, emitter, Bytes{}, std::vector<Hash>{}, false);
+  const Address otherEmitter = bytes::hex("0x42000000000000000000000000000000000000a8");
+  const Event firstEvent(0, Hash{}, 0, blockHash0, 0, emitter, Bytes{}, std::vector<Hash>{topicA}, false);
+  const Event secondEvent(0, Hash{}, 0, blockHash1, 1, otherEmitter, Bytes{}, std::vector<Hash>{topicB}, false);
   events.putEvent(firstEvent);
   events.putEvent(secondEvent);
   REQUIRE(events.getEvents({.fromBlock = 0, .toBlock = 1}, 100).size() == 2);
@@ -90,6 +97,32 @@ TEST_CASE("eth_getLogs inclusive span cap rejects wrapping ranges [rpc-getlogs-r
   REQUIRE(inCapResult.size() == 2);
   REQUIRE(inCapResult.at(0) == firstEvent.serializeForRPC());
   REQUIRE(inCapResult.at(1) == secondEvent.serializeForRPC());
+
+  // blockHash special handling is preserved: no range guard applies and exactly
+  // the event stored under that hash is returned.
+  json blockHashRequest = json::object();
+  blockHashRequest["method"] = "eth_getLogs";
+  blockHashRequest["params"] = json::array({json{{"blockHash", blockHash1.hex(true).get()}}});
+  const json blockHashResult = blockchain.eth_getLogs(blockHashRequest);
+  REQUIRE(blockHashResult.is_array());
+  REQUIRE(blockHashResult.size() == 1);
+  REQUIRE(blockHashResult.at(0) == secondEvent.serializeForRPC());
+
+  // Address filtering within an in-cap range is preserved.
+  json addressFilter = getLogsRangeRequest(0, blockCap - 1);
+  addressFilter["params"][0]["address"] = "0x42000000000000000000000000000000000000a7";
+  const json addressResult = blockchain.eth_getLogs(addressFilter);
+  REQUIRE(addressResult.is_array());
+  REQUIRE(addressResult.size() == 1);
+  REQUIRE(addressResult.at(0) == firstEvent.serializeForRPC());
+
+  // Topic filtering within an in-cap range is preserved.
+  json topicFilter = getLogsRangeRequest(0, blockCap - 1);
+  topicFilter["params"][0]["topics"] = json::array({topicB.hex(true).get()});
+  const json topicResult = blockchain.eth_getLogs(topicFilter);
+  REQUIRE(topicResult.is_array());
+  REQUIRE(topicResult.size() == 1);
+  REQUIRE(topicResult.at(0) == secondEvent.serializeForRPC());
 
   // A single-block query at the top of the uint64 domain stays in-cap.
   REQUIRE_NOTHROW(blockchain.eth_getLogs(getLogsRangeRequest(UINT64_MAX, UINT64_MAX)));

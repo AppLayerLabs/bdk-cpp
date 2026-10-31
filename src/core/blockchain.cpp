@@ -1422,7 +1422,7 @@ json Blockchain::eth_getLogs(const json& request) {
 
   json result = json::array();
 
-  ++this->eventsQueryCount_;
+  this->eventsQueryCount_.fetch_add(1, std::memory_order_relaxed);
   for (const auto& event : storage_.events().getEvents(filters, options_.getEventLogCap())) {
     result.push_back(event.serializeForRPC());
   }

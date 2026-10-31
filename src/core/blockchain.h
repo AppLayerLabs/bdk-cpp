@@ -8,6 +8,8 @@ See the LICENSE.txt file in the project root for more information.
 #ifndef BLOCKCHAIN_H
 #define BLOCKCHAIN_H
 
+#include <atomic>
+
 #include "../utils/options.h"
 #include "../utils/bucketcache.h"
 #include "../utils/finalizedblock.h"
@@ -64,8 +66,9 @@ class Blockchain : public CometListener, public NodeRPCInterface, public Log::Lo
     Options options_; ///< Options singleton.
     Storage storage_; ///< BDK persistent store front-end.
     /// Observation seam for eth_getLogs: number of accepted backend event queries.
+    /// Atomic because eth_getLogs is served concurrently by the HTTP io threads.
     /// Incremented only after the range is admitted, so rejected ranges must not change it.
-    uint64_t eventsQueryCount_ = 0;
+    std::atomic<uint64_t> eventsQueryCount_{0};
     State state_;     ///< Blockchain state.
     Comet comet_;     ///< CometBFT consensus engine driver.
     HTTPServer http_; ///< HTTP server.
@@ -365,7 +368,9 @@ class Blockchain : public CometListener, public NodeRPCInterface, public Log::Lo
     State& state() { return this->state_; }
     Storage& storage() { return this->storage_; }
     /// Observation seam for eth_getLogs: number of accepted backend event queries.
-    uint64_t getEventsQueryCount() const { return this->eventsQueryCount_; }
+    uint64_t getEventsQueryCount() const {
+      return this->eventsQueryCount_.load(std::memory_order_relaxed);
+    }
     HTTPServer& http() { return this->http_; }
     ///@}
 };
