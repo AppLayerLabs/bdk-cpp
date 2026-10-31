@@ -955,4 +955,117 @@ namespace TDB {
     CHECK(mixed[0].key == keyA);
     CHECK(mixed[0].value == valueA);
   }
+
+  /**
+   * Bounded regression for the exact successor key of a prefix.
+   *
+   * SeekForPrev is inclusive: when the exact successor(prefix) key exists the
+   * baseline helper lands on it, rejects it with the prefix check and returns
+   * empty without stepping back, even though keys under the prefix exist. The
+   * first section stores prefix||0x01 plus the exact successor(prefix) and
+   * requires the last matching value. Control sections pin absent prefix,
+   * trailing-0xff carry, all-0xff carry, empty prefix and iterator-status
+   * propagation.
+   *
+   * The single unique tag lets this socket-free unit regression run in
+   * parallel.
+   */
+  TEST_CASE("DB getLastByPrefix excludes exact successor key", "[unit][utils][db][db-last-by-prefix-successor]") {
+    SECTION("exact successor key is excluded and last prefix value returned") {
+      ScopedDbDir dir("db-last-successor");
+      DB db{dir.path()};
+      const Bytes pfx{0x30, 0x40};
+      const Bytes successor{0x30, 0x41}; // prefix incremented by one
+      REQUIRE(db.put(withPrefix(pfx, Bytes{0x01}), StrConv::stringToBytes("prefix-last")));
+      REQUIRE(db.put(successor, StrConv::stringToBytes("successor-value")));
+      // Baseline SeekForPrev(successor) is inclusive and lands on the exact
+      // successor key, so it returns empty instead of prefix-last.
+      CHECK(db.getLastByPrefix(pfx) == StrConv::stringToBytes("prefix-last"));
+    }
+
+    SECTION("greatest key under prefix wins with several prefix keys") {
+      ScopedDbDir dir("db-last-successor-multi");
+      DB db{dir.path()};
+      const Bytes pfx{0x30, 0x40};
+      const Bytes successor{0x30, 0x41};
+      REQUIRE(db.put(withPrefix(pfx, Bytes{0x01}), StrConv::stringToBytes("prefix-01")));
+      REQUIRE(db.put(withPrefix(pfx, Bytes{0x7f}), StrConv::stringToBytes("prefix-7f")));
+      REQUIRE(db.put(successor, StrConv::stringToBytes("successor-value")));
+      CHECK(db.getLastByPrefix(pfx) == StrConv::stringToBytes("prefix-7f"));
+    }
+
+    SECTION("trailing 0xff successor is excluded across the carry boundary") {
+      ScopedDbDir dir("db-last-successor-carry");
+      DB db{dir.path()};
+      const Bytes pfx{0x10, 0xff};
+      const Bytes successor{0x11, 0x00};
+      REQUIRE(db.put(withPrefix(pfx, Bytes{0x01}), StrConv::stringToBytes("trailing-01")));
+      REQUIRE(db.put(successor, StrConv::stringToBytes("successor-value")));
+      CHECK(db.getLastByPrefix(pfx) == StrConv::stringToBytes("trailing-01"));
+    }
+
+    SECTION("absent prefix returns empty without reading a neighbor") {
+      ScopedDbDir dir("db-last-successor-absent");
+      DB db{dir.path()};
+      const Bytes pfx{0x42, 0x42};
+      REQUIRE(db.put(Bytes{0x42, 0x41, 0xff}, StrConv::stringToBytes("below")));
+      REQUIRE(db.put(Bytes{0x42, 0x43, 0x00}, StrConv::stringToBytes("above")));
+      CHECK(db.getLastByPrefix(pfx).empty());
+    }
+
+    SECTION("trailing 0xff prefix keeps its own keyspace") {
+      ScopedDbDir dir("db-last-successor-trailing-ff");
+      DB db{dir.path()};
+      const Bytes pfx{0x10, 0xff};
+      REQUIRE(db.put(Bytes{0x10, 0xfe, 0x01}, StrConv::stringToBytes("below-adjacent")));
+      REQUIRE(db.put(Bytes{0x10, 0xff, 0x01}, StrConv::stringToBytes("trailing-a")));
+      REQUIRE(db.put(Bytes{0x10, 0xff, 0xff, 0xff}, StrConv::stringToBytes("trailing-max")));
+      REQUIRE(db.put(Bytes{0x11, 0x01}, StrConv::stringToBytes("above-adjacent")));
+      CHECK(db.getLastByPrefix(pfx) == StrConv::stringToBytes("trailing-max"));
+    }
+
+    SECTION("all-0xff prefix carries and returns the last value") {
+      ScopedDbDir dir("db-last-successor-all-ff");
+      DB db{dir.path()};
+      const Bytes pfx{0xff, 0xff};
+      REQUIRE(db.put(Bytes{0x01}, StrConv::stringToBytes("before")));
+      REQUIRE(db.put(Bytes{0xff, 0xfe, 0x01}, StrConv::stringToBytes("near")));
+      REQUIRE(db.put(Bytes{0xff, 0xff, 0x01}, StrConv::stringToBytes("all-ff-a")));
+      REQUIRE(db.put(Bytes{0xff, 0xff, 0x02}, StrConv::stringToBytes("all-ff-z")));
+      CHECK(db.getLastByPrefix(pfx) == StrConv::stringToBytes("all-ff-z"));
+    }
+
+    SECTION("empty prefix denotes the whole keyspace") {
+      ScopedDbDir dir("db-last-successor-empty-prefix");
+      DB db{dir.path()};
+      REQUIRE(db.put(Bytes{0x00, 0x01, 0x02}, StrConv::stringToBytes("first")));
+      REQUIRE(db.put(Bytes{0xfe, 0x01}, StrConv::stringToBytes("last")));
+      CHECK(db.getLastByPrefix(Bytes{}) == StrConv::stringToBytes("last"));
+    }
+
+    SECTION("iterator status is propagated with operation and path context") {
+      ScopedDbDir dir("db-last-successor-status");
+      DB db{dir.path()};
+      const Bytes pfx{0x30, 0x40};
+      REQUIRE(db.put(withPrefix(pfx, Bytes{0x01}), StrConv::stringToBytes("prefix-last")));
+      REQUIRE(db.put(Bytes{0x30, 0x41}, StrConv::stringToBytes("successor-value")));
+      bool threw = false;
+      std::string message;
+      {
+        DB::StatusInjection injection(
+          db, "getLastByPrefix seek", rocksdb::Status::IOError("injected-last-prefix-error")
+        );
+        try {
+          (void)db.getLastByPrefix(pfx);
+        } catch (const std::exception& ex) {
+          threw = true;
+          message = ex.what();
+        }
+      }
+      CHECK(threw);
+      CHECK(message.find("getLastByPrefix seek") != std::string::npos);
+      CHECK(message.find(dir.path().string()) != std::string::npos);
+      CHECK(message.find("injected-last-prefix-error") != std::string::npos);
+    }
+  }
 }

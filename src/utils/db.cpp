@@ -313,7 +313,22 @@ Bytes DB::getLastByPrefix(const Bytes& pfx) const {
     if (overflow) [[unlikely]] {
       it->SeekToLast();
     } else [[likely]] {
-      it->SeekForPrev(rocksdb::Slice(reinterpret_cast<const char*>(nextPfx.data()), nextPfx.size()));
+      const rocksdb::Slice successor(
+        reinterpret_cast<const char*>(nextPfx.data()), nextPfx.size()
+      );
+      it->SeekForPrev(successor);
+      // SeekForPrev is inclusive: when the exact successor(prefix) key exists
+      // the iterator lands on it, which is outside the prefix range. The set
+      // of keys starting with `pfx` is exactly [pfx, successor), so the
+      // greatest key below successor is the greatest key under the prefix.
+      // A single Prev is therefore sufficient and keeps the lookup bounded.
+      const rocksdb::Slice pfxSlice(
+        reinterpret_cast<const char*>(pfx.data()), pfx.size()
+      );
+      if (it->Valid() && !it->key().starts_with(pfxSlice) &&
+          this->opts_.comparator->Compare(it->key(), pfxSlice) > 0) {
+        it->Prev();
+      }
     }
   }
   this->checkIteratorStatus("getLastByPrefix seek", *it);
