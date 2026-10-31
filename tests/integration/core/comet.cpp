@@ -2881,4 +2881,579 @@ TEST_CASE("Comet config forced tables", "[comet-config-forced-tables]") {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Regression oracle for the pinned CometBFT string-array config keys.
+//
+// The pinned custom CometBFT schema declares rpc.cors_allowed_origins,
+// rpc.cors_allowed_methods and rpc.cors_allowed_headers as []string. Before the
+// fix every JSON array override was rejected with CometError::CONFIG, so a
+// supported operator override could never be applied. After the fix only these
+// three key identities accept JSON arrays of strings (including the empty
+// array); every other array, every non-string element and every override of an
+// existing non-array node still fails with a bounded CONFIG error before the
+// config.toml rewrite. The single unique tag is used as the exact Catch2 filter
+// for the focused check.
+// ---------------------------------------------------------------------------
+TEST_CASE("Comet config.toml string array override support", "[comet-config-array]") {
+  std::string testDumpPath = SDKTestSuite::createTestDumpPath("CometConfigArrayOverride");
+  const int p2pPort = SDKTestSuite::getTestPort();
+  const int rpcPort = SDKTestSuite::getTestPort();
+  const Options options = SDKTestSuite::getOptionsForTest(testDumpPath, false, "", p2pPort, rpcPort);
+  const std::string configTomlPath = options.getRootPath() + "/comet/config/config.toml";
+
+  auto readFile = [](const std::string& path) {
+    std::ifstream in(path, std::ios::binary);
+    std::ostringstream out;
+    out << in.rdbuf();
+    return out.str();
+  };
+
+  auto stringArrayEquals = [](const toml::node& node, const std::vector<std::string>& expected) {
+    const toml::array* array = node.as_array();
+    if (array == nullptr || array->size() != expected.size()) {
+      return false;
+    }
+    size_t index = 0;
+    for (const auto& element : *array) {
+      if (!element.is_string() || element.value<std::string>() != expected[index]) {
+        return false;
+      }
+      ++index;
+    }
+    return true;
+  };
+
+  auto applyOverrides = [&](const json& overrides) {
+    CometListener listener;
+    Comet comet(&listener, "", options, overrides);
+    comet.setPauseState(CometState::CONFIGURED);
+    REQUIRE(comet.start());
+    REQUIRE(comet.waitPauseState(20000) == "");
+    REQUIRE(comet.getState() == CometState::CONFIGURED);
+    comet.stop();
+    REQUIRE(comet.getState() == CometState::STOPPED);
+  };
+
+  auto hashFile = [&](const std::string& path) {
+    const std::string data = readFile(path);
+    return Utils::sha256(Bytes(data.begin(), data.end())).hex(false, false).get();
+  };
+
+  const std::string nodeKeyPath = options.getRootPath() + "/comet/config/node_key.json";
+  const std::string privValidatorKeyPath = options.getRootPath() + "/comet/config/priv_validator_key.json";
+  const std::string genesisPath = options.getRootPath() + "/comet/config/genesis.json";
+
+  // Each negative case snapshots config.toml, node_key.json,
+  // priv_validator_key.json and genesis.json immediately before its own
+  // attempt, so the comparisons prove this specific failed run did not replace
+  // the config or silently rewrite any key/genesis file.
+  auto expectConfigRejection = [&](const json& overrides) {
+    const std::string before = readFile(configTomlPath);
+    const std::string nodeKeyBefore = hashFile(nodeKeyPath);
+    const std::string privValidatorKeyBefore = hashFile(privValidatorKeyPath);
+    const std::string genesisBefore = hashFile(genesisPath);
+    CometListener listener;
+    Comet comet(&listener, "", options, overrides);
+    comet.setPauseState(CometState::CONFIGURED);
+    REQUIRE(comet.start());
+    REQUIRE(comet.waitPauseState(20000) != "");
+    REQUIRE(comet.getState() != CometState::CONFIGURED);
+    REQUIRE(comet.getErrorCode() == CometError::CONFIG);
+    comet.stop();
+    REQUIRE(readFile(configTomlPath) == before);
+    REQUIRE(hashFile(nodeKeyPath) == nodeKeyBefore);
+    REQUIRE(hashFile(privValidatorKeyPath) == privValidatorKeyBefore);
+    REQUIRE(hashFile(genesisPath) == genesisBefore);
+  };
+
+  struct ArrayListener : public CometListener {
+    std::atomic<bool> gotInitChain{false};
+    std::atomic<uint64_t> finalizedHeight{0};
+    void initChain(
+      const uint64_t genesisTime, const std::string& chainId, const Bytes& initialAppState, const uint64_t initialHeight,
+      const std::vector<CometValidatorUpdate>& initialValidators, Bytes& appHash
+    ) override
+    {
+      appHash.clear();
+      gotInitChain = true;
+    }
+    void incomingBlock(
+      std::unique_ptr<CometBlock> block, Bytes& appHash,
+      std::vector<CometExecTxResult>& txResults, std::vector<CometValidatorUpdate>& validatorUpdates
+    ) override
+    {
+      finalizedHeight = block->height;
+      appHash.clear();
+      txResults.resize(block->txs.size());
+    }
+  };
+
+  auto fileSha256 = [](const std::string& path) {
+    std::ifstream in(path, std::ios::binary);
+    std::ostringstream contents;
+    contents << in.rdbuf();
+    const std::string data = contents.str();
+    const Bytes bytes(data.begin(), data.end());
+    return Utils::sha256(bytes).hex(false, false).get();
+  };
+
+  // Acceptance-critical positive control: run the pinned custom CometBFT with
+  // the same JSON override through the complete startup path (CONFIGURED ->
+  // STARTED_ABCI -> STARTED_COMET -> TESTED_COMET -> finalized block), record
+  // the exact file hashes, worker status and emitted TOML, then stop. Proving
+  // only that toml++ renders an array is not enough; the pinned Comet schema
+  // must accept the emitted []string config.
+  auto runFullStartup = [&](const json& overrides) {
+    ArrayListener listener;
+    Comet comet(&listener, "", options, overrides);
+    comet.setPauseState(CometState::CONFIGURED);
+    REQUIRE(comet.start());
+    REQUIRE(comet.waitPauseState(20000) == "");
+    comet.setPauseState(CometState::STARTED_ABCI);
+    REQUIRE(comet.waitPauseState(20000) == "");
+    comet.setPauseState(CometState::STARTED_COMET);
+    REQUIRE(comet.waitPauseState(20000) == "");
+    comet.setPauseState(CometState::TESTED_COMET);
+    REQUIRE(comet.waitPauseState(20000) == "");
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+    while (listener.finalizedHeight < 1 && std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    REQUIRE(listener.gotInitChain);
+    REQUIRE(listener.finalizedHeight >= 1);
+    REQUIRE(comet.getStatus());
+    const std::string emittedToml = readFile(configTomlPath);
+    json evidence = {
+      {"root", options.getRootPath()},
+      {"worker_status", comet.getStatus()},
+      {"worker_state", static_cast<int>(comet.getState())},
+      {"finalized_height", listener.finalizedHeight.load()},
+      {"config_toml_sha256", fileSha256(configTomlPath)},
+      {"node_key_sha256", fileSha256(nodeKeyPath)},
+      {"priv_validator_key_sha256", fileSha256(privValidatorKeyPath)},
+      {"genesis_sha256", fileSha256(genesisPath)}
+    };
+    // Record the emitted TOML for the three pinned keys verbatim so the
+    // evidence shows the exact []string representation the pinned node read.
+    {
+      toml::table emitted = toml::parse(emittedToml);
+      toml::table* rpcTable = emitted["rpc"].as_table();
+      REQUIRE(rpcTable != nullptr);
+      std::ostringstream corsLines;
+      for (const char* corsKey : {"cors_allowed_origins", "cors_allowed_methods", "cors_allowed_headers"}) {
+        const toml::node& corsNode = rpcTable->at(corsKey);
+        const toml::array* corsArray = corsNode.as_array();
+        REQUIRE(corsArray != nullptr);
+        corsLines << corsKey << " = [";
+        bool firstElement = true;
+        for (const auto& corsElement : *corsArray) {
+          REQUIRE(corsElement.is_string());
+          if (!firstElement) corsLines << ", ";
+          firstElement = false;
+          corsLines << '"' << corsElement.value<std::string>().value_or("") << '"';
+        }
+        corsLines << "]\n";
+      }
+      evidence["emitted_rpc_cors_toml"] = corsLines.str();
+    }
+    {
+      std::ofstream evidenceOut(options.getRootPath() + "/array-evidence.jsonl", std::ios::app);
+      evidenceOut << evidence.dump() << "\n";
+    }
+    comet.stop();
+    REQUIRE(comet.getState() == CometState::STOPPED);
+  };
+
+  // Phase 1: the three pinned string-array keys accept JSON arrays of strings,
+  // replacing the existing TOML arrays (the positive existing-TOML-array
+  // control), while bool/number/string overrides keep their previous behavior.
+  const json goodOverrides = json::parse(R"JSON({
+    "rpc": {
+      "cors_allowed_origins": ["https://a.example", "https://b.example"],
+      "cors_allowed_methods": ["GET", "POST"],
+      "cors_allowed_headers": ["Content-Type", "X-Probe"]
+    },
+    "moniker": "bdk-config-array-probe",
+    "bdk_probe_bool": true,
+    "p2p": { "max_num_inbound_peers": 42 }
+  })JSON");
+  applyOverrides(goodOverrides);
+
+  REQUIRE(std::filesystem::exists(configTomlPath));
+  const std::string baselineToml = readFile(configTomlPath);
+  REQUIRE(!baselineToml.empty());
+  {
+    toml::table emitted = toml::parse_file(configTomlPath);
+    toml::table* rpcTable = emitted["rpc"].as_table();
+    REQUIRE(rpcTable != nullptr);
+    REQUIRE(stringArrayEquals(rpcTable->at("cors_allowed_origins"), {"https://a.example", "https://b.example"}));
+    REQUIRE(stringArrayEquals(rpcTable->at("cors_allowed_methods"), {"GET", "POST"}));
+    REQUIRE(stringArrayEquals(rpcTable->at("cors_allowed_headers"), {"Content-Type", "X-Probe"}));
+    // The emitted node is a real TOML array of strings, not a stringified array
+    // and not a scalar.
+    REQUIRE(rpcTable->at("cors_allowed_origins").is_array());
+    REQUIRE(emitted["moniker"].is_string());
+    REQUIRE(emitted["moniker"].value<std::string>() == "bdk-config-array-probe");
+    REQUIRE(emitted["bdk_probe_bool"].is_boolean());
+    REQUIRE(emitted["bdk_probe_bool"].value<bool>() == true);
+    REQUIRE(emitted["p2p"].as_table() != nullptr);
+    REQUIRE(emitted["p2p"].as_table()->at("max_num_inbound_peers").is_integer());
+    REQUIRE(emitted["p2p"].as_table()->at("max_num_inbound_peers").value<int64_t>() == 42);
+  }
+
+  // Acceptance-critical positive control: drive the pinned custom CometBFT
+  // through the complete startup path twice (initial start and restart) with
+  // the identical JSON override, and prove the four generated config/key files
+  // stay byte-identical while the node reads the emitted []string TOML.
+  const std::string baselineConfigHash = fileSha256(configTomlPath);
+  const std::string baselineNodeKeyHash = fileSha256(nodeKeyPath);
+  const std::string baselinePrivValidatorKeyHash = fileSha256(privValidatorKeyPath);
+  const std::string baselineGenesisHash = fileSha256(genesisPath);
+  runFullStartup(goodOverrides);
+  REQUIRE(readFile(configTomlPath) == baselineToml);
+  REQUIRE(fileSha256(configTomlPath) == baselineConfigHash);
+  REQUIRE(fileSha256(nodeKeyPath) == baselineNodeKeyHash);
+  REQUIRE(fileSha256(privValidatorKeyPath) == baselinePrivValidatorKeyHash);
+  REQUIRE(fileSha256(genesisPath) == baselineGenesisHash);
+  // Restart from the same home with the same override: no accumulation, no
+  // re-typing, no key rotation and no config.toml byte change.
+  runFullStartup(goodOverrides);
+  REQUIRE(readFile(configTomlPath) == baselineToml);
+  REQUIRE(fileSha256(configTomlPath) == baselineConfigHash);
+  REQUIRE(fileSha256(nodeKeyPath) == baselineNodeKeyHash);
+  REQUIRE(fileSha256(privValidatorKeyPath) == baselinePrivValidatorKeyHash);
+  REQUIRE(fileSha256(genesisPath) == baselineGenesisHash);
+
+  // Restart with the identical override set: no accumulation, no re-typing and
+  // no byte change once the file has been rendered by the driver.
+  applyOverrides(goodOverrides);
+  REQUIRE(readFile(configTomlPath) == baselineToml);
+  {
+    toml::table restarted = toml::parse_file(configTomlPath);
+    REQUIRE(restarted == toml::parse(baselineToml));
+  }
+
+  // Phase 2: the empty array is valid for a supported key.
+  applyOverrides(json::parse(R"JSON({
+    "rpc": { "cors_allowed_headers": [] }
+  })JSON"));
+  {
+    toml::table emitted = toml::parse_file(configTomlPath);
+    toml::table* rpcTable = emitted["rpc"].as_table();
+    REQUIRE(rpcTable != nullptr);
+    REQUIRE(rpcTable->at("cors_allowed_headers").is_array());
+    REQUIRE(rpcTable->at("cors_allowed_headers").as_array()->size() == 0);
+    // Untouched supported keys keep their previously applied values.
+    REQUIRE(stringArrayEquals(rpcTable->at("cors_allowed_origins"), {"https://a.example", "https://b.example"}));
+  }
+
+  // Phase 3: non-string elements are rejected with CONFIG and leave config.toml
+  // byte-identical. Nested arrays, objects, numbers, booleans and nulls are all
+  // wrong element types for a []string key.
+  expectConfigRejection(json::parse(R"JSON({
+    "rpc": { "cors_allowed_origins": [1] }
+  })JSON"));
+  expectConfigRejection(json::parse(R"JSON({
+    "rpc": { "cors_allowed_methods": ["GET", 2] }
+  })JSON"));
+  expectConfigRejection(json::parse(R"JSON({
+    "rpc": { "cors_allowed_headers": [["Content-Type"]] }
+  })JSON"));
+  expectConfigRejection(json::parse(R"JSON({
+    "rpc": { "cors_allowed_origins": [{"origin": "https://a.example"}] }
+  })JSON"));
+  expectConfigRejection(json::parse(R"JSON({
+    "rpc": { "cors_allowed_origins": [true] }
+  })JSON"));
+  expectConfigRejection(json::parse(R"JSON({
+    "rpc": { "cors_allowed_origins": [null] }
+  })JSON"));
+
+  // Phase 4: arrays remain unsupported for every key outside the pinned
+  // allow-list, even when the key does not exist yet or is a near-miss name.
+  expectConfigRejection(json::parse(R"JSON({
+    "bdk_probe_array": ["a", "b"]
+  })JSON"));
+  expectConfigRejection(json::parse(R"JSON({
+    "rpc": { "cors_allowed_origin": ["https://a.example"] }
+  })JSON"));
+  // The allow-list is structural: a root-level literal key that merely spells
+  // "rpc.cors_allowed_origins" is not the rpc.cors_allowed_origins field.
+  expectConfigRejection(json::parse(R"JSON({
+    "rpc.cors_allowed_origins": ["https://a.example"]
+  })JSON"));
+
+  // Phase 5: a supported key whose existing TOML node is not an array is
+  // rejected instead of being silently re-typed. Only the disposable home is
+  // mutated, and the failed run must leave those exact bytes untouched.
+  {
+    toml::table mutated = toml::parse_file(configTomlPath);
+    toml::table* rpcTable = mutated["rpc"].as_table();
+    REQUIRE(rpcTable != nullptr);
+    rpcTable->insert_or_assign("cors_allowed_origins", "*");
+    {
+      std::ofstream out(configTomlPath, std::ios::binary | std::ios::trunc);
+      out << mutated;
+    }
+    toml::table reloaded = toml::parse_file(configTomlPath);
+    REQUIRE(reloaded["rpc"].as_table() != nullptr);
+    REQUIRE(reloaded["rpc"].as_table()->at("cors_allowed_origins").is_string());
+    expectConfigRejection(json::parse(R"JSON({
+      "rpc": { "cors_allowed_origins": ["https://a.example"] }
+    })JSON"));
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Empty-array acceptance through the pinned custom CometBFT startup path.
+//
+// The pinned schema declares rpc.cors_allowed_headers as []string, so an
+// operator-supplied empty JSON array must be emitted as `[]` and accepted by
+// the real node through a full startup and a byte-identical restart. This is a
+// CometBFT/network case and must stay serialized.
+// ---------------------------------------------------------------------------
+TEST_CASE("Comet config.toml empty string-array full startup", "[comet-config-array-empty-startup]") {
+  std::string testDumpPath = SDKTestSuite::createTestDumpPath("CometConfigArrayEmptyStartup");
+  const int p2pPort = SDKTestSuite::getTestPort();
+  const int rpcPort = SDKTestSuite::getTestPort();
+  const Options options = SDKTestSuite::getOptionsForTest(testDumpPath, false, "", p2pPort, rpcPort);
+  const std::string configTomlPath = options.getRootPath() + "/comet/config/config.toml";
+  const std::string nodeKeyPath = options.getRootPath() + "/comet/config/node_key.json";
+  const std::string privValidatorKeyPath = options.getRootPath() + "/comet/config/priv_validator_key.json";
+  const std::string genesisPath = options.getRootPath() + "/comet/config/genesis.json";
+
+  auto readFile = [](const std::string& path) {
+    std::ifstream in(path, std::ios::binary);
+    std::ostringstream out;
+    out << in.rdbuf();
+    return out.str();
+  };
+  auto hashFile = [&](const std::string& path) {
+    const std::string data = readFile(path);
+    return Utils::sha256(Bytes(data.begin(), data.end())).hex(false, false).get();
+  };
+
+  struct EmptyArrayListener : public CometListener {
+    std::atomic<bool> gotInitChain{false};
+    std::atomic<uint64_t> finalizedHeight{0};
+    void initChain(
+      const uint64_t genesisTime, const std::string& chainId, const Bytes& initialAppState, const uint64_t initialHeight,
+      const std::vector<CometValidatorUpdate>& initialValidators, Bytes& appHash
+    ) override
+    {
+      appHash.clear();
+      gotInitChain = true;
+    }
+    void incomingBlock(
+      std::unique_ptr<CometBlock> block, Bytes& appHash,
+      std::vector<CometExecTxResult>& txResults, std::vector<CometValidatorUpdate>& validatorUpdates
+    ) override
+    {
+      finalizedHeight = block->height;
+      appHash.clear();
+      txResults.resize(block->txs.size());
+    }
+  };
+
+  const json emptyHeadersOverride = json::parse(R"JSON({
+    "rpc": { "cors_allowed_headers": [] }
+  })JSON");
+
+  auto runFullStartup = [&](const json& overrides) {
+    EmptyArrayListener listener;
+    Comet comet(&listener, "", options, overrides);
+    comet.setPauseState(CometState::CONFIGURED);
+    REQUIRE(comet.start());
+    REQUIRE(comet.waitPauseState(20000) == "");
+    comet.setPauseState(CometState::STARTED_ABCI);
+    REQUIRE(comet.waitPauseState(20000) == "");
+    comet.setPauseState(CometState::STARTED_COMET);
+    REQUIRE(comet.waitPauseState(20000) == "");
+    comet.setPauseState(CometState::TESTED_COMET);
+    REQUIRE(comet.waitPauseState(20000) == "");
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+    while (listener.finalizedHeight < 1 && std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    REQUIRE(listener.gotInitChain);
+    REQUIRE(listener.finalizedHeight >= 1);
+    REQUIRE(comet.getStatus());
+    const std::string emittedToml = readFile(configTomlPath);
+    toml::table emitted = toml::parse(emittedToml);
+    toml::table* rpcTable = emitted["rpc"].as_table();
+    REQUIRE(rpcTable != nullptr);
+    const toml::node& headersNode = rpcTable->at("cors_allowed_headers");
+    REQUIRE(headersNode.is_array());
+    REQUIRE(headersNode.as_array()->size() == 0);
+    // The untouched default []string keys stay real arrays, never re-typed.
+    REQUIRE(rpcTable->at("cors_allowed_origins").is_array());
+    REQUIRE(rpcTable->at("cors_allowed_methods").is_array());
+    json evidence = {
+      {"root", options.getRootPath()},
+      {"worker_status", comet.getStatus()},
+      {"worker_state", static_cast<int>(comet.getState())},
+      {"finalized_height", listener.finalizedHeight.load()},
+      {"config_toml_sha256", hashFile(configTomlPath)},
+      {"node_key_sha256", hashFile(nodeKeyPath)},
+      {"priv_validator_key_sha256", hashFile(privValidatorKeyPath)},
+      {"genesis_sha256", hashFile(genesisPath)},
+      {"emitted_rpc_cors_headers_toml", "cors_allowed_headers = []"}
+    };
+    {
+      std::ofstream evidenceOut(options.getRootPath() + "/array-evidence.jsonl", std::ios::app);
+      evidenceOut << evidence.dump() << "\n";
+    }
+    comet.stop();
+    REQUIRE(comet.getState() == CometState::STOPPED);
+  };
+
+  runFullStartup(emptyHeadersOverride);
+  const std::string firstToml = readFile(configTomlPath);
+  REQUIRE(!firstToml.empty());
+  const std::string firstConfigHash = hashFile(configTomlPath);
+  const std::string firstNodeKeyHash = hashFile(nodeKeyPath);
+  const std::string firstPrivValidatorKeyHash = hashFile(privValidatorKeyPath);
+  const std::string firstGenesisHash = hashFile(genesisPath);
+
+  // Restart from the same home with the identical empty-array override: the
+  // pinned node accepts the emitted [] again with no byte accumulation and no
+  // key/genesis rotation.
+  runFullStartup(emptyHeadersOverride);
+  REQUIRE(readFile(configTomlPath) == firstToml);
+  REQUIRE(hashFile(configTomlPath) == firstConfigHash);
+  REQUIRE(hashFile(nodeKeyPath) == firstNodeKeyHash);
+  REQUIRE(hashFile(privValidatorKeyPath) == firstPrivValidatorKeyHash);
+  REQUIRE(hashFile(genesisPath) == firstGenesisHash);
+}
+
+// ---------------------------------------------------------------------------
+// No-override preservation control.
+//
+// With no config.toml override supplied at all, a fresh disposable home must
+// keep the pinned defaults: the rpc.cors_allowed_* nodes stay real []string
+// arrays, and a second full startup/restart leaves config.toml bytes and the
+// node/genesis key files byte-identical. This is a CometBFT/network case and
+// must stay serialized.
+// ---------------------------------------------------------------------------
+TEST_CASE("Comet config.toml no-override preservation control", "[comet-config-array-no-override]") {
+  std::string testDumpPath = SDKTestSuite::createTestDumpPath("CometConfigArrayNoOverride");
+  const int p2pPort = SDKTestSuite::getTestPort();
+  const int rpcPort = SDKTestSuite::getTestPort();
+  const Options options = SDKTestSuite::getOptionsForTest(testDumpPath, false, "", p2pPort, rpcPort);
+  const std::string configTomlPath = options.getRootPath() + "/comet/config/config.toml";
+  const std::string nodeKeyPath = options.getRootPath() + "/comet/config/node_key.json";
+  const std::string privValidatorKeyPath = options.getRootPath() + "/comet/config/priv_validator_key.json";
+  const std::string genesisPath = options.getRootPath() + "/comet/config/genesis.json";
+
+  auto readFile = [](const std::string& path) {
+    std::ifstream in(path, std::ios::binary);
+    std::ostringstream out;
+    out << in.rdbuf();
+    return out.str();
+  };
+  auto hashFile = [&](const std::string& path) {
+    const std::string data = readFile(path);
+    return Utils::sha256(Bytes(data.begin(), data.end())).hex(false, false).get();
+  };
+  auto arrayOfStrings = [](const toml::node& node) {
+    std::vector<std::string> values;
+    const toml::array* array = node.as_array();
+    if (array == nullptr) return values;
+    for (const auto& element : *array) {
+      values.push_back(element.value<std::string>().value_or(""));
+    }
+    return values;
+  };
+
+  struct NoOverrideListener : public CometListener {
+    std::atomic<bool> gotInitChain{false};
+    std::atomic<uint64_t> finalizedHeight{0};
+    void initChain(
+      const uint64_t genesisTime, const std::string& chainId, const Bytes& initialAppState, const uint64_t initialHeight,
+      const std::vector<CometValidatorUpdate>& initialValidators, Bytes& appHash
+    ) override
+    {
+      appHash.clear();
+      gotInitChain = true;
+    }
+    void incomingBlock(
+      std::unique_ptr<CometBlock> block, Bytes& appHash,
+      std::vector<CometExecTxResult>& txResults, std::vector<CometValidatorUpdate>& validatorUpdates
+    ) override
+    {
+      finalizedHeight = block->height;
+      appHash.clear();
+      txResults.resize(block->txs.size());
+    }
+  };
+
+  // Deliberately construct Comet with no config.toml override argument at all.
+  auto runFullStartupNoOverride = [&]() {
+    NoOverrideListener listener;
+    Comet comet(&listener, "", options);
+    comet.setPauseState(CometState::CONFIGURED);
+    REQUIRE(comet.start());
+    REQUIRE(comet.waitPauseState(20000) == "");
+    comet.setPauseState(CometState::STARTED_ABCI);
+    REQUIRE(comet.waitPauseState(20000) == "");
+    comet.setPauseState(CometState::STARTED_COMET);
+    REQUIRE(comet.waitPauseState(20000) == "");
+    comet.setPauseState(CometState::TESTED_COMET);
+    REQUIRE(comet.waitPauseState(20000) == "");
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+    while (listener.finalizedHeight < 1 && std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    REQUIRE(listener.gotInitChain);
+    REQUIRE(listener.finalizedHeight >= 1);
+    REQUIRE(comet.getStatus());
+    comet.stop();
+    REQUIRE(comet.getState() == CometState::STOPPED);
+  };
+
+  runFullStartupNoOverride();
+  REQUIRE(std::filesystem::exists(configTomlPath));
+  const std::string defaultToml = readFile(configTomlPath);
+  REQUIRE(!defaultToml.empty());
+
+  std::vector<std::string> defaultOrigins;
+  std::vector<std::string> defaultMethods;
+  std::vector<std::string> defaultHeaders;
+  {
+    toml::table defaults = toml::parse_file(configTomlPath);
+    toml::table* rpcTable = defaults["rpc"].as_table();
+    REQUIRE(rpcTable != nullptr);
+    // No override must not have re-typed or dropped the default []string keys.
+    REQUIRE(rpcTable->at("cors_allowed_origins").is_array());
+    REQUIRE(rpcTable->at("cors_allowed_methods").is_array());
+    REQUIRE(rpcTable->at("cors_allowed_headers").is_array());
+    defaultOrigins = arrayOfStrings(rpcTable->at("cors_allowed_origins"));
+    defaultMethods = arrayOfStrings(rpcTable->at("cors_allowed_methods"));
+    defaultHeaders = arrayOfStrings(rpcTable->at("cors_allowed_headers"));
+    REQUIRE(defaultOrigins.size() == rpcTable->at("cors_allowed_origins").as_array()->size());
+    REQUIRE(defaultMethods.size() == rpcTable->at("cors_allowed_methods").as_array()->size());
+    REQUIRE(defaultHeaders.size() == rpcTable->at("cors_allowed_headers").as_array()->size());
+  }
+  const std::string defaultConfigHash = hashFile(configTomlPath);
+  const std::string defaultNodeKeyHash = hashFile(nodeKeyPath);
+  const std::string defaultPrivValidatorKeyHash = hashFile(privValidatorKeyPath);
+  const std::string defaultGenesisHash = hashFile(genesisPath);
+
+  // A second no-override start/restart must preserve exact bytes and defaults.
+  runFullStartupNoOverride();
+  REQUIRE(readFile(configTomlPath) == defaultToml);
+  REQUIRE(hashFile(configTomlPath) == defaultConfigHash);
+  REQUIRE(hashFile(nodeKeyPath) == defaultNodeKeyHash);
+  REQUIRE(hashFile(privValidatorKeyPath) == defaultPrivValidatorKeyHash);
+  REQUIRE(hashFile(genesisPath) == defaultGenesisHash);
+  {
+    toml::table restarted = toml::parse_file(configTomlPath);
+    toml::table* rpcTable = restarted["rpc"].as_table();
+    REQUIRE(rpcTable != nullptr);
+    REQUIRE(arrayOfStrings(rpcTable->at("cors_allowed_origins")) == defaultOrigins);
+    REQUIRE(arrayOfStrings(rpcTable->at("cors_allowed_methods")) == defaultMethods);
+    REQUIRE(arrayOfStrings(rpcTable->at("cors_allowed_headers")) == defaultHeaders);
+  }
+}
+
 

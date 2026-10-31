@@ -965,9 +965,17 @@ std::string CometImpl::waitPauseState(uint64_t timeoutMillis) {
   auto timeoutTime = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMillis);
   while (timeoutMillis == 0 || std::chrono::steady_clock::now() < timeoutTime) {
     if (!this->status_) {
-      return this->errorStr_;
-    }
-    if (this->pauseState_ == this->state_ || this->pauseState_ == CometState::NONE) {
+      // A worker records its error code immediately before throwing, but the
+      // outer catch block only stores the human-readable message afterwards.
+      // Returning the empty success sentinel in that window made a failed start
+      // (for example a rejected config override) look like a successful pause.
+      // Wait for the message; state_ only reaches FINISHED/TERMINATED after the
+      // catch block has called setError(), so this wait is bounded by the worker
+      // completing its cleanup and by the caller's timeout.
+      if (!this->errorStr_.empty()) {
+        return this->errorStr_;
+      }
+    } else if (this->pauseState_ == this->state_ || this->pauseState_ == CometState::NONE) {
       return ""; // succeed if the pause state is reached or if pause is disabled (set to NONE)
     }
     if (this->state_ >= CometState::FINISHED) {
@@ -1977,10 +1985,58 @@ void CometImpl::workerLoopInner() {
             configType = "string";
             currentTable->insert_or_assign(key, toml::value(value.get<std::string>()));
           } else if (value.is_array()) {
-            // REVIEW: not sure if this needs to be supported
-            // Would be a for loop pushing any arrays or tables onto the stack?
-            configType = "array";
-            unsupportedType = true;
+            // Arrays are only supported for the three pinned CometBFT keys whose
+            // vendor schema declares them as []string. The decision is made from
+            // the key's identity, never from the shape of the supplied JSON: an
+            // arbitrary array, an array of objects, or a mixed/typed array for any
+            // other key stays a bounded CONFIG error instead of being written as a
+            // TOML array the pinned CometBFT could not decode. This mirrors the
+            // key-identity rule already used for numeric duration overrides.
+            //
+            // The identity is the structural table path, never the dot-joined
+            // display string: a root-level literal key named
+            // "rpc.cors_allowed_origins" (or an rpc sub-table key whose name
+            // merely resembles a pinned field) has the same logKey but is not
+            // the pinned nested rpc table field and must stay rejected.
+            // currentPrefix is the literal parent table key at depth one, so
+            // requiring exactly "rpc" plus an exact field key below matches the
+            // real TOML structure.
+            const bool isCometStringArrayKey =
+              currentPrefix == "rpc"
+              && (key == "cors_allowed_origins"
+               || key == "cors_allowed_methods"
+               || key == "cors_allowed_headers");
+            if (!isCometStringArrayKey) {
+              configType = "array";
+              unsupportedType = true;
+            } else {
+              // The pinned schema declares these keys as []string, so an existing
+              // TOML node must already be an array. Replacing a scalar, boolean or
+              // table would silently change the key's TOML type.
+              const bool keyExists = currentTable->contains(key);
+              const toml::node* existingNode = keyExists ? &currentTable->at(key) : nullptr;
+              if (existingNode != nullptr && !existingNode->is_array()) {
+                setErrorCode(CometError::CONFIG);
+                throw DynamicException(
+                  "Refusing string-array override of incompatible existing config.toml key type: " + logKey
+                );
+              }
+              // Every element must be a JSON string; nested arrays, objects,
+              // numbers, booleans and nulls are rejected before the config.toml
+              // rewrite. An empty array is valid and is emitted as `[]`.
+              toml::array stringArray;
+              for (const auto& element : value) {
+                if (!element.is_string()) {
+                  setErrorCode(CometError::CONFIG);
+                  throw DynamicException(
+                    "CometBFT config.toml string-array override requires string elements for key: " + logKey
+                  );
+                }
+                stringArray.push_back(element.get<std::string>());
+              }
+              configType = "string-array";
+              currentTable->insert_or_assign(key, std::move(stringArray));
+            }
           } else if (value.is_null()) {
             configType = "null";
             unsupportedType = true;
