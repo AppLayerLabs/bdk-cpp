@@ -10,23 +10,36 @@ See the LICENSE.txt file in the project root for more information.
 bool JsonAbi::isTuple(const std::string& type) {
   // Tuples are always as "(type1,type2,...)" (alternatively, "(type1,type2,...)[]").
   // Check if first and last characters are "()" (not counting the "[]" at the end, if there are any).
-  return (JsonAbi::isArray(type))
-    ? (type[0] == '(' && type[type.size() - 2 * JsonAbi::countTupleArrays(type) - 1] == ')')
-    : (type[0] == '(' && type[type.size() - 1] == ')');
+  // Every index access below is length-guarded so empty, one-character and malformed
+  // suffix strings are classified deterministically instead of reading out of bounds.
+  if (type.empty()) return false;
+  if (!JsonAbi::isArray(type)) {
+    return (type.size() >= 2 && type[0] == '(' && type[type.size() - 1] == ')');
+  }
+  const uint64_t arrays = JsonAbi::countTupleArrays(type);
+  const std::size_t suffix = 2 * static_cast<std::size_t>(arrays);
+  // Need at least "(" at index 0 and ")" immediately before the array suffix.
+  if (suffix + 2 > type.size()) return false;
+  return (type[0] == '(' && type[type.size() - suffix - 1] == ')');
 }
 
 bool JsonAbi::isArray(const std::string& type) {
   // Arrays are always as "type...[]" - check if the last two characters are "[]".
-  return (type[type.size() - 2] == '[' && type[type.size() - 1] == ']');
+  // Guard the length so "" and one-character strings cannot index below zero.
+  return (type.size() >= 2 && type[type.size() - 2] == '[' && type[type.size() - 1] == ']');
 }
 
 uint64_t JsonAbi::countTupleArrays(const std::string& type) {
   // Count how many "[]" there are at the end of string, after the tuple.
   // Remember we need to skip anything inside "(...)".
   // Array tuples are always as "(type1,type2,...)[]" // or "(type1,type2,...)[][]" or "(type1,type2,...)[][][]" etc.
+  // Walk the trailing suffix from the end, leaving room for at least the "()" tuple body
+  // so short/malformed strings such as "[]" or "][]" count zero instead of reading index -1.
   uint64_t count = 0;
-  for (int i = type.size() - 1; i >= 0; i--, i--) {
-    if (type[i] == ']' && type[i - 1] == '[') count++; else break;
+  std::size_t i = type.size();
+  while (i >= 4 && type[i - 2] == '[' && type[i - 1] == ']') {
+    ++count;
+    i -= 2;
   }
   return count;
 }
@@ -35,11 +48,18 @@ std::vector<std::string> JsonAbi::getTupleTypes(const std::string& type) {
   // Tuples are always as "(type1,type2,...)" - don't forget to remove "(...)" and "[]..." if it's an array.
   // Vector will return "type1", "type2", ...
   std::vector<std::string> types;
+  // A zero-field tuple "()" has no components: return an empty vector instead of
+  // fabricating a single empty type string.
+  if (type.size() < 2) return types;
   std::string tupleString = type.substr(1); // Skip "("
-  if (JsonAbi::isArray(type)) tupleString = tupleString.substr(
-    0, tupleString.size() - 2 * JsonAbi::countTupleArrays(type) // If array, delete "[]"
-  );
+  if (JsonAbi::isArray(type)) {
+    const std::size_t suffix = 2 * static_cast<std::size_t>(JsonAbi::countTupleArrays(type));
+    if (suffix + 1 >= tupleString.size()) return types; // No tuple body left before the array suffix.
+    tupleString = tupleString.substr(0, tupleString.size() - suffix); // If array, delete "[]"
+  }
+  if (tupleString.empty()) return types;
   tupleString = tupleString.substr(0, tupleString.size() - 1); // Remove ")"
+  if (tupleString.empty()) return types; // "()" -> zero components.
   std::string tmp;
   uint16_t tupleCounter = 0; // We need to check if we're inside a tuple, so we don't split on "," inside "(...)".
   for (const char& c : tupleString) {

@@ -210,5 +210,68 @@ namespace TJsonAbi {
       REQUIRE(descObj["type"] == "event");
     }
   }
+
+  // Regression oracle for the zero-field tuple and short type-string boundary.
+  // The unique [jsonabi-empty-tuple] tag lets this socket-free unit case be
+  // requested as its own focused check; the historical tags are retained.
+  TEST_CASE("JsonAbi Empty Tuple Boundary", "[unit][utils][jsonabi][jsonabi-empty-tuple]") {
+    SECTION("empty tuple boundary") {
+      // (1) Deterministic pre-fix discriminator: baseline fabricated one empty component.
+      REQUIRE(JsonAbi::getTupleTypes("()").empty());
+
+      // (2) parseMethodInput("()") -> zero components, tuple type, no empty type entry.
+      json inputsJson = JsonAbi::parseMethodInput({{"()", "x"}});
+      REQUIRE(inputsJson.size() == 1);
+      REQUIRE(inputsJson[0]["components"].is_array());
+      REQUIRE(inputsJson[0]["components"].empty());
+      REQUIRE(inputsJson[0]["name"] == "x");
+      REQUIRE(inputsJson[0]["type"] == "tuple");
+
+      // (3) parseMethodOutput("()") and parseEventArgs("()") -> zero components.
+      json outputsJson = JsonAbi::parseMethodOutput({"()"});
+      REQUIRE(outputsJson.size() == 1);
+      REQUIRE(outputsJson[0]["components"].is_array());
+      REQUIRE(outputsJson[0]["components"].empty());
+      REQUIRE(outputsJson[0]["type"] == "tuple");
+
+      json eventsJson = JsonAbi::parseEventArgs({{"()", "e", true}});
+      REQUIRE(eventsJson.size() == 1);
+      REQUIRE(eventsJson[0]["components"].is_array());
+      REQUIRE(eventsJson[0]["components"].empty());
+      REQUIRE(eventsJson[0]["indexed"] == true);
+      REQUIRE(eventsJson[0]["name"] == "e");
+      REQUIRE(eventsJson[0]["type"] == "tuple");
+
+      // (3b) "()[]" keeps the tuple[] classification with zero components.
+      json arrayJson = JsonAbi::parseMethodInput({{"()[]", "y"}});
+      REQUIRE(arrayJson.size() == 1);
+      REQUIRE(arrayJson[0]["components"].is_array());
+      REQUIRE(arrayJson[0]["components"].empty());
+      REQUIRE(arrayJson[0]["type"] == "tuple[]");
+
+      // (4) Short/malformed array strings are false and never index below zero.
+      REQUIRE_FALSE(JsonAbi::isArray(""));
+      REQUIRE_FALSE(JsonAbi::isArray("["));
+      REQUIRE_FALSE(JsonAbi::isArray("]"));
+
+      // (5) No array suffix is counted out of "][]", so index -1 is never read.
+      REQUIRE(JsonAbi::countTupleArrays("][]") == 0);
+      REQUIRE(JsonAbi::countTupleArrays("") == 0);
+      REQUIRE(JsonAbi::countTupleArrays("[") == 0);
+
+      // (6) Short/malformed tuple strings are false.
+      REQUIRE_FALSE(JsonAbi::isTuple(""));
+      REQUIRE_FALSE(JsonAbi::isTuple("("));
+      REQUIRE_FALSE(JsonAbi::isTuple(")"));
+
+      // Valid nested tuple and tuple[] JSON stays byte-equivalent to the
+      // historical layout (exact structural JSON, including key sets).
+      json nested = JsonAbi::parseMethodOutput({"(int,(bytes,string)[])"});
+      REQUIRE(nested == json::parse(R"json([{"components":[{"internalType":"int","type":"int"},{"components":[{"internalType":"bytes","type":"bytes"},{"internalType":"string","type":"string"}],"type":"tuple[]"}],"type":"tuple"}])json"));
+
+      json nestedArray = JsonAbi::parseEventArgs({{"(uint256,address)[][]", "a", true}});
+      REQUIRE(nestedArray == json::parse(R"json([{"components":[{"internalType":"uint256","type":"uint256"},{"internalType":"address","type":"address"}],"indexed":true,"name":"a","type":"tuple[][]"}])json"));
+    }
+  }
 }
 
