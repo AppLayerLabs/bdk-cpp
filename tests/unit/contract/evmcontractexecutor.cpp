@@ -92,6 +92,91 @@ struct MockedEnvironment {
 
 MockedEnvironment() -> MockedEnvironment<NoOpObserver>;
 
+namespace {
+  // Socket-free fixture: ExecutionContext carries the native BDK block time in
+  // microseconds (as FinalizedBlock does); the executor is the EVMC boundary.
+  struct TimestampSecondsFixture {
+    std::unique_ptr<evmc_vm, void(*)(evmc_vm*)> vm{evmc_create_evmone(), evmc_destroy};
+    ExecutionContext::Storage storage;
+    ExecutionContext::Accounts accounts;
+    ExecutionContext::Contracts contracts;
+    ExecutionContext::EVMContracts evmContracts;
+    ExecutionContext context;
+    EvmContractExecutor executor;
+
+    explicit TimestampSecondsFixture(int64_t nativeMicroseconds)
+      : context(ExecutionContext::Builder()
+          .storage(storage).accounts(accounts).contracts(contracts).evmContracts(evmContracts)
+          .blockGasLimit(30'000'000).blockNumber(7).blockTimestamp(nativeMicroseconds).txIndex(0)
+          .blockCoinbase(Address{}).txOrigin(Address{})
+          .blockHash(Hash{}).txHash(Hash{}).chainId(uint256_t(0)).txGasPrice(uint256_t(0))
+          .build()),
+        executor(context, vm.get(), IndexingMode::RPC_TRACE) {}
+  };
+}
+
+TEST_CASE("EVM tx context floors native microsecond timestamps to whole seconds [evm-timestamp-seconds]",
+          "[unit][contract][evm-timestamp-seconds]") {
+  struct Case { int64_t nativeMicroseconds; int64_t expectedSeconds; };
+  const Case cases[] = {
+    {1'000'000, 1},                  // remainder 0
+    {1'000'001, 1},                  // remainder 1
+    {1'999'999, 1},                  // remainder 999999
+    {2'000'000, 2},                  // next whole-second boundary
+    {3'600'000'000'000, 3'600'000},  // large native value stays microsecond based
+    {0, 0},
+  };
+  for (const auto& testCase : cases) {
+    TimestampSecondsFixture fixture(testCase.nativeMicroseconds);
+    // The native source unit is preserved (microseconds) for FinalizedBlock/RPC.
+    CHECK(fixture.context.getBlockTimestamp() == testCase.nativeMicroseconds);
+    // The EVMC boundary (and therefore the TIMESTAMP opcode) observes seconds.
+    CHECK(fixture.executor.get_tx_context().block_timestamp == testCase.expectedSeconds);
+  }
+}
+
+TEST_CASE("EVM TIMESTAMP opcode observes floored whole seconds at boundaries [evm-timestamp-opcode-boundary]",
+          "[unit][contract][evm-timestamp-opcode-boundary]") {
+  // Runtime: TIMESTAMP; PUSH0; MSTORE; PUSH1 0x20; PUSH0; RETURN.
+  const Bytes runtime{0x42, 0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3};
+  const auto code = std::make_shared<Bytes>(runtime);
+  const Hash codeHash = Utils::sha3(runtime);
+  const Address contract = bytes::hex("0x4200000000000000000000000000000000000007");
+
+  struct Case { int64_t nativeMicroseconds; uint64_t expectedSeconds; };
+  const Case cases[] = {
+    {0, 0},
+    {1'000'000, 1},                  // remainder 0
+    {1'000'001, 1},                  // remainder 1
+    {1'999'999, 1},                  // remainder 999999
+    {2'000'000, 2},                  // next whole-second boundary
+    {3'600'000'000'000, 3'600'000},  // large native value stays microsecond based
+  };
+
+  for (const auto& testCase : cases) {
+    TimestampSecondsFixture fixture(testCase.nativeMicroseconds);
+    Account deployed;
+    deployed.contractType = ContractType::EVM;
+    deployed.code = code;
+    deployed.codeHash = codeHash;
+    fixture.accounts.emplace(contract, std::move(deployed));
+    fixture.evmContracts.emplace(codeHash, code);
+
+    // Host context still carries the native microseconds.
+    REQUIRE(fixture.context.getBlockTimestamp() == testCase.nativeMicroseconds);
+
+    Gas gas(1'000'000);
+    EncodedStaticCallMessage message(ORIGIN_ADDRESS, contract, gas, Bytes{});
+    const Bytes output = fixture.executor.execute(message);
+    REQUIRE(output.size() == 32);
+    uint256_t observed = 0;
+    for (const uint8_t byte : output) {
+      observed = (observed << 8) | uint256_t(byte);
+    }
+    REQUIRE(observed == uint256_t(testCase.expectedSeconds));
+  }
+}
+
 TEST_CASE("EVM Message Executor Tests", "[unit][contract][evmcontractexecutor]") {
   // SECTION("Simple calls") {
   //   MockedEnvironment env;

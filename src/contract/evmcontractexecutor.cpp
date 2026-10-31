@@ -369,12 +369,17 @@ bool EvmContractExecutor::selfdestruct(const evmc::address& addr, const evmc::ad
 }
 
 evmc_tx_context EvmContractExecutor::get_tx_context() const noexcept {
+  // ExecutionContext carries the native BDK block time in microseconds, while
+  // EVMC exposes TIMESTAMP as whole Unix seconds. Convert only here, at the
+  // EVMC boundary, flooring nonnegative native microseconds; the native value
+  // (FinalizedBlock/RPC) is never rewritten.
+  static constexpr int64_t kNativeMicrosecondsPerSecond = 1'000'000;
   return evmc_tx_context{
     .tx_gas_price = EVMCConv::uint256ToEvmcUint256(context_.getTxGasPrice()),
     .tx_origin = bytes::cast<evmc_address>(context_.getTxOrigin()),
     .block_coinbase = bytes::cast<evmc_address>(context_.getBlockCoinbase()),
     .block_number = context_.getBlockNumber(),
-    .block_timestamp = context_.getBlockTimestamp(),
+    .block_timestamp = context_.getBlockTimestamp() / kNativeMicrosecondsPerSecond,
     .block_gas_limit = context_.getBlockGasLimit(),
     .block_prev_randao = {},
     .chain_id = EVMCConv::uint256ToEvmcUint256(context_.getChainId()),

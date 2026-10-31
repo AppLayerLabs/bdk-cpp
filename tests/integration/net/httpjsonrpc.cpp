@@ -330,6 +330,94 @@ TEST_CASE("Malformed type-2 direct and HTTP admission [tx-rlp]", "[tx-rlp][integ
   blockchain.http().stop();
 }
 
+TEST_CASE("Decoded RPC timestamp agrees with executed TIMESTAMP and latest eth_call [rpc-timestamp-cross-oracle]",
+          "[integration][net][httpjsonrpc][rpc-timestamp-cross-oracle]") {
+  SDKTestSuite sdk = SDKTestSuite::createNewEnvironment("RPCTimestampCrossOracle");
+  sdkPortRPC = sdk.getOptions().getHttpPort();
+
+  // Build creation code that CODECOPYs the literal runtime from byte 12.
+  const auto deployRuntime = [&sdk](const Bytes& runtime) {
+    Bytes init{0x60, static_cast<uint8_t>(runtime.size()), 0x60, 0x0c, 0x60, 0x00, 0x39,
+               0x60, static_cast<uint8_t>(runtime.size()), 0x60, 0x00, 0xf3};
+    init.insert(init.end(), runtime.begin(), runtime.end());
+    return sdk.deployBytecode(init);
+  };
+
+  // TIMESTAMP; PUSH0; MSTORE; NUMBER; PUSH1 0x20; MSTORE; PUSH1 0x40; PUSH0; RETURN.
+  // The call returns (timestamp, blockNumber), so the block whose timestamp it observed
+  // is identified by the call itself rather than by a separately captured block.
+  const Address returnContract =
+    deployRuntime(Bytes{0x42, 0x5f, 0x52, 0x43, 0x60, 0x20, 0x52, 0x60, 0x40, 0x5f, 0xf3});
+  // TIMESTAMP; PUSH0; MSTORE; PUSH1 0x20; PUSH0; LOG0; STOP.
+  const Address emitContract = deployRuntime(Bytes{0x42, 0x5f, 0x52, 0x60, 0x20, 0x5f, 0xa0, 0x00});
+
+  TxBlock emitTx = sdk.createNewTx(sdk.getChainOwnerAccount(), emitContract, 0, Bytes{});
+  const Hash emitTxHash = emitTx.hash();
+  sdk.advanceChain({emitTx});
+
+  FinalizedBlock finalized = (*sdk.latest());
+  const int64_t nativeTimestamp = finalized.getTimestamp();
+  const uint64_t expectedSeconds = static_cast<uint64_t>(nativeTimestamp) / 1'000'000;
+
+  // Executed TIMESTAMP, recorded by the emitted LOG0 data.
+  auto events = sdk.getEvents(emitTxHash);
+  REQUIRE(events.size() == 1);
+  uint256_t eventTimestamp = 0;
+  for (const uint8_t byte : events[0].getData()) {
+    eventTimestamp = (eventTimestamp << 8) | uint256_t(byte);
+  }
+  REQUIRE(eventTimestamp == uint256_t(expectedSeconds));
+
+  sdk.getHttp().start();
+  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+
+  // Decoded RPC timestamp for the same finalized block.
+  json blockResponse = requestMethod(
+    "eth_getBlockByNumber",
+    json::array({Hex::fromUint(finalized.getNHeight(), true).get(), false}));
+  REQUIRE(blockResponse.contains("result"));
+  const std::string rpcTimestampHex = blockResponse["result"]["timestamp"].get<std::string>();
+  const uint64_t rpcTimestamp = std::stoull(rpcTimestampHex, nullptr, 16);
+  REQUIRE(rpcTimestamp == expectedSeconds);
+
+  // Latest-state eth_call observes the executed TIMESTAMP of the block whose globals it
+  // used, and reports that same block NUMBER. Empty successor blocks (create_empty_blocks)
+  // may advance ContractGlobals between the captured block and this call, so the call is
+  // checked against the RPC view of the exact block it reports, not against the captured one.
+  json callResponse = requestMethod(
+    "eth_call",
+    json::array({json::object({{"to", returnContract.hex(true)}, {"data", "0x"}}), "latest"}));
+  REQUIRE(callResponse.contains("result"));
+  const std::string callHex = callResponse["result"].get<std::string>();
+  REQUIRE(callHex.size() == 2 + 2 * 64);
+  const uint64_t callTimestamp = std::stoull(callHex.substr(2, 64), nullptr, 16);
+  const uint64_t callNumber = std::stoull(callHex.substr(2 + 64, 64), nullptr, 16);
+  REQUIRE(callNumber >= finalized.getNHeight());
+
+  json callBlockResponse = requestMethod(
+    "eth_getBlockByNumber",
+    json::array({Hex::fromUint(callNumber, true).get(), false}));
+  REQUIRE(callBlockResponse.contains("result"));
+  REQUIRE_FALSE(callBlockResponse["result"].is_null());
+  const std::string callBlockTimestampHex =
+    callBlockResponse["result"]["timestamp"].get<std::string>();
+  const uint64_t callBlockTimestamp = std::stoull(callBlockTimestampHex, nullptr, 16);
+  REQUIRE(callTimestamp == callBlockTimestamp);
+
+  // When no empty successor block intervened, the call observed exactly the captured
+  // block: emitted TIMESTAMP, latest-state eth_call and decoded RPC timestamp agree.
+  if (callNumber == finalized.getNHeight()) {
+    REQUIRE(callTimestamp == rpcTimestamp);
+    REQUIRE(callTimestamp == static_cast<uint64_t>(eventTimestamp));
+  }
+
+  // FinalizedBlock/native time remains microseconds, distinct from the RPC view.
+  REQUIRE(nativeTimestamp == finalized.getTimestamp());
+  REQUIRE(static_cast<uint64_t>(nativeTimestamp) != rpcTimestamp);
+
+  sdk.getHttp().stop();
+}
+
 namespace THTTPJsonRPC {
   TEST_CASE("HTTPJsonRPC Tests", "[integration][net][httpjsonrpc]") {
     SECTION("checkJsonRPCSpec") {

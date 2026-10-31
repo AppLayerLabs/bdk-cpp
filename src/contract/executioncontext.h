@@ -102,6 +102,7 @@ public:
 
   int64_t getBlockNumber() const { return blockNumber_; }
 
+  // Returns the native block timestamp in microseconds, not EVM seconds.
   int64_t getBlockTimestamp() const { return blockTimestamp_; }
 
   int64_t getTxIndex() const { return txIndex_; }
@@ -232,6 +233,9 @@ private:
   EVMContracts& evmContracts_;
   int64_t blockGasLimit_;
   int64_t blockNumber_;
+  // Native BDK block time in microseconds since the Unix epoch (the same unit
+  // as FinalizedBlock and the RPC timestamp). EVM TIMESTAMP is derived from it
+  // as whole seconds only when the EVMC tx context is built.
   int64_t blockTimestamp_;
   int64_t txIndex_;
   Address blockCoinbase_;
