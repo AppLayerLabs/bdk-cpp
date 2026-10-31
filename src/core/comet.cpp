@@ -2006,8 +2006,29 @@ void CometImpl::workerLoopInner() {
     // Below are all config.toml option values that are always forced
     configToml.insert_or_assign("abci", "socket"); // gets overwritten by --abci, and this is the default value anyway
     configToml.insert_or_assign("proxy_app", "unix://" + cometUNIXSocketPath); // gets overwritten by --proxy_app
-    configToml["storage"].as_table()->insert_or_assign("discard_abci_responses", toml::value(true)); // This "saves considerable disk space" according to CometBFT docs
-    configToml["rpc"].as_table()->insert_or_assign("max_body_bytes", COMET_RPC_MAX_BODY_BYTES);
+    // Forced values that live inside sub-tables need the sub-table to exist. A config.toml may
+    // omit the table entirely (CometBFT can generate a minimal file), or it may contain a
+    // non-table value under that key (e.g. `storage = "scalar"`). In the first case we create
+    // the missing table; in the second case we fail with a bounded CONFIG error instead of
+    // dereferencing a null table pointer.
+    auto resolveForcedTable = [&](const std::string& tableKey, const std::string& forcedBy) -> toml::table& {
+      auto tableIt = configToml.find(tableKey);
+      if (tableIt == configToml.end()) {
+        LOGTRACE("Forced config.toml table '" + tableKey + "' is missing; creating it for " + forcedBy);
+        tableIt = configToml.insert_or_assign(tableKey, toml::table()).first;
+      }
+      toml::table* table = tableIt->second.as_table();
+      if (table == nullptr) {
+        setErrorCode(CometError::CONFIG);
+        throw DynamicException("Invalid config.toml: key '" + tableKey + "' must be a table to apply forced option " + forcedBy);
+      }
+      return *table;
+    };
+
+    resolveForcedTable("storage", "storage.discard_abci_responses")
+      .insert_or_assign("discard_abci_responses", toml::value(true)); // This "saves considerable disk space" according to CometBFT docs
+    resolveForcedTable("rpc", "rpc.max_body_bytes")
+      .insert_or_assign("max_body_bytes", COMET_RPC_MAX_BODY_BYTES);
     // Since the RPC port should be made accessible for local (loopback) connections only, it can
     // accept unsafe comands if we need it to.
     //configToml["rpc"].as_table()->insert_or_assign("unsafe", toml::value(true));

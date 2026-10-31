@@ -26,7 +26,14 @@ See the LICENSE.txt file in the project root for more information.
 #include "../../sdktestsuite.hpp"
 
 #include <sys/prctl.h> // For prctl and PR_SET_PDEATHSIG
+#include <sys/wait.h>  // For waitpid and WIFEXITED
 #include <signal.h>    // For SIGTERM
+#include <fstream>     // For reading/writing config.toml in the forced-tables regression
+#include <sstream>     // For std::ostringstream in the forced-tables regression
+#include <fcntl.h>     // For open/O_APPEND in the disposable child process
+#include <unistd.h>    // For dup2/close/_exit in the disposable child process
+
+#include "utils/utils.h" // For Utils::sha256 and Utils::getSignalName
 
 // Helper to convert an int64_t into Bytes
 Bytes serializeInt64(int64_t value) {
@@ -2472,4 +2479,406 @@ namespace TComet {
     Logger::setLogFileLimit(0);
   }
 }
+
+// ---------------------------------------------------------------------------
+// Regression coverage for the forced [storage] / [rpc] sub-table handling.
+//
+// A user-editable CometBFT config.toml may omit a sub-table entirely, or may
+// contain a non-table value under that key (e.g. `storage = "scalar"`). The
+// driver always forces storage.discard_abci_responses and rpc.max_body_bytes.
+// Those forced writes must create a missing table and must reject a non-table
+// value with a bounded CometError::CONFIG failure -- never a null-pointer
+// dereference. The negative cases run in a disposable child process so that a
+// baseline SIGSEGV is reported as a signal and fails the test, instead of
+// taking down the whole test binary.
+// ---------------------------------------------------------------------------
+TEST_CASE("Comet config forced tables", "[comet-config-forced-tables]") {
+  auto createTestDumpPath = SDKTestSuite::createTestDumpPath;
+
+  // Scope every disposable Comet home to this process. The dump root is the
+  // fixed "testdump/<name>" path and createTestDumpPath deletes/recreates it,
+  // so two jobs running this filter in parallel in the same checkout can
+  // delete or rewrite one another's config.toml between the on-disk mutation
+  // and the child start. That race made the on-disk rpc scalar section report
+  // "no throw and no CONFIG" (child exit 4) in the sanitizer build while the
+  // release build passed. The pid suffix keeps the oracle's mutated file
+  // authoritative for its own child.
+  const std::string processSuffix = "-p" + std::to_string(static_cast<long long>(getpid()));
+  auto uniqueDumpPath = [&](const std::string& name) {
+    return createTestDumpPath(name + processSuffix);
+  };
+
+  auto configTomlPathFor = [](const std::string& rootPath) {
+    return rootPath + "/comet/config/config.toml";
+  };
+
+  auto readWholeFile = [](const std::string& path) {
+    std::ifstream in(path, std::ios::binary);
+    std::ostringstream contents;
+    contents << in.rdbuf();
+    return contents.str();
+  };
+
+  auto writeWholeFile = [](const std::string& path, const std::string& contents) {
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    out << contents;
+    out.close();
+  };
+
+  // Remove a top-level TOML table (header plus body) from a serialized config.
+  auto stripTable = [](const std::string& contents, const std::string& tableName) {
+    const std::string header = "[" + tableName + "]";
+    size_t pos = contents.find(header);
+    if (pos == std::string::npos) return contents;
+    size_t lineStart = contents.rfind('\n', pos);
+    lineStart = (lineStart == std::string::npos) ? 0 : lineStart + 1;
+    size_t nextHeader = contents.find("\n[", pos);
+    if (nextHeader == std::string::npos) return contents.substr(0, lineStart);
+    return contents.substr(0, lineStart) + contents.substr(nextHeader + 1);
+  };
+
+  // Insert a top-level scalar before the first table header.
+  auto prependScalar = [](const std::string& contents, const std::string& key) {
+    return key + " = \"scalar\"\n" + contents;
+  };
+
+  struct ForcedTablesListener : public CometListener {
+    std::atomic<bool> gotInitChain{false};
+    std::atomic<uint64_t> finalizedHeight{0};
+    void initChain(
+      const uint64_t genesisTime, const std::string& chainId, const Bytes& initialAppState, const uint64_t initialHeight,
+      const std::vector<CometValidatorUpdate>& initialValidators, Bytes& appHash
+    ) override
+    {
+      appHash.clear();
+      gotInitChain = true;
+    }
+    void incomingBlock(
+      std::unique_ptr<CometBlock> block, Bytes& appHash,
+      std::vector<CometExecTxResult>& txResults, std::vector<CometValidatorUpdate>& validatorUpdates
+    ) override
+    {
+      finalizedHeight = block->height;
+      appHash.clear();
+      txResults.resize(block->txs.size());
+    }
+  };
+
+  // Exact content hash of a file, used to prove that a rejected config was not
+  // rewritten and that key material survives a start/restart cycle unchanged.
+  auto fileSha256 = [](const std::string& path) {
+    std::ifstream in(path, std::ios::binary);
+    std::ostringstream contents;
+    contents << in.rdbuf();
+    const std::string data = contents.str();
+    const Bytes bytes(data.begin(), data.end());
+    return Utils::sha256(bytes).hex(false, false).get();
+  };
+
+  auto readTail = [](const std::string& path, size_t maxBytes) {
+    std::ifstream in(path, std::ios::binary);
+    std::ostringstream contents;
+    contents << in.rdbuf();
+    const std::string all = contents.str();
+    return all.size() <= maxBytes ? all : all.substr(all.size() - maxBytes);
+  };
+
+  auto appendEvidence = [](const std::string& rootPath, const std::string& line) {
+    std::ofstream out(rootPath + "/forced-tables-evidence.jsonl", std::ios::app);
+    out << line << "\n";
+  };
+
+  // Run one Comet instance in a disposable child process.
+  //  - pauseAtConfigured == false: the child expects configure to fail with
+  //    CometError::CONFIG (exit 0 only in that case).
+  //  - pauseAtConfigured == true: the child expects to reach the CONFIGURED
+  //    pause (exit 0 only in that case).
+  // The child resets inherited signal handlers and closes inherited descriptors
+  // so that a baseline SIGSEGV is reported as a signal (instead of unwinding
+  // into Catch2) and cannot corrupt the parent's JUnit output stream.
+  // The parent records exit/signal status plus exact config/key/genesis hashes.
+  auto runChild = [&](const std::string& rootPath, int p2pPort, int rpcPort, const json& extraConfigToml,
+                      bool pauseAtConfigured, bool rpcScalarInOptionsJson = false) {
+    const std::string logPath = rootPath + "/forced-tables-child.log";
+    pid_t pid = fork();
+    REQUIRE(pid != -1);
+    if (pid == 0) {
+      // Restore default dispositions: Catch2 installs handlers for fatal
+      // signals, and a crash in this child must terminate the child only.
+      for (int sig : {SIGSEGV, SIGABRT, SIGBUS, SIGFPE, SIGILL, SIGINT, SIGTERM}) {
+        signal(sig, SIG_DFL);
+      }
+      int logFd = open(logPath.c_str(), O_WRONLY | O_CREAT | O_APPEND, 0644);
+      if (logFd != -1) {
+        dup2(logFd, STDOUT_FILENO);
+        dup2(logFd, STDERR_FILENO);
+        if (logFd > STDERR_FILENO) close(logFd);
+      }
+      // Close every other inherited descriptor (JUnit stream, sockets, ...).
+      for (int fd = 3; fd < 1024; ++fd) close(fd);
+      // getOptionsForTest always installs an object at config.toml.rpc (it
+      // needs a listen address), so an options-JSON rpc scalar has to be
+      // injected after the helper builds the base options. Build a replacement
+      // Options carrying the same fields but a non-table rpc value.
+      auto makeOptions = [&](bool scalarRpc) {
+        Options base = SDKTestSuite::getOptionsForTest(
+          rootPath, false, "", p2pPort, rpcPort, 0, 1, {}, 0, 1000, "1s", "0s", -1, extraConfigToml);
+        if (!scalarRpc) {
+          return base;
+        }
+        json cometBft = base.getCometBFT();
+        cometBft["config.toml"]["rpc"] = "scalar";
+        return Options(
+          base.getRootPath(), base.getWeb3ClientVersion(), base.getVersion(), base.getChainID(),
+          base.getChainOwner(), base.getChainOwnerInitialBalance(), base.getHttpPort(),
+          base.getEventBlockCap(), base.getEventLogCap(), base.getStateDumpTrigger(),
+          base.getIndexingMode(), cometBft);
+      };
+      Options options = makeOptions(rpcScalarInOptionsJson);
+      CometListener listener;
+      Comet comet(&listener, "", options);
+      comet.setPauseState(CometState::CONFIGURED);
+      bool threw = false;
+      try {
+        comet.start();
+      } catch (const std::exception&) {
+        threw = true;
+      }
+      std::string pauseError = threw ? std::string("start() threw") : comet.waitPauseState(20000);
+      if (pauseAtConfigured) {
+        _exit(pauseError.empty() ? 0 : 2);
+      }
+      // A failed configure must surface as a bounded CONFIG error, not a pause,
+      // a timeout, or (on the baseline) a null-pointer dereference.
+      const bool configError = comet.getErrorCode() == CometError::CONFIG;
+      _exit(!pauseError.empty() && pauseError != "TIMEOUT" && configError ? 0 : (threw ? 3 : 4));
+    }
+    int status = 0;
+    REQUIRE(waitpid(pid, &status, 0) == pid);
+    const bool exited = WIFEXITED(status);
+    const bool signaled = WIFSIGNALED(status);
+    const int exitCode = exited ? WEXITSTATUS(status) : -1;
+    const int termSignal = signaled ? WTERMSIG(status) : 0;
+    const std::string configPath = configTomlPathFor(rootPath);
+    const std::string nodeKeyPath = rootPath + "/comet/config/node_key.json";
+    const std::string genesisPath = rootPath + "/comet/config/genesis.json";
+    std::ostringstream record;
+    record << "{\"root\":\"" << rootPath << "\""
+           << ",\"expect_pause_at_configured\":" << (pauseAtConfigured ? "true" : "false")
+           << ",\"exited\":" << (exited ? "true" : "false")
+           << ",\"exit_code\":" << exitCode
+           << ",\"signaled\":" << (signaled ? "true" : "false")
+           << ",\"term_signal\":" << termSignal
+           << ",\"term_signal_name\":\"" << (signaled ? Utils::getSignalName(termSignal) : std::string("none")) << "\""
+           << ",\"config_toml_sha256\":\"" << fileSha256(configPath) << "\""
+           << ",\"node_key_sha256\":\"" << fileSha256(nodeKeyPath) << "\""
+           << ",\"genesis_sha256\":\"" << fileSha256(genesisPath) << "\""
+           << ",\"exit_code_meaning\":\"0=bounded CONFIG or CONFIGURED pause, 2=pause not reached, 3=threw without CONFIG, 4=no throw and no CONFIG\""
+           << "}";
+    appendEvidence(rootPath, record.str());
+    INFO("child evidence: " << record.str());
+    if (!exited) {
+      INFO("child log tail: " << readTail(logPath, 2048));
+    }
+    REQUIRE(exited);
+    return exitCode;
+  };
+
+  // Warm up a fresh home so that cometbft init has generated a full config.toml.
+  auto warmUp = [&](const std::string& rootPath, int p2pPort, int rpcPort) {
+    REQUIRE(runChild(rootPath, p2pPort, rpcPort, json::object(), true) == 0);
+    REQUIRE(readWholeFile(configTomlPathFor(rootPath)).find("[storage]") != std::string::npos);
+    REQUIRE(readWholeFile(configTomlPathFor(rootPath)).find("[rpc]") != std::string::npos);
+  };
+
+  SECTION("options JSON storage scalar is rejected with CONFIG") {
+    std::string rootPath = uniqueDumpPath("CometConfigForcedTablesOptionsScalar");
+    int p2pPort = SDKTestSuite::getTestPort();
+    int rpcPort = SDKTestSuite::getTestPort();
+    warmUp(rootPath, p2pPort, rpcPort);
+
+    // The options JSON replaces the on-disk [storage] table with a scalar
+    // before the always-forced write happens.
+    json extraConfigToml = {{"storage", "scalar"}};
+    REQUIRE(runChild(rootPath, p2pPort, rpcPort, extraConfigToml, false) == 0);
+  }
+
+  SECTION("on-disk storage scalar is rejected with CONFIG and config.toml is untouched") {
+    std::string rootPath = uniqueDumpPath("CometConfigForcedTablesDiskStorageScalar");
+    int p2pPort = SDKTestSuite::getTestPort();
+    int rpcPort = SDKTestSuite::getTestPort();
+    warmUp(rootPath, p2pPort, rpcPort);
+
+    const std::string configPath = configTomlPathFor(rootPath);
+    std::string mutated = prependScalar(stripTable(readWholeFile(configPath), "storage"), "storage");
+    REQUIRE(mutated.find("[storage]") == std::string::npos);
+    REQUIRE(mutated.find("storage = \"scalar\"") == 0);
+    writeWholeFile(configPath, mutated);
+    const std::string mutatedHash = fileSha256(configPath);
+
+    REQUIRE(runChild(rootPath, p2pPort, rpcPort, json::object(), false) == 0);
+    // A CONFIG failure must happen before config.toml is rewritten.
+    REQUIRE(readWholeFile(configPath) == mutated);
+    REQUIRE(fileSha256(configPath) == mutatedHash);
+  }
+
+  SECTION("missing on-disk storage table is created and forced value applied") {
+    std::string rootPath = uniqueDumpPath("CometConfigForcedTablesDiskStorageMissing");
+    int p2pPort = SDKTestSuite::getTestPort();
+    int rpcPort = SDKTestSuite::getTestPort();
+    warmUp(rootPath, p2pPort, rpcPort);
+
+    const std::string configPath = configTomlPathFor(rootPath);
+    std::string mutated = stripTable(readWholeFile(configPath), "storage");
+    REQUIRE(mutated.find("[storage]") == std::string::npos);
+    writeWholeFile(configPath, mutated);
+
+    REQUIRE(runChild(rootPath, p2pPort, rpcPort, json::object(), true) == 0);
+    const std::string rewritten = readWholeFile(configPath);
+    REQUIRE(rewritten.find("[storage]") != std::string::npos);
+    REQUIRE(rewritten.find("discard_abci_responses = true") != std::string::npos);
+  }
+
+  SECTION("options JSON rpc scalar is rejected with CONFIG and config.toml is untouched") {
+    std::string rootPath = uniqueDumpPath("CometConfigForcedTablesOptionsRpcScalar");
+    int p2pPort = SDKTestSuite::getTestPort();
+    int rpcPort = SDKTestSuite::getTestPort();
+    warmUp(rootPath, p2pPort, rpcPort);
+
+    const std::string configPath = configTomlPathFor(rootPath);
+    const std::string beforeHash = fileSha256(configPath);
+    // storage is forced first and succeeds; the scalar rpc must then fail
+    // closed before the file rewrite instead of dereferencing a null table.
+    // getOptionsForTest installs a valid rpc table for the listen address, so
+    // inject the non-table rpc value after the base options are built; the
+    // scalar must then fail closed before the config.toml rewrite.
+    REQUIRE(runChild(rootPath, p2pPort, rpcPort, json::object(), false, true) == 0);
+    REQUIRE(fileSha256(configPath) == beforeHash);
+  }
+
+  SECTION("options JSON storage boolean false is rejected with CONFIG and config.toml is untouched") {
+    std::string rootPath = uniqueDumpPath("CometConfigForcedTablesOptionsStorageBoolean");
+    int p2pPort = SDKTestSuite::getTestPort();
+    int rpcPort = SDKTestSuite::getTestPort();
+    warmUp(rootPath, p2pPort, rpcPort);
+
+    const std::string configPath = configTomlPathFor(rootPath);
+    const std::string beforeHash = fileSha256(configPath);
+    // A non-table JSON scalar of a different TOML type must take the same
+    // bounded CONFIG path as a string scalar.
+    json extraConfigToml = {{"storage", false}};
+    REQUIRE(runChild(rootPath, p2pPort, rpcPort, extraConfigToml, false) == 0);
+    REQUIRE(fileSha256(configPath) == beforeHash);
+  }
+
+  SECTION("missing on-disk rpc table is created and forced value applied") {
+    std::string rootPath = uniqueDumpPath("CometConfigForcedTablesDiskRpcMissing");
+    int p2pPort = SDKTestSuite::getTestPort();
+    int rpcPort = SDKTestSuite::getTestPort();
+    warmUp(rootPath, p2pPort, rpcPort);
+
+    const std::string configPath = configTomlPathFor(rootPath);
+    std::string mutated = stripTable(readWholeFile(configPath), "rpc");
+    REQUIRE(mutated.find("[rpc]") == std::string::npos);
+    writeWholeFile(configPath, mutated);
+
+    REQUIRE(runChild(rootPath, p2pPort, rpcPort, json::object(), true) == 0);
+    const std::string rewritten = readWholeFile(configPath);
+    REQUIRE(rewritten.find("[rpc]") != std::string::npos);
+    REQUIRE(rewritten.find("max_body_bytes = 200000000") != std::string::npos);
+    // The forced value must be a TOML integer, never a quoted string.
+    REQUIRE(rewritten.find("max_body_bytes = \"") == std::string::npos);
+  }
+
+  SECTION("on-disk rpc scalar is rejected with CONFIG and config.toml is untouched") {
+    std::string rootPath = uniqueDumpPath("CometConfigForcedTablesDiskRpcScalar");
+    int p2pPort = SDKTestSuite::getTestPort();
+    int rpcPort = SDKTestSuite::getTestPort();
+    warmUp(rootPath, p2pPort, rpcPort);
+
+    const std::string configPath = configTomlPathFor(rootPath);
+    std::string mutated = prependScalar(stripTable(readWholeFile(configPath), "rpc"), "rpc");
+    REQUIRE(mutated.find("[rpc]") == std::string::npos);
+    REQUIRE(mutated.find("rpc = \"scalar\"") == 0);
+    writeWholeFile(configPath, mutated);
+    const std::string mutatedHash = fileSha256(configPath);
+
+    REQUIRE(runChild(rootPath, p2pPort, rpcPort, json::object(), false) == 0);
+    REQUIRE(readWholeFile(configPath) == mutated);
+    REQUIRE(fileSha256(configPath) == mutatedHash);
+  }
+
+  SECTION("valid tables start, produce a block, and restart") {
+    std::string rootPath = uniqueDumpPath("CometConfigForcedTablesPositive");
+    int p2pPort = SDKTestSuite::getTestPort();
+    int rpcPort = SDKTestSuite::getTestPort();
+    warmUp(rootPath, p2pPort, rpcPort);
+
+    auto runOnce = [&]() {
+      Options options = SDKTestSuite::getOptionsForTest(
+        rootPath, false, "", p2pPort, rpcPort, 0, 1, {}, 0, 1000, "1s", "0s", -1, json::object());
+      ForcedTablesListener listener;
+      Comet comet(&listener, "", options);
+
+      comet.setPauseState(CometState::CONFIGURED);
+      comet.start();
+      REQUIRE(comet.waitPauseState(20000) == "");
+
+      comet.setPauseState(CometState::STARTED_ABCI);
+      REQUIRE(comet.waitPauseState(20000) == "");
+
+      comet.setPauseState(CometState::STARTED_COMET);
+      REQUIRE(comet.waitPauseState(20000) == "");
+
+      comet.setPauseState(CometState::TESTED_COMET);
+      REQUIRE(comet.waitPauseState(20000) == "");
+
+      auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+      while (listener.finalizedHeight < 1 && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+      }
+      REQUIRE(listener.finalizedHeight >= 1);
+
+      REQUIRE(comet.getStatus());
+      comet.stop();
+      REQUIRE(comet.getState() == CometState::STOPPED);
+    };
+
+    // Child-process positive control: the same valid home must reach the
+    // CONFIGURED pause and exit 0 (evidence line records its exact hashes).
+    REQUIRE(runChild(rootPath, p2pPort, rpcPort, json::object(), true) == 0);
+
+    const std::string configPath = configTomlPathFor(rootPath);
+    const std::string nodeKeyPath = rootPath + "/comet/config/node_key.json";
+    const std::string genesisPath = rootPath + "/comet/config/genesis.json";
+    const std::string configHashBefore = fileSha256(configPath);
+    const std::string nodeKeyHash = fileSha256(nodeKeyPath);
+    const std::string genesisHash = fileSha256(genesisPath);
+
+    runOnce();
+    runOnce();
+
+    const std::string finalConfig = readWholeFile(configPath);
+    REQUIRE(finalConfig.find("[storage]") != std::string::npos);
+    REQUIRE(finalConfig.find("discard_abci_responses = true") != std::string::npos);
+    REQUIRE(finalConfig.find("[rpc]") != std::string::npos);
+    REQUIRE(finalConfig.find("max_body_bytes = 200000000") != std::string::npos);
+    // Forced values must keep their native TOML types after a restart.
+    REQUIRE(finalConfig.find("discard_abci_responses = \"") == std::string::npos);
+    REQUIRE(finalConfig.find("max_body_bytes = \"") == std::string::npos);
+    // The driver is the only config writer here: start/restart must be
+    // idempotent, and key/genesis material must never be regenerated.
+    REQUIRE(fileSha256(configPath) == configHashBefore);
+    REQUIRE(fileSha256(nodeKeyPath) == nodeKeyHash);
+    REQUIRE(fileSha256(genesisPath) == genesisHash);
+    appendEvidence(rootPath,
+      "{\"root\":\"" + rootPath + "\",\"expect_pause_at_configured\":true,\"exited\":true,\"exit_code\":0,"
+      "\"signaled\":false,\"term_signal\":0,\"term_signal_name\":\"none\","
+      "\"config_toml_sha256\":\"" + configHashBefore + "\","
+      "\"node_key_sha256\":\"" + nodeKeyHash + "\","
+      "\"genesis_sha256\":\"" + genesisHash + "\","
+      "\"exit_code_meaning\":\"positive in-process start/restart completed and produced a finalized block\"}");
+  }
+}
+
 
