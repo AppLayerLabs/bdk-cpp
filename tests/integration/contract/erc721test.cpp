@@ -209,6 +209,101 @@ namespace TERC721Test {
     }
   }
 
+  TEST_CASE("ERC721 token IDs at or above 2^64 never alias their low 64 bits", "[erc721-token-id-width]") {
+    // Oracle: mint low token 0, then address it through raw 256-bit IDs at or
+    // above 2^64. Every high-ID path must be rejected by the ERC721 range
+    // guard ("token id out of range") and must leave token 0 byte-identical
+    // (owner, approval, balances, supply). Positive controls below 2^64 must
+    // keep working exactly as before.
+    //
+    // Rejection identity is part of the oracle. A tree that indexes the
+    // uint64_t storage maps with the raw 256-bit ID either aliases token 0
+    // outright (the state assertions below observe the mutation) or lets the
+    // checked 256-bit backend raise its own conversion error, which is not the
+    // deterministic ERC721 rejection required before any owners_ /
+    // tokenApprovals_ access. Neither outcome may satisfy this case.
+    TestAccount recipient = TestAccount::newRandomAccount();
+    TestAccount spender = TestAccount::newRandomAccount();
+    // Fund recipient and spender so the low-ID positive controls can pay gas
+    // when recipient later sends burn(lowId).
+    SDKTestSuite sdk = SDKTestSuite::createNewEnvironment(
+      "testERC721TokenIdWidth", {recipient, spender});
+    auto erc721Address = sdk.deployContract<ERC721Test>(
+      std::string("My Test NFT!"), std::string("NFT"), uint64_t(100));
+    const Address owner = sdk.getChainOwnerAccount().address;
+    const uint256_t lowId = 0;
+    const uint256_t highId = uint256_t(1) << 64; // low 64-bit alias is token 0
+    const uint256_t unmintedHighId = highId + 7; // low 64-bit alias is token 7
+
+    // Positive control: the low ID is minted and usable.
+    auto mintTx = sdk.callFunction(erc721Address, &ERC721Test::mint, owner);
+    REQUIRE(sdk.getEventsEmittedByTx(mintTx, &ERC721Test::Transfer).size() == 1);
+    REQUIRE(sdk.callViewFunction(erc721Address, &ERC721Test::ownerOf, lowId) == owner);
+    REQUIRE(sdk.callViewFunction(erc721Address, &ERC721Test::balanceOf, owner) == 1);
+    REQUIRE(sdk.callViewFunction(erc721Address, &ERC721Test::totalSupply) == 1);
+
+    // View paths must reject with the ERC721 range reason itself, never with a
+    // storage-key conversion error and never by resolving the low-bit alias.
+    auto requireRangeRejection = [&](auto&& call) {
+      const std::string failure = captureFailure(call);
+      REQUIRE(!failure.empty());
+      REQUIRE(failure.find("token id out of range") != std::string::npos);
+    };
+
+    requireRangeRejection([&] {
+      (void)sdk.callViewFunction(erc721Address, &ERC721Test::ownerOf, highId);
+    });
+    requireRangeRejection([&] {
+      (void)sdk.callViewFunction(erc721Address, &ERC721Test::ownerOf, unmintedHighId);
+    });
+    requireRangeRejection([&] {
+      (void)sdk.callViewFunction(erc721Address, &ERC721Test::getApproved, highId);
+    });
+
+    // State-changing paths: capture the rejection (it can surface from gas
+    // estimation or from inclusion) and then prove token 0 is untouched.
+    auto attempt = [&](auto&& call) { (void)captureFailure(call); };
+
+    attempt([&] {
+      (void)sdk.callFunction(erc721Address, &ERC721Test::approve, spender.address, highId);
+    });
+    REQUIRE(sdk.callViewFunction(erc721Address, &ERC721Test::getApproved, lowId) == Address());
+
+    attempt([&] {
+      (void)sdk.callFunction(erc721Address, &ERC721Test::transferFrom, owner, recipient.address, highId);
+    });
+    REQUIRE(sdk.callViewFunction(erc721Address, &ERC721Test::ownerOf, lowId) == owner);
+    REQUIRE(sdk.callViewFunction(erc721Address, &ERC721Test::balanceOf, owner) == 1);
+    REQUIRE(sdk.callViewFunction(erc721Address, &ERC721Test::balanceOf, recipient.address) == 0);
+
+    using SafeTransferFrom = void (ERC721::*)(const Address&, const Address&, const uint256_t&);
+    attempt([&] {
+      (void)sdk.callFunction(
+        erc721Address,
+        static_cast<SafeTransferFrom>(&ERC721Test::safeTransferFrom),
+        owner, recipient.address, highId);
+    });
+    REQUIRE(sdk.callViewFunction(erc721Address, &ERC721Test::ownerOf, lowId) == owner);
+
+    attempt([&] {
+      (void)sdk.callFunction(erc721Address, &ERC721Test::burn, highId);
+    });
+    REQUIRE(sdk.callViewFunction(erc721Address, &ERC721Test::ownerOf, lowId) == owner);
+    REQUIRE(sdk.callViewFunction(erc721Address, &ERC721Test::totalSupply) == 1);
+
+    // Positive controls: IDs below 2^64 behave exactly as before.
+    sdk.callFunction(erc721Address, &ERC721Test::approve, spender.address, lowId);
+    REQUIRE(sdk.callViewFunction(erc721Address, &ERC721Test::getApproved, lowId) == spender.address);
+    sdk.callFunction(erc721Address, &ERC721Test::transferFrom, owner, recipient.address, lowId);
+    REQUIRE(sdk.callViewFunction(erc721Address, &ERC721Test::ownerOf, lowId) == recipient.address);
+    REQUIRE(sdk.callViewFunction(erc721Address, &ERC721Test::balanceOf, owner) == 0);
+    REQUIRE(sdk.callViewFunction(erc721Address, &ERC721Test::balanceOf, recipient.address) == 1);
+    REQUIRE(sdk.callViewFunction(erc721Address, &ERC721Test::getApproved, lowId) == Address());
+    sdk.callFunction(erc721Address, recipient, &ERC721Test::burn, lowId);
+    REQUIRE_THROWS(sdk.callViewFunction(erc721Address, &ERC721Test::ownerOf, lowId));
+    REQUIRE(sdk.callViewFunction(erc721Address, &ERC721Test::totalSupply) == 0);
+  }
+
   TEST_CASE("ERC721Test Class", "[integration][contract][erc721test]") {
     SECTION("ERC721Test Creation + Dump") {
       Address ERC721Address;

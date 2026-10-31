@@ -7,8 +7,24 @@ See the LICENSE.txt file in the project root for more information.
 
 #include "erc721.h"
 
+#include <limits>
+
 #include "ierc721receiver.hpp"
 #include "../../../utils/strconv.h"
+
+namespace {
+  /// owners_ and tokenApprovals_ persist uint64_t keys, so a wider token ID
+  /// would silently alias the token stored under its low 64 bits. Reject such
+  /// IDs deterministically before any state is read or written. This keeps the
+  /// existing storage keys, selectors and ABI (no storage migration).
+  void requireSupportedTokenId(const uint256_t& tokenId) {
+    static const uint256_t maxSupportedTokenId =
+      std::numeric_limits<uint64_t>::max();
+    if (tokenId > maxSupportedTokenId) {
+      throw DynamicException("ERC721: token id out of range");
+    }
+  }
+}
 
 ERC721::ERC721(const Address& address, const DB& db
 ) : DynamicContract(address, db), name_(this), symbol_(this),
@@ -120,18 +136,21 @@ void ERC721::registerContractFunctions() {
 }
 
 Address ERC721::ownerOf_(const uint256_t& tokenId) const {
+  requireSupportedTokenId(tokenId);
   auto it = this->owners_.find(static_cast<uint64_t>(tokenId));
   if (it == this->owners_.cend()) return Address();
   return it->second;
 }
 
 Address ERC721::getApproved_(const uint256_t& tokenId) const {
+  requireSupportedTokenId(tokenId);
   auto it = this->tokenApprovals_.find(static_cast<uint64_t>(tokenId));
   if (it == this->tokenApprovals_.cend()) return Address();
   return it->second;
 }
 
 Address ERC721::update_(const Address& to, const uint256_t& tokenId, const Address& auth) {
+  requireSupportedTokenId(tokenId);
   Address from = this->ownerOf_(tokenId);
   if (auth) {
     this->checkAuthorized_(from, auth, tokenId);
@@ -193,6 +212,7 @@ void ERC721::transfer_(const Address& from, const Address& to, const uint256_t& 
 }
 
 Address ERC721::approve_(const Address& to, const uint256_t& tokenId, const Address& auth) {
+  requireSupportedTokenId(tokenId);
   Address owner = this->ownerOf(tokenId);
 
   if (auth != Address() && owner != auth && !this->isApprovedForAll(owner, auth)) {
