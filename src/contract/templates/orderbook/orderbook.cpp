@@ -593,11 +593,21 @@ uint64_t OrderBook::getCurrentTimestamp() const
 
 Order OrderBook::getFirstBid() const
 {
+  // An empty book has no first bid. Mirror updateSpreadAndMidPrice() and
+  // return a deterministic default Order instead of dereferencing cbegin()
+  // past the end of the container. The Order tuple shape, and therefore the
+  // ABI encoding of a nonempty view, is unchanged.
+  if (this->bids_.empty())
+    return Order{};
   return *(this->bids_.cbegin());
 }
 
 Order OrderBook::getFirstAsk() const
 {
+  // An empty book has no first ask. Return the same deterministic default
+  // Order as getFirstBid() without touching the end iterator.
+  if (this->asks_.empty())
+    return Order{};
   return *(this->asks_.cbegin());
 }
 

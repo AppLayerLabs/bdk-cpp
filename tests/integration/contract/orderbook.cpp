@@ -1262,4 +1262,178 @@ namespace TORDERBOOK {
             std::string::npos);
     REQUIRE(header.find("in milliseconds") == std::string::npos);
   }
+
+  TEST_CASE("OrderBook empty first-order views are defined",
+            "[contract][orderbook][orderbook-empty-first-bounds]") {
+    // Guard: locate the checked-out implementation from this test
+    // file's own path and require an explicit empty-book guard in both
+    // first-order views before any behavior that could dereference end().
+    // This is fatal, so the old code stops here and still emits a
+    // complete report instead of crashing inside the view call.
+    std::filesystem::path sourceRoot = std::filesystem::path(__FILE__).parent_path();
+    std::filesystem::path sourcePath;
+    for (int depth = 0; depth < 12; ++depth) {
+      const auto candidate =
+        sourceRoot / "src/contract/templates/orderbook/orderbook.cpp";
+      if (std::filesystem::exists(candidate)) {
+        sourcePath = candidate;
+        break;
+      }
+      if (!sourceRoot.has_parent_path() || sourceRoot.parent_path() == sourceRoot) break;
+      sourceRoot = sourceRoot.parent_path();
+    }
+    REQUIRE_FALSE(sourcePath.empty());
+    std::ifstream sourceStream(sourcePath);
+    REQUIRE(sourceStream.good());
+    const std::string source((std::istreambuf_iterator<char>(sourceStream)),
+                             std::istreambuf_iterator<char>());
+    auto functionBody = [&source](const std::string& signature) {
+      const auto begin = source.find(signature);
+      if (begin == std::string::npos) return std::string{};
+      const auto end = source.find("\n}", begin);
+      if (end == std::string::npos) return std::string{};
+      return source.substr(begin, end - begin);
+    };
+    const std::string firstBidBody = functionBody("Order OrderBook::getFirstBid() const");
+    const std::string firstAskBody = functionBody("Order OrderBook::getFirstAsk() const");
+    REQUIRE_FALSE(firstBidBody.empty());
+    REQUIRE_FALSE(firstAskBody.empty());
+    REQUIRE(firstBidBody.find("bids_.empty()") != std::string::npos);
+    REQUIRE(firstAskBody.find("asks_.empty()") != std::string::npos);
+
+    const std::string dumpPath = testDumpPath + "/testOrderBookEmptyFirstBounds";
+    TestAccount maker = TestAccount::newRandomAccount();
+    std::vector<TestAccount> participants = { maker };
+    SDKTestSuite sdk = SDKTestSuite::createNewEnvironment(dumpPath, participants);
+
+    Address tokenA = sdk.deployContract<ERC20>(std::string("A_Token"), std::string("TKN_A"),
+                                               uint8_t(18), uint256_t("10000000000000000000000"));
+    Address tokenB = sdk.deployContract<ERC20>(std::string("B_Token"), std::string("TKN_B"),
+                                               uint8_t(18), uint256_t("10000000000000000000000"));
+    const uint8_t decA = sdk.callViewFunction(tokenA, &ERC20::decimals);
+    const uint8_t decB = sdk.callViewFunction(tokenB, &ERC20::decimals);
+    Address orderBook = sdk.deployContract<OrderBook>(tokenA, std::string("A_Token"), decA,
+                                                      tokenB, std::string("B_Token"), decB);
+
+    // The specified empty result is the deterministic default Order, which
+    // keeps the historical tuple shape and encoding.
+    auto requireDefaultOrder = [](const Order& order) {
+      REQUIRE(std::get<0>(order) == 0);
+      REQUIRE(std::get<1>(order) == 0);
+      REQUIRE(std::get<3>(order) == 0);
+      REQUIRE(std::get<4>(order) == 0);
+      REQUIRE(std::get<5>(order) == OrderType::MARKET);
+    };
+    auto requireEmpty = [&requireDefaultOrder](const Order& bid, const Order& ask) {
+      requireDefaultOrder(bid);
+      requireDefaultOrder(ask);
+    };
+
+    // Fresh-empty book.
+    requireEmpty(sdk.callViewFunction(orderBook, &OrderBook::getFirstBid),
+                 sdk.callViewFunction(orderBook, &OrderBook::getFirstAsk));
+
+    // Nonempty positive control: the same selectors must still return the
+    // exact first resting orders with their original tuple fields.
+    const uint256_t funding = uint256_t("100000000000000000000");
+    sdk.callFunction(tokenA, &ERC20::transfer, maker.address, funding);
+    sdk.callFunction(tokenB, &ERC20::transfer, maker.address, funding);
+    sdk.callFunction(tokenA, maker, &ERC20::approve, orderBook, funding);
+    sdk.callFunction(tokenB, maker, &ERC20::approve, orderBook, funding);
+    sdk.callFunction(orderBook, maker, &OrderBook::addBidLimitOrder,
+                     uint256_t("100"), uint256_t("10"));
+    sdk.callFunction(orderBook, maker, &OrderBook::addAskLimitOrder,
+                     uint256_t("100"), uint256_t("20"));
+    const auto bids = sdk.callViewFunction(orderBook, &OrderBook::getBids);
+    const auto asks = sdk.callViewFunction(orderBook, &OrderBook::getAsks);
+    REQUIRE(bids.size() == 1);
+    REQUIRE(asks.size() == 1);
+    const Order firstBid = sdk.callViewFunction(orderBook, &OrderBook::getFirstBid);
+    const Order firstAsk = sdk.callViewFunction(orderBook, &OrderBook::getFirstAsk);
+    REQUIRE(std::get<0>(firstBid) == std::get<0>(bids[0]));
+    REQUIRE(std::get<1>(firstBid) == std::get<1>(bids[0]));
+    REQUIRE(std::get<3>(firstBid) == std::get<3>(bids[0]));
+    REQUIRE(std::get<4>(firstBid) == std::get<4>(bids[0]));
+    REQUIRE(std::get<5>(firstBid) == std::get<5>(bids[0]));
+    REQUIRE(std::get<0>(firstAsk) == std::get<0>(asks[0]));
+    REQUIRE(std::get<1>(firstAsk) == std::get<1>(asks[0]));
+    REQUIRE(std::get<3>(firstAsk) == std::get<3>(asks[0]));
+    REQUIRE(std::get<4>(firstAsk) == std::get<4>(asks[0]));
+    REQUIRE(std::get<5>(firstAsk) == std::get<5>(asks[0]));
+
+    // Drained-empty book: after both resting orders are removed the views
+    // must return the same defined default instead of dereferencing end().
+    const uint256_t bidId = std::get<0>(bids[0]);
+    const uint256_t askId = std::get<0>(asks[0]);
+    sdk.callFunction(orderBook, maker, &OrderBook::delBidLimitOrder, bidId);
+    sdk.callFunction(orderBook, maker, &OrderBook::delAskLimitOrder, askId);
+    REQUIRE(sdk.callViewFunction(orderBook, &OrderBook::getBids).empty());
+    REQUIRE(sdk.callViewFunction(orderBook, &OrderBook::getAsks).empty());
+    requireEmpty(sdk.callViewFunction(orderBook, &OrderBook::getFirstBid),
+                 sdk.callViewFunction(orderBook, &OrderBook::getFirstAsk));
+
+    // One-sided-empty book, bid side only: the empty ask view must return the
+    // defined default while the populated bid view keeps its exact first
+    // order, so both getters are validated independently.
+    sdk.callFunction(orderBook, maker, &OrderBook::addBidLimitOrder,
+                     uint256_t("100"), uint256_t("10"));
+    REQUIRE(sdk.callViewFunction(orderBook, &OrderBook::getAsks).empty());
+    const auto bidOnlyBids = sdk.callViewFunction(orderBook, &OrderBook::getBids);
+    REQUIRE(bidOnlyBids.size() == 1);
+    const Order bidOnlyFirst = sdk.callViewFunction(orderBook, &OrderBook::getFirstBid);
+    REQUIRE(std::get<0>(bidOnlyFirst) == std::get<0>(bidOnlyBids[0]));
+    REQUIRE(std::get<1>(bidOnlyFirst) == std::get<1>(bidOnlyBids[0]));
+    REQUIRE(std::get<3>(bidOnlyFirst) == std::get<3>(bidOnlyBids[0]));
+    REQUIRE(std::get<4>(bidOnlyFirst) == std::get<4>(bidOnlyBids[0]));
+    REQUIRE(std::get<5>(bidOnlyFirst) == std::get<5>(bidOnlyBids[0]));
+    requireDefaultOrder(sdk.callViewFunction(orderBook, &OrderBook::getFirstAsk));
+    sdk.callFunction(orderBook, maker, &OrderBook::delBidLimitOrder,
+                     std::get<0>(bidOnlyBids[0]));
+
+    // One-sided-empty book, ask side only: the mirror case must leave the bid
+    // view on the defined default and return the exact resting ask.
+    sdk.callFunction(orderBook, maker, &OrderBook::addAskLimitOrder,
+                     uint256_t("100"), uint256_t("20"));
+    REQUIRE(sdk.callViewFunction(orderBook, &OrderBook::getBids).empty());
+    const auto askOnlyAsks = sdk.callViewFunction(orderBook, &OrderBook::getAsks);
+    REQUIRE(askOnlyAsks.size() == 1);
+    const Order askOnlyFirst = sdk.callViewFunction(orderBook, &OrderBook::getFirstAsk);
+    REQUIRE(std::get<0>(askOnlyFirst) == std::get<0>(askOnlyAsks[0]));
+    REQUIRE(std::get<1>(askOnlyFirst) == std::get<1>(askOnlyAsks[0]));
+    REQUIRE(std::get<3>(askOnlyFirst) == std::get<3>(askOnlyAsks[0]));
+    REQUIRE(std::get<4>(askOnlyFirst) == std::get<4>(askOnlyAsks[0]));
+    REQUIRE(std::get<5>(askOnlyFirst) == std::get<5>(askOnlyAsks[0]));
+    requireDefaultOrder(sdk.callViewFunction(orderBook, &OrderBook::getFirstBid));
+    sdk.callFunction(orderBook, maker, &OrderBook::delAskLimitOrder,
+                     std::get<0>(askOnlyAsks[0]));
+
+    // Restored book: refill both sides after the drains. The views must again
+    // return the exact first resting orders, proving the guard does not alter
+    // nonempty behavior on a book restored from an empty state.
+    sdk.callFunction(orderBook, maker, &OrderBook::addBidLimitOrder,
+                     uint256_t("100"), uint256_t("10"));
+    sdk.callFunction(orderBook, maker, &OrderBook::addAskLimitOrder,
+                     uint256_t("100"), uint256_t("20"));
+    const auto restoredBids = sdk.callViewFunction(orderBook, &OrderBook::getBids);
+    const auto restoredAsks = sdk.callViewFunction(orderBook, &OrderBook::getAsks);
+    REQUIRE(restoredBids.size() == 1);
+    REQUIRE(restoredAsks.size() == 1);
+    const Order restoredFirstBid = sdk.callViewFunction(orderBook, &OrderBook::getFirstBid);
+    const Order restoredFirstAsk = sdk.callViewFunction(orderBook, &OrderBook::getFirstAsk);
+    REQUIRE(std::get<0>(restoredFirstBid) == std::get<0>(restoredBids[0]));
+    REQUIRE(std::get<4>(restoredFirstBid) == std::get<4>(restoredBids[0]));
+    REQUIRE(std::get<0>(restoredFirstAsk) == std::get<0>(restoredAsks[0]));
+    REQUIRE(std::get<4>(restoredFirstAsk) == std::get<4>(restoredAsks[0]));
+
+    // Restored-empty book: draining the restored book must again yield the
+    // deterministic default from both first-order views.
+    sdk.callFunction(orderBook, maker, &OrderBook::delBidLimitOrder,
+                     std::get<0>(restoredBids[0]));
+    sdk.callFunction(orderBook, maker, &OrderBook::delAskLimitOrder,
+                     std::get<0>(restoredAsks[0]));
+    REQUIRE(sdk.callViewFunction(orderBook, &OrderBook::getBids).empty());
+    REQUIRE(sdk.callViewFunction(orderBook, &OrderBook::getAsks).empty());
+    requireEmpty(sdk.callViewFunction(orderBook, &OrderBook::getFirstBid),
+                 sdk.callViewFunction(orderBook, &OrderBook::getFirstAsk));
+  }
 }
