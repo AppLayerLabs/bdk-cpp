@@ -17,6 +17,16 @@ See the LICENSE.txt file in the project root for more information.
 
 #include "bytes/hex.h"
 
+#include "contract/encodedmessages.h"
+#include "contract/packedmessages.h"
+
+#include <cstddef>
+#include <functional>
+#include <new>
+#include <stdexcept>
+#include <utility>
+#include <vector>
+
 #include "../../sdktestsuite.hpp"
 
 static const Bytes testBytecode = Hex::toBytes("0x608060405234801561001057600080fd5b50610219806100206000396000f3fe608060405234801561001057600080fd5b50600436106100415760003560e01c80631003e2d2146100465780634fa522db14610062578063853255cc14610092575b600080fd5b610060600480360381019061005b9190610129565b6100b0565b005b61007c60048036038101906100779190610129565b6100cb565b6040516100899190610165565b60405180910390f35b61009a6100e5565b6040516100a79190610165565b60405180910390f35b806000808282546100c191906101af565b9250508190555050565b60006100d6826100b0565b6100de6100e5565b9050919050565b60008054905090565b600080fd5b6000819050919050565b610106816100f3565b811461011157600080fd5b50565b600081359050610123816100fd565b92915050565b60006020828403121561013f5761013e6100ee565b5b600061014d84828501610114565b91505092915050565b61015f816100f3565b82525050565b600060208201905061017a6000830184610156565b92915050565b7f4e487b7100000000000000000000000000000000000000000000000000000000600052601160045260246000fd5b60006101ba826100f3565b91506101c5836100f3565b92508282019050808211156101dd576101dc610180565b5b9291505056fea264697066735822122010806f8bd0eb78dd8bf1e05d0621ad54dfe78cd22c6a67e02decd89cd4a2208064736f6c63430008130033");
@@ -80,6 +90,38 @@ struct UserWrapper {
     );
   }
 };
+
+namespace {
+  // Result types used by the diagnostic-encoding oracle below. Their ABI
+  // encoders are specialized (further down, before first use) to fail *after*
+  // the wrapped handler has already returned successfully.
+  struct CallTracerEncodingFailureResult { uint256_t value; };
+  struct CallTracerAllocationFailureResult { uint256_t value; };
+
+  struct CallTracerEncodingFailureTarget {
+    CallTracerEncodingFailureResult compute() { return CallTracerEncodingFailureResult{uint256_t(7)}; }
+  };
+
+  struct CallTracerAllocationFailureTarget {
+    CallTracerAllocationFailureResult compute() { return CallTracerAllocationFailureResult{uint256_t(9)}; }
+  };
+}
+
+namespace ABI::Encoder {
+  /// Recoverable diagnostic encoding error: must not rewrite a success.
+  template <> struct TypeEncoder<CallTracerEncodingFailureResult> {
+    static Bytes encode(const CallTracerEncodingFailureResult&) {
+      throw std::runtime_error("diagnostic encoding failed");
+    }
+  };
+
+  /// Nonrecoverable allocation failure: must be rethrown, not swallowed.
+  template <> struct TypeEncoder<CallTracerAllocationFailureResult> {
+    static Bytes encode(const CallTracerAllocationFailureResult&) {
+      throw std::bad_alloc{};
+    }
+  };
+}
 
 namespace TCallTracer {
   TEST_CASE("CallTracer Tests", "[integration][contract][calltracer]") {
@@ -298,6 +340,735 @@ namespace TCallTracer {
       REQUIRE(payCallTrace->input == Hex::toBytes("0x1b9265b8"));
       REQUIRE(payCallTrace->output == Bytes());
       REQUIRE(payCallTrace->calls.empty());
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Independent balanced-frame / creation oracle.
+  //
+  // This drives CallTracer with a deterministic scripted handler. It does not
+  // read tracer internals to build expectations: every expected parent/child
+  // path, gasUsed and creation outcome is written from the transaction shape
+  // below. The same source compiles against the unpatched baseline, where the
+  // assertions fail behaviorally (misnested void sibling, missing creation
+  // frame) instead of relying on symbols added by the fix.
+  // ---------------------------------------------------------------------------
+
+  namespace {
+    struct VoidTarget { void noop() {} };
+
+    // Packed (native) call message whose handler result is void, mirroring the
+    // deposit/pay path that previously leaked a trace frame.
+    struct VoidCallMessage
+      : BaseMessage<FromField, ToField, GasField, ValueField, ArgsField<>> {
+      using BaseMessage<FromField, ToField, GasField, ValueField, ArgsField<>>::BaseMessage;
+      auto method() const { return &VoidTarget::noop; }
+    };
+
+    struct ScriptedHandler {
+      std::function<Bytes(EncodedCallMessage&)> onCall;
+      std::function<void(VoidCallMessage&)> onVoidCall;
+      std::function<Address(EncodedCreateMessage&)> onCreate;
+      std::function<Address(EncodedSaltCreateMessage&)> onCreate2;
+
+      Bytes onMessage(EncodedCallMessage msg) { return onCall(msg); }
+      void onMessage(VoidCallMessage msg) { onVoidCall(msg); }
+      Address onMessage(EncodedCreateMessage msg) { return onCreate(msg); }
+      Address onMessage(EncodedSaltCreateMessage msg) { return onCreate2(msg); }
+    };
+
+    // Packed (native) call messages whose handler returns successfully but
+    // whose diagnostic result encoding fails. They exercise the tracer's
+    // output-encoding path without touching handler semantics.
+    struct EncodingFailureMessage
+      : BaseMessage<FromField, ToField, GasField, ValueField, ArgsField<>> {
+      using BaseMessage<FromField, ToField, GasField, ValueField, ArgsField<>>::BaseMessage;
+      auto method() const { return &CallTracerEncodingFailureTarget::compute; }
+    };
+
+    struct AllocationFailureMessage
+      : BaseMessage<FromField, ToField, GasField, ValueField, ArgsField<>> {
+      using BaseMessage<FromField, ToField, GasField, ValueField, ArgsField<>>::BaseMessage;
+      auto method() const { return &CallTracerAllocationFailureTarget::compute; }
+    };
+
+    struct EncodingFailureHandler {
+      std::function<CallTracerEncodingFailureResult(EncodingFailureMessage&)> onEncodingFailure;
+      std::function<CallTracerAllocationFailureResult(AllocationFailureMessage&)> onAllocationFailure;
+
+      CallTracerEncodingFailureResult onMessage(EncodingFailureMessage msg) {
+        return onEncodingFailure(msg);
+      }
+
+      CallTracerAllocationFailureResult onMessage(AllocationFailureMessage msg) {
+        return onAllocationFailure(msg);
+      }
+    };
+  }
+
+  TEST_CASE("CallTracer balanced frames and creation", "[integration][contract][calltracer][calltracer-balanced-frames]") {
+    const Address owner = Address(Hex::toBytes("0x00000000000000000000000000000000000000aa"));
+    const Address target = Address(Hex::toBytes("0x00000000000000000000000000000000000000bb"));
+    const Address childTarget = Address(Hex::toBytes("0x00000000000000000000000000000000000000cc"));
+    const Address createdAddress = Address(Hex::toBytes("0x00000000000000000000000000000000000000dd"));
+
+    SECTION("Two void siblings stay siblings under one root") {
+      ScriptedHandler handler;
+      CallTracer<ScriptedHandler> tracer(handler, IndexingMode::RPC_TRACE);
+
+      Gas rootGas(1000);
+      Gas firstGas(100);
+      Gas secondGas(200);
+      VoidCallMessage first(owner, childTarget, firstGas, uint256_t(0));
+      VoidCallMessage second(owner, childTarget, secondGas, uint256_t(0));
+      const Bytes rootInput = Hex::toBytes("0x03");
+      EncodedCallMessage root(owner, target, rootGas, uint256_t(0), rootInput);
+
+      tracer.handler().onVoidCall = [&](VoidCallMessage& msg) { msg.gas().use(3); };
+      tracer.handler().onCall = [&](EncodedCallMessage& msg) -> Bytes {
+        msg.gas().use(10);
+        tracer.onMessage(std::move(first));
+        tracer.onMessage(std::move(second));
+        return Bytes{0xaa};
+      };
+
+      const Bytes returned = tracer.onMessage(std::move(root));
+      REQUIRE(returned == Bytes{0xaa});
+      REQUIRE(tracer.hasCallTrace());
+
+      const trace::Call& rootTrace = tracer.getCallTrace();
+      REQUIRE(rootTrace.type == trace::CallType::CALL);
+      REQUIRE(rootTrace.status == trace::CallStatus::SUCCEEDED);
+      REQUIRE(rootTrace.from == owner);
+      REQUIRE(rootTrace.to == target);
+      REQUIRE(rootTrace.gas == 1000);
+      REQUIRE(rootTrace.gasUsed == 10);
+
+      // Expected tree: two independent void siblings at depth one.
+      REQUIRE(rootTrace.calls.size() == 2);
+
+      const trace::Call& firstTrace = rootTrace.calls[0];
+      REQUIRE(firstTrace.type == trace::CallType::CALL);
+      REQUIRE(firstTrace.from == owner);
+      REQUIRE(firstTrace.to == childTarget);
+      REQUIRE(firstTrace.gas == 100);
+      REQUIRE(firstTrace.gasUsed == 3);
+      REQUIRE(firstTrace.calls.empty());
+
+      const trace::Call& secondTrace = rootTrace.calls[1];
+      REQUIRE(secondTrace.type == trace::CallType::CALL);
+      REQUIRE(secondTrace.from == owner);
+      REQUIRE(secondTrace.to == childTarget);
+      REQUIRE(secondTrace.gas == 200);
+      REQUIRE(secondTrace.gasUsed == 3);
+      REQUIRE(secondTrace.calls.empty());
+    }
+
+    SECTION("Failed parent unwinds and the next top-level call is a fresh root") {
+      ScriptedHandler handler;
+      CallTracer<ScriptedHandler> tracer(handler, IndexingMode::RPC_TRACE);
+
+      Gas rootGas(1000);
+      Gas childGas(100);
+      VoidCallMessage child(owner, childTarget, childGas, uint256_t(0));
+      const Bytes rootInput = Hex::toBytes("0x04");
+      EncodedCallMessage root(owner, target, rootGas, uint256_t(0), rootInput);
+
+      tracer.handler().onVoidCall = [&](VoidCallMessage& msg) { msg.gas().use(3); };
+      tracer.handler().onCall = [&](EncodedCallMessage& msg) -> Bytes {
+        msg.gas().use(5);
+        tracer.onMessage(std::move(child));
+        throw std::runtime_error("boom");
+      };
+
+      REQUIRE_THROWS_AS(tracer.onMessage(std::move(root)), std::runtime_error);
+
+      const trace::Call& failed = tracer.getCallTrace();
+      REQUIRE(failed.status == trace::CallStatus::EXECUTION_REVERTED);
+      REQUIRE(failed.calls.size() == 1);
+      REQUIRE(failed.calls[0].status == trace::CallStatus::SUCCEEDED);
+      REQUIRE(failed.calls[0].gasUsed == 3);
+      REQUIRE(failed.gasUsed == 5);
+
+      // A balanced unwind must leave no stale frame behind: the following
+      // top-level call replaces the root instead of nesting under the failure.
+      Gas nextGas(300);
+      const Bytes nextInput = Hex::toBytes("0x05");
+      EncodedCallMessage next(owner, target, nextGas, uint256_t(0), nextInput);
+      tracer.handler().onCall = [&](EncodedCallMessage& msg) -> Bytes {
+        msg.gas().use(7);
+        return Bytes{0xbb};
+      };
+
+      const Bytes nextReturned = tracer.onMessage(std::move(next));
+      REQUIRE(nextReturned == Bytes{0xbb});
+
+      const trace::Call& fresh = tracer.getCallTrace();
+      REQUIRE(fresh.status == trace::CallStatus::SUCCEEDED);
+      REQUIRE(fresh.to == target);
+      REQUIRE(fresh.gas == 300);
+      REQUIRE(fresh.gasUsed == 7);
+      REQUIRE(fresh.calls.empty());
+    }
+
+    SECTION("Creation records type, sender, payload, address and gas") {
+      ScriptedHandler handler;
+      CallTracer<ScriptedHandler> tracer(handler, IndexingMode::RPC_TRACE);
+
+      const Bytes code = Hex::toBytes("0x600160005260206000f3");
+      Gas createGas(500);
+      EncodedCreateMessage create(owner, createGas, uint256_t(0), code);
+      tracer.handler().onCreate = [&](EncodedCreateMessage& msg) {
+        msg.gas().use(11);
+        return createdAddress;
+      };
+
+      const Address created = tracer.onMessage(std::move(create));
+      REQUIRE(created == createdAddress);
+      REQUIRE(tracer.hasCallTrace());
+
+      const trace::Call& createTrace = tracer.getCallTrace();
+      REQUIRE(createTrace.status == trace::CallStatus::SUCCEEDED);
+      // Frozen CALL/STATICCALL/DELEGATECALL are 0/1/2; CREATE is appended at 3.
+      REQUIRE(static_cast<int>(createTrace.type) == 3);
+      REQUIRE(createTrace.from == owner);
+      REQUIRE(createTrace.to == createdAddress);
+      REQUIRE(createTrace.gas == 500);
+      REQUIRE(createTrace.gasUsed == 11);
+      REQUIRE(createTrace.input == code);
+      REQUIRE(createTrace.calls.empty());
+      REQUIRE(createTrace.toJson()["type"] == "CREATE");
+
+      Gas create2Gas(600);
+      Hash salt;
+      EncodedSaltCreateMessage create2(owner, create2Gas, uint256_t(0), code, salt);
+      tracer.handler().onCreate2 = [&](EncodedSaltCreateMessage& msg) {
+        msg.gas().use(13);
+        return createdAddress;
+      };
+
+      const Address created2 = tracer.onMessage(std::move(create2));
+      REQUIRE(created2 == createdAddress);
+
+      const trace::Call& create2Trace = tracer.getCallTrace();
+      REQUIRE(create2Trace.status == trace::CallStatus::SUCCEEDED);
+      REQUIRE(static_cast<int>(create2Trace.type) == 4);
+      REQUIRE(create2Trace.from == owner);
+      REQUIRE(create2Trace.to == createdAddress);
+      REQUIRE(create2Trace.gas == 600);
+      REQUIRE(create2Trace.gasUsed == 13);
+      REQUIRE(create2Trace.input == code);
+      REQUIRE(create2Trace.calls.empty());
+      REQUIRE(create2Trace.toJson()["type"] == "CREATE2");
+    }
+
+    SECTION("Failed creation has no invented destination") {
+      ScriptedHandler handler;
+      CallTracer<ScriptedHandler> tracer(handler, IndexingMode::RPC_TRACE);
+
+      const Bytes code = Hex::toBytes("0x600160005260206000f3");
+      Gas createGas(700);
+      EncodedCreateMessage create(owner, createGas, uint256_t(0), code);
+      tracer.handler().onCreate = [&](EncodedCreateMessage& msg) -> Address {
+        msg.gas().use(17);
+        throw std::runtime_error("create boom");
+      };
+
+      REQUIRE_THROWS_AS(tracer.onMessage(std::move(create)), std::runtime_error);
+      REQUIRE(tracer.hasCallTrace());
+
+      const trace::Call& failed = tracer.getCallTrace();
+      REQUIRE(failed.status == trace::CallStatus::EXECUTION_REVERTED);
+      REQUIRE(static_cast<int>(failed.type) == 3);
+      REQUIRE(failed.from == owner);
+      REQUIRE(failed.to == Address{});
+      REQUIRE(failed.gas == 700);
+      REQUIRE(failed.gasUsed == 17);
+      REQUIRE(failed.input == code);
+    }
+
+    SECTION("Packed native creation records descriptor and created address") {
+      // Native (C++) creation has no EVM code bytes and no method field: the
+      // packed message carries only constructor arguments. The tracer must
+      // still emit a distinguishable CREATE frame with the created address on
+      // success and the ABI-encoded arguments as its justified descriptor.
+      struct PackedCreateArgs
+        : BaseMessage<FromField, GasField, ValueField, ArgsField<uint256_t>> {
+        using BaseMessage<FromField, GasField, ValueField, ArgsField<uint256_t>>::BaseMessage;
+      };
+
+      struct PackedCreateHandler {
+        std::function<Address(PackedCreateArgs&)> onCreate;
+        Address onMessage(PackedCreateArgs msg) { return onCreate(msg); }
+      };
+
+      PackedCreateHandler handler;
+      CallTracer<PackedCreateHandler> tracer(handler, IndexingMode::RPC_TRACE);
+
+      Gas createGas(400);
+      PackedCreateArgs create(owner, createGas, uint256_t(0), uint256_t(42));
+      tracer.handler().onCreate = [&](PackedCreateArgs& msg) {
+        msg.gas().use(9);
+        return createdAddress;
+      };
+
+      const Address created = tracer.onMessage(std::move(create));
+      REQUIRE(created == createdAddress);
+      REQUIRE(tracer.hasCallTrace());
+
+      const trace::Call& packedTrace = tracer.getCallTrace();
+      REQUIRE(packedTrace.status == trace::CallStatus::SUCCEEDED);
+      REQUIRE(static_cast<int>(packedTrace.type) == 3);
+      REQUIRE(packedTrace.from == owner);
+      REQUIRE(packedTrace.to == createdAddress);
+      REQUIRE(packedTrace.gas == 400);
+      REQUIRE(packedTrace.gasUsed == 9);
+      REQUIRE(packedTrace.calls.empty());
+      REQUIRE(packedTrace.toJson()["type"] == "CREATE");
+
+      Bytes expectedArgs(32, 0x00);
+      expectedArgs[31] = 0x2a;
+      REQUIRE(packedTrace.input == expectedArgs);
+    }
+
+    SECTION("Void parent records gas and closes before its nonvoid child") {
+      ScriptedHandler handler;
+      CallTracer<ScriptedHandler> tracer(handler, IndexingMode::RPC_TRACE);
+
+      Gas rootGas(800);
+      Gas childGas(120);
+      // The message keeps a non-owning view of its input, so the borrowed
+      // bytes must outlive every traced call that reads them.
+      const Bytes childInput = Hex::toBytes("0x11");
+      VoidCallMessage root(owner, target, rootGas, uint256_t(0));
+      EncodedCallMessage child(owner, childTarget, childGas, uint256_t(0), childInput);
+
+      tracer.handler().onCall = [&](EncodedCallMessage& msg) -> Bytes {
+        msg.gas().use(6);
+        return Bytes{0x01};
+      };
+      tracer.handler().onVoidCall = [&](VoidCallMessage& msg) {
+        msg.gas().use(4);
+        tracer.onMessage(std::move(child));
+      };
+
+      tracer.onMessage(std::move(root));
+
+      const trace::Call& rootTrace = tracer.getCallTrace();
+      REQUIRE(rootTrace.type == trace::CallType::CALL);
+      REQUIRE(rootTrace.status == trace::CallStatus::SUCCEEDED);
+      REQUIRE(rootTrace.to == target);
+      REQUIRE(rootTrace.gas == 800);
+      // The void parent consumed 4 and must still be completed even though it
+      // has no result value; the nonvoid child consumed 6 at depth one.
+      REQUIRE(rootTrace.gasUsed == 4);
+      REQUIRE(rootTrace.calls.size() == 1);
+      REQUIRE(rootTrace.calls[0].gasUsed == 6);
+      REQUIRE(rootTrace.calls[0].to == childTarget);
+    }
+
+    SECTION("A void sibling does not capture the following nonvoid sibling") {
+      ScriptedHandler handler;
+      CallTracer<ScriptedHandler> tracer(handler, IndexingMode::RPC_TRACE);
+
+      Gas rootGas(900);
+      Gas voidGas(100);
+      Gas callGas(150);
+      const Bytes secondInput = Hex::toBytes("0x22");
+      const Bytes rootInput = Hex::toBytes("0x33");
+      VoidCallMessage first(owner, childTarget, voidGas, uint256_t(0));
+      EncodedCallMessage second(owner, childTarget, callGas, uint256_t(0), secondInput);
+      EncodedCallMessage root(owner, target, rootGas, uint256_t(0), rootInput);
+
+      tracer.handler().onVoidCall = [&](VoidCallMessage& msg) { msg.gas().use(3); };
+      tracer.handler().onCall = [&](EncodedCallMessage& msg) -> Bytes {
+        msg.gas().use(5);
+        if (Bytes(msg.input()) == rootInput) {
+          tracer.onMessage(std::move(first));
+          tracer.onMessage(std::move(second));
+          return Bytes{0x02};
+        }
+        return Bytes{0x03};
+      };
+
+      tracer.onMessage(std::move(root));
+
+      const trace::Call& rootTrace = tracer.getCallTrace();
+      REQUIRE(rootTrace.gasUsed == 5);
+      // The void sibling must be closed before the nonvoid sibling is pushed,
+      // so both are depth-one children of the root.
+      REQUIRE(rootTrace.calls.size() == 2);
+      REQUIRE(rootTrace.calls[0].gasUsed == 3);
+      REQUIRE(rootTrace.calls[0].calls.empty());
+      REQUIRE(rootTrace.calls[1].gasUsed == 5);
+      REQUIRE(rootTrace.calls[1].to == childTarget);
+      REQUIRE(rootTrace.calls[1].calls.empty());
+    }
+
+    SECTION("Non-std unwind closes the frame and preserves the exception") {
+      struct NonStdFailure {};
+
+      ScriptedHandler handler;
+      CallTracer<ScriptedHandler> tracer(handler, IndexingMode::RPC_TRACE);
+
+      Gas rootGas(700);
+      const Bytes rootInput = Hex::toBytes("0x44");
+      EncodedCallMessage root(owner, target, rootGas, uint256_t(0), rootInput);
+      tracer.handler().onCall = [&](EncodedCallMessage& msg) -> Bytes {
+        msg.gas().use(5);
+        throw NonStdFailure{};
+      };
+
+      REQUIRE_THROWS_AS(tracer.onMessage(std::move(root)), NonStdFailure);
+
+      const trace::Call& failed = tracer.getCallTrace();
+      REQUIRE(failed.status == trace::CallStatus::EXECUTION_REVERTED);
+      REQUIRE(failed.gasUsed == 5);
+      REQUIRE(failed.calls.empty());
+
+      // The unwind must leave no stale stack frame: the next top-level call
+      // becomes a fresh root rather than a child of the failed frame.
+      Gas nextGas(300);
+      const Bytes nextInput = Hex::toBytes("0x55");
+      EncodedCallMessage next(owner, target, nextGas, uint256_t(0), nextInput);
+      tracer.handler().onCall = [&](EncodedCallMessage& msg) -> Bytes {
+        msg.gas().use(7);
+        return Bytes{0x04};
+      };
+      REQUIRE(tracer.onMessage(std::move(next)) == Bytes{0x04});
+      const trace::Call& fresh = tracer.getCallTrace();
+      REQUIRE(fresh.gas == 300);
+      REQUIRE(fresh.gasUsed == 7);
+      REQUIRE(fresh.calls.empty());
+    }
+
+    SECTION("Tracing disabled and enabled observe the same handler execution") {
+      auto run = [&](IndexingMode mode) {
+        ScriptedHandler handler;
+        CallTracer<ScriptedHandler> tracer(handler, mode);
+        std::vector<Bytes> observed;
+        tracer.handler().onCall = [&](EncodedCallMessage& msg) -> Bytes {
+          observed.emplace_back(Bytes(msg.input()));
+          msg.gas().use(9);
+          return Bytes{0x7f};
+        };
+
+        Gas gas(500);
+        const Bytes msgInput = Hex::toBytes("0x66");
+        EncodedCallMessage msg(owner, target, gas, uint256_t(3), msgInput);
+        const Bytes returned = tracer.onMessage(std::move(msg));
+
+        if (mode == IndexingMode::RPC_TRACE) {
+          REQUIRE(tracer.hasCallTrace());
+          REQUIRE(tracer.getCallTrace().input == msgInput);
+          REQUIRE(tracer.getCallTrace().gasUsed == 9);
+        } else {
+          REQUIRE(!tracer.hasCallTrace());
+        }
+        REQUIRE(observed.size() == 1);
+        return std::make_pair(observed, returned);
+      };
+
+      const auto traced = run(IndexingMode::RPC_TRACE);
+      const auto untraced = run(IndexingMode::DISABLED);
+      // The diagnostic wrapper must not alter the message, gas accounting or
+      // return value visible to the wrapped handler.
+      REQUIRE(traced == untraced);
+    }
+
+    SECTION("Legacy call types and the ten-field trace record stay compatible") {
+      trace::Call legacy{};
+      legacy.type = trace::CallType::CALL;
+      legacy.status = trace::CallStatus::SUCCEEDED;
+      legacy.from = owner;
+      legacy.to = target;
+      legacy.value = FixedBytes<32>(UintConv::uint256ToBytes(uint256_t(0)));
+      legacy.gas = 21000;
+      legacy.gasUsed = 21000;
+      legacy.input = Hex::toBytes("0xaabb");
+      legacy.output = Bytes{};
+
+      // Historical enum values 0/1/2 and their wire names are frozen.
+      REQUIRE(static_cast<int>(trace::CallType::CALL) == 0);
+      REQUIRE(static_cast<int>(trace::CallType::STATICCALL) == 1);
+      REQUIRE(static_cast<int>(trace::CallType::DELEGATECALL) == 2);
+      REQUIRE(legacy.toJson()["type"] == "CALL");
+      legacy.type = trace::CallType::STATICCALL;
+      REQUIRE(legacy.toJson()["type"] == "STATICCALL");
+      legacy.type = trace::CallType::DELEGATECALL;
+      REQUIRE(legacy.toJson()["type"] == "DELEGATECALL");
+      legacy.type = trace::CallType::CALL;
+
+      trace::Call nested{};
+      nested.type = trace::CallType::STATICCALL;
+      nested.status = trace::CallStatus::SUCCEEDED;
+      nested.from = target;
+      nested.to = childTarget;
+      nested.value = FixedBytes<32>(UintConv::uint256ToBytes(uint256_t(0)));
+      nested.gas = 100;
+      nested.gasUsed = 10;
+      nested.input = Hex::toBytes("0xcc");
+      legacy.calls.push_back(nested);
+
+      // Round-trip the stored ten-field record through the same zpp_bits codec
+      // used for persistence and confirm the historical shape is unchanged.
+      std::vector<std::byte> blob;
+      zpp::bits::out out(blob);
+      out(legacy).or_throw();
+
+      trace::Call decoded{};
+      zpp::bits::in in(blob);
+      in(decoded).or_throw();
+
+      REQUIRE(decoded.type == legacy.type);
+      REQUIRE(decoded.status == legacy.status);
+      REQUIRE(decoded.from == legacy.from);
+      REQUIRE(decoded.to == legacy.to);
+      REQUIRE(decoded.gas == legacy.gas);
+      REQUIRE(decoded.gasUsed == legacy.gasUsed);
+      REQUIRE(decoded.input == legacy.input);
+      REQUIRE(decoded.output == legacy.output);
+      REQUIRE(decoded.calls.size() == 1);
+      REQUIRE(decoded.calls[0].type == trace::CallType::STATICCALL);
+      REQUIRE(decoded.calls[0].to == childTarget);
+    }
+
+    SECTION("Nonrecoverable allocation failure is not swallowed") {
+      ScriptedHandler handler;
+      CallTracer<ScriptedHandler> tracer(handler, IndexingMode::RPC_TRACE);
+
+      Gas rootGas(600);
+      const Bytes rootInput = Hex::toBytes("0x77");
+      EncodedCallMessage root(owner, target, rootGas, uint256_t(0), rootInput);
+      tracer.handler().onCall = [&](EncodedCallMessage& msg) -> Bytes {
+        msg.gas().use(5);
+        throw std::bad_alloc{};
+      };
+
+      REQUIRE_THROWS_AS(tracer.onMessage(std::move(root)), std::bad_alloc);
+
+      const trace::Call& failed = tracer.getCallTrace();
+      REQUIRE(failed.status == trace::CallStatus::EXECUTION_REVERTED);
+      REQUIRE(failed.gasUsed == 5);
+      REQUIRE(failed.calls.empty());
+    }
+
+    SECTION("Diagnostic output encoding failure never rewrites a success") {
+      EncodingFailureHandler handler;
+      CallTracer<EncodingFailureHandler> tracer(handler, IndexingMode::RPC_TRACE);
+
+      Gas rootGas(400);
+      EncodingFailureMessage msg(owner, target, rootGas, uint256_t(0));
+
+      bool handlerRan = false;
+      tracer.handler().onEncodingFailure = [&](EncodingFailureMessage& m) {
+        handlerRan = true;
+        m.gas().use(5);
+        return CallTracerEncodingFailureResult{uint256_t(7)};
+      };
+
+      // The handler succeeded, so the call must return its value even though
+      // the diagnostic ABI encoding of that value throws.
+      const CallTracerEncodingFailureResult returned = tracer.onMessage(std::move(msg));
+
+      REQUIRE(handlerRan);
+      REQUIRE(returned.value == 7);
+
+      const trace::Call& callTrace = tracer.getCallTrace();
+      REQUIRE(callTrace.status == trace::CallStatus::SUCCEEDED);
+      REQUIRE(callTrace.type == trace::CallType::CALL);
+      REQUIRE(callTrace.from == owner);
+      REQUIRE(callTrace.to == target);
+      REQUIRE(callTrace.gas == 400);
+      REQUIRE(callTrace.gasUsed == 5);
+      // A failed diagnostic encoding leaves the output empty instead of
+      // fabricating a payload, and never downgrades the recorded status.
+      REQUIRE(callTrace.output == Bytes());
+      REQUIRE(callTrace.calls.empty());
+
+      // Nonrecoverable allocation failure in the same diagnostic path is
+      // classified separately: it propagates as std::bad_alloc rather than
+      // being contained like a recoverable encoding error.
+      Gas allocGas(500);
+      AllocationFailureMessage allocMsg(owner, target, allocGas, uint256_t(0));
+      bool allocHandlerRan = false;
+      tracer.handler().onAllocationFailure = [&](AllocationFailureMessage& m) {
+        allocHandlerRan = true;
+        m.gas().use(6);
+        return CallTracerAllocationFailureResult{uint256_t(9)};
+      };
+
+      REQUIRE_THROWS_AS(tracer.onMessage(std::move(allocMsg)), std::bad_alloc);
+      REQUIRE(allocHandlerRan);
+
+      // The frame must still unwind exactly once: the next top-level call is a
+      // fresh root rather than a child of the unwound allocation failure.
+      Gas nextGas(600);
+      EncodingFailureMessage next(owner, target, nextGas, uint256_t(0));
+      tracer.handler().onEncodingFailure = [&](EncodingFailureMessage& m) {
+        m.gas().use(2);
+        return CallTracerEncodingFailureResult{uint256_t(11)};
+      };
+
+      const CallTracerEncodingFailureResult fresh = tracer.onMessage(std::move(next));
+      REQUIRE(fresh.value == 11);
+
+      const trace::Call& freshTrace = tracer.getCallTrace();
+      REQUIRE(freshTrace.status == trace::CallStatus::SUCCEEDED);
+      REQUIRE(freshTrace.gas == 600);
+      REQUIRE(freshTrace.gasUsed == 2);
+      REQUIRE(freshTrace.calls.empty());
+    }
+
+    SECTION("RPC_TRACE and DISABLED indexing commit the same canonical state") {
+      // Everything observable after execution except the persisted trace must
+      // be identical whether trace indexing is enabled or disabled.
+      struct Snapshot {
+        Address contractAddress;
+        Address erc20Address;
+        uint256_t ownerBalance;
+        uint256_t contractBalance;
+        uint64_t ownerNonce;
+        uint256_t viewSum;
+        uint256_t allowance;
+        uint64_t height;
+        bool receiptsAvailable;
+        uint64_t addGasUsed;
+        bool addSucceeded;
+        uint64_t depositGasUsed;
+        bool depositSucceeded;
+        uint64_t approveGasUsed;
+        bool approveSucceeded;
+        uint256_t balanceAfterAdd;
+        uint256_t balanceAfterDeposit;
+        uint256_t balanceAfterApprove;
+        std::vector<Hash> eventTopics;
+        std::vector<Bytes> eventData;
+        bool tracePresent;
+      };
+
+      auto run = [](const std::string& name, bool bench) -> Snapshot {
+        SDKTestSuite sdk = SDKTestSuite::createNewEnvironment(name, {}, nullptr, "", bench);
+        Snapshot snap{};
+
+        snap.contractAddress = sdk.deployBytecode(testBytecode);
+        const Address bankAddress = sdk.deployBytecode(bankBytecode);
+        snap.erc20Address = sdk.deployContract<ERC20>(
+          std::string("TestToken"), std::string("TST"), uint8_t(18), uint256_t("1000000000000000000")
+        );
+
+        const Hash addTx = sdk.callFunction(snap.contractAddress, &TestWrapper::add, uint256_t(33));
+        snap.balanceAfterAdd = sdk.getNativeBalance(sdk.getChainOwnerAccount().address);
+        const Hash bankDepositTx = sdk.callFunction(bankAddress, &BankWrapper::deposit, uint256_t(500));
+        snap.balanceAfterDeposit = sdk.getNativeBalance(sdk.getChainOwnerAccount().address);
+        const Hash approveTx = sdk.callFunction(
+          snap.erc20Address, &ERC20::approve, sdk.getChainOwnerAccount().address, uint256_t(77)
+        );
+        snap.balanceAfterApprove = sdk.getNativeBalance(sdk.getChainOwnerAccount().address);
+
+        snap.viewSum = sdk.callViewFunction(snap.contractAddress, &TestWrapper::sum);
+        snap.allowance = sdk.callViewFunction(
+          snap.erc20Address, &ERC20::allowance,
+          sdk.getChainOwnerAccount().address, sdk.getChainOwnerAccount().address
+        );
+        snap.ownerBalance = sdk.getNativeBalance(sdk.getChainOwnerAccount().address);
+        snap.contractBalance = sdk.getNativeBalance(snap.contractAddress);
+        snap.ownerNonce = sdk.getNativeNonce(sdk.getChainOwnerAccount().address);
+        snap.height = sdk.getState().getHeight();
+
+        // Receipt rows are persisted only when indexing is enabled. Capture them
+        // when present so the test can both validate RPC_TRACE receipts and
+        // demonstrate that DISABLED mode has no receipt rows; per-transaction
+        // balances below remain the canonical gas-charge observable in both.
+        const auto addReceipt = sdk.getStorage().getTxAdditionalData(addTx);
+        const auto depositReceipt = sdk.getStorage().getTxAdditionalData(bankDepositTx);
+        const auto approveReceipt = sdk.getStorage().getTxAdditionalData(approveTx);
+        snap.receiptsAvailable =
+          addReceipt.has_value() && depositReceipt.has_value() && approveReceipt.has_value();
+        if (snap.receiptsAvailable) {
+          snap.addGasUsed = addReceipt->gasUsed;
+          snap.addSucceeded = addReceipt->succeeded;
+          snap.depositGasUsed = depositReceipt->gasUsed;
+          snap.depositSucceeded = depositReceipt->succeeded;
+          snap.approveGasUsed = approveReceipt->gasUsed;
+          snap.approveSucceeded = approveReceipt->succeeded;
+        }
+
+        // The by-hash log lookup resolves the block hash through the block/tx
+        // index, which DISABLED mode intentionally does not build, so read the
+        // log rows through the block-number range instead and keep only the
+        // rows emitted by this transaction. This stream is only asserted for
+        // the RPC_TRACE environment; canonical execution parity is checked via
+        // state reads that do not depend on indexing availability.
+        const uint64_t tip = sdk.getState().getHeight();
+        for (const auto& event : sdk.getEvents(0, tip, snap.erc20Address, {})) {
+          if (event.getTxHash() != approveTx) continue;
+          const std::vector<Hash>& topics = event.getTopics();
+          snap.eventTopics.insert(snap.eventTopics.end(), topics.begin(), topics.end());
+          snap.eventData.push_back(event.getData());
+        }
+
+        snap.tracePresent = sdk.getStorage().getCallTrace(addTx).has_value();
+        return snap;
+      };
+
+      const Snapshot traced = run("TestIndexingModeRpcTrace", false);
+      const Snapshot disabled = run("TestIndexingModeDisabled", true);
+
+      // Deterministic deployment and committed canonical state.
+      REQUIRE(traced.contractAddress == disabled.contractAddress);
+      REQUIRE(traced.erc20Address == disabled.erc20Address);
+      REQUIRE(traced.ownerBalance == disabled.ownerBalance);
+      REQUIRE(traced.contractBalance == disabled.contractBalance);
+      REQUIRE(traced.ownerNonce == disabled.ownerNonce);
+      REQUIRE(traced.viewSum == disabled.viewSum);
+
+      // RPC_TRACE persists receipt rows while DISABLED mode intentionally does
+      // not. Validate receipt status/gas where they exist, demonstrate their
+      // absence in DISABLED mode, and compare the canonical per-transaction gas
+      // charge through owner balances, which are updated in both modes.
+      REQUIRE(traced.receiptsAvailable);
+      REQUIRE_FALSE(disabled.receiptsAvailable);
+      REQUIRE(traced.addSucceeded);
+      REQUIRE(traced.depositSucceeded);
+      REQUIRE(traced.approveSucceeded);
+      REQUIRE(traced.addGasUsed > 0);
+      REQUIRE(traced.depositGasUsed > 0);
+      REQUIRE(traced.approveGasUsed > 0);
+      REQUIRE(traced.balanceAfterAdd == disabled.balanceAfterAdd);
+      REQUIRE(traced.balanceAfterDeposit == disabled.balanceAfterDeposit);
+      REQUIRE(traced.balanceAfterApprove == disabled.balanceAfterApprove);
+      // Block height is a consensus artifact, not canonical execution state:
+      // each environment mines its own CometBFT blocks and advanceChain() can
+      // include extra empty blocks, so identical transaction sequences may
+      // legitimately land at different heights. Require only that both runs
+      // advanced past genesis; the deterministic state is compared above.
+      REQUIRE(traced.height >= 6);
+      REQUIRE(disabled.height >= 6);
+
+      // The approve() call's canonical effect is observable through the view
+      // path in every indexing mode. Event rows themselves are only guaranteed
+      // to be queryable when the block/tx indexes exist, so the log stream is
+      // validated on the RPC_TRACE environment instead of being compared
+      // across indexing modes.
+      REQUIRE(traced.allowance == disabled.allowance);
+
+      // Non-vacuous: the compared values must reflect the executed workload.
+      REQUIRE(traced.viewSum == 33);
+      REQUIRE(traced.contractBalance == 0);
+      REQUIRE(traced.allowance == 77);
+      REQUIRE(traced.addSucceeded);
+      REQUIRE(traced.depositSucceeded);
+      REQUIRE(traced.approveSucceeded);
+      REQUIRE(traced.addGasUsed > 0);
+      REQUIRE(traced.depositGasUsed > 0);
+      REQUIRE(traced.approveGasUsed > 0);
+      REQUIRE(!traced.eventTopics.empty());
+      REQUIRE(!traced.eventData.empty());
+
+      // Only the persisted diagnostic trace may differ between the two modes.
+      REQUIRE(traced.tracePresent);
+      REQUIRE_FALSE(disabled.tracePresent);
     }
   }
 }

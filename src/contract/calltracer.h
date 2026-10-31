@@ -16,6 +16,8 @@ See the LICENSE.txt file in the project root for more information.
 #include "contract/traits.h"
 #include "contract/abi.h"
 
+#include <new>
+
 template<typename MessageHandler>
 class CallTracer {
 public:
@@ -45,22 +47,37 @@ public:
 
     try {
       callTrace.input = messageInputEncoded(msg);
+    } catch (const std::bad_alloc&) {
+      // Allocation failure while building the diagnostic input is
+      // nonrecoverable and must not be swallowed as a benign encoding error.
+      throw;
     } catch (const std::exception& ignored) {}
 
-    callStack_.push(&callTrace);
+    // The guard owns the single completion path for this frame: it pushes the
+    // frame here and, on every return or unwind, records gasUsed and pops
+    // exactly this frame. This keeps void-returning calls, nonvoid calls and
+    // both std and non-std exception unwinds balanced without duplicating the
+    // completion logic in each branch.
+    FrameGuard guard(callStack_, callTrace, gas);
 
     try {
       if constexpr (not std::same_as<void, Result>) {
         Result result = handler_.onMessage(std::forward<Message>(msg));
 
-        if constexpr (concepts::PackedMessage<Message>) {
-          callTrace.output = ABI::Encoder::encodeData<Result>(result);
-        } else {
-          callTrace.output = result;
-        }
-
-        callTrace.gasUsed = callTrace.gas - uint64_t(gas);
-        callStack_.pop();
+        // Output encoding is diagnostic only. A recoverable serialization
+        // error must not turn an already successful execution into a failure,
+        // so it is contained here. std::bad_alloc is nonrecoverable and is
+        // rethrown unchanged (classified separately from diagnostic encoding
+        // errors) instead of being recorded as a benign empty output.
+        try {
+          if constexpr (concepts::PackedMessage<Message>) {
+            callTrace.output = ABI::Encoder::encodeData<Result>(result);
+          } else {
+            callTrace.output = result;
+          }
+        } catch (const std::bad_alloc&) {
+          throw;
+        } catch (const std::exception& ignored) {}
 
         return result;
       }
@@ -68,8 +85,6 @@ public:
       handler_.onMessage(std::forward<Message>(msg));
     } catch (const OutOfGas& outOfGas) {
       callTrace.status = trace::CallStatus::OUT_OF_GAS;
-      callTrace.gasUsed = callTrace.gas - uint64_t(gas);
-      callStack_.pop();
 
       throw;
     } catch (const std::exception& error) {
@@ -81,15 +96,70 @@ public:
         } catch (const std::exception& ignored) {}
       }
 
-      callTrace.gasUsed = callTrace.gas - uint64_t(gas);
-      callStack_.pop();
+      throw;
+    } catch (...) {
+      // Non-std exception: still close the frame, then rethrow unchanged so
+      // the dispatcher's poison semantics are preserved.
+      callTrace.status = trace::CallStatus::EXECUTION_REVERTED;
 
       throw;
     }
   }
 
   decltype(auto) onMessage(concepts::CreateMessage auto&& msg) {
-    return handler_.onMessage(std::forward<decltype(msg)>(msg));
+    if (indexingMode_ != IndexingMode::RPC_TRACE) {
+      return handler_.onMessage(std::forward<decltype(msg)>(msg));
+    }
+
+    trace::Call& callTrace = callStack_.empty()
+      ? *(rootCall_ = std::make_unique<trace::Call>())
+      : callStack_.top()->calls.emplace_back();
+
+    Gas& gas = msg.gas();
+
+    callTrace.type = trace::getMessageCallType(msg);
+    callTrace.status = trace::CallStatus::SUCCEEDED;
+    callTrace.from = Address(msg.from());
+    // Creation messages have no recipient. Do not invent a destination: the
+    // created address is filled in only after the handler succeeds, and the
+    // zero sentinel is kept for failed creation.
+    callTrace.to = Address{};
+    callTrace.value = FixedBytes<32>(UintConv::uint256ToBytes(messageValueOrZero(msg)));
+    callTrace.gas = uint64_t(gas);
+
+    try {
+      callTrace.input = creationInput(msg);
+    } catch (const std::bad_alloc&) {
+      // Nonrecoverable allocation failure in diagnostic payload construction.
+      throw;
+    } catch (const std::exception& ignored) {}
+
+    FrameGuard guard(callStack_, callTrace, gas);
+
+    try {
+      Address created = handler_.onMessage(std::forward<decltype(msg)>(msg));
+      callTrace.to = created;
+
+      return created;
+    } catch (const OutOfGas& outOfGas) {
+      callTrace.status = trace::CallStatus::OUT_OF_GAS;
+
+      throw;
+    } catch (const std::exception& error) {
+      callTrace.status = trace::CallStatus::EXECUTION_REVERTED;
+
+      if (error.what()) {
+        try {
+          callTrace.output = ABI::Encoder::encodeError(error.what());
+        } catch (const std::exception& ignored) {}
+      }
+
+      throw;
+    } catch (...) {
+      callTrace.status = trace::CallStatus::EXECUTION_REVERTED;
+
+      throw;
+    }
   }
 
   const MessageHandler& handler() const { return handler_; }
@@ -101,6 +171,56 @@ public:
   const trace::Call& getCallTrace() const { return *rootCall_; }
 
 private:
+  /**
+   * Pushes a frame on construction and completes it exactly once on
+   * destruction. Completion records the consumed gas and pops the frame, so
+   * the same path serves void/nonvoid success and exception unwinds.
+   */
+  class FrameGuard {
+  public:
+    FrameGuard(std::stack<trace::Call*>& stack, trace::Call& frame, Gas& gas)
+      : stack_(stack), frame_(frame), gas_(gas) {
+      stack_.push(&frame_);
+    }
+
+    FrameGuard(const FrameGuard&) = delete;
+    FrameGuard& operator=(const FrameGuard&) = delete;
+
+    ~FrameGuard() {
+      frame_.gasUsed = frame_.gas - uint64_t(gas_);
+      stack_.pop();
+    }
+
+  private:
+    std::stack<trace::Call*>& stack_;
+    trace::Call& frame_;
+    Gas& gas_;
+  };
+
+  /**
+   * Diagnostic creation payload. Encoded CREATE/CREATE2 carry their code.
+   * Packed native creation has no code bytes (the target is C++ code), so its
+   * constructor arguments are recorded as the justified input descriptor.
+   */
+  template<typename Message>
+  static Bytes creationInput(const Message& msg) {
+    using M = std::remove_cvref_t<Message>;
+
+    if constexpr (concepts::HasCodeField<M>) {
+      return Bytes(msg.code());
+    } else if constexpr (concepts::PackedMessage<M>) {
+      return std::apply([](const auto&... args) -> Bytes {
+        if constexpr (sizeof...(args) == 0) {
+          return Bytes{};
+        } else {
+          return ABI::Encoder::encodeData<std::remove_cvref_t<decltype(args)>...>(args...);
+        }
+      }, msg.args());
+    } else {
+      return Bytes{};
+    }
+  }
+
   MessageHandler handler_;
   std::unique_ptr<trace::Call> rootCall_;
   std::stack<trace::Call*> callStack_;

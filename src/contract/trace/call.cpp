@@ -11,6 +11,8 @@ json Call::toJson() const {
     case CALL: res["type"] = "CALL"; break;
     case STATICCALL: res["type"] = "STATICCALL"; break;
     case DELEGATECALL: res["type"] = "DELEGATECALL"; break;
+    case CREATE: res["type"] = "CREATE"; break;
+    case CREATE2: res["type"] = "CREATE2"; break;
   }
 
   res["from"] = this->from.hex(true);
