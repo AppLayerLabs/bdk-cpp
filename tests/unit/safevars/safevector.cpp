@@ -8,6 +8,10 @@ See the LICENSE.txt file in the project root for more information.
 #include "libs/catch2/catch_amalgamated.hpp"
 
 #include "contract/variables/safevector.h"
+#include "contract/variables/safebytes.h"
+#include "contract/dynamiccontract.h"
+
+#include <stdexcept>
 
 namespace TSafeVector {
   TEST_CASE("SafeVector Class", "[unit][safevars][safevector]") {
@@ -438,6 +442,239 @@ namespace TSafeVector {
       REQUIRE(vec[1] == "Y");
       REQUIRE(vec[2] == "Z");
     }
+  }
+
+  /// Element type whose copy constructor can be armed to throw exactly once.
+  struct ThrowingCopy {
+    int v = 0;
+    static bool armed;
+    ThrowingCopy() = default;
+    explicit ThrowingCopy(int x) : v(x) {}
+    ThrowingCopy(const ThrowingCopy& other) : v(other.v) {
+      if (armed) {
+        armed = false;
+        throw std::runtime_error("ThrowingCopy copy");
+      }
+    }
+    ThrowingCopy& operator=(const ThrowingCopy& other) { v = other.v; return *this; }
+    bool operator==(const ThrowingCopy& other) const { return v == other.v; }
+    static ThrowingCopy throwing() { armed = true; return ThrowingCopy(99); }
+  };
+
+  bool ThrowingCopy::armed = false;
+
+  /// Element type whose assignment operators throw once a countdown reaches
+  /// zero, modelling a basic-guarantee failure that leaves a container
+  /// operation partially applied.
+  struct ThrowingAssign {
+    int v = 0;
+    static int countdown; // negative disables, zero throws on the next assignment
+    ThrowingAssign() = default;
+    explicit ThrowingAssign(int x) : v(x) {}
+    ThrowingAssign(const ThrowingAssign& other) : v(other.v) {}
+    ThrowingAssign(ThrowingAssign&& other) noexcept : v(other.v) {}
+    ThrowingAssign& operator=(const ThrowingAssign& other) {
+      if (countdown == 0) throw std::runtime_error("ThrowingAssign copy assign");
+      if (countdown > 0) --countdown;
+      v = other.v;
+      return *this;
+    }
+    ThrowingAssign& operator=(ThrowingAssign&& other) {
+      if (countdown == 0) throw std::runtime_error("ThrowingAssign move assign");
+      if (countdown > 0) --countdown;
+      v = other.v;
+      return *this;
+    }
+    bool operator==(const ThrowingAssign& other) const { return v == other.v; }
+  };
+
+  int ThrowingAssign::countdown = -1;
+
+  TEST_CASE("Failed SafeVector and SafeBytes mutations leave no phantom undo", "[unit][safevars][safevector-bytes-failed-undo]") {
+    // Fast deterministic guard: a failed throwing-copy append must not record
+    // an inverse operation. Baseline replays it on revert() and drops the live
+    // element; the fixed wrapper discards the record on the exception path.
+    std::vector<ThrowingCopy> seed;
+    seed.push_back(ThrowingCopy(1));
+    ThrowingCopy::armed = false;
+    SafeVector<ThrowingCopy> tv(seed);
+    REQUIRE_THROWS_AS(tv.push_back(ThrowingCopy::throwing()), std::runtime_error);
+    REQUIRE(tv.size() == 1);
+    tv.revert();
+    REQUIRE(tv.size() == 1);
+    REQUIRE(tv.get()[0].v == 1);
+
+    // Bounded length_error: resize(max_size()+1) must throw before allocating
+    // and must not leave a RESIZE_MORE record behind.
+    SafeVector<int> iv(std::vector<int>{1});
+    REQUIRE_THROWS_AS(iv.resize(iv.max_size() + 1), std::length_error);
+    iv.revert();
+    REQUIRE(iv.size() == 1);
+    REQUIRE(iv.get()[0] == 1);
+
+    SafeVector<int> iv2(std::vector<int>{1});
+    REQUIRE_THROWS_AS(iv2.resize(iv2.max_size() + 1, 7), std::length_error);
+    iv2.revert();
+    REQUIRE(iv2.size() == 1);
+    REQUIRE(iv2.get()[0] == 1);
+
+    // Oversized bulk insert must not leave an INSERT_BULK record.
+    SafeVector<int> iv3(std::vector<int>{1, 2});
+    REQUIRE_THROWS_AS(iv3.insert(iv3.cbegin(), iv3.max_size(), 7), std::length_error);
+    iv3.revert();
+    REQUIRE(iv3.size() == 2);
+    REQUIRE(iv3.get()[0] == 1);
+    REQUIRE(iv3.get()[1] == 2);
+
+    // SafeBytes equivalents.
+    SafeBytes bv(std::vector<uint8_t>{0x2A});
+    REQUIRE_THROWS_AS(bv.resize(bv.max_size() + 1), std::length_error);
+    bv.revert();
+    REQUIRE(bv.size() == 1);
+    REQUIRE(bv.get()[0] == 0x2A);
+
+    SafeBytes bv2(std::vector<uint8_t>{0x2A});
+    REQUIRE_THROWS_AS(bv2.resize(bv2.max_size() + 1, 0x11), std::length_error);
+    bv2.revert();
+    REQUIRE(bv2.size() == 1);
+    REQUIRE(bv2.get()[0] == 0x2A);
+
+    SafeBytes bv3(std::vector<uint8_t>{0x2A, 0x2B});
+    REQUIRE_THROWS_AS(bv3.insert(bv3.cbegin(), bv3.max_size(), 0x11), std::length_error);
+    bv3.revert();
+    REQUIRE(bv3.size() == 2);
+    REQUIRE(bv3.get()[0] == 0x2A);
+    REQUIRE(bv3.get()[1] == 0x2B);
+
+    // A valid partial mutation before a later failure still rolls back.
+    SafeVector<int> iv4(std::vector<int>{1, 2, 3});
+    iv4.push_back(4);
+    REQUIRE_THROWS_AS(iv4.resize(iv4.max_size() + 1), std::length_error);
+    iv4.revert();
+    REQUIRE(iv4.size() == 3);
+    REQUIRE(iv4.get()[0] == 1);
+    REQUIRE(iv4.get()[1] == 2);
+    REQUIRE(iv4.get()[2] == 3);
+
+    // Successful append/insert/resize still compose with revert and commit.
+    SafeVector<int> ok(std::vector<int>{1, 2});
+    ok.push_back(3);
+    ok.insert(ok.cbegin(), 0);
+    ok.resize(5);
+    ok.revert();
+    REQUIRE(ok.size() == 2);
+    REQUIRE(ok.get()[0] == 1);
+    REQUIRE(ok.get()[1] == 2);
+    ok.push_back(3);
+    ok.commit();
+    REQUIRE(ok.size() == 3);
+    REQUIRE(ok.get()[2] == 3);
+
+    // Mixed partial-then-full replacement folds pending undo into the snapshot.
+    SafeVector<int> mix(std::vector<int>{1, 2, 3});
+    mix.push_back(4);
+    mix.assign(static_cast<std::size_t>(2), 9);
+    mix.revert();
+    REQUIRE(mix.size() == 3);
+    REQUIRE(mix.get()[0] == 1);
+    REQUIRE(mix.get()[1] == 2);
+    REQUIRE(mix.get()[2] == 3);
+
+    SafeBytes mixb(std::vector<uint8_t>{1, 2, 3});
+    mixb.push_back(4);
+    mixb.assign(static_cast<std::size_t>(2), static_cast<uint8_t>(9));
+    mixb.revert();
+    REQUIRE(mixb.size() == 3);
+    REQUIRE(mixb.get()[0] == 1);
+    REQUIRE(mixb.get()[1] == 2);
+    REQUIRE(mixb.get()[2] == 3);
+
+    // Commit/revert cycles.
+    SafeVector<int> cyc(std::vector<int>{1});
+    cyc.push_back(2);
+    cyc.commit();
+    cyc.push_back(3);
+    cyc.revert();
+    REQUIRE(cyc.size() == 2);
+    REQUIRE(cyc.get()[1] == 2);
+
+    SafeBytes cycb(std::vector<uint8_t>{1});
+    cycb.push_back(2);
+    cycb.commit();
+    cycb.push_back(3);
+    cycb.revert();
+    REQUIRE(cycb.size() == 2);
+    REQUIRE(cycb.get()[1] == 2);
+
+    // Ownerless vs owned construction controls share the same current value.
+    DynamicContract owner(
+      "SafeVectorBytesUndoOwner", Address(Utils::randBytes(20)),
+      Address(Utils::randBytes(20)), uint64_t(1)
+    );
+    SafeVector<int> ownerlessVec(std::vector<int>{5, 6});
+    SafeVector<int> ownedVec(&owner, std::vector<int>{5, 6});
+    SafeBytes ownerlessBytes(std::vector<uint8_t>{5, 6});
+    SafeBytes ownedBytes(&owner, std::vector<uint8_t>{5, 6});
+    REQUIRE(ownerlessVec.size() == ownedVec.size());
+    REQUIRE(ownerlessVec.get()[0] == ownedVec.get()[0]);
+    REQUIRE(ownerlessBytes.size() == ownedBytes.size());
+    REQUIRE(ownerlessBytes.get()[0] == ownedBytes.get()[0]);
+
+    // Basic-guarantee partial effect: a middle erase shifts elements before a
+    // throwing assignment. The failed call must restore the live sequence, not
+    // merely discard its undo record.
+    std::vector<ThrowingAssign> seedA;
+    seedA.push_back(ThrowingAssign(1));
+    seedA.push_back(ThrowingAssign(2));
+    seedA.push_back(ThrowingAssign(3));
+    SafeVector<ThrowingAssign> av(seedA);
+    ThrowingAssign::countdown = 1;
+    REQUIRE_THROWS_AS(av.erase(av.cbegin()), std::runtime_error);
+    ThrowingAssign::countdown = -1;
+    REQUIRE(av.size() == 3);
+    REQUIRE(av.get()[0].v == 1);
+    REQUIRE(av.get()[1].v == 2);
+    REQUIRE(av.get()[2].v == 3);
+    av.revert();
+    REQUIRE(av.size() == 3);
+    REQUIRE(av.get()[0].v == 1);
+    REQUIRE(av.get()[1].v == 2);
+    REQUIRE(av.get()[2].v == 3);
+
+    // A valid partial mutation recorded before a basic-guarantee failure still
+    // rolls back after the failed call restores its snapshot.
+    std::vector<ThrowingAssign> seedB;
+    seedB.push_back(ThrowingAssign(1));
+    seedB.push_back(ThrowingAssign(2));
+    seedB.push_back(ThrowingAssign(3));
+    SafeVector<ThrowingAssign> av2(seedB);
+    av2.push_back(ThrowingAssign(4));
+    ThrowingAssign::countdown = 1;
+    REQUIRE_THROWS_AS(av2.erase(av2.cbegin() + 1), std::runtime_error);
+    ThrowingAssign::countdown = -1;
+    REQUIRE(av2.size() == 4);
+    REQUIRE(av2.get()[3].v == 4);
+    av2.revert();
+    REQUIRE(av2.size() == 3);
+    REQUIRE(av2.get()[0].v == 1);
+    REQUIRE(av2.get()[1].v == 2);
+    REQUIRE(av2.get()[2].v == 3);
+
+    // Successful basic-guarantee mutations still record inverse operations.
+    std::vector<ThrowingAssign> seedC;
+    seedC.push_back(ThrowingAssign(1));
+    seedC.push_back(ThrowingAssign(2));
+    seedC.push_back(ThrowingAssign(3));
+    SafeVector<ThrowingAssign> av3(seedC);
+    av3.insert(av3.cbegin() + 1, ThrowingAssign(9));
+    REQUIRE(av3.size() == 4);
+    av3.erase(av3.cbegin() + 2);
+    REQUIRE(av3.size() == 3);
+    av3.revert();
+    REQUIRE(av3.size() == 3);
+    REQUIRE(av3.get()[0].v == 1);
+    REQUIRE(av3.get()[1].v == 2);
+    REQUIRE(av3.get()[2].v == 3);
   }
 }
 
