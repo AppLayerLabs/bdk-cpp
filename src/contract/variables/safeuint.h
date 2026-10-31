@@ -192,11 +192,11 @@ template <int Size> class SafeUint_t : public SafeBase {
      * @return A new SafeUint_t with the result of the division.
      */
     inline SafeUint_t<Size> operator/(const SafeUint_t<Size>& other) const {
-      if (this->value_ == 0 || other.value_ == 0) throw std::domain_error("Division by zero");
+      if (other.value_ == 0) throw std::domain_error("Division by zero");
       return SafeUint_t<Size>(this->value_ / other.value_);
     }
     inline SafeUint_t<Size> operator/(const uint_t& other) const {
-      if (this->value_ == 0 || other == 0) throw std::domain_error("Division by zero");
+      if (other == 0) throw std::domain_error("Division by zero");
       return SafeUint_t<Size>(this->value_ / other);
     }
     inline SafeUint_t<Size> operator/(const int& other) const {
@@ -215,16 +215,18 @@ template <int Size> class SafeUint_t : public SafeBase {
      * @return A new SafeUint_t with the result of the modulus.
      */
     inline SafeUint_t<Size> operator%(const SafeUint_t<Size>& other) const {
-      if (this->value_ == 0 || other.value_ == 0) throw std::domain_error("Modulus by zero");
+      if (other.value_ == 0) throw std::domain_error("Modulus by zero");
       return SafeUint_t<Size>(this->value_ % other.value_);
     }
     inline SafeUint_t<Size> operator%(const uint_t& other) const {
-      if (this->value_ == 0 || other == 0) throw std::domain_error("Modulus by zero");
+      if (other == 0) throw std::domain_error("Modulus by zero");
       return SafeUint_t<Size>(this->value_ % other);
     }
     inline SafeUint_t<Size> operator%(const int& other) const {
-      if (this->value_ == 0 || other == 0) throw std::domain_error("Modulus by zero");
-      return SafeUint_t<Size>(this->value_ % static_cast<uint_t>(other));
+      if (other == 0) throw std::domain_error("Modulus by zero");
+      // A negative modulus would require an unsigned conversion of the divisor.
+      if (other < 0) throw std::domain_error("Modulus by a negative number");
+      return SafeUint_t<Size>(this->value_ % other);
     }
     ///@}
 
@@ -544,11 +546,11 @@ template <int Size> class SafeUint_t : public SafeBase {
      * @throw std::domain_error if the other value is zero or a negative number.
      */
     inline SafeUint_t<Size>& operator/=(const SafeUint_t<Size>& other) {
-      if (this->value_ == 0 || other.value_ == 0) throw std::domain_error("Division assignment by zero");
+      if (other.value_ == 0) throw std::domain_error("Division assignment by zero");
       markAsUsed(); this->value_ /= other.value_; return *this;
     }
     inline SafeUint_t<Size>& operator/=(const uint_t& other) {
-      if (this->value_ == 0 || other == 0) throw std::domain_error("Division assignment by zero");
+      if (other == 0) throw std::domain_error("Division assignment by zero");
       markAsUsed(); this->value_ /= other; return *this;
     }
     inline SafeUint_t<Size>& operator/=(const int& other) {
@@ -567,15 +569,17 @@ template <int Size> class SafeUint_t : public SafeBase {
      * @throw std::domain_error if the other value is zero.
      */
     inline SafeUint_t<Size>& operator%=(const SafeUint_t<Size>& other) {
-      if (this->value_ == 0 || other.value_ == 0) throw std::domain_error("Modulus assignment by zero");
+      if (other.value_ == 0) throw std::domain_error("Modulus assignment by zero");
       markAsUsed(); this->value_ %= other.value_; return *this;
     }
     inline SafeUint_t<Size>& operator%=(const uint_t& other) {
-      if (this->value_ == 0 || other == 0) throw std::domain_error("Modulus assignment by zero");
+      if (other == 0) throw std::domain_error("Modulus assignment by zero");
       markAsUsed(); this->value_ %= other; return *this;
     }
     inline SafeUint_t<Size>& operator%=(const int& other) {
-      if (this->value_ == 0 || other == 0) throw std::domain_error("Modulus assignment by zero");
+      if (other == 0) throw std::domain_error("Modulus assignment by zero");
+      // A negative modulus would require an unsigned conversion of the divisor.
+      if (other < 0) throw std::domain_error("Modulus assignment by a negative number");
       markAsUsed(); this->value_ %= other; return *this;
     }
     ///@}

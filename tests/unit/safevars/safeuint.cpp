@@ -208,24 +208,23 @@ template <int Size> struct SafeUintTester {
       SafeUint valZero2(UnderlyingType(0));
       SafeUint valUnder(1);
       bool hadZero1 = false;
-      bool hadZero2 = false;
       bool hadZero3 = false;
-      bool hadZero4 = false;
       bool hadZero5 = false;
       bool hadUnder = false;
-      // catch underflow and div by zero
+      // Zero dividends are ordinary arithmetic; only invalid divisors reject.
+      REQUIRE((valZero2 / UnderlyingType(2)) == UnderlyingType(0));
+      REQUIRE((valZero2 / valZero1) == UnderlyingType(0));
+      REQUIRE((valZero2 / int(2)) == UnderlyingType(0));
+      // catch div by zero and negative int divisor
       try { valZero1 = valZero1 / UnderlyingType(0); } catch (std::domain_error& e) { hadZero1 = true; }
-      try { valZero2 = valZero2 / UnderlyingType(2); } catch (std::domain_error& e) { hadZero2 = true; }
       try { valZero1 = valZero1 / valZero2; } catch (std::domain_error& e) { hadZero3 = true; }
-      try { valZero2 = valZero2 / valZero1; } catch (std::domain_error& e) { hadZero4 = true; }
       try { valZero1 = valZero1 / int(0); } catch (std::domain_error& e) { hadZero5 = true; }
       try { valUnder = valUnder / int(-1); } catch (std::domain_error& e) { hadUnder = true; }
       REQUIRE(hadZero1);
-      REQUIRE(hadZero2);
       REQUIRE(hadZero3);
-      REQUIRE(hadZero4);
       REQUIRE(hadZero5);
       REQUIRE(hadUnder);
+      REQUIRE(valZero1 == UnderlyingType(42));
       // operate with uint
       val = val / UnderlyingType(2);
       val.revert();
@@ -255,24 +254,23 @@ template <int Size> struct SafeUintTester {
       SafeUint valZero1(UnderlyingType(42));
       SafeUint valZero2(UnderlyingType(0));
       bool hadZero1 = false;
-      bool hadZero2 = false;
       bool hadZero3 = false;
-      bool hadZero4 = false;
       bool hadZero5 = false;
-      bool hadZero6 = false;
-      // catch mod by zero
+      bool hadNeg = false;
+      // Zero dividends are ordinary arithmetic; only invalid divisors reject.
+      REQUIRE((valZero2 % UnderlyingType(2)) == UnderlyingType(0));
+      REQUIRE((valZero2 % valZero1) == UnderlyingType(0));
+      REQUIRE((valZero2 % int(2)) == UnderlyingType(0));
+      // catch mod by zero and negative int divisor
       try { valZero1 = valZero1 % UnderlyingType(0); } catch (std::domain_error& e) { hadZero1 = true; }
-      try { valZero2 = valZero2 % UnderlyingType(2); } catch (std::domain_error& e) { hadZero2 = true; }
       try { valZero1 = valZero1 % valZero2; } catch (std::domain_error& e) { hadZero3 = true; }
-      try { valZero2 = valZero2 % valZero1; } catch (std::domain_error& e) { hadZero4 = true; }
       try { valZero1 = valZero1 % int(0); } catch (std::domain_error& e) { hadZero5 = true; }
-      try { valZero2 = valZero2 % int(2); } catch (std::domain_error& e) { hadZero6 = true; }
+      try { valZero1 = valZero1 % int(-2); } catch (std::domain_error& e) { hadNeg = true; }
       REQUIRE(hadZero1);
-      REQUIRE(hadZero2);
       REQUIRE(hadZero3);
-      REQUIRE(hadZero4);
       REQUIRE(hadZero5);
-      REQUIRE(hadZero6);
+      REQUIRE(hadNeg);
+      REQUIRE(valZero1 == UnderlyingType(42));
       // operate with uint
       val = val % UnderlyingType(15);
       val.revert();
@@ -769,24 +767,25 @@ template <int Size> struct SafeUintTester {
       SafeUint valZero2(UnderlyingType(0));
       SafeUint valUnder(1);
       bool hadZero1 = false;
-      bool hadZero2 = false;
       bool hadZero3 = false;
-      bool hadZero4 = false;
       bool hadZero5 = false;
       bool hadUnder = false;
-      // catch underflow and div by zero
+      // Zero dividend assignment is ordinary arithmetic.
+      valZero2 /= UnderlyingType(2);
+      REQUIRE(valZero2 == UnderlyingType(0));
+      valZero2 /= valZero1;
+      REQUIRE(valZero2 == UnderlyingType(0));
+      // catch div by zero and negative int divisor before mutation
       try { valZero1 /= UnderlyingType(0); } catch (std::domain_error& e) { hadZero1 = true; }
-      try { valZero2 /= UnderlyingType(2); } catch (std::domain_error& e) { hadZero2 = true; }
       try { valZero1 /= valZero2; } catch (std::domain_error& e) { hadZero3 = true; }
-      try { valZero2 /= valZero1; } catch (std::domain_error& e) { hadZero4 = true; }
       try { valZero1 /= int(0); } catch (std::domain_error& e) { hadZero5 = true; }
       try { valUnder /= int(-1); } catch (std::domain_error& e) { hadUnder = true; }
       REQUIRE(hadZero1);
-      REQUIRE(hadZero2);
       REQUIRE(hadZero3);
-      REQUIRE(hadZero4);
       REQUIRE(hadZero5);
       REQUIRE(hadUnder);
+      REQUIRE(valZero1 == UnderlyingType(42));
+      REQUIRE(valUnder == UnderlyingType(1));
       // operate with uint
       val /= UnderlyingType(2);
       val.revert();
@@ -816,24 +815,26 @@ template <int Size> struct SafeUintTester {
       SafeUint valZero1(UnderlyingType(42));
       SafeUint valZero2(UnderlyingType(0));
       bool hadZero1 = false;
-      bool hadZero2 = false;
       bool hadZero3 = false;
-      bool hadZero4 = false;
       bool hadZero5 = false;
-      bool hadZero6 = false;
+      bool hadNegative1 = false;
+      // Zero dividends are valid and yield zero; only the divisor is validated.
+      valZero2 %= UnderlyingType(2);
+      REQUIRE(valZero2 == UnderlyingType(0));
+      valZero2 %= valZero1;
+      REQUIRE(valZero2 == UnderlyingType(0));
+      valZero2 %= int(2);
+      REQUIRE(valZero2 == UnderlyingType(0));
       // catch mod by zero
       try { valZero1 %= UnderlyingType(0); } catch (std::domain_error& e) { hadZero1 = true; }
-      try { valZero2 %= UnderlyingType(2); } catch (std::domain_error& e) { hadZero2 = true; }
       try { valZero1 %= valZero2; } catch (std::domain_error& e) { hadZero3 = true; }
-      try { valZero2 %= valZero1; } catch (std::domain_error& e) { hadZero4 = true; }
       try { valZero1 %= int(0); } catch (std::domain_error& e) { hadZero5 = true; }
-      try { valZero2 %= int(2); } catch (std::domain_error& e) { hadZero6 = true; }
+      try { valZero1 %= int(-2); } catch (std::domain_error& e) { hadNegative1 = true; }
       REQUIRE(hadZero1);
-      REQUIRE(hadZero2);
       REQUIRE(hadZero3);
-      REQUIRE(hadZero4);
       REQUIRE(hadZero5);
-      REQUIRE(hadZero6);
+      REQUIRE(hadNegative1);
+      REQUIRE(valZero1 == UnderlyingType(42));
       // operate with uint
       val %= UnderlyingType(15);
       val.revert();
@@ -1275,5 +1276,241 @@ TEST_CASE("SafeUint multiplication results are owner-detached", "[unit][safevars
   SafeUint_t<32> intResult = owned * int(7);
   REQUIRE(intResult == uint32_t(42));
   REQUIRE_NOTHROW(intResult.enableRegister());
+}
+
+namespace {
+
+using boost::multiprecision::cpp_int;
+
+// Independent unbounded oracle: quotient and remainder are computed with
+// cpp_int and narrowed back to the exact underlying type of the wrapper.
+template <typename T>
+void oracleDivideUnsigned(const T& dividend, const T& divisor, T& quotient, T& remainder) {
+  const cpp_int lhs = cpp_int(dividend);
+  const cpp_int rhs = cpp_int(divisor);
+  quotient = static_cast<T>(lhs / rhs);
+  remainder = static_cast<T>(lhs % rhs);
+}
+
+template <int Size>
+void checkSafeUintDivisionOracle() {
+  using T = typename UnderlyingType<Size>::type;
+  const T zero = T(0);
+  const T one = T(1);
+  const T two = T(2);
+  const T three = T(3);
+  const T seven = T(7);
+  const T maximum = std::numeric_limits<T>::max();
+
+  const T dividends[] = {
+    zero, one, two, seven, maximum, T(maximum / T(2)),
+    T(maximum / T(2) + T(1)), T(maximum - T(1))
+  };
+  const T divisors[] = {one, two, three, seven, T(maximum / T(3)), maximum};
+
+  for (const T& dividend : dividends) {
+    for (const T& divisor : divisors) {
+      T expectedQuotient = zero;
+      T expectedRemainder = zero;
+      oracleDivideUnsigned(dividend, divisor, expectedQuotient, expectedRemainder);
+
+      const SafeUint_t<Size> lhs(dividend);
+      const SafeUint_t<Size> rhs(divisor);
+
+      REQUIRE((lhs / rhs) == expectedQuotient);
+      REQUIRE((lhs / divisor) == expectedQuotient);
+      REQUIRE((lhs % rhs) == expectedRemainder);
+      REQUIRE((lhs % divisor) == expectedRemainder);
+
+      // A zero dividend is literal zero for every unsigned overload.
+      if (dividend == zero) {
+        REQUIRE((lhs / rhs).get() == zero);
+        REQUIRE((lhs / divisor).get() == zero);
+        REQUIRE((lhs % rhs).get() == zero);
+        REQUIRE((lhs % divisor).get() == zero);
+      }
+
+      SafeUint_t<Size> compoundSafe(dividend);
+      compoundSafe.commit();
+      SafeUint_t<Size>& returnedQuotient = (compoundSafe /= rhs);
+      REQUIRE(&returnedQuotient == &compoundSafe);
+      REQUIRE(compoundSafe == expectedQuotient);
+      compoundSafe.revert();
+      REQUIRE(compoundSafe == dividend);
+
+      SafeUint_t<Size> compoundUint(dividend);
+      compoundUint.commit();
+      compoundUint /= divisor;
+      REQUIRE(compoundUint == expectedQuotient);
+      compoundUint.revert();
+      REQUIRE(compoundUint == dividend);
+
+      SafeUint_t<Size> compoundModSafe(dividend);
+      compoundModSafe.commit();
+      SafeUint_t<Size>& returnedRemainder = (compoundModSafe %= rhs);
+      REQUIRE(&returnedRemainder == &compoundModSafe);
+      REQUIRE(compoundModSafe == expectedRemainder);
+      compoundModSafe.revert();
+      REQUIRE(compoundModSafe == dividend);
+
+      SafeUint_t<Size> compoundModUint(dividend);
+      compoundModUint.commit();
+      compoundModUint %= divisor;
+      REQUIRE(compoundModUint == expectedRemainder);
+      compoundModUint.revert();
+      REQUIRE(compoundModUint == dividend);
+    }
+  }
+
+  // Signed overloads: positive divisors are supported.
+  const int intDivisors[] = {1, 2, 3, 7};
+  for (const T& dividend : dividends) {
+    const SafeUint_t<Size> lhs(dividend);
+    for (const int& divisor : intDivisors) {
+      const T expectedQuotient = static_cast<T>(cpp_int(dividend) / cpp_int(divisor));
+      const T expectedRemainder = static_cast<T>(cpp_int(dividend) % cpp_int(divisor));
+      REQUIRE((lhs / divisor) == expectedQuotient);
+      REQUIRE((lhs % divisor) == expectedRemainder);
+
+      SafeUint_t<Size> compoundSafe(dividend);
+      compoundSafe.commit();
+      compoundSafe /= divisor;
+      REQUIRE(compoundSafe == expectedQuotient);
+      compoundSafe.revert();
+      REQUIRE(compoundSafe == dividend);
+
+      SafeUint_t<Size> compoundModSafe(dividend);
+      compoundModSafe.commit();
+      compoundModSafe %= divisor;
+      REQUIRE(compoundModSafe == expectedRemainder);
+      compoundModSafe.revert();
+      REQUIRE(compoundModSafe == dividend);
+    }
+  }
+
+  // Zero dividend with a positive signed divisor is zero, not an error.
+  REQUIRE((SafeUint_t<Size>(zero) / int(7)) == zero);
+  REQUIRE((SafeUint_t<Size>(zero) % int(7)) == zero);
+  SafeUint_t<Size> zeroCompound(zero);
+  zeroCompound.commit();
+  zeroCompound /= int(7);
+  REQUIRE(zeroCompound == zero);
+  zeroCompound %= int(7);
+  REQUIRE(zeroCompound == zero);
+
+  // Zero divisors are rejected and leave committed state untouched.
+  SafeUint_t<Size> failing(maximum);
+  failing.commit();
+  REQUIRE_THROWS_AS(failing / SafeUint_t<Size>(zero), std::domain_error);
+  REQUIRE_THROWS_AS(failing / zero, std::domain_error);
+  REQUIRE_THROWS_AS(failing % SafeUint_t<Size>(zero), std::domain_error);
+  REQUIRE_THROWS_AS(failing % zero, std::domain_error);
+  REQUIRE_THROWS_AS(failing / int(0), std::domain_error);
+  REQUIRE_THROWS_AS(failing % int(0), std::domain_error);
+  REQUIRE_THROWS_AS(failing /= SafeUint_t<Size>(zero), std::domain_error);
+  REQUIRE_THROWS_AS(failing /= zero, std::domain_error);
+  REQUIRE_THROWS_AS(failing %= SafeUint_t<Size>(zero), std::domain_error);
+  REQUIRE_THROWS_AS(failing %= zero, std::domain_error);
+  REQUIRE_THROWS_AS(failing /= int(0), std::domain_error);
+  REQUIRE_THROWS_AS(failing %= int(0), std::domain_error);
+  REQUIRE(failing == maximum);
+  failing.revert();
+  REQUIRE(failing == maximum);
+
+  // Negative signed divisors are rejected consistently, including when the
+  // dividend is zero, without an accidental unsigned conversion.
+  REQUIRE_THROWS_AS(SafeUint_t<Size>(maximum) / int(-2), std::domain_error);
+  REQUIRE_THROWS_AS(SafeUint_t<Size>(maximum) % int(-2), std::domain_error);
+  REQUIRE_THROWS_AS(SafeUint_t<Size>(zero) / int(-2), std::domain_error);
+  REQUIRE_THROWS_AS(SafeUint_t<Size>(zero) % int(-2), std::domain_error);
+
+  SafeUint_t<Size> negativeCompound(maximum);
+  negativeCompound.commit();
+  REQUIRE_THROWS_AS(negativeCompound /= int(-2), std::domain_error);
+  REQUIRE(negativeCompound == maximum);
+  REQUIRE_THROWS_AS(negativeCompound %= int(-2), std::domain_error);
+  REQUIRE(negativeCompound == maximum);
+  negativeCompound.revert();
+  REQUIRE(negativeCompound == maximum);
+
+  SafeUint_t<Size> negativeZeroCompound(zero);
+  negativeZeroCompound.commit();
+  REQUIRE_THROWS_AS(negativeZeroCompound /= int(-2), std::domain_error);
+  REQUIRE_THROWS_AS(negativeZeroCompound %= int(-2), std::domain_error);
+  REQUIRE(negativeZeroCompound == zero);
+
+  // Self-alias: x / x == 1 and x % x == 0 for a nonzero value.
+  SafeUint_t<Size> self(maximum);
+  self.commit();
+  self /= self;
+  REQUIRE(self == one);
+  self.revert();
+  REQUIRE(self == maximum);
+  self %= self;
+  REQUIRE(self == zero);
+}
+
+} // namespace
+
+TEST_CASE("SafeUint division and modulus zero-dividend oracle", "[unit][safevars][safeuint][safeuint-zero-dividend]") {
+  checkSafeUintDivisionOracle<8>();
+  checkSafeUintDivisionOracle<16>();
+  checkSafeUintDivisionOracle<24>();
+  checkSafeUintDivisionOracle<32>();
+  checkSafeUintDivisionOracle<40>();
+  checkSafeUintDivisionOracle<48>();
+  checkSafeUintDivisionOracle<56>();
+  checkSafeUintDivisionOracle<64>();
+  checkSafeUintDivisionOracle<72>();
+  checkSafeUintDivisionOracle<80>();
+  checkSafeUintDivisionOracle<88>();
+  checkSafeUintDivisionOracle<96>();
+  checkSafeUintDivisionOracle<104>();
+  checkSafeUintDivisionOracle<112>();
+  checkSafeUintDivisionOracle<120>();
+  checkSafeUintDivisionOracle<128>();
+  checkSafeUintDivisionOracle<136>();
+  checkSafeUintDivisionOracle<144>();
+  checkSafeUintDivisionOracle<152>();
+  checkSafeUintDivisionOracle<160>();
+  checkSafeUintDivisionOracle<168>();
+  checkSafeUintDivisionOracle<176>();
+  checkSafeUintDivisionOracle<184>();
+  checkSafeUintDivisionOracle<192>();
+  checkSafeUintDivisionOracle<200>();
+  checkSafeUintDivisionOracle<208>();
+  checkSafeUintDivisionOracle<216>();
+  checkSafeUintDivisionOracle<224>();
+  checkSafeUintDivisionOracle<232>();
+  checkSafeUintDivisionOracle<240>();
+  checkSafeUintDivisionOracle<248>();
+  checkSafeUintDivisionOracle<256>();
+}
+
+TEST_CASE("SafeUint division results are owner-detached", "[unit][safevars][safeuint][safeuint-zero-dividend]") {
+  DynamicContract owner(
+    "SafeUintDivisionOwner", Address(Utils::randBytes(20)),
+    Address(Utils::randBytes(20)), uint64_t(1)
+  );
+  SafeUint_t<32> owned(&owner, uint32_t(0));
+  SafeUint_t<32> quotient = owned / SafeUint_t<32>(uint32_t(7));
+  REQUIRE(quotient == uint32_t(0));
+  // A detached result is a plain local value: enabling registration must not
+  // consult the source contract's mutable-access state.
+  REQUIRE_NOTHROW(quotient.enableRegister());
+  quotient.commit();
+  quotient.revert();
+  REQUIRE(quotient == uint32_t(0));
+
+  SafeUint_t<32> remainder = owned % SafeUint_t<32>(uint32_t(7));
+  REQUIRE(remainder == uint32_t(0));
+  REQUIRE_NOTHROW(remainder.enableRegister());
+
+  SafeUint_t<32> compound(&owner, uint32_t(0));
+  compound.commit();
+  compound /= uint32_t(7);
+  REQUIRE(compound == uint32_t(0));
+  compound.revert();
+  REQUIRE(compound == uint32_t(0));
 }
 
