@@ -11,6 +11,7 @@ See the LICENSE.txt file in the project root for more information.
 #include <cassert>
 
 // Forward declarations.
+class ContractHost;
 class DynamicContract;
 class SafeBase;
 void registerVariableUse(DynamicContract &contract, SafeBase &variable);
@@ -39,6 +40,14 @@ class SafeBase {
     bool shouldRegister_ = false; ///< Indicates whether the variable should be registered within the contract.
 
     inline DynamicContract* getOwner() const { return this->owner_; } ///< Getter for `owner`.
+
+    /**
+     * Get the execution host currently bound to this variable's owner.
+     * Defined inline in dynamiccontract.h because it needs the complete
+     * DynamicContract type. Returns nullptr for ownerless variables.
+     * @return Pointer to the active ContractHost, or nullptr when unbound.
+     */
+    ContractHost* getActiveHost() const;
 
     /**
      * Check if the variable is registered within the contract.

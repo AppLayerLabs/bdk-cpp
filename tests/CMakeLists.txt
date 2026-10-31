@@ -71,6 +71,7 @@ if(BUILD_TESTS)
       ${CMAKE_SOURCE_DIR}/tests/unit/safevars/safebool.cpp
       ${CMAKE_SOURCE_DIR}/tests/unit/safevars/safebytes.cpp
       ${CMAKE_SOURCE_DIR}/tests/unit/safevars/safeint.cpp
+      ${CMAKE_SOURCE_DIR}/tests/unit/safevars/safemultiset.cpp
       ${CMAKE_SOURCE_DIR}/tests/unit/safevars/safestring.cpp
       ${CMAKE_SOURCE_DIR}/tests/unit/safevars/safetuple.cpp
       ${CMAKE_SOURCE_DIR}/tests/unit/safevars/safeuint.cpp

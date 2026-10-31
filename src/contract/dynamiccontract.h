@@ -11,6 +11,7 @@ See the LICENSE.txt file in the project root for more information.
 #include "../utils/evmcconv.h" // getFunctor, getFunctionArgs
 
 #include "contracthost.h" // contractmanager.h -> contract.h, ...utils/utils.h,safehash.h
+#include "variables/safebase.h" // SafeBase::getActiveHost (defined at the end of this header)
 #include <boost/unordered/unordered_flat_set.hpp>
 
 
@@ -113,6 +114,14 @@ class DynamicContract : public BaseContract {
       requireMutableBoundContext();
       if (host_ != nullptr) host_->context().requireMutable();
     }
+
+    /**
+     * Get the execution host currently bound to this contract.
+     * Used by safe variables to verify that a cross-variable operation stays
+     * within a single active execution host.
+     * @return Pointer to the active ContractHost, or nullptr when unbound.
+     */
+    ContractHost* getHost() const { return this->host_; }
 
     template<typename F> decltype(auto) withHost(ContractHost* host, F&& call) const {
       PointerNullifier nullifier(this->host_, this->nullifiable_);
@@ -646,5 +655,14 @@ class DynamicContract : public BaseContract {
      */
     friend void registerVariableUse(DynamicContract& contract, SafeBase& variable);
 };
+
+/**
+ * Resolve the active execution host of this variable's owner.
+ * Ownerless variables (locals and copies) have no host, so they are never
+ * treated as an incompatible cross-host operand.
+ */
+inline ContractHost* SafeBase::getActiveHost() const {
+  return this->owner_ == nullptr ? nullptr : this->owner_->getHost();
+}
 
 #endif // DYNAMICCONTRACT_H

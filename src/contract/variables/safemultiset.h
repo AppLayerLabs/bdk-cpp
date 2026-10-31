@@ -12,6 +12,8 @@ See the LICENSE.txt file in the project root for more information.
 #include <set>
 #include <utility>
 #include "safebase.h"
+#include "../dynamiccontract.h" // SafeBase::getActiveHost, DynamicContract::getHost
+#include "../../utils/dynamicexception.h"
 
 // TODO: missing functions (not sure if necessary):
 // merge, equal_range, operator==, operator<=>
@@ -177,10 +179,36 @@ n     */
 
     /**
      * Swap elements with another set. Swaps only elements from the TEMPORARY sets.
+     * Self-swap is an explicit no-op. For distinct operands, both must share the
+     * same active execution host; the host precondition is checked before either
+     * operand is marked used or mutated, so an incompatible-host attempt leaves
+     * both live values and journals untouched. Registration viability is also
+     * resolved up front: an operand that would have to enroll into a journal but
+     * has no active host fails closed before either operand is enrolled, so a
+     * first/second enrollment failure cannot leave a one-sided journal entry.
      * @param other The set to swap with.
+     * @throw DynamicException if both operands are bound to different hosts, or
+     *        if either operand needs registration but has no active host.
      */
     void swap(SafeMultiSet& other) {
+      if (this == &other) return; // Self-swap is an explicit no-op.
       this->requireMutableAccess(); other.requireMutableAccess();
+      ContractHost* thisHost = this->getActiveHost();
+      ContractHost* otherHost = other.getActiveHost();
+      if (thisHost != nullptr && otherHost != nullptr && thisHost != otherHost) {
+        throw DynamicException(
+          "SafeMultiSet::swap requires both operands to share the same active execution host"
+        );
+      }
+      const bool thisCannotEnroll =
+        thisHost == nullptr && this->getOwner() != nullptr && this->shouldRegister_;
+      const bool otherCannotEnroll =
+        otherHost == nullptr && other.getOwner() != nullptr && other.shouldRegister_;
+      if (thisCannotEnroll || otherCannotEnroll) {
+        throw DynamicException(
+          "SafeMultiSet::swap cannot enroll an operand without an active execution host"
+        );
+      }
       this->markAsUsed(); other.markAsUsed(); this->value_.swap(other.value_);
     }
 
