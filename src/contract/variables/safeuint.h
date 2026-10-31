@@ -423,6 +423,7 @@ template <int Size> class SafeUint_t : public SafeBase {
      * @param other The integer to assign.
      * @return A reference to this SafeUint_t.
      * @throw std::domain_error if a negative value is assigned.
+     * @throw std::overflow_error if a nonnegative value does not fit the uint_t width.
      */
     inline SafeUint_t<Size>& operator=(const SafeUint_t<Size>& other) {
       markAsUsed(); this->value_ = other.value_; return *this;
@@ -432,6 +433,11 @@ template <int Size> class SafeUint_t : public SafeBase {
     }
     inline SafeUint_t<Size>& operator=(const int& other) {
       if (other < 0) throw std::domain_error("Cannot assign negative value to SafeUint_t");
+      // A nonnegative int can still exceed a narrow uint_t. Reject before any
+      // enrollment or mutation so current and prior values stay intact.
+      if (boost::multiprecision::cpp_int(other) > boost::multiprecision::cpp_int(std::numeric_limits<uint_t>::max())) {
+        throw std::overflow_error("Cannot assign out-of-range value to SafeUint_t");
+      }
       markAsUsed(); this->value_ = static_cast<uint_t>(other); return *this;
     }
     ///@}

@@ -1514,3 +1514,184 @@ TEST_CASE("SafeUint division results are owner-detached", "[unit][safevars][safe
   REQUIRE(compound == uint32_t(0));
 }
 
+namespace {
+
+using boost::multiprecision::cpp_int;
+
+// Exposes the protected enrollment flag so the oracle can prove that a rejected
+// assignment never registers the field with its owner.
+template <int Size> struct InspectableSafeUint : SafeUint_t<Size> {
+  using SafeUint_t<Size>::SafeUint_t;
+  using SafeUint_t<Size>::operator=;
+  bool registeredForTest() const { return this->isRegistered(); }
+};
+
+// Independent unbounded oracle: representability is decided with cpp_int against
+// the exact numeric_limits range of the underlying type instead of duplicating
+// the assignment guard.
+template <typename T>
+bool oracleIntAssignmentFits(int value) {
+  if (value < 0) return false;
+  return cpp_int(value) <= cpp_int(std::numeric_limits<T>::max());
+}
+
+template <int Size>
+void checkSafeUintIntAssignmentRange() {
+  using T = typename UnderlyingType<Size>::type;
+  const T zero = T(0);
+  const T three = T(3);
+  const T seven = T(7);
+  const T maximum = std::numeric_limits<T>::max();
+
+  // Detached fixture: every int candidate either stores its exact value or is
+  // rejected before the current and prior values change.
+  const int candidates[] = {0, 1, 3, 7, std::numeric_limits<int>::max()};
+  for (const int candidate : candidates) {
+    InspectableSafeUint<Size> val(seven);
+    val.commit();
+    if (oracleIntAssignmentFits<T>(candidate)) {
+      SafeUint_t<Size>& returned = (val = candidate);
+      REQUIRE(&returned == static_cast<SafeUint_t<Size>*>(&val));
+      REQUIRE(val == static_cast<T>(candidate));
+      val.commit();
+      REQUIRE(val == static_cast<T>(candidate));
+      val.revert();
+      REQUIRE(val == static_cast<T>(candidate));
+    } else {
+      REQUIRE_THROWS_AS(val = candidate, std::overflow_error);
+      REQUIRE(val == seven);
+      REQUIRE_FALSE(val.registeredForTest());
+      val.revert();
+      REQUIRE(val == seven);
+    }
+  }
+
+  // Zero and the exact maximum assign normally at every width where an int can
+  // represent the maximum; one past the maximum rejects without truncation.
+  if (cpp_int(maximum) <= cpp_int(std::numeric_limits<int>::max())) {
+    const int exactMaximum = static_cast<int>(maximum);
+    InspectableSafeUint<Size> exact(zero);
+    exact.commit();
+    exact = exactMaximum;
+    REQUIRE(exact == maximum);
+    exact.commit();
+    REQUIRE(exact == maximum);
+
+    if (cpp_int(exactMaximum) + 1 <= cpp_int(std::numeric_limits<int>::max())) {
+      const int tooLarge = exactMaximum + 1;
+      REQUIRE_FALSE(oracleIntAssignmentFits<T>(tooLarge));
+      InspectableSafeUint<Size> rejected(maximum);
+      rejected.commit();
+      REQUIRE_THROWS_AS(rejected = tooLarge, std::overflow_error);
+      REQUIRE(rejected == maximum);
+      REQUIRE_FALSE(rejected.registeredForTest());
+      rejected.revert();
+      REQUIRE(rejected == maximum);
+    }
+  }
+
+  // A failed assignment after a prior valid write leaves the committed value
+  // intact and does not enroll the field.
+  if (cpp_int(maximum) < cpp_int(std::numeric_limits<int>::max())) {
+    const int tooLarge = static_cast<int>(maximum) + 1;
+    InspectableSafeUint<Size> prior(zero);
+    prior.commit();
+    prior = int(3);
+    prior.commit();
+    REQUIRE(prior == three);
+    REQUIRE_THROWS_AS(prior = tooLarge, std::overflow_error);
+    REQUIRE(prior == three);
+    REQUIRE_FALSE(prior.registeredForTest());
+    prior.revert();
+    REQUIRE(prior == three);
+  }
+
+  // Negative int remains rejected by the pre-existing sign guard.
+  InspectableSafeUint<Size> negative(seven);
+  negative.commit();
+  REQUIRE_THROWS_AS(negative = int(-1), std::domain_error);
+  REQUIRE(negative == seven);
+  REQUIRE_FALSE(negative.registeredForTest());
+  negative.revert();
+  REQUIRE(negative == seven);
+
+  // Full-width uint_t assignment stays exact for every width.
+  InspectableSafeUint<Size> fullWidth(zero);
+  fullWidth.commit();
+  fullWidth = maximum;
+  REQUIRE(fullWidth == maximum);
+  fullWidth.commit();
+  REQUIRE(fullWidth == maximum);
+  fullWidth.revert();
+  REQUIRE(fullWidth == maximum);
+}
+
+} // namespace
+
+TEST_CASE("SafeUint int assignment range is rejected before enrollment", "[unit][safevars][safeuint][safeuint-int-assign-range]") {
+  checkSafeUintIntAssignmentRange<8>();
+  checkSafeUintIntAssignmentRange<16>();
+  checkSafeUintIntAssignmentRange<24>();
+  checkSafeUintIntAssignmentRange<32>();
+  checkSafeUintIntAssignmentRange<40>();
+  checkSafeUintIntAssignmentRange<48>();
+  checkSafeUintIntAssignmentRange<56>();
+  checkSafeUintIntAssignmentRange<64>();
+  checkSafeUintIntAssignmentRange<72>();
+  checkSafeUintIntAssignmentRange<80>();
+  checkSafeUintIntAssignmentRange<88>();
+  checkSafeUintIntAssignmentRange<96>();
+  checkSafeUintIntAssignmentRange<104>();
+  checkSafeUintIntAssignmentRange<112>();
+  checkSafeUintIntAssignmentRange<120>();
+  checkSafeUintIntAssignmentRange<128>();
+  checkSafeUintIntAssignmentRange<136>();
+  checkSafeUintIntAssignmentRange<144>();
+  checkSafeUintIntAssignmentRange<152>();
+  checkSafeUintIntAssignmentRange<160>();
+  checkSafeUintIntAssignmentRange<168>();
+  checkSafeUintIntAssignmentRange<176>();
+  checkSafeUintIntAssignmentRange<184>();
+  checkSafeUintIntAssignmentRange<192>();
+  checkSafeUintIntAssignmentRange<200>();
+  checkSafeUintIntAssignmentRange<208>();
+  checkSafeUintIntAssignmentRange<216>();
+  checkSafeUintIntAssignmentRange<224>();
+  checkSafeUintIntAssignmentRange<232>();
+  checkSafeUintIntAssignmentRange<240>();
+  checkSafeUintIntAssignmentRange<248>();
+  checkSafeUintIntAssignmentRange<256>();
+
+  // Owner-backed fixture: rejection must not consult or enroll the field.
+  DynamicContract owner8(
+    "SafeUintIntAssignOwner8", Address(Utils::randBytes(20)),
+    Address(Utils::randBytes(20)), uint64_t(1)
+  );
+  InspectableSafeUint<8> owned8(&owner8, uint8_t(7));
+  REQUIRE(owned8 == uint8_t(7));
+  REQUIRE_FALSE(owned8.registeredForTest());
+  REQUIRE_THROWS_AS(owned8 = int(256), std::overflow_error);
+  REQUIRE(owned8 == uint8_t(7));
+  REQUIRE_FALSE(owned8.registeredForTest());
+
+  DynamicContract owner16(
+    "SafeUintIntAssignOwner16", Address(Utils::randBytes(20)),
+    Address(Utils::randBytes(20)), uint64_t(1)
+  );
+  InspectableSafeUint<16> owned16(&owner16, uint16_t(9));
+  REQUIRE(owned16 == uint16_t(9));
+  REQUIRE_FALSE(owned16.registeredForTest());
+  REQUIRE_THROWS_AS(owned16 = int(65536), std::overflow_error);
+  REQUIRE(owned16 == uint16_t(9));
+  REQUIRE_FALSE(owned16.registeredForTest());
+
+  DynamicContract owner32(
+    "SafeUintIntAssignOwner32", Address(Utils::randBytes(20)),
+    Address(Utils::randBytes(20)), uint64_t(1)
+  );
+  InspectableSafeUint<32> owned32(&owner32, uint32_t(5));
+  REQUIRE_THROWS_AS(owned32 = int(-1), std::domain_error);
+  REQUIRE(owned32 == uint32_t(5));
+  REQUIRE_FALSE(owned32.registeredForTest());
+}
+
