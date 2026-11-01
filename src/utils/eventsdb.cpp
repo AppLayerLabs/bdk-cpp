@@ -1,5 +1,7 @@
 #include "eventsdb.h"
 #include <sstream>
+#include <stdexcept>
+#include <string_view>
 
 namespace {
 
@@ -12,6 +14,43 @@ T blobTo(const void *data) {
 
 Bytes blobToBytes(const void *data, const size_t size) {
   return Bytes(reinterpret_cast<const Byte*>(data), reinterpret_cast<const Byte*>(data) + size);
+}
+
+/**
+ * Reject a persisted event row whose fixed-width column does not have the
+ * exact width required by its in-memory type. The error carries the SQLite
+ * rowid and column name so a corrupt local row can be located without
+ * decoding it. This is a controlled rejection, never a sanitizer crash.
+ */
+[[noreturn]] void throwMalformedEventColumn(
+  const int64_t rowId, const std::string_view column, const size_t expected, const size_t actual
+) {
+  std::ostringstream message;
+  message << "EventsDB: malformed event rowid " << rowId << " column '" << column
+          << "': expected " << expected << " bytes but found " << actual;
+  throw std::runtime_error(message.str());
+}
+
+/**
+ * Reject a non-null topic that follows an already-null topic. Topics are
+ * persisted contiguously from topic_0, so a hole followed by data means the
+ * row is malformed and must not be published with silently truncated topics.
+ */
+[[noreturn]] void throwNonContiguousTopic(
+  const int64_t rowId, const std::string& column, const size_t actual
+) {
+  std::ostringstream message;
+  message << "EventsDB: malformed event rowid " << rowId << " column '" << column
+          << "': non-null topic after null topic (" << actual << " bytes)";
+  throw std::runtime_error(message.str());
+}
+
+/// Require an exactly sized non-null blob before any fixed-size copy.
+void requireColumnWidth(
+  const SQLite::Column& column, const size_t expected, const std::string_view name, const int64_t rowId
+) {
+  const size_t actual = column.isNull() ? 0 : static_cast<size_t>(column.getBytes());
+  if (actual != expected) throwMalformedEventColumn(rowId, name, expected, actual);
 }
 
 std::vector<Hash> blobToTopics(const void *data, const size_t size) {
@@ -103,7 +142,7 @@ void EventsDB::putEvent(const Event &event) {
 
 std::vector<Event> EventsDB::getEvents(const EventsDB::Filters& filters, const int64_t& limit) const {
   std::stringstream query; // Print current clock wall with millisecond precision
-  query << "SELECT address, event_index, block_number, block_hash, tx_index,"
+  query << "SELECT rowid, address, event_index, block_number, block_hash, tx_index,"
            "       tx_hash, data, topic_0, topic_1, topic_2, topic_3"
            "  FROM events";
   // decide which single index to force, in priority order:
@@ -194,25 +233,50 @@ std::vector<Event> EventsDB::getEvents(const EventsDB::Filters& filters, const i
 
   std::vector<Event> events;
   while (statement.executeStep()) {
-    auto address = blobTo<Address>(statement.getColumn(0).getBlob());
-    auto eventIndex = statement.getColumn(1).getUInt();
-    auto blockNumber = statement.getColumn(2).getUInt();
-    auto blockHash = blobTo<Hash>(statement.getColumn(3).getBlob());
-    auto txIndex = statement.getColumn(4).getUInt();
-    auto txHash = blobTo<Hash>(statement.getColumn(5).getBlob());
-    auto data = blobToBytes(statement.getColumn(6).getBlob(), statement.getColumn(6).getBytes());
+    // Column 0 is the SQLite rowid, used only to locate a malformed row.
+    const int64_t rowId = statement.getColumn(0).getInt64();
+
+    // Validate every fixed-width blob before copying it into a fixed-size type.
+    // Nothing is appended to `events` unless the whole row is well formed.
+    requireColumnWidth(statement.getColumn(1), Address().size(), "address", rowId);
+    const auto eventIndex = statement.getColumn(2).getUInt();
+    const auto blockNumber = statement.getColumn(3).getUInt();
+    requireColumnWidth(statement.getColumn(4), Hash().size(), "block_hash", rowId);
+    const auto txIndex = statement.getColumn(5).getUInt();
+    requireColumnWidth(statement.getColumn(6), Hash().size(), "tx_hash", rowId);
+
+    auto address = blobTo<Address>(statement.getColumn(1).getBlob());
+    auto blockHash = blobTo<Hash>(statement.getColumn(4).getBlob());
+    auto txHash = blobTo<Hash>(statement.getColumn(6).getBlob());
+
+    Bytes data;
+    if (!statement.getColumn(7).isNull()) {
+      const auto dataSize = static_cast<size_t>(statement.getColumn(7).getBytes());
+      if (dataSize > 0) {
+        data = blobToBytes(statement.getColumn(7).getBlob(), dataSize);
+      }
+    }
 
     std::vector<Hash> topics;
+    bool sawNullTopic = false;
 
-    for (int i = 7; i < 11; i++) {
+    for (int i = 8; i < 12; i++) {
       auto column = statement.getColumn(i);
+      const std::string topicName = "topic_" + std::to_string(i - 8);
 
       if (column.isNull()) {
-        break;
+        sawNullTopic = true;
+        continue;
       }
 
+      if (sawNullTopic) {
+        throwNonContiguousTopic(rowId, topicName, static_cast<size_t>(column.getBytes()));
+      }
+
+      requireColumnWidth(column, Hash().size(), topicName, rowId);
+
       Hash& topic = topics.emplace_back();
-      std::memcpy(topic.data(), column.getBlob(), column.getBytes());
+      std::memcpy(topic.data(), column.getBlob(), topic.size());
     }
 
     events.emplace_back(Event(eventIndex, txHash, txIndex, blockHash, blockNumber, address, std::move(data), std::move(topics), false));
