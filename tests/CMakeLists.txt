@@ -10,6 +10,14 @@ if(BUILD_TESTS)
     ${CMAKE_SOURCE_DIR}/tests/contract/precompiles.cpp
   )
 
+  # Pick up every regression test file by itself, so a new test does not
+  # need a change in this file. The naming and tag convention is described
+  # in tests/regression/README.md; the glob is restricted to *.cpp so stray
+  # files cannot be picked up, and CONFIGURE_DEPENDS re-globs on re-configure.
+  file(GLOB REGRESSION_TESTS CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/tests/regression/*.cpp)
+  list(SORT REGRESSION_TESTS)
+  list(APPEND TESTS_SOURCES ${REGRESSION_TESTS})
+
   list(APPEND TESTS_SOURCES
     ${CMAKE_SOURCE_DIR}/tests/unit/contract/abi.cpp
     ${CMAKE_SOURCE_DIR}/tests/unit/contract/contractabigenerator.cpp
