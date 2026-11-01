@@ -299,6 +299,11 @@ void OrderBook::evaluateMarketBidOrder(Order&& bidOrder)
     // compute the tokens amount and how much must be transfer (temporary variables)
     uint256_t tokenAmount = std::min(askTokenAmount, ((bidTokensToBePaid * 10000) / askTokenPrice));
     uint256_t tokensToBePaid = this->tokensToBePaid(tokenAmount, askTokenPrice);
+    // Commit the fill against the stable identity before any external call. A
+    // token callback can re-enter delAskLimitOrder for this identity; if the
+    // order were still resting here the callback could refund the same escrow
+    // that is about to be paid out (double payment / custody leak).
+    this->consumeAskOrder(matchAskId, tokenAmount);
     // transfer the tokens to the contract
     this->transferToContract(this->addressAssetB_.get(), tokensToBePaid);
     // executes the order, transfer the tokens from ask owner to bid owner
@@ -309,8 +314,6 @@ void OrderBook::evaluateMarketBidOrder(Order&& bidOrder)
     bidTokenAmount -= tokenAmount;
     // update the current price
     this->updateLastPrice(askTokenPrice);
-    // relookup by stable identity and reduce/erase exactly that order
-    this->consumeAskOrder(matchAskId, tokenAmount);
   }
   // update spread and mid price
   this->updateSpreadAndMidPrice();
@@ -334,14 +337,15 @@ void OrderBook::evaluateBidOrder(Order&& bidOrder)
     // compute the aTokens and bTokens to be transfered
     uint256_t tokenAmount = std::min(askTokenAmount, bidTokenAmount);
     uint256_t tokensToBePaid = this->tokensToBePaid(tokenAmount, askTokenPrice);
+    // Commit the fill against the stable identity before any external call so a
+    // re-entrant cancellation cannot refund escrow that is already being paid.
+    this->consumeAskOrder(matchAskId, tokenAmount);
     // executes the order, transfer the tokens from ask owner to bid owner
     this->executeOrder(askOwner, bidOwner, tokensToBePaid, tokenAmount);
     // update amount information
     bidTokenAmount -= tokenAmount;
     // update the current price
     this->updateLastPrice(askTokenPrice);
-    // relookup by stable identity and reduce/erase exactly that order
-    this->consumeAskOrder(matchAskId, tokenAmount);
   }
   // handle the bid order that was not filled (remainder)
   if (bidTokenAmount > 0) {
@@ -369,14 +373,15 @@ void OrderBook::evaluateAskOrder(Order&& askOrder)
     // compute the asset and token amount
     uint256_t tokenAmount = std::min(askTokenAmount, bidTokenAmount);
     uint256_t tokensToBePaid = this->tokensToBePaid(tokenAmount, bidTokenPrice);
+    // Commit the fill against the stable identity before any external call so a
+    // re-entrant cancellation cannot refund escrow that is already being paid.
+    this->consumeBidOrder(matchBidId, tokenAmount);
     // executes the order, transfer the tokens from ask owner to bid owner
     this->executeOrder(askOwner, bidOwner, tokensToBePaid, tokenAmount);
     // update order asset amounts
     askTokenAmount -= tokenAmount;
     // update the current price
     this->updateLastPrice(bidTokenPrice);
-    // relookup by stable identity and reduce/erase exactly that order
-    this->consumeBidOrder(matchBidId, tokenAmount);
   }
   // handle the ask order that was not filled (remainder)
   if (askTokenAmount > 0) {
@@ -456,24 +461,27 @@ void OrderBook::addBidLimitOrder(const uint256_t& tokenAmount,
 
 void OrderBook::delBidLimitOrder(const uint256_t& id)
 {
-  this->bids_.erase_if([&id, this](const Order& bidOrder) {
-    auto const& bidId = std::get<0>(bidOrder);
-    if (bidId != id) {
-      return false;
-    }
-    auto const& bidOwner = std::get<2>(bidOrder);
-    auto const& bidTokenAmount = std::get<3>(bidOrder);
-    auto const& bidTokenPrice = std::get<4>(bidOrder);
-    if (bidOwner != this->getCaller()) {
-      throw std::runtime_error("OrderBook::delBidLimitOrder: INVALID_OWNER");
-    }
-    uint256_t tokenAmount = this->tokensToBePaid(bidTokenAmount, bidTokenPrice);
-    this->callContractFunction(this->addressAssetB_.get(),
-                               &ERC20::transfer,
-                               bidOwner,
-                               tokenAmount);
-    return true;
-  });
+  // Resolve the order by its stable identity and copy out every value needed
+  // before any external call. Holding a reference or iterator into bids_ across
+  // the ERC20 transfer below is unsafe: a reentrant callback can erase the
+  // element the reference points at.
+  const std::optional<Order> bidOrder = this->findBidOrderById(id);
+  if (!bidOrder.has_value()) {
+    return;
+  }
+  const Address bidOwner = std::get<2>(*bidOrder);
+  if (bidOwner != this->getCaller()) {
+    throw std::runtime_error("OrderBook::delBidLimitOrder: INVALID_OWNER");
+  }
+  const uint256_t tokenAmount = this->tokensToBePaid(std::get<3>(*bidOrder),
+                                                     std::get<4>(*bidOrder));
+  // Erase the identity before the external transfer so a nested cancellation
+  // observes no matching order and cannot refund the same escrow twice.
+  this->eraseBidOrderById(id);
+  this->callContractFunction(this->addressAssetB_.get(),
+                             &ERC20::transfer,
+                             bidOwner,
+                             tokenAmount);
 }
 
 // you can sell for the limit value that you want, but
@@ -515,22 +523,26 @@ void OrderBook::addAskLimitOrder(const uint256_t& tokenAmount,
 
 void OrderBook::delAskLimitOrder(const uint256_t& id)
 {
-  this->asks_.erase_if([&id, this](const Order& askOrder) {
-    auto const& askId = std::get<0>(askOrder);
-    if (askId != id) {
-      return false;
-    }
-    auto const& askOwner = std::get<2>(askOrder);
-    auto const& askTokenAmount = std::get<3>(askOrder);
-    if (askOwner != this->getCaller()) {
-      throw std::runtime_error("OrderBook::delAskLimitOrder: INVALID_OWNER");
-    }
-    this->callContractFunction(this->addressAssetA_.get(),
-                               &ERC20::transfer,
-                               askOwner,
-                               this->tokensLot(askTokenAmount));
-    return true;
-  });
+  // Resolve the order by its stable identity and copy out every value needed
+  // before any external call. Holding a reference or iterator into asks_ across
+  // the ERC20 transfer below is unsafe: a reentrant callback can erase the
+  // element the reference points at.
+  const std::optional<Order> askOrder = this->findAskOrderById(id);
+  if (!askOrder.has_value()) {
+    return;
+  }
+  const Address askOwner = std::get<2>(*askOrder);
+  if (askOwner != this->getCaller()) {
+    throw std::runtime_error("OrderBook::delAskLimitOrder: INVALID_OWNER");
+  }
+  const uint256_t tokenAmount = this->tokensLot(std::get<3>(*askOrder));
+  // Erase the identity before the external transfer so a nested cancellation
+  // observes no matching order and cannot refund the same escrow twice.
+  this->eraseAskOrderById(id);
+  this->callContractFunction(this->addressAssetA_.get(),
+                             &ERC20::transfer,
+                             askOwner,
+                             tokenAmount);
 }
 
 void OrderBook::addAskMarketOrder(const uint256_t& tokenAmount,

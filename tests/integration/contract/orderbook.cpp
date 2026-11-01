@@ -1436,4 +1436,559 @@ namespace TORDERBOOK {
     requireEmpty(sdk.callViewFunction(orderBook, &OrderBook::getFirstBid),
                  sdk.callViewFunction(orderBook, &OrderBook::getFirstAsk));
   }
+
+  namespace {
+    /// Minimal EVM assembler for the callback-lifetime oracle. Jump targets are
+    /// resolved after the runtime is emitted, so changing a handler cannot
+    /// leave a stale hard-coded offset behind.
+    class CallbackMockAsm {
+     public:
+      void op(const uint8_t byte) { code_.push_back(byte); }
+      void push1(const uint8_t value) { op(0x60); op(value); }
+      void push4(const uint32_t value) {
+        op(0x63);
+        op(static_cast<uint8_t>((value >> 24) & 0xff));
+        op(static_cast<uint8_t>((value >> 16) & 0xff));
+        op(static_cast<uint8_t>((value >> 8) & 0xff));
+        op(static_cast<uint8_t>(value & 0xff));
+      }
+      void push2(const std::string& label) {
+        op(0x61);
+        jumpFixups_.emplace_back(code_.size(), label);
+        op(0x00);
+        op(0x00);
+      }
+      void push32(const std::string& word) {
+        if (word.size() != 64) throw std::runtime_error("CallbackMockAsm: bad word");
+        op(0x7f);
+        for (size_t i = 0; i < word.size(); i += 2) {
+          code_.push_back(static_cast<uint8_t>(std::stoi(word.substr(i, 2), nullptr, 16)));
+        }
+      }
+      /// Emit a real JUMPDEST and record its offset. Jumping to a label that
+      /// does not start with 0x5b aborts the frame with an invalid jump, which
+      /// would make the whole oracle fail before any book code runs.
+      void label(const std::string& name) {
+        op(0x5b);
+        labels_.emplace_back(name, code_.size() - 1);
+      }
+      Bytes assemble() const {
+        Bytes out = code_;
+        for (const auto& fixup : jumpFixups_) {
+          size_t destination = 0;
+          bool found = false;
+          for (const auto& label : labels_) {
+            if (label.first == fixup.second) {
+              destination = label.second;
+              found = true;
+              break;
+            }
+          }
+          if (not found or destination > 0xffff) {
+            throw std::runtime_error("CallbackMockAsm: unresolved label");
+          }
+          out[fixup.first] = static_cast<uint8_t>((destination >> 8) & 0xff);
+          out[fixup.first + 1] = static_cast<uint8_t>(destination & 0xff);
+        }
+        return out;
+      }
+     private:
+      Bytes code_;
+      std::vector<std::pair<size_t, std::string>> jumpFixups_;
+      std::vector<std::pair<std::string, size_t>> labels_;
+    };
+
+    std::string callbackMockHex(const Bytes& bytes) {
+      static const char* digits = "0123456789abcdef";
+      std::string out;
+      out.reserve(bytes.size() * 2);
+      for (const uint8_t byte : bytes) {
+        out.push_back(digits[(byte >> 4) & 0x0f]);
+        out.push_back(digits[byte & 0x0f]);
+      }
+      return out;
+    }
+
+    uint32_t selectorValue(const Bytes& calldata) {
+      if (calldata.size() < 4) throw std::runtime_error("selectorValue: short calldata");
+      return (static_cast<uint32_t>(calldata[0]) << 24) |
+             (static_cast<uint32_t>(calldata[1]) << 16) |
+             (static_cast<uint32_t>(calldata[2]) << 8) |
+             static_cast<uint32_t>(calldata[3]);
+    }
+
+    std::string selectorWordHex(const Bytes& calldata) {
+      static const char* digits = "0123456789abcdef";
+      if (calldata.size() < 4) throw std::runtime_error("selectorWordHex: short calldata");
+      std::string word;
+      word.reserve(64);
+      for (size_t i = 0; i < 4; ++i) {
+        word.push_back(digits[(calldata[i] >> 4) & 0x0f]);
+        word.push_back(digits[calldata[i] & 0x0f]);
+      }
+      word.append(56, '0');
+      return word;
+    }
+
+    /// Wrap runtime code in the standard init preamble that returns it as the
+    /// deployed contract code.
+    std::string deployableCallbackMock(const Bytes& runtime) {
+      if (runtime.size() > 0xffff) throw std::runtime_error("callback mock: runtime too large");
+      Bytes init;
+      init.push_back(0x61);
+      init.push_back(static_cast<uint8_t>((runtime.size() >> 8) & 0xff));
+      init.push_back(static_cast<uint8_t>(runtime.size() & 0xff));
+      init.push_back(0x60); init.push_back(0x0e);  // runtime starts at offset 14
+      init.push_back(0x60); init.push_back(0x00);
+      init.push_back(0x39);                        // CODECOPY
+      init.push_back(0x61);
+      init.push_back(static_cast<uint8_t>((runtime.size() >> 8) & 0xff));
+      init.push_back(static_cast<uint8_t>(runtime.size() & 0xff));
+      init.push_back(0x60); init.push_back(0x00);
+      init.push_back(0xf3);                        // RETURN
+      init.insert(init.end(), runtime.begin(), runtime.end());
+      return "0x" + callbackMockHex(init);
+    }
+  }
+
+  TEST_CASE("OrderBook cancellation callback lifetime",
+            "[contract][orderbook][callback-lifetime]") {
+    const std::string dumpPath = testDumpPath + "/testOrderBookCallbackLifetime";
+    TestAccount caller = TestAccount::newRandomAccount();
+    std::vector<TestAccount> participants = { caller };
+    SDKTestSuite sdk = SDKTestSuite::createNewEnvironment(dumpPath, participants);
+
+    Address tokenB = sdk.deployContract<ERC20>(std::string("B_Token"), std::string("TKN_B"),
+                                               uint8_t(18), uint256_t("10000000000000000000000"));
+
+    const Bytes addSelector = encodeCallData("add", Address());
+    const Bytes cancelSelector = encodeCallData("cancel", uint256_t(0));
+    const Bytes addAskSelector =
+      encodeCallData("addAskLimitOrder", uint256_t(0), uint256_t(0));
+    const Bytes delAskSelector = encodeCallData("delAskLimitOrder", uint256_t(0));
+
+    CallbackMockAsm mock;
+    // selector = calldata[0..3]
+    mock.push1(0x00); mock.op(0x35); mock.push1(0xe0); mock.op(0x1c);
+    mock.op(0x80); mock.push4(0x70a08231u); mock.op(0x14);
+    mock.push2("balance"); mock.op(0x57);
+    mock.op(0x80); mock.push4(0xa9059cbbu); mock.op(0x14);
+    mock.push2("transfer"); mock.op(0x57);
+    mock.op(0x80); mock.push4(0x23b872ddu); mock.op(0x14);
+    mock.push2("transferFrom"); mock.op(0x57);
+    mock.op(0x80); mock.push4(0x313ce567u); mock.op(0x14);
+    mock.push2("decimals"); mock.op(0x57);
+    mock.op(0x80); mock.push4(selectorValue(addSelector)); mock.op(0x14);
+    mock.push2("add"); mock.op(0x57);
+    mock.op(0x80); mock.push4(selectorValue(cancelSelector)); mock.op(0x14);
+    mock.push2("cancel"); mock.op(0x57);
+    // fallback: return a zero word
+    mock.push1(0x00); mock.push1(0x00); mock.op(0x52);
+    mock.push1(0x20); mock.push1(0x00); mock.op(0xf3);
+
+    // balanceOf(book) reports the transfer counter; every other account gets a
+    // balance large enough to pass the escrow precondition.
+    mock.label("balance");
+    mock.push1(0x04); mock.op(0x35);
+    mock.push1(0x01); mock.op(0x54);
+    mock.op(0x14); mock.push2("balance_book"); mock.op(0x57);
+    mock.push32(std::string("01") + std::string(62, '0'));
+    mock.push1(0x00); mock.op(0x52);
+    mock.push1(0x20); mock.push1(0x00); mock.op(0xf3);
+    mock.label("balance_book");
+    mock.push1(0x00); mock.op(0x54);
+    mock.push1(0x00); mock.op(0x52);
+    mock.push1(0x20); mock.push1(0x00); mock.op(0xf3);
+
+    // transfer increments the counter and re-enters the book on the first call.
+    mock.label("transfer");
+    mock.push1(0x00); mock.op(0x54); mock.push1(0x01); mock.op(0x01);
+    mock.push1(0x00); mock.op(0x55);
+    mock.push1(0x00); mock.op(0x54); mock.push1(0x01); mock.op(0x14);
+    mock.push2("reenter"); mock.op(0x57);
+    mock.push1(0x01); mock.push1(0x00); mock.op(0x52);
+    mock.push1(0x20); mock.push1(0x00); mock.op(0xf3);
+
+    // reenter: book.delAskLimitOrder(slot2), ignoring the nested result.
+    mock.label("reenter");
+    mock.push32(selectorWordHex(delAskSelector));
+    mock.push1(0x00); mock.op(0x52);
+    mock.push1(0x02); mock.op(0x54); mock.push1(0x04); mock.op(0x52);
+    mock.push1(0x00); mock.push1(0x00); mock.push1(0x24); mock.push1(0x00);
+    mock.push1(0x00); mock.push1(0x01); mock.op(0x54); mock.op(0x5a); mock.op(0xf1);
+    mock.op(0x50);
+    mock.push1(0x01); mock.push1(0x00); mock.op(0x52);
+    mock.push1(0x20); mock.push1(0x00); mock.op(0xf3);
+
+    mock.label("transferFrom");
+    mock.push1(0x01); mock.push1(0x00); mock.op(0x52);
+    mock.push1(0x20); mock.push1(0x00); mock.op(0xf3);
+
+    mock.label("decimals");
+    mock.push1(0x12); mock.push1(0x00); mock.op(0x52);
+    mock.push1(0x20); mock.push1(0x00); mock.op(0xf3);
+
+    // add(book): remember the book and create one ask owned by this mock.
+    mock.label("add");
+    mock.push1(0x04); mock.op(0x35); mock.push1(0x01); mock.op(0x55);
+    mock.push1(0x00); mock.push1(0x00); mock.op(0x55);
+    mock.push32(selectorWordHex(addAskSelector));
+    mock.push1(0x00); mock.op(0x52);
+    mock.push1(0x64); mock.push1(0x04); mock.op(0x52);   // amount = 100
+    mock.push1(0x14); mock.push1(0x24); mock.op(0x52);   // price = 20
+    mock.push1(0x00); mock.push1(0x00); mock.push1(0x44); mock.push1(0x00);
+    mock.push1(0x00); mock.push1(0x01); mock.op(0x54); mock.op(0x5a); mock.op(0xf1);
+    mock.op(0x50);
+    mock.push1(0x01); mock.push1(0x00); mock.op(0x52);
+    mock.push1(0x20); mock.push1(0x00); mock.op(0xf3);
+
+    // cancel(id): ask the book to cancel the supplied identity.
+    mock.label("cancel");
+    mock.push32(selectorWordHex(delAskSelector));
+    mock.push1(0x00); mock.op(0x52);
+    mock.push1(0x04); mock.op(0x35); mock.push1(0x04); mock.op(0x52);
+    // Publish the identity under cancellation in slot 2 so the nested callback
+    // fired by the refund targets the same order instead of id 0.
+    mock.push1(0x04); mock.op(0x35); mock.push1(0x02); mock.op(0x55);
+    mock.push1(0x00); mock.push1(0x00); mock.push1(0x24); mock.push1(0x00);
+    mock.push1(0x00); mock.push1(0x01); mock.op(0x54); mock.op(0x5a); mock.op(0xf1);
+    mock.op(0x50);
+    mock.push1(0x01); mock.push1(0x00); mock.op(0x52);
+    mock.push1(0x20); mock.push1(0x00); mock.op(0xf3);
+
+    Address maliciousToken =
+      sdk.deployBytecode(Hex::toBytes(deployableCallbackMock(mock.assemble())));
+    REQUIRE(maliciousToken != Address());
+
+    Address book = sdk.deployContract<OrderBook>(maliciousToken, std::string("A_Token"),
+                                                 uint8_t(18), tokenB,
+                                                 std::string("B_Token"), uint8_t(18));
+    REQUIRE(book != Address());
+
+    auto send = [&sdk, &caller](const Address& to, const Bytes& data) {
+      auto tx = sdk.createNewTx(caller, to, 0, data);
+      sdk.advanceChain({tx});
+    };
+
+    send(maliciousToken, encodeCallData("add", book));
+    const std::vector<Order> asks = sdk.callViewFunction(book, &OrderBook::getAsks);
+    REQUIRE(asks.size() == 1);
+    const uint256_t orderId = std::get<0>(asks[0]);
+    REQUIRE(std::get<2>(asks[0]) != Address());
+    // The escrow precondition is satisfied through the mock's reported balance.
+    REQUIRE(sdk.callViewFunction(maliciousToken, &ERC20::balanceOf, book) == uint256_t("0"));
+
+    send(maliciousToken, encodeCallData("cancel", orderId));
+
+    REQUIRE(sdk.callViewFunction(book, &OrderBook::getAsks).empty());
+    // The fixed cancellation erases the identity before its single refund, so
+    // the reentrant callback observes no order and exactly one transfer runs.
+    REQUIRE(sdk.callViewFunction(maliciousToken, &ERC20::balanceOf, book) == uint256_t("1"));
+    // A later cancellation of the same identity is also a no-op.
+    send(maliciousToken, encodeCallData("cancel", orderId));
+    REQUIRE(sdk.callViewFunction(maliciousToken, &ERC20::balanceOf, book) == uint256_t("1"));
+  }
+
+  namespace {
+    /// Build a token mock that re-enters the order book from inside the ERC20
+    /// transfer it receives. The add/del selectors are parameters so the same
+    /// proven bytecode shape can model both an ask token (asset A) and a bid
+    /// token (asset B). The optional foreign-cancel handler lets the oracle
+    /// aim the nested cancellation at an identity owned by somebody else.
+    std::string buildCallbackMockHex(const Bytes& addSelector,
+                                     const Bytes& delSelector,
+                                     const Bytes& foreignCancelSelector) {
+      CallbackMockAsm mock;
+      // selector = calldata[0..3]
+      mock.push1(0x00); mock.op(0x35); mock.push1(0xe0); mock.op(0x1c);
+      mock.op(0x80); mock.push4(0x70a08231u); mock.op(0x14);
+      mock.push2("balance"); mock.op(0x57);
+      mock.op(0x80); mock.push4(0xa9059cbbu); mock.op(0x14);
+      mock.push2("transfer"); mock.op(0x57);
+      mock.op(0x80); mock.push4(0x23b872ddu); mock.op(0x14);
+      mock.push2("transferFrom"); mock.op(0x57);
+      mock.op(0x80); mock.push4(0x313ce567u); mock.op(0x14);
+      mock.push2("decimals"); mock.op(0x57);
+      // The test drives setup through add(address) and cancel(uint256); the
+      // mock's own nested calls use addSelector and delSelector. Dispatch the
+      // setup selectors explicitly, otherwise these handlers are unreachable
+      // and every setup transaction falls through to the zero-word fallback.
+      const Bytes setupAddSelector = encodeCallData("add", Address());
+      const Bytes setupCancelSelector = encodeCallData("cancel", uint256_t(0));
+      mock.op(0x80); mock.push4(selectorValue(setupAddSelector)); mock.op(0x14);
+      mock.push2("add"); mock.op(0x57);
+      mock.op(0x80); mock.push4(selectorValue(setupCancelSelector)); mock.op(0x14);
+      mock.push2("cancel"); mock.op(0x57);
+      if (not foreignCancelSelector.empty()) {
+        mock.op(0x80); mock.push4(selectorValue(foreignCancelSelector)); mock.op(0x14);
+        mock.push2("cancelForeign"); mock.op(0x57);
+      }
+      // fallback: return a zero word
+      mock.push1(0x00); mock.push1(0x00); mock.op(0x52);
+      mock.push1(0x20); mock.push1(0x00); mock.op(0xf3);
+
+      // balanceOf(book) reports the transfer counter; every other account gets
+      // a balance large enough to pass the escrow precondition.
+      mock.label("balance");
+      mock.push1(0x04); mock.op(0x35);
+      mock.push1(0x01); mock.op(0x54);
+      mock.op(0x14); mock.push2("balance_book"); mock.op(0x57);
+      mock.push32(std::string("01") + std::string(62, '0'));
+      mock.push1(0x00); mock.op(0x52);
+      mock.push1(0x20); mock.push1(0x00); mock.op(0xf3);
+      mock.label("balance_book");
+      mock.push1(0x00); mock.op(0x54);
+      mock.push1(0x00); mock.op(0x52);
+      mock.push1(0x20); mock.push1(0x00); mock.op(0xf3);
+
+      // transfer increments the counter and re-enters the book on the first call.
+      mock.label("transfer");
+      mock.push1(0x00); mock.op(0x54); mock.push1(0x01); mock.op(0x01);
+      mock.push1(0x00); mock.op(0x55);
+      mock.push1(0x00); mock.op(0x54); mock.push1(0x01); mock.op(0x14);
+      mock.push2("reenter"); mock.op(0x57);
+      mock.push1(0x01); mock.push1(0x00); mock.op(0x52);
+      mock.push1(0x20); mock.push1(0x00); mock.op(0xf3);
+
+      // reenter: book.del*(slot2), ignoring the nested result.
+      mock.label("reenter");
+      mock.push32(selectorWordHex(delSelector));
+      mock.push1(0x00); mock.op(0x52);
+      mock.push1(0x02); mock.op(0x54); mock.push1(0x04); mock.op(0x52);
+      mock.push1(0x00); mock.push1(0x00); mock.push1(0x24); mock.push1(0x00);
+      mock.push1(0x00); mock.push1(0x01); mock.op(0x54); mock.op(0x5a); mock.op(0xf1);
+      mock.op(0x50);
+      mock.push1(0x01); mock.push1(0x00); mock.op(0x52);
+      mock.push1(0x20); mock.push1(0x00); mock.op(0xf3);
+
+      mock.label("transferFrom");
+      mock.push1(0x01); mock.push1(0x00); mock.op(0x52);
+      mock.push1(0x20); mock.push1(0x00); mock.op(0xf3);
+
+      mock.label("decimals");
+      mock.push1(0x12); mock.push1(0x00); mock.op(0x52);
+      mock.push1(0x20); mock.push1(0x00); mock.op(0xf3);
+
+      // add(book): remember the book and create one order owned by this mock.
+      mock.label("add");
+      mock.push1(0x04); mock.op(0x35); mock.push1(0x01); mock.op(0x55);
+      mock.push1(0x00); mock.push1(0x00); mock.op(0x55);
+      mock.push32(selectorWordHex(addSelector));
+      mock.push1(0x00); mock.op(0x52);
+      mock.push1(0x64); mock.push1(0x04); mock.op(0x52);   // amount = 100
+      mock.push1(0x14); mock.push1(0x24); mock.op(0x52);   // price = 20
+      mock.push1(0x00); mock.push1(0x00); mock.push1(0x44); mock.push1(0x00);
+      mock.push1(0x00); mock.push1(0x01); mock.op(0x54); mock.op(0x5a); mock.op(0xf1);
+      mock.op(0x50);
+      mock.push1(0x01); mock.push1(0x00); mock.op(0x52);
+      mock.push1(0x20); mock.push1(0x00); mock.op(0xf3);
+
+      // cancel(id): ask the book to cancel the supplied identity and publish
+      // that identity under slot 2 for the nested callback.
+      mock.label("cancel");
+      mock.push32(selectorWordHex(delSelector));
+      mock.push1(0x00); mock.op(0x52);
+      mock.push1(0x04); mock.op(0x35); mock.push1(0x04); mock.op(0x52);
+      mock.push1(0x04); mock.op(0x35); mock.push1(0x02); mock.op(0x55);
+      mock.push1(0x00); mock.push1(0x00); mock.push1(0x24); mock.push1(0x00);
+      mock.push1(0x00); mock.push1(0x01); mock.op(0x54); mock.op(0x5a); mock.op(0xf1);
+      mock.op(0x50);
+      mock.push1(0x01); mock.push1(0x00); mock.op(0x52);
+      mock.push1(0x20); mock.push1(0x00); mock.op(0xf3);
+
+      if (not foreignCancelSelector.empty()) {
+        // cancelForeign(ownId, nestedId): cancel ownId but aim the nested
+        // callback at nestedId, which is owned by another account.
+        mock.label("cancelForeign");
+        mock.push32(selectorWordHex(delSelector));
+        mock.push1(0x00); mock.op(0x52);
+        mock.push1(0x04); mock.op(0x35); mock.push1(0x04); mock.op(0x52);
+        mock.push1(0x24); mock.op(0x35); mock.push1(0x24); mock.op(0x52);
+        mock.push1(0x24); mock.op(0x35); mock.push1(0x02); mock.op(0x55);
+        mock.push1(0x00); mock.push1(0x00); mock.push1(0x24); mock.push1(0x00);
+        mock.push1(0x00); mock.push1(0x01); mock.op(0x54); mock.op(0x5a); mock.op(0xf1);
+        mock.op(0x50);
+        mock.push1(0x01); mock.push1(0x00); mock.op(0x52);
+        mock.push1(0x20); mock.push1(0x00); mock.op(0xf3);
+      }
+
+      return deployableCallbackMock(mock.assemble());
+    }
+  }
+
+  TEST_CASE("OrderBook match callback lifetime",
+            "[contract][orderbook][callback-lifetime]") {
+    const std::string dumpPath = testDumpPath + "/testOrderBookMatchCallbackLifetime";
+    TestAccount caller = TestAccount::newRandomAccount();
+    TestAccount bidder = TestAccount::newRandomAccount();
+    std::vector<TestAccount> participants = { caller, bidder };
+    SDKTestSuite sdk = SDKTestSuite::createNewEnvironment(dumpPath, participants);
+
+    Address tokenB = sdk.deployContract<ERC20>(std::string("B_Token"), std::string("TKN_B"),
+                                               uint8_t(18), uint256_t("10000000000000000000000"));
+
+    const Bytes addAskSelector =
+      encodeCallData("addAskLimitOrder", uint256_t(0), uint256_t(0));
+    const Bytes delAskSelector = encodeCallData("delAskLimitOrder", uint256_t(0));
+
+    Address mockToken = sdk.deployBytecode(Hex::toBytes(
+      buildCallbackMockHex(addAskSelector, delAskSelector, Bytes())));
+    REQUIRE(mockToken != Address());
+
+    Address book = sdk.deployContract<OrderBook>(mockToken, std::string("A_Token"),
+                                                 uint8_t(18), tokenB,
+                                                 std::string("B_Token"), uint8_t(18));
+    REQUIRE(book != Address());
+
+    auto send = [&sdk, &caller](const Address& to, const Bytes& data) {
+      auto tx = sdk.createNewTx(caller, to, 0, data);
+      sdk.advanceChain({tx});
+    };
+
+    send(mockToken, encodeCallData("add", book));
+    const std::vector<Order> asks = sdk.callViewFunction(book, &OrderBook::getAsks);
+    REQUIRE(asks.size() == 1);
+
+    const uint256_t funding = uint256_t("1000000000000000000");
+    sdk.callFunction(tokenB, &ERC20::transfer, bidder.address, funding);
+    sdk.callFunction(tokenB, bidder, &ERC20::approve, book, funding);
+    sdk.callFunction(book, bidder, &OrderBook::addBidLimitOrder,
+                     uint256_t("100"), uint256_t("20"));
+
+    REQUIRE(sdk.callViewFunction(book, &OrderBook::getAsks).empty());
+    REQUIRE(sdk.callViewFunction(book, &OrderBook::getBids).empty());
+    // The matched ask is consumed before the asset A transfer, so the callback
+    // fired by that transfer cannot refund the escrow a second time.
+    REQUIRE(sdk.callViewFunction(mockToken, &ERC20::balanceOf, book) == uint256_t("1"));
+  }
+
+  TEST_CASE("OrderBook bid cancellation callback lifetime",
+            "[contract][orderbook][callback-lifetime]") {
+    const std::string dumpPath = testDumpPath + "/testOrderBookBidCallbackLifetime";
+    TestAccount caller = TestAccount::newRandomAccount();
+    std::vector<TestAccount> participants = { caller };
+    SDKTestSuite sdk = SDKTestSuite::createNewEnvironment(dumpPath, participants);
+
+    Address tokenA = sdk.deployContract<ERC20>(std::string("A_Token"), std::string("TKN_A"),
+                                               uint8_t(18), uint256_t("10000000000000000000000"));
+
+    const Bytes addBidSelector =
+      encodeCallData("addBidLimitOrder", uint256_t(0), uint256_t(0));
+    const Bytes delBidSelector = encodeCallData("delBidLimitOrder", uint256_t(0));
+
+    Address mockToken = sdk.deployBytecode(Hex::toBytes(
+      buildCallbackMockHex(addBidSelector, delBidSelector, Bytes())));
+    REQUIRE(mockToken != Address());
+
+    Address book = sdk.deployContract<OrderBook>(tokenA, std::string("A_Token"),
+                                                 uint8_t(18), mockToken,
+                                                 std::string("B_Token"), uint8_t(18));
+    REQUIRE(book != Address());
+
+    auto send = [&sdk, &caller](const Address& to, const Bytes& data) {
+      auto tx = sdk.createNewTx(caller, to, 0, data);
+      sdk.advanceChain({tx});
+    };
+
+    send(mockToken, encodeCallData("add", book));
+    const std::vector<Order> bids = sdk.callViewFunction(book, &OrderBook::getBids);
+    REQUIRE(bids.size() == 1);
+    const uint256_t orderId = std::get<0>(bids[0]);
+
+    send(mockToken, encodeCallData("cancel", orderId));
+
+    REQUIRE(sdk.callViewFunction(book, &OrderBook::getBids).empty());
+    // The bid is erased before its refund, so the re-entrant cancellation
+    // observes no order and exactly one transfer runs.
+    REQUIRE(sdk.callViewFunction(mockToken, &ERC20::balanceOf, book) == uint256_t("1"));
+    send(mockToken, encodeCallData("cancel", orderId));
+    REQUIRE(sdk.callViewFunction(mockToken, &ERC20::balanceOf, book) == uint256_t("1"));
+  }
+
+  TEST_CASE("OrderBook rejected callback lifetime",
+            "[contract][orderbook][callback-lifetime]") {
+    const std::string dumpPath = testDumpPath + "/testOrderBookRejectedCallbackLifetime";
+    TestAccount caller = TestAccount::newRandomAccount();
+    TestAccount foreignOwner = TestAccount::newRandomAccount();
+    std::vector<TestAccount> participants = { caller, foreignOwner };
+    SDKTestSuite sdk = SDKTestSuite::createNewEnvironment(dumpPath, participants);
+
+    Address tokenB = sdk.deployContract<ERC20>(std::string("B_Token"), std::string("TKN_B"),
+                                               uint8_t(18), uint256_t("10000000000000000000000"));
+
+    const Bytes addAskSelector =
+      encodeCallData("addAskLimitOrder", uint256_t(0), uint256_t(0));
+    const Bytes delAskSelector = encodeCallData("delAskLimitOrder", uint256_t(0));
+    const Bytes foreignCancelSelector =
+      encodeCallData("cancelForeign", uint256_t(0), uint256_t(0));
+
+    Address mockToken = sdk.deployBytecode(Hex::toBytes(
+      buildCallbackMockHex(addAskSelector, delAskSelector, foreignCancelSelector)));
+    REQUIRE(mockToken != Address());
+
+    Address book = sdk.deployContract<OrderBook>(mockToken, std::string("A_Token"),
+                                                 uint8_t(18), tokenB,
+                                                 std::string("B_Token"), uint8_t(18));
+    REQUIRE(book != Address());
+
+    // A real account rests an ask, then the mock rests its own ask.
+    sdk.callFunction(book, foreignOwner, &OrderBook::addAskLimitOrder,
+                     uint256_t("100"), uint256_t("20"));
+    auto send = [&sdk, &caller](const Address& to, const Bytes& data) {
+      auto tx = sdk.createNewTx(caller, to, 0, data);
+      sdk.advanceChain({tx});
+    };
+    send(mockToken, encodeCallData("add", book));
+
+    const std::vector<Order> asks = sdk.callViewFunction(book, &OrderBook::getAsks);
+    REQUIRE(asks.size() == 2);
+    uint256_t mockAskId = 0;
+    uint256_t foreignAskId = 0;
+    for (const auto& order : asks) {
+      if (std::get<2>(order) == mockToken) {
+        mockAskId = std::get<0>(order);
+      } else {
+        foreignAskId = std::get<0>(order);
+      }
+    }
+    REQUIRE(mockAskId != foreignAskId);
+
+    // The mock cancels its own ask while aiming the nested callback at the
+    // foreign identity. The nested cancellation fails with INVALID_OWNER, and
+    // a native failure poisons the whole transaction: the runtime
+    // rejects the transaction outright instead of applying a partial
+    // cancellation. The rejection therefore has to surface before the
+    // transaction is included, and the state must be exactly as before.
+    bool rejected = false;
+    try {
+      send(mockToken, encodeCallData("cancelForeign", mockAskId, foreignAskId));
+    } catch (const std::exception&) {
+      rejected = true;
+    }
+    REQUIRE(rejected);
+
+    // Whole-transaction rollback: the mock's own ask had already been erased
+    // when the nested callback failed, so both asks surviving with their
+    // original identity, owner, amount and price proves the transaction was
+    // not partially applied.
+    const std::vector<Order> remaining = sdk.callViewFunction(book, &OrderBook::getAsks);
+    REQUIRE(remaining.size() == 2);
+    bool sawMockAsk = false;
+    bool sawForeignAsk = false;
+    for (const auto& order : remaining) {
+      if (std::get<0>(order) == mockAskId) {
+        sawMockAsk = true;
+        REQUIRE(std::get<2>(order) == mockToken);
+        REQUIRE(std::get<3>(order) == uint256_t("100"));
+        REQUIRE(std::get<4>(order) == uint256_t("20"));
+      } else if (std::get<0>(order) == foreignAskId) {
+        sawForeignAsk = true;
+        REQUIRE(std::get<2>(order) == foreignOwner.address);
+        REQUIRE(std::get<3>(order) == uint256_t("100"));
+        REQUIRE(std::get<4>(order) == uint256_t("20"));
+      }
+    }
+    REQUIRE(sawMockAsk);
+    REQUIRE(sawForeignAsk);
+  }
 }
