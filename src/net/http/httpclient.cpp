@@ -12,8 +12,19 @@ See the LICENSE.txt file in the project root for more information.
 HTTPSyncClient::HTTPSyncClient(const std::string& host, const std::string& port)
   : host(host), port(port), resolver(ioc), stream(ioc) { this->connect(); }
 
-// TODO: either close() shouldn't be throwing, or the dtor shouldn't be calling it
-HTTPSyncClient::~HTTPSyncClient() { this->close(); }
+// The destructor is declared noexcept, so a shutdown error must never escape
+// it: shutdown() fails after a rejected connect, a peer reset or an earlier
+// explicit close(), and an exception leaving a noexcept destructor calls
+// std::terminate(). close() intentionally keeps throwing so explicit callers
+// still receive the error report they request; destruction has no caller to
+// report to, so the error is deliberately discarded here.
+HTTPSyncClient::~HTTPSyncClient() noexcept {
+  try {
+    this->close();
+  } catch (...) {
+    // Intentionally ignored; see the comment above.
+  }
+}
 
 void HTTPSyncClient::connect() {
   boost::system::error_code ec;
@@ -25,7 +36,15 @@ void HTTPSyncClient::connect() {
 
 void HTTPSyncClient::close() {
   boost::system::error_code ec;
+  // Report a repeated close deterministically instead of silently succeeding:
+  // Linux permits shutdown() on an already shut-down socket to return success.
+  if (!stream.socket().is_open())
+    throw DynamicException("Error while closing the HTTP Client: socket is already closed");
   stream.socket().shutdown(tcp::socket::shutdown_both, ec);
+  if (ec) throw DynamicException("Error while closing the HTTP Client: " + ec.message());
+  // Release the descriptor so an explicit close() is final. Destruction still
+  // never propagates a shutdown/close error (see the noexcept destructor).
+  stream.socket().close(ec);
   if (ec) throw DynamicException("Error while closing the HTTP Client: " + ec.message());
 }
 

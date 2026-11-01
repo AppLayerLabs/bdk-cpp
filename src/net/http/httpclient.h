@@ -36,7 +36,8 @@ class HTTPSyncClient {
      */
     HTTPSyncClient(const std::string& host, const std::string& port);
 
-    ~HTTPSyncClient() noexcept; ///< Destructor.
+    /// Destructor. Never propagates a shutdown error (noexcept cleanup).
+    ~HTTPSyncClient() noexcept;
     HTTPSyncClient(const HTTPSyncClient&) = delete; ///< Copy constructor (deleted, Rule of Zero).
     HTTPSyncClient& operator=(const HTTPSyncClient&) = delete; ///< Copy assignment operator. (deleted, Rule of Zero).
     HTTPSyncClient(HTTPSyncClient&&) = delete; ///< Move constructor. (deleted, Rule of Zero).
@@ -44,7 +45,10 @@ class HTTPSyncClient {
 
     void connect(); ///< Start the connection.
 
-    void close(); ///< Close the connection.
+    /// Close the connection and release its descriptor. Still throws on a
+    /// shutdown/close error (including a repeated close) so explicit callers
+    /// keep their error-reporting contract; the destructor never propagates it.
+    void close();
 
     /**
      * Perform an HTTP request to the endpoint.
