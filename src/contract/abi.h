@@ -1204,12 +1204,72 @@ namespace ABI {
         }
     };
 
-    // Specialization for enum types
+    /**
+     * Explicit enum-domain registration.
+     *
+     * A specialization declares the inclusive range of declared enumerator
+     * values that the ABI decoder may materialize for an enum type. The
+     * primary template is intentionally unregistered: it still enforces the
+     * universal uint8 width rule (the ABI wire type of an enum is uint8, so
+     * the high 248 bits must be zero) but it cannot invent a domain for a
+     * type whose enumerators it cannot see.
+     *
+     * Range checks for enum arguments. They cover only the
+     * enum types that occur inside the parameter list of a registered
+     * contract entry point. The registered SnailTracer entry points that take
+     * an enum are:
+     *   - intersect(const Sphere&,   const Ray&)
+     *   - intersect(const Triangle&, const Ray&)
+     *   - radiance(const Ray&, const Sphere&,   const int256_t&)
+     *   - radiance(const Ray&, const Triangle&, const int256_t&)
+     * Sphere and Triangle carry SnailTracer::Material, so Material is the only
+     * calldata enum argument type in the registered surface. Both Material
+     * (0..2) and Primitive (0..1, returned by traceray) are registered in
+     * templates/snailtracer.h.
+     *
+     * Every other enum declared in this tree:
+     *   - OrderBook's OrderType/OrderSide/OrderField are NOT parameters of any
+     *     OrderBook::registerMemberFunctions entry; orderbook.h registers only
+     *     uint256_t/Address parameters. Those enums appear solely in return
+     *     tuples and internal helpers, so they are outside the "registered
+     *     enum argument type" rule above. If they are ever decoded they
+     *     still get the universal uint8 width rule but no domain bound.
+     *   - SnailTracerOptimized's Material/Primitive are not registered through
+     *     registerContractMethods in this build.
+     *   - Pebble::Rarity is not covered here.
+     * Closing the OrderBook enums would require editing their declarations
+     * as well, so this decoder does not claim
+     * generic closure over enum types that are not registered enum argument
+     * types. The primary template remains width-only for them.
+     */
+#define BDK_ABI_ENUM_DOMAIN_V1 1
+
+    template <typename T> struct EnumDomain {
+      static constexpr bool registered = false;
+      static constexpr uint64_t maxValue = 0;
+    };
+
+    // Specialization for enum types. A canonical enum word is a zero-padded
+    // uint8: any nonzero high 248 bits are rejected, and for a registered
+    // enum any byte above the declared domain is rejected before static_cast.
     template <typename T> requires std::is_enum_v<T> struct TypeDecoder<T> {
       static T decode(const View<Bytes>& bytes, uint64_t& index, DecodeContext& context) {
+        requireRange(bytes, index, 32);
         context.chargeBytes(32);
         context.chargeWork();
-        return static_cast<T>(decodeUint(bytes, index));
+        for (size_t i = 0; i < 31; ++i) {
+          if (bytes[index + i] != 0x00) {
+            throw std::invalid_argument("ABI: noncanonical enum word");
+          }
+        }
+        const uint8_t value = bytes[index + 31];
+        if constexpr (EnumDomain<T>::registered) {
+          if (value > EnumDomain<T>::maxValue) {
+            throw std::invalid_argument("ABI: noncanonical enum word");
+          }
+        }
+        index += 32;
+        return static_cast<T>(value);
       }
     };
 

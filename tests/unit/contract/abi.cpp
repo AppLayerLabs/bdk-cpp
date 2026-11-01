@@ -8,6 +8,7 @@ See the LICENSE.txt file in the project root for more information.
 #include "libs/catch2/catch_amalgamated.hpp"
 
 #include "contract/abi.h" // utils.h -> strings.h, libs/json.hpp -> vector
+#include "contract/templates/snailtracer.h" // SnailTracer::Material domain oracle
 #include "utils/ecdsa.h" // PrivKey control for the FixedBytes cursor oracles
 
 #include <cerrno>
@@ -18,6 +19,20 @@ See the LICENSE.txt file in the project root for more information.
 #include <unistd.h>
 
 using Catch::Matchers::Equals;
+
+// Enum domain: the probe enum is test-local. Its domain registration
+// is compiled only when the decoder exposes the registration hook. The
+// assertions below stay ungated, so the identical oracle also runs against the
+// unpatched decoder: there the undeclared value is accepted and the test fails
+// behaviorally instead of being skipped.
+enum class EnumDomainProbe : uint8_t { First = 0, Second = 1, Third = 2 };
+
+#if defined(BDK_ABI_ENUM_DOMAIN_V1)
+template <> struct ABI::Decoder::EnumDomain<EnumDomainProbe> {
+  static constexpr bool registered = true;
+  static constexpr uint64_t maxValue = 2;
+};
+#endif
 
 namespace TABI {
 namespace {
@@ -3458,5 +3473,231 @@ TEST_CASE("ABI FixedBytes composite returndata keeps every element distinct",
     REQUIRE(decoded.asBytes() == Hex::toBytes("0x11223344"));
   }
 }
+
+// Enum domain: an enum argument's ABI wire type is uint8, so a
+// canonical word must have zero high 248 bits before any static_cast or
+// native member invocation. These words are independently authored literals,
+// not encoder output; EnumDomainProbe is declared at file scope so the
+// identical oracle also compiles against the unpatched decoder.
+
+TEST_CASE("ABI enum decoder rejects nonzero high 248 bits", "[abi-enum-domain]") {
+  const Bytes zero = Hex::toBytes(
+    "0000000000000000000000000000000000000000000000000000000000000000");
+  const Bytes one = Hex::toBytes(
+    "0000000000000000000000000000000000000000000000000000000000000001");
+  const Bytes two = Hex::toBytes(
+    "0000000000000000000000000000000000000000000000000000000000000002");
+  const Bytes word0100 = Hex::toBytes(
+    "0000000000000000000000000000000000000000000000000000000000000100");
+  const Bytes highByte = Hex::toBytes(
+    "8000000000000000000000000000000000000000000000000000000000000000");
+  const Bytes highAndLow = Hex::toBytes(
+    "0100000000000000000000000000000000000000000000000000000000000002");
+
+  SECTION("canonical zero-padded words retain the prior enum values") {
+    REQUIRE(std::get<0>(ABI::Decoder::decodeData<EnumDomainProbe>(zero)) ==
+      EnumDomainProbe::First);
+    REQUIRE(std::get<0>(ABI::Decoder::decodeData<EnumDomainProbe>(one)) ==
+      EnumDomainProbe::Second);
+    REQUIRE(std::get<0>(ABI::Decoder::decodeData<EnumDomainProbe>(two)) ==
+      EnumDomainProbe::Third);
+  }
+  SECTION("nonzero high 248 bits reject before static_cast") {
+    requireNoncanonical([&] { (void)ABI::Decoder::decodeData<EnumDomainProbe>(word0100); });
+    requireNoncanonical([&] { (void)ABI::Decoder::decodeData<EnumDomainProbe>(highByte); });
+    requireNoncanonical([&] { (void)ABI::Decoder::decodeData<EnumDomainProbe>(highAndLow); });
+  }
+}
+
+TEST_CASE("ABI enum decoder rejects undeclared domain values",
+          "[abi-enum-domain][abi-enum-domain-probe]") {
+  const Bytes zero = Hex::toBytes(
+    "0000000000000000000000000000000000000000000000000000000000000000");
+  const Bytes one = Hex::toBytes(
+    "0000000000000000000000000000000000000000000000000000000000000001");
+  const Bytes two = Hex::toBytes(
+    "0000000000000000000000000000000000000000000000000000000000000002");
+  const Bytes three = Hex::toBytes(
+    "0000000000000000000000000000000000000000000000000000000000000003");
+  const Bytes word0100 = Hex::toBytes(
+    "0000000000000000000000000000000000000000000000000000000000000100");
+
+  SECTION("declared values keep their exact prior values") {
+    REQUIRE(std::get<0>(ABI::Decoder::decodeData<EnumDomainProbe>(zero)) ==
+      EnumDomainProbe::First);
+    REQUIRE(std::get<0>(ABI::Decoder::decodeData<EnumDomainProbe>(one)) ==
+      EnumDomainProbe::Second);
+    REQUIRE(std::get<0>(ABI::Decoder::decodeData<EnumDomainProbe>(two)) ==
+      EnumDomainProbe::Third);
+  }
+  SECTION("undeclared domain value rejects before static_cast") {
+    requireNoncanonical([&] { (void)ABI::Decoder::decodeData<EnumDomainProbe>(three); });
+    requireNoncanonical([&] { (void)ABI::Decoder::decodeData<EnumDomainProbe>(word0100); });
+  }
+}
+
+#ifdef BDK_ABI_ENUM_DOMAIN_V1
+// SnailTracer::Material is reached through the Sphere and Triangle tuple
+// argument paths. Value 3 is undeclared, so it must reject in the decoder
+// before any tuple/member code observes it, while 0/1/2 keep their exact
+// pre-patch values. The unpatched tree declares Material private, so this
+// block is guarded by the fail-closed decoder feature marker to keep the
+// oracle byte-identical for the old and the current code.
+TEST_CASE("ABI SnailTracer Material enum domain rejects undeclared value",
+          "[abi-enum-domain]") {
+  static_assert(ABI::Decoder::EnumDomain<SnailTracer::Material>::registered,
+                "Material must be a registered enum domain");
+  static_assert(ABI::Decoder::EnumDomain<SnailTracer::Material>::maxValue == 2,
+                "Material declares Diffuse, Specular and Refractive");
+  const Bytes diffuse = Hex::toBytes(
+    "0000000000000000000000000000000000000000000000000000000000000000");
+  const Bytes specular = Hex::toBytes(
+    "0000000000000000000000000000000000000000000000000000000000000001");
+  const Bytes refractive = Hex::toBytes(
+    "0000000000000000000000000000000000000000000000000000000000000002");
+  const Bytes undeclared = Hex::toBytes(
+    "0000000000000000000000000000000000000000000000000000000000000003");
+  const Bytes word0100 = Hex::toBytes(
+    "0000000000000000000000000000000000000000000000000000000000000100");
+
+  SECTION("canonical Material words keep their exact prior values") {
+    REQUIRE(std::get<0>(ABI::Decoder::decodeData<SnailTracer::Material>(diffuse)) ==
+      SnailTracer::Material::Diffuse);
+    REQUIRE(std::get<0>(ABI::Decoder::decodeData<SnailTracer::Material>(specular)) ==
+      SnailTracer::Material::Specular);
+    REQUIRE(std::get<0>(ABI::Decoder::decodeData<SnailTracer::Material>(refractive)) ==
+      SnailTracer::Material::Refractive);
+  }
+  SECTION("undeclared Material value rejects before member code") {
+    requireNoncanonical([&] { (void)ABI::Decoder::decodeData<SnailTracer::Material>(undeclared); });
+    requireNoncanonical([&] { (void)ABI::Decoder::decodeData<SnailTracer::Material>(word0100); });
+  }
+}
+
+// SnailTracer::Primitive is returned by traceray and selects the geometric
+// branch. Values 0 (PSphere) and 1 (PTriangle) must keep their exact prior
+// values, while 2 and 0x0100 are undeclared and must reject in the decoder
+// before any member code observes them. Guarded by the feature marker for the
+// same reason as the Material block above.
+TEST_CASE("ABI SnailTracer Primitive enum domain rejects undeclared value",
+          "[abi-enum-domain]") {
+  static_assert(ABI::Decoder::EnumDomain<SnailTracer::Primitive>::registered,
+                "Primitive must be a registered enum domain");
+  static_assert(ABI::Decoder::EnumDomain<SnailTracer::Primitive>::maxValue == 1,
+                "Primitive declares PSphere and PTriangle");
+  const Bytes psphere = Hex::toBytes(
+    "0000000000000000000000000000000000000000000000000000000000000000");
+  const Bytes ptriangle = Hex::toBytes(
+    "0000000000000000000000000000000000000000000000000000000000000001");
+  const Bytes undeclared = Hex::toBytes(
+    "0000000000000000000000000000000000000000000000000000000000000002");
+  const Bytes word0100 = Hex::toBytes(
+    "0000000000000000000000000000000000000000000000000000000000000100");
+
+  SECTION("canonical Primitive words keep their exact prior values") {
+    REQUIRE(std::get<0>(ABI::Decoder::decodeData<SnailTracer::Primitive>(psphere)) ==
+      SnailTracer::PSphere);
+    REQUIRE(std::get<0>(ABI::Decoder::decodeData<SnailTracer::Primitive>(ptriangle)) ==
+      SnailTracer::PTriangle);
+  }
+  SECTION("undeclared Primitive value rejects before member code") {
+    requireNoncanonical([&] { (void)ABI::Decoder::decodeData<SnailTracer::Primitive>(undeclared); });
+    requireNoncanonical([&] { (void)ABI::Decoder::decodeData<SnailTracer::Primitive>(word0100); });
+  }
+}
+
+// SnailTracer::Material is reached through the Sphere and Triangle tuple
+// argument paths. These calldata blobs are raw literals: an independent
+// 4-byte selector followed by the inline tuple words (no encoder is used),
+// decoded from index 4 exactly as the dynamic-call path does after stripping
+// the selector. The unpatched tree declares Material private and has no
+// domain hook, so this block is guarded by the feature marker to keep the
+// oracle byte-identical for the old and the current code; the ungated probe test above
+// carries the regression check for the domain rule itself.
+TEST_CASE("ABI SnailTracer Sphere tuple rejects undeclared Material",
+          "[abi-enum-domain]") {
+  using TestVector = std::tuple<int256_t, int256_t, int256_t>;
+  using TestSphere = std::tuple<int256_t, TestVector, TestVector, TestVector,
+                                SnailTracer::Material>;
+  const Bytes canonical = Hex::toBytes(
+    "0x0badf00d"
+    "0000000000000000000000000000000000000000000000000000000000000001" // radius
+    "0000000000000000000000000000000000000000000000000000000000000002" // position.x
+    "0000000000000000000000000000000000000000000000000000000000000003" // position.y
+    "0000000000000000000000000000000000000000000000000000000000000004" // position.z
+    "0000000000000000000000000000000000000000000000000000000000000005" // emission.x
+    "0000000000000000000000000000000000000000000000000000000000000006" // emission.y
+    "0000000000000000000000000000000000000000000000000000000000000007" // emission.z
+    "0000000000000000000000000000000000000000000000000000000000000008" // color.x
+    "0000000000000000000000000000000000000000000000000000000000000009" // color.y
+    "000000000000000000000000000000000000000000000000000000000000000a" // color.z
+    "0000000000000000000000000000000000000000000000000000000000000002"); // Material::Refractive
+  Bytes undeclared = canonical;
+  undeclared[undeclared.size() - 1] = 0x03;
+  Bytes word0100 = canonical;
+  word0100[word0100.size() - 2] = 0x01;
+  word0100[word0100.size() - 1] = 0x00;
+  Bytes highBit = canonical;
+  highBit[highBit.size() - 32] = 0x80;
+
+  SECTION("canonical Sphere tuple keeps its exact prior values") {
+    const auto decoded =
+      std::get<0>(ABI::Decoder::decodeData<TestSphere>(canonical, 4));
+    REQUIRE(std::get<0>(decoded) == int256_t(1));
+    REQUIRE(std::get<1>(std::get<1>(decoded)) == int256_t(3));
+    REQUIRE(std::get<4>(decoded) == SnailTracer::Material::Refractive);
+  }
+  SECTION("undeclared Material rejects inside the Sphere tuple") {
+    requireNoncanonical([&] { (void)ABI::Decoder::decodeData<TestSphere>(undeclared, 4); });
+    requireNoncanonical([&] { (void)ABI::Decoder::decodeData<TestSphere>(word0100, 4); });
+    requireNoncanonical([&] { (void)ABI::Decoder::decodeData<TestSphere>(highBit, 4); });
+  }
+}
+
+TEST_CASE("ABI SnailTracer Triangle tuple rejects undeclared Material",
+          "[abi-enum-domain]") {
+  using TestVector = std::tuple<int256_t, int256_t, int256_t>;
+  using TestTriangle = std::tuple<TestVector, TestVector, TestVector,
+                                  TestVector, TestVector, TestVector,
+                                  SnailTracer::Material>;
+  const Bytes canonical = Hex::toBytes(
+    "0x0badf00d"
+    "0000000000000000000000000000000000000000000000000000000000000001" // a.x
+    "0000000000000000000000000000000000000000000000000000000000000002" // a.y
+    "0000000000000000000000000000000000000000000000000000000000000003" // a.z
+    "0000000000000000000000000000000000000000000000000000000000000004" // b.x
+    "0000000000000000000000000000000000000000000000000000000000000005" // b.y
+    "0000000000000000000000000000000000000000000000000000000000000006" // b.z
+    "0000000000000000000000000000000000000000000000000000000000000007" // c.x
+    "0000000000000000000000000000000000000000000000000000000000000008" // c.y
+    "0000000000000000000000000000000000000000000000000000000000000009" // c.z
+    "000000000000000000000000000000000000000000000000000000000000000a" // normal.x
+    "000000000000000000000000000000000000000000000000000000000000000b" // normal.y
+    "000000000000000000000000000000000000000000000000000000000000000c" // normal.z
+    "000000000000000000000000000000000000000000000000000000000000000d" // emission.x
+    "000000000000000000000000000000000000000000000000000000000000000e" // emission.y
+    "000000000000000000000000000000000000000000000000000000000000000f" // emission.z
+    "0000000000000000000000000000000000000000000000000000000000000010" // color.x
+    "0000000000000000000000000000000000000000000000000000000000000011" // color.y
+    "0000000000000000000000000000000000000000000000000000000000000012" // color.z
+    "0000000000000000000000000000000000000000000000000000000000000001"); // Material::Specular
+  Bytes undeclared = canonical;
+  undeclared[undeclared.size() - 1] = 0x03;
+  Bytes highBit = canonical;
+  highBit[highBit.size() - 32] = 0x80;
+
+  SECTION("canonical Triangle tuple keeps its exact prior values") {
+    const auto decoded =
+      std::get<0>(ABI::Decoder::decodeData<TestTriangle>(canonical, 4));
+    REQUIRE(std::get<0>(std::get<0>(decoded)) == int256_t(1));
+    REQUIRE(std::get<2>(std::get<5>(decoded)) == int256_t(18));
+    REQUIRE(std::get<6>(decoded) == SnailTracer::Material::Specular);
+  }
+  SECTION("undeclared Material rejects inside the Triangle tuple") {
+    requireNoncanonical([&] { (void)ABI::Decoder::decodeData<TestTriangle>(undeclared, 4); });
+    requireNoncanonical([&] { (void)ABI::Decoder::decodeData<TestTriangle>(highBit, 4); });
+  }
+}
+#endif
 
 } // namespace TABI

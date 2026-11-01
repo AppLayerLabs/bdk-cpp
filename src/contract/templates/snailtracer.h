@@ -10,6 +10,7 @@ See the LICENSE.txt file in the project root for more information.
 
 #include <tuple>
 
+#include "../abi.h" // ABI::Decoder::EnumDomain registration at the end of this header
 #include "../dynamiccontract.h"
 #include "../variables/safebytes.h"
 #include "../variables/safeint.h"
@@ -23,13 +24,16 @@ See the LICENSE.txt file in the project root for more information.
  * that are the same throughout the path tracing procedure.
  */
 class SnailTracer : public DynamicContract {
-  private:
-    /// Enum for light-altering surface types.
+  public:
+    /// Enum for light-altering surface types. Public so the ABI decoder
+    /// domain registration at the end of this header can name it; the
+    /// enumerator values and uint8 ABI encoding are unchanged.
     enum Material { Diffuse, Specular, Refractive };
 
-    /// Enum for primitive geometric types.
+    /// Enum for primitive geometric types. Public for the same reason.
     enum Primitive { PSphere, PTriangle };
 
+  private:
     /// Struct for a 3-axis vector (X, Y, Z).
     using Vector = std::tuple<int256_t, int256_t, int256_t>;
 
@@ -356,5 +360,25 @@ class SnailTracer : public DynamicContract {
 
     DBBatch dump() const override; ///< Dump method.
 };
+
+// Close the ABI decode domain of the two registered
+// SnailTracer enum argument types. The ABI wire type stays uint8; the decoder
+// still rejects any nonzero high 248 bits for every enum, and these
+// registrations additionally reject any byte above the last declared
+// enumerator before static_cast. Enumerator values are unchanged. The
+// registrations live in ABI::Decoder, where the EnumDomain trait and the enum
+// TypeDecoder specialization are declared.
+namespace ABI {
+  namespace Decoder {
+    template <> struct EnumDomain<SnailTracer::Material> {
+      static constexpr bool registered = true;
+      static constexpr uint64_t maxValue = 2; // Diffuse, Specular, Refractive
+    };
+    template <> struct EnumDomain<SnailTracer::Primitive> {
+      static constexpr bool registered = true;
+      static constexpr uint64_t maxValue = 1; // PSphere, PTriangle
+    };
+  } // namespace Decoder
+} // namespace ABI
 
 #endif // SNAILTRACER_H
