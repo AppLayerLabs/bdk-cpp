@@ -22,6 +22,15 @@
 #include <string>
 #include <utility>
 
+// tests/CMakeLists.txt generates this snapshot translation unit at configure
+// time from the checked-out OrderBook sources. Consuming the snapshot keeps
+// the source-text regressions bound to the tree that was actually built even
+// though the Catch2 run-time sandbox does not expose the source checkout.
+namespace bdk_test_snapshot {
+const char* orderBookHeaderText();
+const char* orderBookSourceText();
+}  // namespace bdk_test_snapshot
+
 namespace TORDERBOOK {
   std::string testDumpPath = Utils::getTestDumpPath();
   TEST_CASE("OrderBook Class", "[contract][orderbook]") {
@@ -1235,25 +1244,11 @@ namespace TORDERBOOK {
 
   TEST_CASE("OrderBook header documents microsecond timestamps",
             "[contract][orderbook][orderbook-timestamp-units][orderbook-timestamp-header]") {
-    // Locate the checked-out header from this source file's own path so the
-    // regression reads the exact tree under test, not an installed copy.
-    std::filesystem::path sourceRoot = std::filesystem::path(__FILE__).parent_path();
-    std::filesystem::path headerPath;
-    for (int depth = 0; depth < 12; ++depth) {
-      const auto candidate =
-        sourceRoot / "src/contract/templates/orderbook/orderbook.h";
-      if (std::filesystem::exists(candidate)) {
-        headerPath = candidate;
-        break;
-      }
-      if (!sourceRoot.has_parent_path() || sourceRoot.parent_path() == sourceRoot) break;
-      sourceRoot = sourceRoot.parent_path();
-    }
-    REQUIRE_FALSE(headerPath.empty());
-    std::ifstream headerStream(headerPath);
-    REQUIRE(headerStream.good());
-    const std::string header((std::istreambuf_iterator<char>(headerStream)),
-                             std::istreambuf_iterator<char>());
+    // Consume the configure-time snapshot of the checked-out header so the
+    // regression reads the exact tree under test without depending on a
+    // run-time source path.
+    const std::string header(bdk_test_snapshot::orderBookHeaderText());
+    REQUIRE_FALSE(header.empty());
     // The getter and both tuple field-1 comments must name microseconds, and
     // the stale milliseconds claim must be gone.
     REQUIRE(header.find("Get the current epoch timestamp, in microseconds.") !=
@@ -1265,28 +1260,13 @@ namespace TORDERBOOK {
 
   TEST_CASE("OrderBook empty first-order views are defined",
             "[contract][orderbook][orderbook-empty-first-bounds]") {
-    // Guard: locate the checked-out implementation from this test
-    // file's own path and require an explicit empty-book guard in both
-    // first-order views before any behavior that could dereference end().
-    // This is fatal, so the old code stops here and still emits a
-    // complete report instead of crashing inside the view call.
-    std::filesystem::path sourceRoot = std::filesystem::path(__FILE__).parent_path();
-    std::filesystem::path sourcePath;
-    for (int depth = 0; depth < 12; ++depth) {
-      const auto candidate =
-        sourceRoot / "src/contract/templates/orderbook/orderbook.cpp";
-      if (std::filesystem::exists(candidate)) {
-        sourcePath = candidate;
-        break;
-      }
-      if (!sourceRoot.has_parent_path() || sourceRoot.parent_path() == sourceRoot) break;
-      sourceRoot = sourceRoot.parent_path();
-    }
-    REQUIRE_FALSE(sourcePath.empty());
-    std::ifstream sourceStream(sourcePath);
-    REQUIRE(sourceStream.good());
-    const std::string source((std::istreambuf_iterator<char>(sourceStream)),
-                             std::istreambuf_iterator<char>());
+    // Guard: consume the configure-time snapshot of the
+    // checked-out implementation and require an explicit empty-book guard in
+    // both first-order views before any behavior that could dereference end().
+    // This is fatal, so the old code stops here and still emits a complete
+    // report instead of crashing inside the view call.
+    const std::string source(bdk_test_snapshot::orderBookSourceText());
+    REQUIRE_FALSE(source.empty());
     auto functionBody = [&source](const std::string& signature) {
       const auto begin = source.find(signature);
       if (begin == std::string::npos) return std::string{};

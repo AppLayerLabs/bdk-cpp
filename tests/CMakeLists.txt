@@ -91,6 +91,41 @@ if(BUILD_TESTS)
     )
   endif()
 
+  # The Catch2 execution sandbox runs the test binary outside the source
+  # checkout, so a test cannot open the checked-out OrderBook sources at run
+  # time. Bake the exact checked-out bytes into a generated translation unit
+  # at configure time instead: the source-text regressions then still describe
+  # the tree that was built, while never depending on a run-time source path.
+  set(BDK_ORDERBOOK_SNAPSHOT_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated")
+  file(MAKE_DIRECTORY "${BDK_ORDERBOOK_SNAPSHOT_DIR}")
+  set(BDK_ORDERBOOK_HEADER_PATH
+    "${CMAKE_SOURCE_DIR}/src/contract/templates/orderbook/orderbook.h")
+  set(BDK_ORDERBOOK_SOURCE_PATH
+    "${CMAKE_SOURCE_DIR}/src/contract/templates/orderbook/orderbook.cpp")
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+    "${BDK_ORDERBOOK_HEADER_PATH}" "${BDK_ORDERBOOK_SOURCE_PATH}")
+  file(READ "${BDK_ORDERBOOK_HEADER_PATH}" BDK_ORDERBOOK_HEADER_TEXT)
+  file(READ "${BDK_ORDERBOOK_SOURCE_PATH}" BDK_ORDERBOOK_SOURCE_TEXT)
+  file(WRITE "${BDK_ORDERBOOK_SNAPSHOT_DIR}/bdk_orderbook_source_snapshot.cpp"
+"// Generated at configure time from the checked-out OrderBook sources.
+// tests/integration/contract/orderbook.cpp consumes these snapshots so the
+// source-text regressions never depend on a run-time source path.
+namespace bdk_test_snapshot {
+const char* orderBookHeaderText() {
+  return R\"BDKSRC(
+${BDK_ORDERBOOK_HEADER_TEXT}
+)BDKSRC\";
+}
+const char* orderBookSourceText() {
+  return R\"BDKSRC(
+${BDK_ORDERBOOK_SOURCE_TEXT}
+)BDKSRC\";
+}
+}  // namespace bdk_test_snapshot
+")
+  list(APPEND TESTS_SOURCES
+    "${BDK_ORDERBOOK_SNAPSHOT_DIR}/bdk_orderbook_source_snapshot.cpp")
+
   # Test-target-only compilation of State with the native fixture seam enabled.
   # The root CMakeLists.txt adds this object file directly to bdkd-tests ahead
   # of bdk_lib, so the production archive member compiled without BUILD_TESTS is
