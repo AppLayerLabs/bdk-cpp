@@ -170,6 +170,85 @@ TEST_CASE("HTTP gas estimation bounds native ABI alias decoding", "[integration]
   REQUIRE(sdk.callViewFunction(simple, &SimpleContract::getName) == "before");
 }
 
+TEST_CASE("HTTP numeric parser boundary rejects malformed input before simulation [rpc-numeric-http]",
+          "[integration][net][rpc-numeric-http]") {
+  auto sdk = SDKTestSuite::createNewEnvironment("testNumericParserBoundaryHTTP");
+  const Address owner = sdk.getChainOwnerAccount().address;
+  const Address simple = sdk.deployContract<SimpleContract>(
+    std::string("before"), uint256_t(7),
+    std::make_tuple(std::string("tuple"), uint256_t(11)));
+  const uint64_t nonceBefore = sdk.getNativeNonce(owner);
+  const uint256_t balanceBefore = sdk.getNativeBalance(owner);
+  REQUIRE(sdk.callViewFunction(simple, &SimpleContract::getName) == "before");
+
+  sdkPortRPC = sdk.getOptions().getHttpPort();
+  sdk.getHttp().start();
+  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+
+  const auto selector = ABI::FunctorEncoder::encode<>(
+    ContractReflectionInterface::getFunctionName(&SimpleContract::getName));
+  Bytes callData;
+  Utils::appendBytes(callData, UintConv::uint32ToBytes(selector.value));
+  const std::string callDataHex = Hex::fromBytes(callData, true).get();
+
+  const auto callWithValue = [&](const json& value) {
+    return requestMethod("eth_call", json::array({json::object({
+      {"from", owner.hex(true).get()},
+      {"to", simple.hex(true).get()},
+      {"data", callDataHex},
+      {"value", value}
+    }), "latest"}));
+  };
+  const auto estimateWithValue = [&](const json& value) {
+    return requestMethod("eth_estimateGas", json::array({json::object({
+      {"from", owner.hex(true).get()},
+      {"to", simple.hex(true).get()},
+      {"data", callDataHex},
+      {"value", value}
+    }), "latest"}));
+  };
+
+  // Numeric JSON values for uint256 must be an explicit input error (-32601),
+  // not a generic internal error (-32603), and must not simulate the method.
+  for (const json& numeric : {json(uint64_t(1)), json(0), json(-1), json(1.5)}) {
+    const json callResponse = callWithValue(numeric);
+    REQUIRE(callResponse.contains("error"));
+    REQUIRE(callResponse["error"]["code"] == -32601);
+    const json estimateResponse = estimateWithValue(numeric);
+    REQUIRE(estimateResponse.contains("error"));
+    REQUIRE(estimateResponse["error"]["code"] == -32601);
+  }
+
+  // A valid hex quantity remains an accepted uint256 wire form: the parser must
+  // not reject it, independently of incomplete simulation semantics.
+  const auto isParseError = [](const json& response) {
+    return response.contains("error") && response["error"]["code"] == -32601;
+  };
+  const json hexCall = callWithValue("0x1");
+  REQUIRE_FALSE(isParseError(hexCall));
+  const json hexEstimate = estimateWithValue("0x1");
+  REQUIRE_FALSE(isParseError(hexEstimate));
+
+  // uint64 block-number controls: ASCII invalid, high-bit UTF-8 and decimal
+  // overflow are input errors; zero and max remain accepted.
+  const auto balanceAt = [&](const std::string& block) {
+    return requestMethod("eth_getBalance", json::array({owner.hex(true).get(), block}));
+  };
+  for (const std::string& block : {std::string("notanumber"), std::string("\xC3\xA9"),
+                                   std::string("18446744073709551616"), std::string("-1")}) {
+    const json response = balanceAt(block);
+    REQUIRE(response.contains("error"));
+    REQUIRE(response["error"]["code"] == -32601);
+  }
+  REQUIRE(balanceAt("0").contains("result"));
+  REQUIRE(balanceAt("18446744073709551615").contains("result"));
+
+  // Rejected numeric values must not leave canonical or durable effects.
+  REQUIRE(sdk.getNativeNonce(owner) == nonceBefore);
+  REQUIRE(sdk.getNativeBalance(owner) == balanceBefore);
+  REQUIRE(sdk.callViewFunction(simple, &SimpleContract::getName) == "before");
+}
+
 TEST_CASE("Code RPC exposes the same native and EVM bytes as state",
           "[integration][net][code-parity]") {
   auto sdk = SDKTestSuite::createNewEnvironment("testCodeParityRPC");

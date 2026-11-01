@@ -49,17 +49,32 @@ namespace jsonrpc {
     if (data.is_number_unsigned()) return data.get<uint64_t>();
     if (!data.is_string()) throw Error::invalidType("string", data.type_name());
     auto value = data.get<std::string>();
-    if (std::regex_match(value, numberFormat)) return uint64_t(Hex(value).getUint());
-    // Check if the string is a valid number
+    if (std::regex_match(value, numberFormat)) {
+      // The hex quantity regex has no length bound; an oversized quantity must
+      // surface as a declared parser error instead of an internal exception.
+      try {
+        return uint64_t(Hex(value).getUint());
+      } catch (const std::length_error&) {
+        throw Error::invalidFormat(value);
+      }
+    }
+    // Check if the string is a valid decimal number. Compare bytes directly so
+    // every value is classified without the signed-char ctype precondition.
     if (value.empty()) throw Error::invalidFormat("empty string");
-    for (const auto& c : value) if (!std::isdigit(c)) throw Error::invalidFormat(value);
-    return std::stoull(value);
+    for (const auto& c : value) {
+      if (c < '0' || c > '9') throw Error::invalidFormat(value);
+    }
+    try {
+      return std::stoull(value);
+    } catch (const std::out_of_range&) {
+      throw Error::invalidFormat(value);
+    }
   }
 
   uint256_t Parser<uint256_t>::operator()(const json& data) const {
-    if (data.is_number_unsigned())
-      return uint256_t(data.get<std::string>());
-
+    // Numeric JSON values are not an accepted uint256 wire form. Reject them
+    // through the declared parser error instead of requesting a string from a
+    // number, which surfaced as a generic internal error.
     if (!data.is_string())
       throw Error::invalidType("string", data.type_name());
 
@@ -68,7 +83,11 @@ namespace jsonrpc {
     if (!std::regex_match(value, numberFormat))
       throw Error::invalidFormat(value);
 
-    return Hex(value).getUint();
+    try {
+      return Hex(value).getUint();
+    } catch (const std::length_error&) {
+      throw Error::invalidFormat(value);
+    }
   }
   
 } // namespace jsonrpc

@@ -12,6 +12,8 @@ See the LICENSE.txt file in the project root for more information.
 #include "bytes/random.h"
 #include "bytes/hex.h"
 
+#include <limits>
+
 namespace THTTPJSONRPCParser {
   TEST_CASE("JSON RPC Parser Tests", "[unit][net][jsonrpcparser]") {
     SECTION("operator()") {
@@ -97,6 +99,49 @@ namespace THTTPJSONRPCParser {
       REQUIRE_THROWS(jsonrpc::parse<jsonrpc::BlockTag>(blockTagWrongFormat));
       REQUIRE_THROWS(jsonrpc::parse<std::vector<uint64_t>>(vectorWrongType));
     }
+  }
+
+  TEST_CASE("JSON RPC numeric parser boundary", "[unit][net][jsonrpcparser][rpc-numeric-parser]") {
+    // Existing accepted uint64 forms must keep their values.
+    REQUIRE(jsonrpc::parse<uint64_t>(json(uint64_t(0))) == 0);
+    REQUIRE(jsonrpc::parse<uint64_t>(json(std::numeric_limits<uint64_t>::max()))
+      == std::numeric_limits<uint64_t>::max());
+    REQUIRE(jsonrpc::parse<uint64_t>(json("0")) == 0);
+    REQUIRE(jsonrpc::parse<uint64_t>(json("18446744073709551615"))
+      == std::numeric_limits<uint64_t>::max());
+    REQUIRE(jsonrpc::parse<uint64_t>(json("0x0")) == 0);
+    REQUIRE(jsonrpc::parse<uint64_t>(json("0xea0b0801")) == uint64_t(3926591489));
+
+    // Every byte of an invalid decimal string is classified as an input error,
+    // including high-bit UTF-8 bytes and decimal overflow.
+    const std::vector<std::string> invalidDecimal{
+      "", "ea0b0801", "12a", "1.5", " 1", "1 ", "+1", "-1", "0x",
+      "18446744073709551616",
+      "\xC3\xA9", "\x80", "\xFF", "1\xC3\xA9"
+    };
+    for (const auto& value : invalidDecimal) {
+      REQUIRE_THROWS_AS(jsonrpc::parse<uint64_t>(json(value)), jsonrpc::Error);
+    }
+
+    // Signed and floating JSON numbers remain invalid types for uint64.
+    REQUIRE_THROWS_AS(jsonrpc::parse<uint64_t>(json(-1)), jsonrpc::Error);
+    REQUIRE_THROWS_AS(jsonrpc::parse<uint64_t>(json(1.5)), jsonrpc::Error);
+
+    // Numeric JSON values are an explicit parser error for uint256, never a
+    // generic conversion/internal error, and never a newly accepted form.
+    REQUIRE_THROWS_AS(jsonrpc::parse<uint256_t>(json(uint64_t(1))), jsonrpc::Error);
+    REQUIRE_THROWS_AS(jsonrpc::parse<uint256_t>(json(0)), jsonrpc::Error);
+    REQUIRE_THROWS_AS(jsonrpc::parse<uint256_t>(json(-1)), jsonrpc::Error);
+    REQUIRE_THROWS_AS(jsonrpc::parse<uint256_t>(json(1.5)), jsonrpc::Error);
+
+    // Hex quantity strings remain the accepted uint256 wire form.
+    REQUIRE(jsonrpc::parse<uint256_t>(json("0x0")) == uint256_t(0));
+    REQUIRE(jsonrpc::parse<uint256_t>(json("0x2a")) == uint256_t(42));
+
+    // Over-long and malformed quantities surface as declared parser errors.
+    const std::string tooLong = "0x" + std::string(66, 'f');
+    REQUIRE_THROWS_AS(jsonrpc::parse<uint256_t>(json(tooLong)), jsonrpc::Error);
+    REQUIRE_THROWS_AS(jsonrpc::parse<uint256_t>(json("0xzz")), jsonrpc::Error);
   }
 }
 
