@@ -424,9 +424,22 @@ template <typename T> class SafeVector : public SafeBase {
       markAsUsed();
       if (this->copy_ == nullptr) {
         std::size_t index = std::distance(this->value_.cbegin(), pos);
-        std::size_t diff = std::distance(first, last);
-        return this->mutateWithSnapshot(UndoOp(VectorOp::INSERT_BULK, index, diff, std::vector<T>()),
-          [&]() { return this->value_.insert(pos, first, last); });
+        if constexpr (std::forward_iterator<InputIt>) {
+          // Multipass range: measuring then inserting reads the range twice,
+          // which is valid for forward/random-access iterators.
+          std::size_t diff = std::distance(first, last);
+          return this->mutateWithSnapshot(UndoOp(VectorOp::INSERT_BULK, index, diff, std::vector<T>()),
+            [&]() { return this->value_.insert(pos, first, last); });
+        } else {
+          // Single-pass range: std::distance(first, last) would consume the
+          // shared source before vector::insert reads it, so materialize the
+          // supplied range exactly once and insert from that buffer. The undo
+          // quantity is the actual number of elements inserted.
+          std::vector<T> buffer(first, last);
+          std::size_t diff = buffer.size();
+          return this->mutateWithSnapshot(UndoOp(VectorOp::INSERT_BULK, index, diff, std::vector<T>()),
+            [&]() { return this->value_.insert(pos, buffer.cbegin(), buffer.cend()); });
+        }
       }
       return this->value_.insert(pos, first, last);
     }
