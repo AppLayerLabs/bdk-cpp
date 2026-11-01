@@ -27,6 +27,9 @@ class HTTPListener : public std::enable_shared_from_this<HTTPListener> {
     /// Pointer to the root directory of the endpoint.
     const std::shared_ptr<const std::string> docroot_;
 
+    /// Shared admission gate bounding how many sessions may run concurrently.
+    std::shared_ptr<HTTPAdmissionControl> admission_;
+
     /// Accept an incoming connection from the endpoint. The new connection gets its own strand.
     void do_accept();
 

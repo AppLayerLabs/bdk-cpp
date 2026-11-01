@@ -12,7 +12,8 @@ See the LICENSE.txt file in the project root for more information.
 HTTPListener::HTTPListener(
   net::io_context& ioc, tcp::endpoint ep, const std::shared_ptr<const std::string>& docroot,
   NodeRPCInterface& rpc
-) : ioc_(ioc), acc_(net::make_strand(ioc)), docroot_(docroot), rpc_(rpc)
+) : ioc_(ioc), acc_(net::make_strand(ioc)), docroot_(docroot), rpc_(rpc),
+    admission_(std::make_shared<HTTPAdmissionControl>())
 {
   beast::error_code ec;
   this->acc_.open(ep.protocol(), ec);  // Open the acceptor
@@ -35,9 +36,14 @@ void HTTPListener::on_accept(beast::error_code ec, tcp::socket sock) {
   if (ec) {
     fail("HTTPListener", __func__, ec, "Failed to accept connection");
   } else {
-    std::make_shared<HTTPSession>(
-      std::move(sock), this->docroot_, this->rpc_
-    )->start(); // Create the http session and run it
+    auto session = std::make_shared<HTTPSession>(
+      std::move(sock), this->docroot_, this->rpc_, this->admission_
+    );
+    if (session->admitted()) {
+      session->start(); // Create the http session and run it
+    }
+    // Over-capacity sessions are dropped here: destroying the session closes
+    // the accepted socket without ever scheduling a read on it.
   }
   this->do_accept(); // Accept another connection
 }
