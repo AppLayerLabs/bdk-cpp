@@ -247,14 +247,71 @@ class Logger {
     std::future<void> logThreadFuture_;     ///< Future object used to wait for the log thread to finish.
     std::atomic<bool> echoToCout_ = false;  ///< Flag for echoing all logging to stdout as well.
 
+    /**
+     * Get the highest numbered archive file (`bdk.log.N`) that already exists
+     * in the current working directory, or -1 if there is none.
+     * Used to continue archive numbering across process restarts instead of
+     * resetting it to zero and overwriting diagnostics from a previous run.
+     */
+    int getHighestArchiveNumber() const {
+      int highest = -1;
+      std::error_code ec;
+      const std::string prefix = activeLogFileName_ + ".";
+      for (const auto& entry : std::filesystem::directory_iterator(std::filesystem::current_path(), ec)) {
+        if (!entry.is_regular_file()) continue;
+        const std::string name = entry.path().filename().string();
+        if (name.size() <= prefix.size() || name.compare(0, prefix.size(), prefix) != 0) continue;
+        const std::string suffix = name.substr(prefix.size());
+        if (suffix.find_first_not_of("0123456789") != std::string::npos) continue;
+        try {
+          const int num = std::stoi(suffix);
+          if (num > highest) highest = num;
+        } catch (...) {
+          // Ignore archive names whose numeric suffix does not fit in an int.
+        }
+      }
+      return highest;
+    }
+
+    /**
+     * Count the lines already present in the active log file.
+     * Used to resume line-based rotation from the surviving file contents.
+     * @return The number of existing lines, or 0 when the file does not exist.
+     */
+    int countLinesInActiveLogFile() const {
+      std::ifstream in(activeLogFileName_, std::ios::binary);
+      if (!in.is_open()) return 0;
+      int count = 0;
+      std::string line;
+      while (std::getline(in, line)) {
+        if (count == INT_MAX) break;
+        ++count;
+      }
+      return count;
+    }
+
     /// Function for the future object.
     void logger() {
       int logFileNum = -1;
       int logLineCount = INT_MAX;
+      bool firstOpen = true;
       while (true) {
         // logLineLimit == 0 means the limit is disabled
-        if ((logLineLimit_ != 0 && logLineCount > logLineLimit_) || logFileNum < 0) {
-          if (logFileNum >= 0) {
+        if ((logLineLimit_ != 0 && logLineCount > logLineLimit_) || firstOpen) {
+          if (firstOpen) {
+            // Resume from whatever a previous process left behind instead of
+            // truncating the active log and restarting archive numbering at 0.
+            firstOpen = false;
+            logFileNum = getHighestArchiveNumber();
+            logLineCount = countLinesInActiveLogFile();
+            ++logFileNum;
+            logFile_.open(activeLogFileName_, std::ios::out | std::ios::app);
+            std::string nextArchiveLogFileName = activeLogFileName_ + "." + std::to_string(logFileNum);
+            curTask_ = LogInfo(LogType::NONE, Log::logger, __func__,
+                              "Starting rotating log file #" + std::to_string(logFileNum)
+                              + " (will later be archived to " + nextArchiveLogFileName + ")");
+            logFileInternal();
+          } else {
             std::string archiveLogFileName = activeLogFileName_ + "." + std::to_string(logFileNum);
             curTask_ = LogInfo(LogType::NONE, Log::logger, __func__,
                               "Copying rotating log file " + activeLogFileName_ + " to " + archiveLogFileName);
@@ -282,15 +339,15 @@ class Logger {
                 }
               }
             }
+            logLineCount = 0;
+            ++logFileNum;
+            logFile_.open(activeLogFileName_, std::ios::out | std::ios::trunc);
+            std::string nextArchiveLogFileName = activeLogFileName_ + "." + std::to_string(logFileNum);
+            curTask_ = LogInfo(LogType::NONE, Log::logger, __func__,
+                              "Starting rotating log file #" + std::to_string(logFileNum)
+                              + " (will later be archived to " + nextArchiveLogFileName + ")");
+            logFileInternal();
           }
-          logLineCount = 0;
-          ++logFileNum;
-          logFile_.open(activeLogFileName_, std::ios::out | std::ios::trunc);
-          std::string nextArchiveLogFileName = activeLogFileName_ + "." + std::to_string(logFileNum);
-          curTask_ = LogInfo(LogType::NONE, Log::logger, __func__,
-                    "Starting rotating log file #" + std::to_string(logFileNum)
-                    + " (will later be archived to " + nextArchiveLogFileName + ")");
-          logFileInternal();
         }
         // Wait until there's a task in the queue or stopWorker_ is true.
         {
