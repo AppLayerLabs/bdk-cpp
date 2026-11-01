@@ -75,11 +75,11 @@ int256_t IntConv::bytesToInt256(const View<Bytes> b) {
   // Manually compute two's complement in reverse, since boost::multiprecision::cpp_int doesn't support it
   // Subtract one from the byte array
   if (b[0] & 0x80) {
-    int borrow = 1;
-    for (int i = 31; i >= 0 && borrow; i--) {
-      borrow = (b[i] == 0);
-      ret -= (uint256_t(1) << (8 * (31 - i)));
-    }
+    // The imported value is the raw two's-complement bit pattern. Subtracting
+    // one borrows across the whole 256-bit word, so decrement the imported
+    // integer once instead of subtracting per-byte powers of two (which
+    // over-subtracts whenever the low byte(s) are zero, e.g. -256 -> -512).
+    ret -= 1;
     ret = ~ret;
     return -ret.convert_to<int256_t>();
   } else {
