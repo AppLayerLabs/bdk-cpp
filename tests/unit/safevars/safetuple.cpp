@@ -213,5 +213,175 @@ namespace TSafeTuple {
       REQUIRE(tupA2 >= tupA1);
     }
   }
+
+  TEST_CASE("SafeTuple preserves the first snapshot of each element", "[unit][safevars][safetuple-first-snapshot]") {
+    // Dense two-element fixture: every index is touched before the revert, so
+    // the old code fails on a plain wrong-value assertion, not a crash.
+    SECTION("assignment then non-const get of every element") {
+      SafeTuple<int, int> tup(std::make_tuple(10, 20));
+      tup = std::make_tuple(30, 40);
+      REQUIRE(get<0>(tup) == 30);
+      REQUIRE(get<1>(tup) == 40);
+      tup.revert();
+      REQUIRE(tup.raw() == std::make_tuple(10, 20));
+    }
+
+    SECTION("two same-index mutable accesses with a write between them") {
+      SafeTuple<int, int> tup(std::make_tuple(10, 20));
+      get<0>(tup) = 20;
+      get<0>(tup) = 30;
+      REQUIRE(get<1>(tup) == 20); // Capture index 1 too, avoiding a sparse revert.
+      tup.revert();
+      REQUIRE(tup.raw() == std::make_tuple(10, 20));
+    }
+  }
+
+  TEST_CASE("SafeTuple const reads do not replace snapshots", "[unit][safevars][safetuple][safetuple-const-read]") {
+    SafeTuple<int, double, std::string> tup(std::make_tuple(10, 1.0, std::string("aaa")));
+    get<0>(tup) = 30;
+    get<1>(tup) = 2.0;
+    get<2>(tup) = std::string("ccc");
+    // Const access observes the live value and must not touch copy_.
+    REQUIRE(get<0>(std::as_const(tup)) == 30);
+    REQUIRE(get<1>(std::as_const(tup)) == 2.0);
+    REQUIRE(get<2>(std::as_const(tup)) == "ccc");
+    REQUIRE(tup.raw() == std::make_tuple(30, 2.0, std::string("ccc")));
+    get<0>(tup) = 99; // A later mutable access must not replace the first snapshot.
+    tup.revert();
+    REQUIRE(tup.raw() == std::make_tuple(10, 1.0, std::string("aaa")));
+  }
+
+  TEST_CASE("SafeTuple restores sparse mutations without touching other indices", "[unit][safevars][safetuple-sparse-restore]") {
+    SECTION("touch only index 0 of a three-element tuple") {
+      SafeTuple<int, double, std::string> tup(std::make_tuple(10, 1.0, std::string("aaa")));
+      get<0>(tup) = 30;
+      tup.revert();
+      REQUIRE(tup.raw() == std::make_tuple(10, 1.0, std::string("aaa")));
+    }
+
+    SECTION("touch only index 1 of a three-element tuple") {
+      SafeTuple<int, double, std::string> tup(std::make_tuple(10, 1.0, std::string("aaa")));
+      get<1>(tup) = 2.5;
+      tup.revert();
+      REQUIRE(tup.raw() == std::make_tuple(10, 1.0, std::string("aaa")));
+    }
+
+    SECTION("revert with no snapshots leaves the value unchanged") {
+      SafeTuple<int, double, std::string> tup(std::make_tuple(10, 1.0, std::string("aaa")));
+      tup.revert();
+      REQUIRE(tup.raw() == std::make_tuple(10, 1.0, std::string("aaa")));
+    }
+  }
+
+  TEST_CASE("SafeTuple matches an independent tuple model", "[unit][safevars][safetuple-state-model]") {
+    using Tup = std::tuple<int, double, std::string>;
+    const Tup original = std::make_tuple(10, 1.0, std::string("aaa"));
+
+    SECTION("mixed-index writes revert to the model") {
+      SafeTuple<int, double, std::string> tup(original);
+      get<2>(tup) = std::string("ccc");
+      get<0>(tup) = 30;
+      get<1>(tup) = 2.0;
+      REQUIRE(tup.raw() == std::make_tuple(30, 2.0, std::string("ccc")));
+      (void)get<0>(tup); // A second access must not replace the first snapshot.
+      tup.revert();
+      REQUIRE(tup.raw() == original);
+    }
+
+    SECTION("repeated revert and commit cycles") {
+      SafeTuple<int, double, std::string> tup(original);
+      Tup committed = original;
+      for (int cycle = 0; cycle < 3; ++cycle) {
+        const Tup next = std::make_tuple(cycle + 1, cycle + 1.0, std::string("r") + std::to_string(cycle));
+        get<0>(tup) = std::get<0>(next);
+        get<1>(tup) = std::get<1>(next);
+        get<2>(tup) = std::get<2>(next);
+        tup.revert();
+        REQUIRE(tup.raw() == committed);
+      }
+      for (int cycle = 0; cycle < 3; ++cycle) {
+        const Tup next = std::make_tuple(100 + cycle, 10.0 + cycle, std::string("c") + std::to_string(cycle));
+        get<0>(tup) = std::get<0>(next);
+        get<1>(tup) = std::get<1>(next);
+        get<2>(tup) = std::get<2>(next);
+        REQUIRE(tup.raw() == next);
+        tup.commit();
+        committed = next;
+        REQUIRE(tup.raw() == committed);
+      }
+      tup.revert(); // No snapshots remain after commit; this must be a no-op.
+      REQUIRE(tup.raw() == committed);
+    }
+
+    SECTION("copy and move assignment") {
+      SafeTuple<int, double, std::string> tup(original);
+      SafeTuple<int, double, std::string> other(std::make_tuple(20, 2.0, std::string("bbb")));
+      tup = other;
+      REQUIRE(tup.raw() == std::make_tuple(20, 2.0, std::string("bbb")));
+      (void)get<0>(tup);
+      tup.revert();
+      REQUIRE(tup.raw() == original);
+
+      SafeTuple<int, double, std::string> movable(std::make_tuple(40, 4.0, std::string("ddd")));
+      tup = std::move(movable);
+      REQUIRE(tup.raw() == std::make_tuple(40, 4.0, std::string("ddd")));
+      (void)get<1>(tup);
+      tup.revert();
+      REQUIRE(tup.raw() == original);
+    }
+
+    SECTION("pair and cross-type assignment") {
+      SafeTuple<int, double> pairTup(std::make_pair(100, 100.0));
+      pairTup = std::make_pair(200, 200.0);
+      REQUIRE(pairTup.raw() == std::make_tuple(200, 200.0));
+      (void)get<0>(pairTup);
+      pairTup.revert();
+      REQUIRE(pairTup.raw() == std::make_tuple(100, 100.0));
+
+      SafeTuple<int, double, std::string> tup(original);
+      SafeTuple<short, float, const char*> other(std::make_tuple(short(40), 4.0f, "ddd"));
+      tup = other;
+      REQUIRE(tup.raw() == std::make_tuple(40, 4.0, std::string("ddd")));
+      (void)get<2>(tup);
+      tup.revert();
+      REQUIRE(tup.raw() == original);
+    }
+
+    SECTION("member and nonmember swap") {
+      SafeTuple<int, double, std::string> a(original);
+      SafeTuple<int, double, std::string> b(std::make_tuple(20, 2.0, std::string("bbb")));
+      a.swap(b);
+      REQUIRE(a.raw() == std::make_tuple(20, 2.0, std::string("bbb")));
+      REQUIRE(b.raw() == original);
+      (void)get<0>(a);
+      (void)get<1>(b);
+      a.revert();
+      b.revert();
+      REQUIRE(a.raw() == original);
+      REQUIRE(b.raw() == std::make_tuple(20, 2.0, std::string("bbb")));
+
+      SafeTuple<int, double, std::string> c(original);
+      SafeTuple<int, double, std::string> d(std::make_tuple(20, 2.0, std::string("bbb")));
+      swap(c, d);
+      REQUIRE(c.raw() == std::make_tuple(20, 2.0, std::string("bbb")));
+      REQUIRE(d.raw() == original);
+      (void)get<2>(c);
+      (void)get<0>(d);
+      c.revert();
+      d.revert();
+      REQUIRE(c.raw() == original);
+      REQUIRE(d.raw() == std::make_tuple(20, 2.0, std::string("bbb")));
+    }
+
+    SECTION("const reads never enroll snapshots") {
+      SafeTuple<int, double, std::string> tup(original);
+      REQUIRE(get<0>(std::as_const(tup)) == 10);
+      REQUIRE(get<1>(std::as_const(tup)) == 1.0);
+      REQUIRE(get<2>(std::as_const(tup)) == "aaa");
+      REQUIRE(tup.raw() == original);
+      tup.revert();
+      REQUIRE(tup.raw() == original);
+    }
+  }
 }
 

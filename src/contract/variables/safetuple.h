@@ -50,8 +50,12 @@ template<typename... Types> class SafeTuple : public SafeBase {
       std::is_same_v<std::decay_t<decltype(std::get<I>(from))>, std::decay_t<decltype(*std::get<I>(to))>>
     ) {
       if constexpr (!std::is_same_v<std::nullptr_t, std::decay_t<decltype(std::get<I>(to))>>) {
-        using FromType = std::decay_t<decltype(std::get<I>(from))>;
-        std::get<I>(to) = std::make_unique<FromType>(std::get<I>(from));
+        // Capture the element only while no snapshot exists for this index.
+        // A later mutable access must not overwrite the first scope value.
+        if (!std::get<I>(to)) {
+          using FromType = std::decay_t<decltype(std::get<I>(from))>;
+          std::get<I>(to) = std::make_unique<FromType>(std::get<I>(from));
+        }
       }
     }
 
@@ -75,7 +79,11 @@ template<typename... Types> class SafeTuple : public SafeBase {
       std::is_same_v<std::decay_t<decltype(*std::get<I>(from))>, std::decay_t<decltype(std::get<I>(to))>>
     ) {
       if constexpr (!std::is_same_v<std::nullptr_t, std::decay_t<decltype(std::get<I>(from))>>) {
-        std::get<I>(to) = *std::get<I>(from);
+        // Restore only indices that actually hold a snapshot. Sparse mutation
+        // leaves the other indices absent, so they must not be dereferenced.
+        if (std::get<I>(from)) {
+          std::get<I>(to) = *std::get<I>(from);
+        }
       }
     }
 
@@ -295,7 +303,12 @@ template<typename... Types> class SafeTuple : public SafeBase {
     inline void commit() override { this->requireMutableAccess(); clearCopy(this->copy_); this->registered_ = false; }
 
     /// Revert the value.
-    inline void revert() override { this->requireMutableAccess(); copyAll(this->copy_, this->value_); this->registered_ = false; }
+    inline void revert() override {
+      this->requireMutableAccess();
+      copyAll(this->copy_, this->value_);
+      clearCopy(this->copy_);
+      this->registered_ = false;
+    }
 };
 
 /// Non-member get function for SafeTuple (const).
