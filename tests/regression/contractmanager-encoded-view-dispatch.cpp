@@ -12,6 +12,8 @@ See the LICENSE.txt file in the project root for more information.
 #include "contract/contractmanager.h"
 #include "contract/encodedmessages.h"
 #include "contract/templates/simplecontract.h"
+#include "core/blockchain.h"
+#include "core/state.h"
 #include "evmone/evmone.h"
 
 #include "../sdktestsuite.hpp"
@@ -392,4 +394,137 @@ TEST_CASE(
   if (fixture.contracts.count(newAddress) == 1) {
     CHECK(fixture.contracts.at(newAddress)->getContractCreator() == fixture.sender);
   }
+}
+
+// Independent EVM-route oracle. Kept in its own TEST_CASE so the pre-fix
+// failure of the STATICCALL path is observed even when the direct encoded path
+// aborts earlier in a different case. The expected membership is derived here
+// from the known fixture inputs, not from any manager output.
+TEST_CASE(
+  "ContractManager advertised views dispatch through EVM STATICCALL",
+  "[contractmanager-encoded-view-dispatch]"
+) {
+  const std::string root =
+    SDKTestSuite::createTestDumpPath("contractManagerEncodedViewDispatchStatic");
+  ManagerViewFixture fixture(root);
+
+  const Address creatorA = rawAddress(0xA1, 0x11);
+  const Address creatorB = rawAddress(0xB2, 0x22);
+  const Address probeA = rawAddress(0x10, 0x02);
+  const Address probeB = rawAddress(0x10, 0x01);
+  fixture.addProbe(probeA, "ProbeA", creatorA);
+  fixture.addProbe(probeB, "ProbeB", creatorB);
+
+  const Bytes allData = selectorCalldata(0xaa9a068f);
+  const Bytes creatorBData = selectorCalldata(0x73474f5a, ABI::Encoder::encodeData(creatorB));
+
+  std::vector<ContractListEntry> expectedAll{
+    {"ContractManager", fixture.managerAddress},
+    {"ProbeA", probeA},
+    {"ProbeB", probeB}
+  };
+  std::sort(expectedAll.begin(), expectedAll.end(),
+    [](const ContractListEntry& lhs, const ContractListEntry& rhs) {
+      return addressLessExplicit(std::get<1>(lhs), std::get<1>(rhs));
+    });
+  const std::vector<ContractListEntry> expectedCreatorB{{"ProbeB", probeB}};
+
+  const uint256_t managerBefore = fixture.accounts.at(fixture.managerAddress)->balance;
+  const std::size_t contractsBefore = fixture.contracts.size();
+
+  const Address staticWrapper = rawAddress(0x60, 0x01);
+  fixture.addEvmContract(staticWrapper, managerForwarder(fixture.managerAddress, true));
+
+  // Baseline fails here: the manager has no encoded view dispatch, so the inner
+  // STATICCALL reverts and the wrapper reverts. The fix returns the encoded
+  // list, decoded independently below.
+  const Outcome viaStatic =
+    fixture.call(fixture.sender, staticWrapper, uint256_t(0), allData);
+  REQUIRE(viaStatic.succeeded);
+  CHECK(decodeList(viaStatic.output) == expectedAll);
+
+  const Outcome viaStaticCreator =
+    fixture.call(fixture.sender, staticWrapper, uint256_t(0), creatorBData);
+  REQUIRE(viaStaticCreator.succeeded);
+  CHECK(decodeList(viaStaticCreator.output) == expectedCreatorB);
+
+  // The STATICCALL view route is read-only and leaves no surviving change.
+  CHECK(fixture.accounts.at(fixture.managerAddress)->balance == managerBefore);
+  CHECK(fixture.contracts.size() == contractsBefore);
+}
+
+// Independent RPC-route oracle: Blockchain::eth_call -> State::ethCall ->
+// ContractHost -> ContractManager::evmEthCall. A bare reset state installs the
+// real ContractManager (creator == chain owner), so the RPC route is exercised
+// end-to-end without starting CometBFT or HTTP.
+TEST_CASE(
+  "ContractManager advertised views dispatch through RPC eth_call",
+  "[contractmanager-encoded-view-dispatch]"
+) {
+  const std::string root =
+    SDKTestSuite::createTestDumpPath("contractManagerEncodedViewDispatchRpc");
+  const Options options = SDKTestSuite::getOptionsForTest(root);
+  Blockchain blockchain(options, root);
+  blockchain.state().resetState();
+
+  const Address managerAddress = ProtocolContractAddresses.at("ContractManager");
+  const Address owner = options.getChainOwner();
+  const Address unknownCreator = rawAddress(0xC3, 0x33);
+
+  const std::vector<ContractListEntry> expectedAll{{"ContractManager", managerAddress}};
+
+  const Bytes allData = selectorCalldata(0xaa9a068f);
+  const Bytes ownerData = selectorCalldata(0x73474f5a, ABI::Encoder::encodeData(owner));
+  const Bytes unknownData = selectorCalldata(0x73474f5a, ABI::Encoder::encodeData(unknownCreator));
+
+  const auto rpcCall = [&](const Bytes& data) {
+    json tx;
+    tx["from"] = Hex::fromBytes(Bytes(managerAddress.asBytes()), true).get();
+    tx["to"] = Hex::fromBytes(Bytes(managerAddress.asBytes()), true).get();
+    tx["data"] = Hex::fromBytes(data, true).get();
+    json request;
+    request["method"] = "eth_call";
+    request["params"] = json::array({tx, "latest"});
+    return blockchain.eth_call(request);
+  };
+
+  const uint256_t managerBefore = blockchain.state().getNativeBalance(managerAddress);
+
+  // Baseline fails here: the manager has no encoded view dispatch, so
+  // State::ethCall raises VMExecutionError instead of returning the list.
+  EncodedStaticCallMessage allMsg(
+    managerAddress, managerAddress, Gas(10'000'000), View<Bytes>(allData));
+  Bytes directAll;
+  REQUIRE_NOTHROW(directAll = blockchain.state().ethCall(allMsg));
+  CHECK(decodeList(directAll) == expectedAll);
+
+  json rpcAll;
+  REQUIRE_NOTHROW(rpcAll = rpcCall(allData));
+  CHECK(rpcAll.get<std::string>() == Hex::fromBytes(directAll, true).get());
+
+  EncodedStaticCallMessage ownerMsg(
+    managerAddress, managerAddress, Gas(10'000'000), View<Bytes>(ownerData));
+  Bytes directOwner;
+  REQUIRE_NOTHROW(directOwner = blockchain.state().ethCall(ownerMsg));
+  CHECK(decodeList(directOwner) == expectedAll);
+
+  json rpcOwner;
+  REQUIRE_NOTHROW(rpcOwner = rpcCall(ownerData));
+  CHECK(rpcOwner.get<std::string>() == Hex::fromBytes(directOwner, true).get());
+
+  EncodedStaticCallMessage unknownMsg(
+    managerAddress, managerAddress, Gas(10'000'000), View<Bytes>(unknownData));
+  Bytes directUnknown;
+  REQUIRE_NOTHROW(directUnknown = blockchain.state().ethCall(unknownMsg));
+  CHECK(decodeList(directUnknown).empty());
+
+  json rpcUnknown;
+  REQUIRE_NOTHROW(rpcUnknown = rpcCall(unknownData));
+  CHECK(rpcUnknown.get<std::string>() == Hex::fromBytes(directUnknown, true).get());
+
+  // Unknown selectors stay rejected through the same RPC route.
+  CHECK_THROWS(rpcCall(selectorCalldata(0xdeadbeef)));
+
+  // The RPC simulation leaves the manager balance untouched.
+  CHECK(blockchain.state().getNativeBalance(managerAddress) == managerBefore);
 }
