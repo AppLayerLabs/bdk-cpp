@@ -21,6 +21,23 @@ namespace {
       lhs.cbegin(), lhs.cend(), rhs.cbegin(), rhs.cend()
     );
   }
+
+  // Advertised read-only manager selectors. These are the only selectors that
+  // evmEthCall may route to ethCallView; every other selector keeps the
+  // pre-existing creation-only dispatch and its rejection policy.
+  // 0xaa9a068f == uint32_t(2862220943) == getDeployedContracts()
+  constexpr uint32_t getDeployedContractsSelector = 2862220943u;
+  // 0x73474f5a == uint32_t(1934053210) == getDeployedContractsForCreator(address)
+  constexpr uint32_t getDeployedContractsForCreatorSelector = 1934053210u;
+
+  bool isManagerViewSelector(const Functor& functor) {
+    return functor.value == getDeployedContractsSelector ||
+           functor.value == getDeployedContractsForCreatorSelector;
+  }
+
+  // The public ABI of getDeployedContractsForCreator(address) is exactly one
+  // left-padded address word after the selector.
+  constexpr size_t getDeployedContractsForCreatorInputSize = 4 + 32;
 }
 
 ContractManager::ContractManager(
@@ -106,18 +123,53 @@ void ContractManager::ethCall(const evmc_message& callInfo, ContractHost* host) 
 }
 
 Bytes ContractManager::evmEthCall(const evmc_message& callInfo, ContractHost* host) {
-  this->ethCall(callInfo, host);
-  return Bytes();
+  const Functor functor = EVMCConv::getFunctor(callInfo);
+  if (!isManagerViewSelector(functor)) {
+    // Creation selectors and every unrecognized selector retain the existing
+    // creation dispatch and its explicit rejection behavior.
+    this->ethCall(callInfo, host);
+    return Bytes();
+  }
+
+  // An advertised view is read-only. Reject a value-bearing ordinary CALL
+  // before it can survive the frame: check both the EVMC message value and the
+  // contract value bound by the encoded executor so no caller can smuggle
+  // value through either representation.
+  if (EVMCConv::evmcUint256ToUint256(callInfo.value) != 0 || this->getValue() != 0) {
+    throw DynamicException("ContractManager: Value transfer to view function is not allowed");
+  }
+
+  // ethCallView is const and reads through this->host_. Bind the active host
+  // for the duration of the call and restore the previous binding on every
+  // path, including a thrown malformed-calldata rejection.
+  ContractHost* const previousHost = this->host_;
+  this->host_ = host;
+  try {
+    Bytes result = this->ethCallView(callInfo, host);
+    this->host_ = previousHost;
+    return result;
+  } catch (...) {
+    this->host_ = previousHost;
+    throw;
+  }
 }
 
 Bytes ContractManager::ethCallView(const evmc_message& callInfo, ContractHost* host) const {
   // This hash is equivalent to "function getDeployedContracts() public view returns (Contract[] memory) {}"
   // 0xaa9a068f == uint32_t(2862220943);
   auto functor = EVMCConv::getFunctor(callInfo);
-  if (functor.value == 2862220943) return ABI::Encoder::encodeData(this->getDeployedContracts());
+  if (functor.value == getDeployedContractsSelector) {
+    if (callInfo.input_size != 4) {
+      throw DynamicException("ContractManager: Malformed calldata for getDeployedContracts");
+    }
+    return ABI::Encoder::encodeData(this->getDeployedContracts());
+  }
   // This hash is equivalent to "function getDeployedContractsForCreator(address creator) public view returns (Contract[] memory) {}"
   // 0x73474f5a == uint32_t(1934053210)
-  if (functor.value == 1934053210) {
+  if (functor.value == getDeployedContractsForCreatorSelector) {
+    if (callInfo.input_size != getDeployedContractsForCreatorInputSize) {
+      throw DynamicException("ContractManager: Malformed calldata for getDeployedContractsForCreator");
+    }
     auto args = EVMCConv::getFunctionArgs(callInfo);
     auto [addr] = ABI::Decoder::decodeData<Address>(args);
     return ABI::Encoder::encodeData(this->getDeployedContractsForCreator(addr));
