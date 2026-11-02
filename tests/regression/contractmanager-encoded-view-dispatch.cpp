@@ -14,7 +14,7 @@ See the LICENSE.txt file in the project root for more information.
 #include "contract/templates/simplecontract.h"
 #include "evmone/evmone.h"
 
-#include "../../sdktestsuite.hpp"
+#include "../sdktestsuite.hpp"
 
 #include <algorithm>
 #include <cstddef>
