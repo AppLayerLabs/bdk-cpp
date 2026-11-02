@@ -60,6 +60,7 @@ if(BUILD_TESTS)
     ${CMAKE_SOURCE_DIR}/tests/integration/contract/precompiles.cpp
     ${CMAKE_SOURCE_DIR}/tests/integration/contract/randomness.cpp
     ${CMAKE_SOURCE_DIR}/tests/integration/contract/simplecontract.cpp
+    ${CMAKE_SOURCE_DIR}/tests/integration/contract/snailtracer.cpp
     ${CMAKE_SOURCE_DIR}/tests/integration/contract/staticcapabilityprobe.cpp
     ${CMAKE_SOURCE_DIR}/tests/integration/contract/throwtest.cpp
     ${CMAKE_SOURCE_DIR}/tests/integration/contract/orderbook.cpp

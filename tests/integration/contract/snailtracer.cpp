@@ -1,0 +1,178 @@
+/*
+Copyright (c) [2023-2024] [AppLayer Developers]
+
+This software is distributed under the MIT License.
+See the LICENSE.txt file in the project root for more information.
+*/
+
+#include "libs/catch2/catch_amalgamated.hpp"
+
+#include "contract/templates/snailtracer.h"
+#include "utils/db.h"
+#include "utils/hex.h"
+
+#include <filesystem>
+#include <limits>
+#include <unistd.h>
+
+namespace {
+  /// Deterministic deployment address for the scratch-lifecycle oracle.
+  Address scratchAddress() {
+    return Address(Hex::toBytes("0x0000000000000000000000000000000000000a01"));
+  }
+
+  /// Deterministic creator address for the scratch-lifecycle oracle.
+  Address scratchCreator() {
+    return Address(Hex::toBytes("0x0000000000000000000000000000000000000a02"));
+  }
+
+  /// Canonical byte serialization of a contract snapshot. dump() emits a
+  /// fixed-order batch, so concatenating its keys and values is deterministic
+  /// and independent of container iteration order.
+  Bytes canonicalSnapshot(const DBBatch& batch) {
+    Bytes out;
+    for (const DBEntry& entry : batch.getPuts()) {
+      out.insert(out.end(), entry.key.begin(), entry.key.end());
+      out.push_back(0x00);
+      out.insert(out.end(), entry.value.begin(), entry.value.end());
+      out.push_back(0x00);
+    }
+    return out;
+  }
+
+  /// Deterministic 64-bit FNV-1a digest of a contract snapshot.
+  uint64_t snapshotDigest(const DBBatch& batch) {
+    uint64_t hash = 1469598103934665603ULL;
+    for (const uint8_t byte : canonicalSnapshot(batch)) {
+      hash ^= byte;
+      hash *= 1099511628211ULL;
+    }
+    return hash;
+  }
+}
+
+// Regression oracle for the SnailTracer ephemeral scratch state (buffer_ and
+// seed_). All observations are made through the public rendering surface, so
+// the oracle is independent of the private member layout.
+TEST_CASE("SnailTracer scratch state lifecycle is deterministic", "[snailtracer-scratch-lifecycle]") {
+  const Address address = scratchAddress();
+  const Address creator = scratchCreator();
+  const uint64_t chainId = 8080;
+  const int256_t width = 2;
+  const int256_t height = 2;
+  const int256_t spp = 1;
+
+  SECTION("repeated scanline renders return only the current scanline") {
+    SnailTracer tracer(width, height, address, creator, chainId);
+    Bytes first = tracer.TraceScanline(0, spp);
+    REQUIRE(first.size() == static_cast<std::size_t>(width) * 3);
+    Bytes second = tracer.TraceScanline(0, spp);
+    REQUIRE(second.size() == first.size());
+    REQUIRE(second == first);
+    Bytes other = tracer.TraceScanline(1, spp);
+    REQUIRE(other.size() == first.size());
+    Bytes otherAgain = tracer.TraceScanline(1, spp);
+    REQUIRE(otherAgain == other);
+  }
+
+  SECTION("repeated image renders are byte-identical") {
+    SnailTracer tracer(width, height, address, creator, chainId);
+    Bytes first = tracer.TraceImage(spp);
+    REQUIRE(first.size() == static_cast<std::size_t>(width) * static_cast<std::size_t>(height) * 3);
+    Bytes second = tracer.TraceImage(spp);
+    REQUIRE(second.size() == first.size());
+    REQUIRE(second == first);
+  }
+
+  SECTION("benchmark measurement does not leak its dimensions into later renders") {
+    SnailTracer measured(width, height, address, creator, chainId);
+    (void)measured.Benchmark();
+    Bytes afterBenchmark = measured.TraceScanline(0, spp);
+
+    SnailTracer control(width, height, address, creator, chainId);
+    REQUIRE(afterBenchmark.size() == static_cast<std::size_t>(width) * 3);
+    REQUIRE(afterBenchmark == control.TraceScanline(0, spp));
+  }
+
+  SECTION("dump and reload restores a deterministic scratch state") {
+    const std::filesystem::path dbPath =
+      std::filesystem::temp_directory_path() /
+      ("bdk-snailtracer-scratch-lifecycle-" + std::to_string(::getpid()));
+    std::filesystem::remove_all(dbPath);
+
+    Bytes expected;
+    {
+      SnailTracer tracer(width, height, address, creator, chainId);
+      expected = tracer.TraceImage(spp);
+      DB db(dbPath);
+      REQUIRE(db.putBatch(tracer.dump()));
+    }
+
+    DB db(dbPath);
+    SnailTracer reloaded(address, db);
+    Bytes first = reloaded.TraceImage(spp);
+    REQUIRE(first.size() == expected.size());
+    REQUIRE(first == expected);
+    Bytes second = reloaded.TraceImage(spp);
+    REQUIRE(second == first);
+  }
+
+  SECTION("native failure after scratch mutation leaves later renders deterministic") {
+    SnailTracer control(width, height, address, creator, chainId);
+    const Bytes expected = control.TraceImage(spp);
+    const uint64_t expectedDigest = snapshotDigest(control.dump());
+
+    SnailTracer mutant(width, height, address, creator, chainId);
+    REQUIRE(mutant.TraceImage(spp) == expected); // populate the ephemeral scratch
+
+    // Native execution failure after the scratch mutation (the failure
+    // abandons the contract body). The checked boost multiprecision backend
+    // throws std::overflow_error once the result leaves the representable
+    // 256-bit range, so the contract call throws only after the scratch
+    // buffer has already been touched.
+    const int256_t overflow = std::numeric_limits<int256_t>::max();
+    auto induceNativeFailure = [&mutant, &overflow]() {
+      (void)mutant.mul(std::make_tuple(overflow, overflow, overflow), int256_t(2));
+    };
+    REQUIRE_THROWS(induceNativeFailure());
+
+    const Bytes afterFailure = mutant.TraceImage(spp);
+    REQUIRE(afterFailure.size() == expected.size());
+    REQUIRE(afterFailure == expected);
+    REQUIRE(snapshotDigest(mutant.dump()) == expectedDigest);
+  }
+
+  SECTION("simulation discard after scratch mutation leaves later renders deterministic") {
+    const std::filesystem::path dbPath =
+      std::filesystem::temp_directory_path() /
+      ("bdk-snailtracer-scratch-discard-" + std::to_string(::getpid()));
+    std::filesystem::remove_all(dbPath);
+
+    SnailTracer control(width, height, address, creator, chainId);
+    const Bytes expected = control.TraceImage(spp);
+    const uint64_t expectedDigest = snapshotDigest(control.dump());
+    {
+      DB db(dbPath);
+      REQUIRE(db.putBatch(control.dump()));
+    }
+
+    // A simulated (eth_call-style) execution mutates the ephemeral scratch
+    // state, but its durable effects are discarded.
+    SnailTracer simulated(width, height, address, creator, chainId);
+    REQUIRE(simulated.TraceImage(spp) == expected);
+
+    DB db(dbPath);
+    SnailTracer reloaded(address, db);
+    const Bytes afterReload = reloaded.TraceImage(spp);
+    REQUIRE(afterReload.size() == expected.size());
+    REQUIRE(afterReload == expected);
+    REQUIRE(snapshotDigest(reloaded.dump()) == expectedDigest);
+
+    // The in-memory contract that ran the discarded simulation must not leak
+    // its scratch buffer into the next render.
+    const Bytes afterDiscard = simulated.TraceImage(spp);
+    REQUIRE(afterDiscard.size() == expected.size());
+    REQUIRE(afterDiscard == expected);
+    REQUIRE(snapshotDigest(simulated.dump()) == expectedDigest);
+  }
+}

@@ -60,6 +60,10 @@ SnailTracer::SnailTracer(
     triNor = norm(cross(sub(triB, triA), sub(triC, triA)));
   }
 
+  // Initialize the ephemeral render scratch state
+  buffer_.clear();
+  seed_ = uint32_t(0);
+
   // Commit and register vars and functions
   width_.commit();
   height_.commit();
@@ -90,6 +94,10 @@ SnailTracer::SnailTracer(
   this->spheres_ = std::get<0>(ABI::Decoder::decodeData<std::vector<Sphere>>(db.get(std::string("spheres_"), this->getDBPrefix())));
   this->triangles_ = std::get<0>(ABI::Decoder::decodeData<std::vector<Triangle>>(db.get(std::string("triangles_"), this->getDBPrefix())));
 
+  // Initialize the ephemeral render scratch state (not part of the stored schema)
+  buffer_.clear();
+  seed_ = uint32_t(0);
+
   width_.commit();
   height_.commit();
   camera_.commit();
@@ -116,6 +124,7 @@ std::tuple<uint8_t, uint8_t, uint8_t> SnailTracer::TracePixel(const int256_t& x,
 }
 
 Bytes SnailTracer::TraceScanline(const int256_t& y, const int256_t& spp) {
+  buffer_.clear();
   for (int256_t x = 0; x < width_.get(); x++) {
     Vector color = trace(x, y, spp);
     auto& [colorX, colorY, colorZ] = color;
@@ -127,6 +136,7 @@ Bytes SnailTracer::TraceScanline(const int256_t& y, const int256_t& spp) {
 }
 
 Bytes SnailTracer::TraceImage(const int256_t& spp) {
+  buffer_.clear();
   for (int256_t y = height_.get() - 1; y >= 0; y--) {
     for (int256_t x = 0; x < width_.get(); x++) {
       Vector color = trace(x, y, spp);
@@ -140,7 +150,12 @@ Bytes SnailTracer::TraceImage(const int256_t& spp) {
 }
 
 std::tuple<uint8_t, uint8_t, uint8_t> SnailTracer::Benchmark() {
-  // Configure scene for benchmarking
+  // Configure scene for benchmarking (restored before returning so the
+  // contract instance keeps rendering the originally configured image)
+  const int256_t savedWidth = width_.get();
+  const int256_t savedHeight = height_.get();
+  const Vector savedDeltaX = deltaX_.raw();
+  const Vector savedDeltaY = deltaY_.raw();
   width_ = 1024; height_ = 768;
   deltaX_ = Vector(width_.get() * 513500 / height_.get(), 0, 0);
   deltaY_ = div(mul(norm(cross(deltaX_.raw(), get<1>(camera_))), 513500), 1000); // camera.direction
@@ -151,6 +166,10 @@ std::tuple<uint8_t, uint8_t, uint8_t> SnailTracer::Benchmark() {
   color = add(color, trace(600, 600, 8)); // Refractive surface reflecting right wall
   color = add(color, trace(522, 524, 8)); // Reflective surface mirroring the refractive surface reflecting the light
   color = div(color, 4);
+  width_ = savedWidth;
+  height_ = savedHeight;
+  deltaX_ = savedDeltaX;
+  deltaY_ = savedDeltaY;
   auto& [x, y, z] = color;
   return std::make_tuple(uint8_t(x), uint8_t(y), uint8_t(z));
 }
