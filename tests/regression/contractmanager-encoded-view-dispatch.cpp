@@ -492,8 +492,10 @@ TEST_CASE(
 
   // Baseline fails here: the manager has no encoded view dispatch, so
   // State::ethCall raises VMExecutionError instead of returning the list.
+  // GasField binds a Gas&, so the messages must reference a named lvalue.
+  Gas rpcGas(10'000'000);
   EncodedStaticCallMessage allMsg(
-    managerAddress, managerAddress, Gas(10'000'000), View<Bytes>(allData));
+    managerAddress, managerAddress, rpcGas, View<Bytes>(allData));
   Bytes directAll;
   REQUIRE_NOTHROW(directAll = blockchain.state().ethCall(allMsg));
   CHECK(decodeList(directAll) == expectedAll);
@@ -503,7 +505,7 @@ TEST_CASE(
   CHECK(rpcAll.get<std::string>() == Hex::fromBytes(directAll, true).get());
 
   EncodedStaticCallMessage ownerMsg(
-    managerAddress, managerAddress, Gas(10'000'000), View<Bytes>(ownerData));
+    managerAddress, managerAddress, rpcGas, View<Bytes>(ownerData));
   Bytes directOwner;
   REQUIRE_NOTHROW(directOwner = blockchain.state().ethCall(ownerMsg));
   CHECK(decodeList(directOwner) == expectedAll);
@@ -513,7 +515,7 @@ TEST_CASE(
   CHECK(rpcOwner.get<std::string>() == Hex::fromBytes(directOwner, true).get());
 
   EncodedStaticCallMessage unknownMsg(
-    managerAddress, managerAddress, Gas(10'000'000), View<Bytes>(unknownData));
+    managerAddress, managerAddress, rpcGas, View<Bytes>(unknownData));
   Bytes directUnknown;
   REQUIRE_NOTHROW(directUnknown = blockchain.state().ethCall(unknownMsg));
   CHECK(decodeList(directUnknown).empty());
