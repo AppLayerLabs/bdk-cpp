@@ -409,6 +409,93 @@ TEST_CASE("Malformed type-2 direct and HTTP admission [tx-rlp]", "[tx-rlp][integ
   blockchain.http().stop();
 }
 
+// Bounded HTTP controls for the JSON-RPC DATA boundary. EIP-1474 DATA is a
+// whole number of bytes, so every byte-buffer serializer used by current
+// clients (web3.js, ethers, viem) emits an even number of hex digits. The
+// compatibility statement below is design reasoning from that spec, not an
+// executed live-client test: no external client was run for it.
+TEST_CASE("HTTP DATA boundary rejects odd-length DATA before execution or relay [rpc-odd-data-hex-http]",
+          "[integration][net][regression-rpc-odd-data-hex-http]") {
+  auto sdk = SDKTestSuite::createNewEnvironment("testRpcOddDataHexHttp");
+  const Address owner = sdk.getChainOwnerAccount().address;
+
+  // A calldata-echo contract returns exactly the DATA bytes it received.
+  // Runtime: CALLDATASIZE PUSH0 PUSH0 CALLDATACOPY CALLDATASIZE PUSH0 RETURN.
+  const Bytes runtime{0x36, 0x5f, 0x5f, 0x37, 0x36, 0x5f, 0xf3};
+  Bytes init{0x60, static_cast<uint8_t>(runtime.size()), 0x60, 0x0c, 0x60, 0x00,
+             0x39, 0x60, static_cast<uint8_t>(runtime.size()), 0x60, 0x00, 0xf3};
+  init.insert(init.end(), runtime.begin(), runtime.end());
+  const Address echo = sdk.deployBytecode(init);
+
+  sdkPortRPC = sdk.getOptions().getHttpPort();
+  sdk.getHttp().start();
+  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+
+  const uint64_t nonceBefore = sdk.getNativeNonce(owner);
+  const uint256_t balanceBefore = sdk.getNativeBalance(owner);
+
+  const auto call = [&](const std::string& data) {
+    return requestMethod("eth_call", json::array({json::object({
+      {"from", owner.hex(true).get()},
+      {"to", echo.hex(true).get()},
+      {"data", data}
+    }), "latest"}));
+  };
+  const auto estimate = [&](const std::string& data) {
+    return requestMethod("eth_estimateGas", json::array({json::object({
+      {"from", owner.hex(true).get()},
+      {"to", echo.hex(true).get()},
+      {"data", data}
+    }), "latest"}));
+  };
+  const auto sendRaw = [&](const std::string& data) {
+    return requestMethod("eth_sendRawTransaction", json::array({data}));
+  };
+  const auto isParseError = [](const json& response) {
+    return response.contains("error") && response["error"]["code"] == -32601;
+  };
+
+  // Even DATA is accepted at the Data boundary and preserved byte-for-byte.
+  for (const std::string& data : {std::string("0x"), std::string("0x00"),
+                                  std::string("0x0abc"), std::string("0xabc0")}) {
+    INFO("even DATA: " << data);
+    const json callResponse = call(data);
+    REQUIRE(callResponse.contains("result"));
+    REQUIRE(callResponse["result"].get<std::string>() == data);
+    REQUIRE_FALSE(isParseError(estimate(data)));
+    REQUIRE_FALSE(isParseError(sendRaw(data)));
+  }
+
+  // Odd DATA and invalid prefixes/digits are bounded input errors (-32601)
+  // raised before execution or Comet relay.
+  for (const std::string& data : {std::string("0xabc"), std::string("0x0"),
+                                  std::string("0x123"), std::string("0x00001")}) {
+    INFO("odd DATA: " << data);
+    REQUIRE(isParseError(call(data)));
+    REQUIRE(isParseError(estimate(data)));
+    REQUIRE(isParseError(sendRaw(data)));
+  }
+  for (const std::string& data : {std::string("abc"), std::string("0xzz"),
+                                  std::string("0x0g"), std::string("0x0x")}) {
+    INFO("invalid DATA: " << data);
+    REQUIRE(isParseError(call(data)));
+    REQUIRE(isParseError(estimate(data)));
+    REQUIRE(isParseError(sendRaw(data)));
+  }
+
+  // Rejected input must not execute state changes or enter the relay path.
+  // Nonce/balance and the unconfirmed-transaction set are the execution and
+  // relay evidence. Block height is deliberately not compared here: this live
+  // fixture runs CometBFT consensus, which can commit an empty block
+  // independently of the requests under test, so a height equality would be
+  // racy rather than a statement about DATA validation.
+  REQUIRE(sdk.getNativeNonce(owner) == nonceBefore);
+  REQUIRE(sdk.getNativeBalance(owner) == balanceBefore);
+  REQUIRE_FALSE(sdk.getUnconfirmedTx(Utils::sha3(Hex::toBytes("0xabc"))));
+
+  sdk.getHttp().stop();
+}
+
 TEST_CASE("Decoded RPC timestamp agrees with executed TIMESTAMP and latest eth_call [rpc-timestamp-cross-oracle]",
           "[integration][net][httpjsonrpc][rpc-timestamp-cross-oracle]") {
   SDKTestSuite sdk = SDKTestSuite::createNewEnvironment("RPCTimestampCrossOracle");

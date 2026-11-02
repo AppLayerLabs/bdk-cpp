@@ -32,6 +32,11 @@ namespace jsonrpc {
     if (!data.is_string()) throw Error::invalidType("string", data.type_name());
     std::string rawData = data.get<std::string>();
     if (!Hex::isValid(rawData, true)) throw Error::invalidFormat(rawData);
+    // EIP-1474 DATA is a whole number of bytes, so the payload after the "0x"
+    // prefix must have an even number of hex digits. Generic Hex parsing keeps
+    // left-padding a lone leading nibble for historical non-RPC callers; at the
+    // RPC Data boundary that would silently change the requested bytes.
+    if (((rawData.size() - 2) % 2) != 0) throw Error::invalidFormat(rawData);
     return Hex::toBytes(rawData);
   }
 
