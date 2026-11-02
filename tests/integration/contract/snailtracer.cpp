@@ -8,6 +8,7 @@ See the LICENSE.txt file in the project root for more information.
 #include "libs/catch2/catch_amalgamated.hpp"
 
 #include "contract/templates/snailtracer.h"
+#include "contract/templates/snailtraceroptimized.h"
 #include "utils/db.h"
 #include "utils/hex.h"
 
@@ -48,6 +49,60 @@ namespace {
       hash *= 1099511628211ULL;
     }
     return hash;
+  }
+
+  /// Assert the signed cosine of a tracer at axis and quadrant representatives,
+  /// using independent mathematical constants as the reference. The defect
+  /// this guards is that the Pythagorean identity alone only yields |cos|, so
+  /// the quadrant sign must be restored by the product code.
+  template <typename Tracer, typename Int>
+  void requireSignedCosQuadrants(Tracer& tracer) {
+    auto absolute = [](Int value) { return value < 0 ? -value : value; };
+    auto near = [&absolute](Int actual, Int expected, Int tolerance) {
+      REQUIRE(absolute(actual - expected) <= tolerance);
+    };
+
+    const Int piOver4 = 785398;
+    const Int threePiOver4 = 2356194;
+    const Int pi = 3141592;
+    const Int fivePiOver4 = 3926990;
+    const Int threePiOver2 = 4712388;
+    const Int sevenPiOver4 = 5497786;
+    const Int twoPi = 6283184;
+
+    // Quadrant I (0, PI/2): cosine is positive.
+    REQUIRE(tracer.cos(Int(0)) == Int(1000000));
+    REQUIRE(tracer.cos(piOver4) > 0);
+    near(tracer.cos(piOver4), Int(707106), Int(40000));
+
+    // Quadrant II (PI/2, PI): cosine is negative.
+    REQUIRE(tracer.cos(threePiOver4) < 0);
+    near(tracer.cos(threePiOver4), Int(-707106), Int(40000));
+    REQUIRE(tracer.cos(pi) < 0);
+    near(tracer.cos(pi), Int(-1000000), Int(5000));
+
+    // Quadrant III (PI, 3PI/2): cosine is negative.
+    REQUIRE(tracer.cos(fivePiOver4) < 0);
+    near(tracer.cos(fivePiOver4), Int(-707106), Int(40000));
+
+    // Quadrant IV (3PI/2, 2PI): cosine is positive; just past the 3PI/2 axis
+    // it is small and positive, while just before it (quadrant III) it is
+    // small and negative. These offsets avoid the |sin| ~ 1 boundary where the
+    // magnitude identity is least informative.
+    REQUIRE(tracer.cos(threePiOver2 + Int(100000)) > 0);
+    near(tracer.cos(threePiOver2 + Int(100000)), Int(99832), Int(5000));
+    REQUIRE(tracer.cos(threePiOver2 - Int(100000)) < 0);
+    near(tracer.cos(threePiOver2 - Int(100000)), Int(-99832), Int(5000));
+    REQUIRE(tracer.cos(sevenPiOver4) > 0);
+    near(tracer.cos(sevenPiOver4), Int(707106), Int(40000));
+
+    // Axis wrap-around keeps the same deterministic values.
+    REQUIRE(tracer.cos(twoPi) == Int(1000000));
+
+    // Large and negative arguments are reduced with a bounded modulo.
+    REQUIRE(tracer.cos(threePiOver4 + twoPi) == tracer.cos(threePiOver4));
+    REQUIRE(tracer.cos(-threePiOver4) < 0);
+    near(tracer.cos(-threePiOver4), Int(-707106), Int(40000));
   }
 }
 
@@ -174,5 +229,37 @@ TEST_CASE("SnailTracer scratch state lifecycle is deterministic", "[snailtracer-
     REQUIRE(afterDiscard.size() == expected.size());
     REQUIRE(afterDiscard == expected);
     REQUIRE(snapshotDigest(simulated.dump()) == expectedDigest);
+  }
+}
+
+// Regression oracle for signed SnailTracer cosine. The Pythagorean identity
+// alone only yields |cos|; this case pins the quadrant sign for both the
+// int256 and int136 implementations and keeps the fixed-seed render
+// reproducible.
+TEST_CASE("SnailTracer cosine restores quadrant signs", "[snailtracer-cos-quadrant]") {
+  const Address address = scratchAddress();
+  const Address creator = scratchCreator();
+  const uint64_t chainId = 8080;
+
+  SECTION("int256 tracer cosine signs match all four quadrants") {
+    SnailTracer tracer(int256_t(2), int256_t(2), address, creator, chainId);
+    requireSignedCosQuadrants<SnailTracer, int256_t>(tracer);
+  }
+
+  SECTION("int136 optimized tracer cosine signs match all four quadrants") {
+    SnailTracerOptimized tracer(int136_t(2), int136_t(2), address, creator, chainId);
+    requireSignedCosQuadrants<SnailTracerOptimized, int136_t>(tracer);
+  }
+
+  SECTION("fixed-seed diffuse render is reproducible") {
+    const int256_t width = 2;
+    const int256_t height = 2;
+    const int256_t spp = 1;
+    SnailTracer tracer(width, height, address, creator, chainId);
+    Bytes first = tracer.TraceImage(spp);
+    REQUIRE(first.size() == static_cast<std::size_t>(width) * static_cast<std::size_t>(height) * 3);
+    REQUIRE(tracer.TraceImage(spp) == first);
+    SnailTracer control(width, height, address, creator, chainId);
+    REQUIRE(control.TraceImage(spp) == first);
   }
 }

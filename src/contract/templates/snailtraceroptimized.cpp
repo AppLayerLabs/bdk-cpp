@@ -230,8 +230,18 @@ int136_t SnailTracerOptimized::sin(int136_t x) {
 }
 
 int136_t SnailTracerOptimized::cos(const int136_t& x) {
-  int136_t s = sin(x);
-  return sqrt(1000000000000 - s*s);
+  // Normalize the angle into [0, 2PI) with a bounded modulo so the quadrant
+  // lookup below stays within the resource limits even for large x.
+  // sin() normalizes internally, so passing the already-normalized angle
+  // leaves the deterministic sine convention unchanged.
+  int136_t angle = x % 6283184;
+  if (angle < 0) angle += 6283184;
+  int136_t s = sin(angle);
+  int136_t magnitude = sqrt(1000000000000 - s*s);
+  // The Pythagorean identity only gives |cos|; restore the sign from the
+  // quadrant: cos is negative in (PI/2, 3PI/2) of the normalized range.
+  if (angle > 1570796 && angle < 4712388) return -magnitude;
+  return magnitude;
 }
 
 int136_t SnailTracerOptimized::abs(const int136_t& x) {
