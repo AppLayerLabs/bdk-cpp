@@ -9,6 +9,7 @@ See the LICENSE.txt file in the project root for more information.
 #define BLOCKCHAIN_H
 
 #include <atomic>
+#include <functional>
 
 #include "../utils/options.h"
 #include "../utils/bucketcache.h"
@@ -72,6 +73,9 @@ class Blockchain : public CometListener, public NodeRPCInterface, public Log::Lo
     State state_;     ///< Blockchain state.
     Comet comet_;     ///< CometBFT consensus engine driver.
     HTTPServer http_; ///< HTTP server.
+
+    /// Test-only HTTP-start injection seam; empty uses the real HTTPServer.
+    std::function<bool()> httpStartForTest_;
 
     std::atomic<std::shared_ptr<const FinalizedBlock>> latest_; ///< Pointer to the "latest" block in the blockchain.
     BucketCache<Hash, TxCacheValueType, SafeHash> txCache_; ///< Cache of transaction hash to (block height, block index).
@@ -215,14 +219,24 @@ class Blockchain : public CometListener, public NodeRPCInterface, public Log::Lo
 
     std::string getLogicalLocation() const override { return instanceId_; } ///< Log helper.
 
+    /// Test-only injection seam for the HTTP start step (empty uses HTTPServer).
+    using HttpStartFn = std::function<bool()>;
+
+    /// @return `true` while the node is started (start() succeeded, stop() not called).
+    bool started() const { return this->started_.load(); }
+
     /**
      * Constructor.
      * @param blockchainPath Root filesystem path for this blockchain node reading/writing data.
      * @param instanceId Runtime object instance identifier for logging (for multi-node unit tests).
      * @param forceSeedMode `true` forces it to run in seed mode (discovery node); `false` leaves the
      * default specified in the CometBFT config option (which by default sets seed_mode = false).
+     * @param httpStartForTest Test-only HTTP-start injection seam; empty uses the real HTTPServer.
      */
-    explicit Blockchain(const std::string& blockchainPath, std::string instanceId = "", bool forceSeedMode = false);
+    explicit Blockchain(
+      const std::string& blockchainPath, std::string instanceId = "", bool forceSeedMode = false,
+      std::function<bool()> httpStartForTest = nullptr
+    );
 
     /**
      * Constructor.
@@ -230,8 +244,12 @@ class Blockchain : public CometListener, public NodeRPCInterface, public Log::Lo
      * @param instanceId Runtime object instance identifier for logging (for multi-node unit tests).
      * @param forceSeedMode `true` forces it to run in seed mode (discovery node); `false` leaves the
      * default specified in the CometBFT config option (which by default sets seed_mode = false).
+     * @param httpStartForTest Test-only HTTP-start injection seam; empty uses the real HTTPServer.
      */
-    explicit Blockchain(const Options& options,  std::string instanceId = "", bool forceSeedMode = false);
+    explicit Blockchain(
+      const Options& options, std::string instanceId = "", bool forceSeedMode = false,
+      std::function<bool()> httpStartForTest = nullptr
+    );
 
     /**
      * Destructor; ensures node is stopped.

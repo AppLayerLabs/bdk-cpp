@@ -97,7 +97,10 @@ void Blockchain::FinalizedBlockCache::clear() {
 // Blockchain
 // ------------------------------------------------------------------
 
-Blockchain::Blockchain(const Options& options, std::string instanceId, bool forceSeedMode)
+Blockchain::Blockchain(
+  const Options& options, std::string instanceId, bool forceSeedMode,
+  std::function<bool()> httpStartForTest
+)
   : instanceId_(instanceId),
     options_(options),
     comet_(
@@ -109,14 +112,18 @@ Blockchain::Blockchain(const Options& options, std::string instanceId, bool forc
     state_(*this),
     storage_(*this),
     http_(options_.getHttpPort(), *this),
+    httpStartForTest_(httpStartForTest),
     txCache_(TX_CACHE_SIZE),
     fbCache_(FINALIZEDBLOCK_CACHE_SIZE),
     blockHeightToHashCache_(BLOCK_HASH_CACHE_SIZE)
 {
 }
 
-Blockchain::Blockchain(const std::string& blockchainPath, std::string instanceId, bool forceSeedMode)
-  : Blockchain(Options::fromFile(blockchainPath), instanceId, forceSeedMode)
+Blockchain::Blockchain(
+  const std::string& blockchainPath, std::string instanceId, bool forceSeedMode,
+  std::function<bool()> httpStartForTest
+)
+  : Blockchain(Options::fromFile(blockchainPath), instanceId, forceSeedMode, httpStartForTest)
 {
 }
 
@@ -218,26 +225,46 @@ void Blockchain::start() {
   started_ = true;
   LOGINFOP("Starting BDK node...");
 
-  // Blockchain state should already be reset, but ensure
-  cleanup();
+  try {
+    // Blockchain state should already be reset, but ensure
+    cleanup();
 
-  // Wait for Comet to be in RUNNING state, since that is required
-  // for e.g. Comet::sendTransaction() to succeed.
-  this->comet_.setPauseState(CometState::RUNNING);
-  this->comet_.start();
-  // NOTE: We must wait forever (0) since we don't know how long it takes to load
-  //       snapshots, for example.
-  //       That also means the driver must throw an error if CometBFT fails or
-  //       any other failure happens before the RUNNING state is reached, since
-  //       an error condition raised by the driver will interrupt waitPauseState(0).
-  std::string cometErr = this->comet_.waitPauseState(0);
-  if (cometErr != "") {
-    throw DynamicException("Error while waiting for CometBFT: " + cometErr);
+    // Test-only seam: exercise the production HTTP-start failure path without
+    // requiring a live CometBFT instance.
+    if (this->httpStartForTest_) {
+      if (!this->httpStartForTest_()) {
+        throw DynamicException("Failed to start the HTTP server");
+      }
+      return;
+    }
+
+    // Wait for Comet to be in RUNNING state, since that is required
+    // for e.g. Comet::sendTransaction() to succeed.
+    this->comet_.setPauseState(CometState::RUNNING);
+    this->comet_.start();
+    // NOTE: We must wait forever (0) since we don't know how long it takes to load
+    //       snapshots, for example.
+    //       That also means the driver must throw an error if CometBFT fails or
+    //       any other failure happens before the RUNNING state is reached, since
+    //       an error condition raised by the driver will interrupt waitPauseState(0).
+    std::string cometErr = this->comet_.waitPauseState(0);
+    if (cometErr != "") {
+      throw DynamicException("Error while waiting for CometBFT: " + cometErr);
+    }
+    this->comet_.setPauseState();
+
+    // Start RPC. A listener that cannot open/option/bind/listen/accept must
+    // abort startup instead of leaving the node half-started.
+    if (!this->http_.start()) {
+      throw DynamicException("Failed to start the HTTP server");
+    }
+  } catch (...) {
+    // Roll the start()/stop() cycle back so the caller can retry or exit cleanly.
+    this->http_.stop();
+    this->comet_.stop();
+    this->started_ = false;
+    throw;
   }
-  this->comet_.setPauseState();
-
-  // Start RPC
-  this->http_.start();
 }
 
 void Blockchain::stop() {
