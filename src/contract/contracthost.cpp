@@ -43,7 +43,29 @@ ContractHost::~ContractHost() {
 
   // Metadata persistence: call traces for debugging
   // (Debug info is something we should definitely keep on our side).
+  //
+  // Trace persistence is best-effort. This destructor is implicitly noexcept,
+  // so any exception escaping here (trace serialization failure or a blocksDb
+  // write error) would call std::terminate and abort the process even though
+  // the transaction itself has already been settled/reverted. Classify the
+  // failure explicitly in the log and never rethrow, including when this
+  // destructor runs while another exception is unwinding. A trace that could
+  // not be written is never reported as persisted.
   if (messageHandler_.hasCallTrace()) {
-    storage_.putCallTrace(Hash(context_.getTxHash()), messageHandler_.getCallTrace());
+    try {
+      storage_.putCallTrace(Hash(context_.getTxHash()), messageHandler_.getCallTrace());
+    } catch (const std::exception& e) {
+      try {
+        LOGERROR("ContractHost destructor: call trace was NOT persisted: " + std::string(e.what()));
+      } catch (...) {
+        // Logging must not turn a diagnostic failure into termination.
+      }
+    } catch (...) {
+      try {
+        LOGERROR("ContractHost destructor: call trace was NOT persisted: unknown exception");
+      } catch (...) {
+        // Logging must not turn a diagnostic failure into termination.
+      }
+    }
   }
 }

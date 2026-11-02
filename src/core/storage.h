@@ -85,7 +85,13 @@ class Storage : public Log::LogicalLocationProvider {
     std::optional<TxAdditionalData> getTxAdditionalData(const Hash& txHash) const;
 
     /**
-     * Store a transaction call trace.
+     * Store a transaction call trace (diagnostic metadata).
+     *
+     * Best-effort: serialization and blocksDb write failures are logged with
+     * an explicit "NOT persisted" classification and contained instead of
+     * thrown, so this call is safe from ContractHost's noexcept destructor.
+     * A failed write leaves no trace row behind; DB::put keeps its own
+     * throwing/poisoning semantics for all other callers.
      * @param txHash The transaction hash.
      * @param callTrace The call trace of the transaction.
      */

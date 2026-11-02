@@ -7,6 +7,28 @@ See the LICENSE.txt file in the project root for more information.
 
 #include "libs/catch2/catch_amalgamated.hpp"
 
+// The deterministic trace-persistence regression below must arm
+// DB::StatusInjection on Storage's blocksDb handle. Storage does not expose
+// that handle publicly, and the very same test source has to compile against
+// the unpatched baseline production source, so only this header's access
+// specifiers are relaxed for the declaration. Access specifiers do not affect
+// object layout, mangling, or runtime behavior. The dependencies of
+// core/storage.h are included normally first so that only Storage itself is
+// affected.
+#include "utils/db.h"
+#include "utils/randomgen.h"
+#include "utils/safehash.h"
+#include "utils/options.h"
+#include "utils/eventsdb.h"
+#include "contract/calltracer.h"
+#include "contract/event.h"
+#define private public
+#include "core/storage.h"
+#undef private
+#include "core/blockchain.h"
+#include "contract/contracthost.h"
+#include "evmone/evmone.h"
+
 #include "contract/calltracer.h"
 
 #include "contract/templates/standards/erc20.h"
@@ -22,10 +44,15 @@ See the LICENSE.txt file in the project root for more information.
 
 #include <cstddef>
 #include <functional>
+#include <memory>
 #include <new>
 #include <stdexcept>
 #include <utility>
 #include <vector>
+
+#include <cstdio>
+
+#include "utils/logger.h"
 
 #include "../../sdktestsuite.hpp"
 
@@ -1071,5 +1098,361 @@ namespace TCallTracer {
       REQUIRE_FALSE(disabled.tracePresent);
     }
   }
+}
+
+// ---------------------------------------------------------------------------
+// Regression oracle for trace failures in the ContractHost destructor.
+//
+// ContractHost's destructor is implicitly noexcept. When trace persistence
+// fails (blocksDb put error), the unpatched code lets the exception escape,
+// which calls std::terminate and aborts the process. The fix must contain
+// and classify the failure, leave no trace row behind, and keep a normal trace
+// write/read working.
+//
+// The armed destructor observation runs in an isolated child process: a fresh
+// exec of this same test binary with the dedicated probe tag below. On the
+// unpatched baseline the child dies from std::terminate; with the fix it
+// exits 0 and prints the explicit "NOT persisted" classification. The parent
+// therefore observes the real targeted destructor failure without aborting the
+// Catch2 reporter, so exactly one complete JUnit document is written. The
+// normal-trace and historical-record decode controls run in-process in the
+// parent and pass on both baseline and final.
+// ---------------------------------------------------------------------------
+#include <cerrno>
+#include <cstring>
+#include <stdexcept>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <fcntl.h>
+#include <unistd.h>
+namespace trace_destructor_failure {
+
+  trace::Call controlTrace(const Address& from) {
+    trace::Call call{};
+    call.type = trace::CallType::CALL;
+    call.status = trace::CallStatus::SUCCEEDED;
+    call.from = from;
+    call.to = from;
+    call.gas = 1234;
+    call.gasUsed = 567;
+    return call;
+  }
+
+  struct OfflineChain : Blockchain {
+    explicit OfflineChain(const std::string& path)
+      : Blockchain(SDKTestSuite::getOptionsForTest(path), "trace-destructor-failure") {}
+    Storage& testStorage() { return this->storage(); }
+  };
+
+  struct ProbeResult {
+    int status = -1;
+    std::string output;
+  };
+
+  /// Run the destructor-failure probe in a fresh exec of this test binary and
+  /// capture its combined stdout/stderr.
+  ProbeResult runIsolatedDestructorProbe() {
+    const std::filesystem::path exePath = std::filesystem::read_symlink("/proc/self/exe");
+    const std::string logDir =
+      SDKTestSuite::createTestDumpPath("TraceDestructorFailureProbe");
+    const std::string logPath = logDir + "/probe.log";
+
+    const pid_t pid = fork();
+    REQUIRE(pid >= 0);
+    if (pid == 0) {
+      const int fd = open(logPath.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+      if (fd >= 0) {
+        dup2(fd, STDOUT_FILENO);
+        dup2(fd, STDERR_FILENO);
+        if (fd > STDERR_FILENO) close(fd);
+      }
+      execl(exePath.c_str(), exePath.c_str(),
+            "[trace-destructor-failure-probe]", static_cast<char*>(nullptr));
+      _exit(127);
+    }
+
+    int status = 0;
+    pid_t waited = -1;
+    do {
+      waited = waitpid(pid, &status, 0);
+    } while (waited < 0 && errno == EINTR);
+
+    ProbeResult result;
+    result.status = status;
+    if (waited == pid) {
+      std::ifstream in(logPath);
+      result.output.assign(std::istreambuf_iterator<char>(in),
+                           std::istreambuf_iterator<char>());
+    }
+    return result;
+  }
+
+  /// Exercise the real ContractHost destructor path with no injected failure.
+  void exerciseContractHostDestructor(
+      Storage& storage, const Address& sender, const Hash& txHash) {
+    ExecutionContext::Storage slots;
+    ExecutionContext::Accounts accounts;
+    ExecutionContext::Contracts contracts;
+    ExecutionContext::EVMContracts evmContracts;
+    ExecutionContext context = ExecutionContext::Builder()
+      .storage(slots).accounts(accounts).contracts(contracts).evmContracts(evmContracts)
+      .blockGasLimit(3'000'000).blockNumber(1).blockTimestamp(1).txIndex(0)
+      .blockCoinbase(Address{}).txOrigin(sender).blockHash(Hash{}).txHash(txHash)
+      .chainId(uint256_t(1)).txGasPrice(uint256_t(0)).build();
+
+    ContractHost host(nullptr, storage, Hash{}, context);
+    Gas gas(1'000'000);
+    const Bytes empty;
+    EncodedCallMessage msg(sender, sender, gas, uint256_t(0), empty);
+    try {
+      (void)host.execute(std::move(msg));
+    } catch (...) {
+      // A dispatch failure still leaves a recorded root frame; the destructor
+      // must persist it either way.
+    }
+  }
+
+}
+
+TEST_CASE("ContractHost trace persistence failure does not terminate",
+          "[trace-destructor-failure]") {
+  using namespace trace_destructor_failure;
+
+  const Address sender = Address(Hex::toBytes("0x00000000000000000000000000000000000000aa"));
+  const Hash txHash{};
+
+  // (1) Positive control: the real ContractHost destructor persists a normal
+  // root frame, and the unchanged reader returns it. Passes on both baseline
+  // and final.
+  {
+    const std::string root =
+      SDKTestSuite::createTestDumpPath("TraceDestructorFailureControl");
+    OfflineChain chain(root);
+    Storage& storage = chain.testStorage();
+    REQUIRE(storage.getIndexingMode() == IndexingMode::RPC_TRACE);
+
+    exerciseContractHostDestructor(storage, sender, txHash);
+
+    const std::optional<trace::Call> stored = storage.getCallTrace(txHash);
+    REQUIRE(stored.has_value());
+    CHECK(stored->type == trace::CallType::CALL);
+    CHECK(stored->from == sender);
+    CHECK(stored->to == sender);
+    CHECK(stored->calls.empty());
+  }
+
+  // (2) Control: a record encoded with the existing zpp_bits layout still
+  // decodes through the unchanged getCallTrace reader. Deliberately observed
+  // before the armed probe so it is exercised on both baseline and final.
+  {
+    const std::string root =
+      SDKTestSuite::createTestDumpPath("TraceDestructorFailureHistorical");
+    OfflineChain chain(root);
+    Storage& storage = chain.testStorage();
+    REQUIRE(storage.getIndexingMode() == IndexingMode::RPC_TRACE);
+
+    const Hash historicalHash =
+      Hash(Hex::toBytes("0x00000000000000000000000000000000000000000000000000000000000000c2"));
+    trace::Call historical = controlTrace(sender);
+    historical.gas = 4242;
+    historical.gasUsed = 4243;
+    Bytes historicalBlob;
+    zpp::bits::out hout(historicalBlob);
+    hout(historical).or_throw();
+    storage.blocksDb_.put(historicalHash, historicalBlob, DBPrefix::txToCallTrace);
+    const std::optional<trace::Call> decoded = storage.getCallTrace(historicalHash);
+    REQUIRE(decoded.has_value());
+    CHECK(decoded->type == trace::CallType::CALL);
+    CHECK(decoded->status == trace::CallStatus::SUCCEEDED);
+    CHECK(decoded->from == sender);
+    CHECK(decoded->to == sender);
+    CHECK(decoded->gas == 4242);
+    CHECK(decoded->gasUsed == 4243);
+    CHECK(decoded->calls.empty());
+  }
+
+  // (3) Armed destructor failure, isolated in a child process. Baseline dies
+  // with std::terminate (so WIFEXITED is false / the exit status is nonzero);
+  // the fixed code exits 0 and prints the explicit "NOT persisted" classification.
+  const ProbeResult probe = runIsolatedDestructorProbe();
+  INFO("isolated probe output:\n" << probe.output);
+  REQUIRE(WIFEXITED(probe.status));
+  CHECK(WEXITSTATUS(probe.status) == 0);
+  CHECK(probe.output.find("call trace was NOT persisted") != std::string::npos);
+}
+
+// Isolated probe executed only in the child process spawned above. The first part covers an
+// armed destructor trace failure during ordinary (non-unwinding) destruction;
+// the second part covers the case where the destructor runs while a
+// marker exception is actively unwinding. Both are targeted destructor failures
+// on the unpatched baseline. The probe then checks the direct Storage boundary,
+// handle reusability, and durable state.
+TEST_CASE("ContractHost destructor contains armed trace failure (isolated probe)",
+          "[trace-destructor-failure-probe]") {
+  using namespace trace_destructor_failure;
+
+  // Route the explicit classification to the captured stdout. The
+  // unpatched baseline terminates before it can emit anything.
+  Logger::setLogLevel(LogType::ERROR);
+  Logger::setEchoToCout(true);
+
+  const Address sender = Address(Hex::toBytes("0x00000000000000000000000000000000000000aa"));
+  const Hash unwindHash =
+    Hash(Hex::toBytes("0x00000000000000000000000000000000000000000000000000000000000000d3"));
+
+  const std::string root =
+    SDKTestSuite::createTestDumpPath("TraceDestructorFailureProbeDb");
+  OfflineChain chain(root);
+  Storage& storage = chain.testStorage();
+  REQUIRE(storage.getIndexingMode() == IndexingMode::RPC_TRACE);
+  std::unique_ptr<evmc_vm, void(*)(evmc_vm*)> vm(evmc_create_evmone(), evmc_destroy);
+  REQUIRE(vm != nullptr);
+
+  // Hardest case: an executed, state-changing RPC_TRACE call whose
+  // canonical effect (native contract mutation plus its committed event row)
+  // must survive, while the destructor's trace write is poisoned. The
+  // per-handle blocksDb put failure is armed only immediately before the host
+  // is destroyed, so only trace persistence can fail. Baseline reaches
+  // std::terminate inside the destructor here; the fixed code must survive, keep
+  // the canonical effect, and leave no durable trace.
+  {
+    const Address owner = Address(Hex::toBytes("0x00000000000000000000000000000000000000aa"));
+    const Address simpleAddress = Address(Hex::toBytes("0x00000000000000000000000000000000000000bb"));
+    ExecutionContext::Storage slots;
+    ExecutionContext::Accounts accounts;
+    ExecutionContext::Contracts contracts;
+    ExecutionContext::EVMContracts evmContracts;
+    accounts.emplace(owner, NonNullUniquePtr<Account>(uint256_t(1'000'000), uint64_t(0)));
+    accounts.emplace(simpleAddress, NonNullUniquePtr<Account>(uint256_t(0), uint64_t(1)));
+    accounts.at(simpleAddress)->contractType = ContractType::CPP;
+    auto simpleContract = std::make_unique<SimpleContract>(
+      std::string("before"), uint256_t(7),
+      std::make_tuple(std::string("tuple"), uint256_t(11)), simpleAddress, owner, uint64_t(8080));
+    auto* simplePtr = simpleContract.get();
+    contracts.emplace(simpleAddress, std::move(simpleContract));
+    SimpleContract::registerContract();
+
+    const auto writeSelector = ABI::FunctorEncoder::encode<std::string>(
+      ContractReflectionInterface::getFunctionName(&SimpleContract::setName));
+    Bytes writeData;
+    Utils::appendBytes(writeData, UintConv::uint32ToBytes(writeSelector.value));
+    Utils::appendBytes(writeData, ABI::Encoder::encodeData<std::string>(std::string("after")));
+
+    ExecutionContext context = ExecutionContext::Builder()
+      .storage(slots).accounts(accounts).contracts(contracts).evmContracts(evmContracts)
+      .blockGasLimit(3'000'000).blockNumber(1).blockTimestamp(1).txIndex(0)
+      .blockCoinbase(Address{}).txOrigin(owner).blockHash(Hash{}).txHash(unwindHash)
+      .chainId(uint256_t(1)).txGasPrice(uint256_t(0)).build();
+
+    auto host = std::make_unique<ContractHost>(vm.get(), storage, Hash{}, context);
+    Gas gas(1'000'000);
+    EncodedCallMessage msg(owner, simpleAddress, gas, uint256_t(0), View<Bytes>(writeData));
+    REQUIRE_NOTHROW((void)host->execute(msg));
+
+    // Explicit transaction outcome: the dispatch succeeded and staged its
+    // canonical effect before any trace persistence is attempted.
+    REQUIRE(simplePtr->getName() == "after");
+    const size_t eventsBeforeDestruction = storage.events().getEvents({}, 100).size();
+    const uint256_t ownerBalanceBeforeDestruction = accounts.at(owner)->balance;
+
+    {
+      DB::StatusInjection injection(
+        storage.blocksDb_, "put",
+        rocksdb::Status::IOError("injected-trace-write-failure"));
+      host.reset(); // commits canonical state + events, then trace put fails
+    }
+
+    // Canonical/durable state survives the contained trace failure: the event
+    // row was committed and the native contract mutation remains visible.
+    CHECK(simplePtr->getName() == "after");
+    CHECK(storage.events().getEvents({}, 100).size() == eventsBeforeDestruction + 1);
+    CHECK(accounts.at(owner)->balance == ownerBalanceBeforeDestruction);
+    CHECK_FALSE(storage.getCallTrace(unwindHash).has_value());
+  }
+  REQUIRE_FALSE(storage.getCallTrace(unwindHash).has_value());
+
+  // The destructor is entered while another
+  // exception is actively unwinding. The blocksDb put injection is armed before
+  // the host is constructed, so it is still active when the host is destroyed
+  // during unwinding; the unpatched destructor throws from an implicit noexcept
+  // destructor while a std::runtime_error is in flight, which calls
+  // std::terminate. The fix contains the trace failure and lets the original
+  // marker exception be caught normally.
+  const Hash unwindHash2 =
+    Hash(Hex::toBytes("0x00000000000000000000000000000000000000000000000000000000000000d5"));
+  {
+    ExecutionContext::Storage slots;
+    ExecutionContext::Accounts accounts;
+    ExecutionContext::Contracts contracts;
+    ExecutionContext::EVMContracts evmContracts;
+    accounts.emplace(sender, NonNullUniquePtr<Account>(uint256_t(1'000'000), uint64_t(0)));
+    ExecutionContext context = ExecutionContext::Builder()
+      .storage(slots).accounts(accounts).contracts(contracts).evmContracts(evmContracts)
+      .blockGasLimit(3'000'000).blockNumber(1).blockTimestamp(1).txIndex(0)
+      .blockCoinbase(Address{}).txOrigin(sender).blockHash(Hash{}).txHash(unwindHash2)
+      .chainId(uint256_t(1)).txGasPrice(uint256_t(0)).build();
+
+    bool markerCaught = false;
+    try {
+      DB::StatusInjection injection(
+        storage.blocksDb_, "put",
+        rocksdb::Status::IOError("injected-trace-write-failure"));
+      auto host = std::make_unique<ContractHost>(vm.get(), storage, Hash{}, context);
+      Gas gas(1'000'000);
+      const Bytes empty;
+      EncodedCallMessage msg(sender, sender, gas, uint256_t(0), empty);
+      try {
+        (void)host->execute(msg);
+      } catch (...) {
+        // The marker throw below is what must drive stack unwinding.
+      }
+      throw std::runtime_error("trigger-unwind");
+    } catch (const std::runtime_error&) {
+      markerCaught = true;
+    }
+    REQUIRE(markerCaught);
+    REQUIRE_FALSE(storage.getCallTrace(unwindHash2).has_value());
+  }
+
+  // A canonical blocksDb write under the same per-handle injection
+  // still throws instead of being silently absorbed. Only the diagnostic trace
+  // boundary is best-effort; canonical persistence keeps its failure semantics.
+  {
+    DB::StatusInjection injection(
+      storage.blocksDb_, "put",
+      rocksdb::Status::IOError("injected-canonical-write-failure"));
+    REQUIRE_THROWS(storage.putValidatorUpdates(1, Bytes{}));
+  }
+
+  // Direct boundary call, still isolated: the failed write is contained
+  // and classified, and the same handle is not poisoned.
+  const Hash failedHash =
+    Hash(Hex::toBytes("0x00000000000000000000000000000000000000000000000000000000000000d4"));
+  {
+    DB::StatusInjection injection(
+      storage.blocksDb_, "put",
+      rocksdb::Status::IOError("injected-trace-write-failure"));
+    REQUIRE_NOTHROW(storage.putCallTrace(failedHash, controlTrace(sender)));
+  }
+  REQUIRE_FALSE(storage.getCallTrace(failedHash).has_value());
+
+  // The same handle stays usable for a normal write/read.
+  storage.putCallTrace(unwindHash, controlTrace(sender));
+  const std::optional<trace::Call> stored = storage.getCallTrace(unwindHash);
+  REQUIRE(stored.has_value());
+  CHECK(stored->type == trace::CallType::CALL);
+  CHECK(stored->status == trace::CallStatus::SUCCEEDED);
+  CHECK(stored->from == sender);
+  CHECK(stored->to == sender);
+  CHECK(stored->gas == 1234);
+  CHECK(stored->gasUsed == 567);
+  CHECK(stored->calls.empty());
+
+  // Durable state: the failed key was never made durable and remains
+  // absent after the successful write above.
+  REQUIRE_FALSE(storage.getCallTrace(failedHash).has_value());
 }
 

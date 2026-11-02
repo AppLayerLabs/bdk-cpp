@@ -7,6 +7,8 @@ See the LICENSE.txt file in the project root for more information.
 
 #include "storage.h"
 
+#include <exception>
+
 #include "../utils/strconv.h"
 #include "../utils/uintconv.h"
 
@@ -54,10 +56,31 @@ std::optional<TxAdditionalData> Storage::getTxAdditionalData(const Hash& txHash)
 
 
 void Storage::putCallTrace(const Hash& txHash, const trace::Call& callTrace) {
-  Bytes serial;
-  zpp::bits::out out(serial);
-  out(callTrace).or_throw();
-  blocksDb_.put(txHash, serial, DBPrefix::txToCallTrace);
+  // Call traces are diagnostic metadata, never canonical state. A serialization
+  // or blocksDb write failure must therefore stay observable and must not
+  // terminate the process: ContractHost reaches this path from an implicitly
+  // noexcept destructor, where any escaping exception calls std::terminate.
+  // Contain the failure here, classify it explicitly, and never report a trace
+  // as persisted when the write did not complete. DB::put itself still throws
+  // and preserves its own failure/poisoning semantics for all other callers.
+  try {
+    Bytes serial;
+    zpp::bits::out out(serial);
+    out(callTrace).or_throw();
+    blocksDb_.put(txHash, serial, DBPrefix::txToCallTrace);
+  } catch (const std::exception& e) {
+    try {
+      LOGERROR("Storage::putCallTrace: call trace was NOT persisted: " + std::string(e.what()));
+    } catch (...) {
+      // Logging must not turn a diagnostic failure into termination.
+    }
+  } catch (...) {
+    try {
+      LOGERROR("Storage::putCallTrace: call trace was NOT persisted: unknown exception");
+    } catch (...) {
+      // Logging must not turn a diagnostic failure into termination.
+    }
+  }
 }
 
 std::optional<trace::Call> Storage::getCallTrace(const Hash& txHash) const {
