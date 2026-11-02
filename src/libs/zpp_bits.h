@@ -675,6 +675,54 @@ constexpr auto alloc_limit()
 }
 
 template <typename Option, typename... Options>
+constexpr auto get_decode_depth()
+{
+    if constexpr (requires {
+                      std::remove_cvref_t<Option>::decode_max_depth_value;
+                  }) {
+        return std::remove_cvref_t<Option>::decode_max_depth_value;
+    } else if constexpr (sizeof...(Options) != 0) {
+        return get_decode_depth<Options...>();
+    } else {
+        return std::numeric_limits<std::size_t>::max();
+    }
+}
+
+template <typename... Options>
+constexpr auto decode_depth_limit()
+{
+    if constexpr (sizeof...(Options) != 0) {
+        return get_decode_depth<Options...>();
+    } else {
+        return std::numeric_limits<std::size_t>::max();
+    }
+}
+
+template <typename Option, typename... Options>
+constexpr auto get_decode_elements()
+{
+    if constexpr (requires {
+                      std::remove_cvref_t<Option>::decode_max_elements_value;
+                  }) {
+        return std::remove_cvref_t<Option>::decode_max_elements_value;
+    } else if constexpr (sizeof...(Options) != 0) {
+        return get_decode_elements<Options...>();
+    } else {
+        return std::numeric_limits<std::size_t>::max();
+    }
+}
+
+template <typename... Options>
+constexpr auto decode_elements_limit()
+{
+    if constexpr (sizeof...(Options) != 0) {
+        return get_decode_elements<Options...>();
+    } else {
+        return std::numeric_limits<std::size_t>::max();
+    }
+}
+
+template <typename Option, typename... Options>
 constexpr auto get_enlarger()
 {
     if constexpr (requires {
@@ -1061,6 +1109,18 @@ template <std::size_t Size>
 struct alloc_limit : option<alloc_limit<Size>>
 {
     constexpr static auto alloc_limit_value = Size;
+};
+
+// Opt-in bounds for recursive decode work. MaxDepth counts nested container
+// levels and MaxElements counts the total number of recursively decoded
+// elements across every container in one decode. Both default to unlimited so
+// existing users of zpp::bits are unaffected.
+template <std::size_t MaxDepth = std::numeric_limits<std::size_t>::max(),
+          std::size_t MaxElements = std::numeric_limits<std::size_t>::max()>
+struct decode_limit : option<decode_limit<MaxDepth, MaxElements>>
+{
+    constexpr static auto decode_max_depth_value = MaxDepth;
+    constexpr static auto decode_max_elements_value = MaxElements;
 };
 
 template <std::size_t Multiplier, std::size_t Divisor = 1>
@@ -2470,6 +2530,12 @@ public:
     constexpr static auto allocation_limit =
         traits::alloc_limit<Options...>();
 
+    constexpr static auto max_decode_depth =
+        traits::decode_depth_limit<Options...>();
+
+    constexpr static auto max_decode_elements =
+        traits::decode_elements_limit<Options...>();
+
     constexpr explicit in(ByteView && view, Options && ... options) : m_data(view)
     {
         static_assert(!resizable);
@@ -2534,6 +2600,21 @@ public:
                                std::span{std::declval<ByteView &>()})>>;
 
 private:
+    // RAII so every early return from a container decode restores the nesting
+    // depth. constexpr so the surrounding codec stays constant-evaluable.
+    struct decode_depth_guard
+    {
+        in & self;
+        constexpr explicit decode_depth_guard(in & archive) : self(archive)
+        {
+            ++self.m_decode_depth;
+        }
+        constexpr ~decode_depth_guard()
+        {
+            --self.m_decode_depth;
+        }
+    };
+
     ZPP_BITS_INLINE constexpr errc serialize_many(auto && first_item,
                                                   auto &&... items)
     {
@@ -2675,6 +2756,13 @@ private:
     {
         using value_type = std::remove_cvref_t<decltype(array[0])>;
 
+        // Fixed-size arrays recurse once per element; bound nesting exactly
+        // like containers so a crafted record cannot exhaust the stack.
+        if (m_decode_depth >= max_decode_depth) [[unlikely]] {
+            return std::errc::message_size;
+        }
+        decode_depth_guard depth_guard{*this};
+
         if constexpr (concepts::serialize_as_bytes<decltype(*this),
                                                    value_type>) {
             return serialize_one(bytes(array));
@@ -2697,6 +2785,24 @@ private:
         using value_type = typename type::value_type;
         constexpr auto is_const = std::is_const_v<
             std::remove_reference_t<decltype(container[0])>>;
+
+        // Bound recursion before descending. The guard restores the depth on
+        // every return path, including the byte-blob fast paths below.
+        if (m_decode_depth >= max_decode_depth) [[unlikely]] {
+            return std::errc::message_size;
+        }
+        decode_depth_guard depth_guard{*this};
+
+        // Byte-like containers are copied as one blob and never recurse per
+        // element, so they are bounded by allocation_limit and the caller's
+        // raw-record ceiling instead of the cumulative element budget.
+        constexpr bool byte_fast_path =
+            concepts::serialize_as_bytes<decltype(*this), value_type> &&
+            std::is_base_of_v<
+                std::random_access_iterator_tag,
+                typename std::iterator_traits<
+                    typename type::iterator>::iterator_category> &&
+            requires { container.data(); };
 
         if constexpr (!std::is_void_v<SizeType> &&
                       (requires(type container) { container.resize(1); } ||
@@ -2726,6 +2832,14 @@ private:
                     if (size > limit) [[unlikely]] {
                         return std::errc::message_size;
                     }
+                }
+                if constexpr (!byte_fast_path) {
+                    if (size > max_decode_elements ||
+                        m_decode_elements > max_decode_elements - size)
+                        [[unlikely]] {
+                        return std::errc::message_size;
+                    }
+                    m_decode_elements += size;
                 }
                 container.resize(size);
             } else if constexpr (is_const &&
@@ -3086,6 +3200,10 @@ private:
 
     view_type m_data{};
     std::size_t m_position{};
+    // Nesting and cumulative element budgets. Only the opt-in decode_limit
+    // option lowers these from their effectively-unbounded defaults.
+    std::size_t m_decode_depth{};
+    std::size_t m_decode_elements{};
 };
 
 template <typename Type, std::size_t Size, typename... Options>
