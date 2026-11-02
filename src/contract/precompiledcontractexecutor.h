@@ -13,6 +13,8 @@ public:
 
   Bytes execute(EncodedStaticCallMessage& msg);
 
+  Bytes execute(EncodedCallCodeMessage& msg);
+
   template<concepts::CallMessage Message, typename Result = traits::MessageResult<Message>>
   Result execute(Message&& msg) {
     if constexpr (concepts::DelegateCallMessage<decltype(msg)>) {

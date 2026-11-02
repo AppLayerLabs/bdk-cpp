@@ -73,20 +73,34 @@ public:
   }
 
   decltype(auto) dispatchMessage(concepts::CallMessage auto&& msg) {
-    if constexpr (!concepts::DelegateCallMessage<decltype(msg)>) {
-      // If it is NOT a DELEGATECALL
+    if constexpr (!concepts::DelegateCallMessage<decltype(msg)> && !concepts::CallCodeMessage<decltype(msg)>) {
+      // If it is NOT a DELEGATECALL or CALLCODE
       // We need to transfer the funds before executing the message
       transferFunds(msg);
     }
 
-    if (precompiledExecutor_.isPrecompiled(msg.to())) {
+    // CALLCODE executes the code found at codeAddress() in the recipient's
+    // context, so it selects its precompile from codeAddress(). Every other
+    // call kind keeps selecting by the recipient (to()).
+    if constexpr (concepts::CallCodeMessage<decltype(msg)>) {
+      if (precompiledExecutor_.isPrecompiled(msg.codeAddress())) {
+        return precompiledExecutor_.execute(std::forward<decltype(msg)>(msg));
+      }
+    } else if (precompiledExecutor_.isPrecompiled(msg.to())) {
       return precompiledExecutor_.execute(std::forward<decltype(msg)>(msg));
     }
     auto account = context_.getAccount(messageCodeAddress(msg));
 
     switch (account.getContractType()) {
       case ContractType::CPP:
-        return dispatchCppCall(std::forward<decltype(msg)>(msg));
+        if constexpr (concepts::CallCodeMessage<decltype(msg)>) {
+          // A native contract is selected by its packed message type, not by
+          // an address, so CALLCODE into one has no representable target.
+          // Fail deterministically instead of silently running the recipient.
+          throw DynamicException("CALLCODE to native contract is not supported from: " + msg.from().hex(true).get() + " to: " + msg.to().hex(true).get() + " code address: " + msg.codeAddress().hex(true).get());
+        } else {
+          return dispatchCppCall(std::forward<decltype(msg)>(msg));
+        }
         break;
 
       case ContractType::EVM:

@@ -49,6 +49,8 @@ public:
 
   Bytes execute(EncodedDelegateCallMessage& msg);
 
+  Bytes execute(EncodedCallCodeMessage& msg);
+
   template<concepts::PackedMessage M>
     requires concepts::CallMessage<M>
   auto execute(M&& msg) -> traits::MessageResult<M> {
@@ -60,6 +62,9 @@ public:
       output = this->execute(encodedMessage);
     } else if constexpr (concepts::DelegateCallMessage<M>) {
       EncodedDelegateCallMessage encodedMessage(msg.from(), msg.to(), msg.gas(), msg.value(), input, msg.codeAddress());
+      output = this->execute(encodedMessage);
+    } else if constexpr (concepts::CallCodeMessage<M>) {
+      EncodedCallCodeMessage encodedMessage(msg.from(), msg.to(), msg.gas(), msg.value(), input, msg.codeAddress());
       output = this->execute(encodedMessage);
     } else {
       EncodedCallMessage encodedMessage(msg.from(), msg.to(), msg.gas(), msg.value(), input);

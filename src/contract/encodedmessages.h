@@ -24,8 +24,8 @@ struct EncodedDelegateCallMessage : BaseMessage<FromField, ToField, GasField, Va
   using BaseMessage::BaseMessage;
 };
 
-struct EncodedCallCodeMessage : EncodedCallMessage {
-  using EncodedCallMessage::EncodedCallMessage;
+struct EncodedCallCodeMessage : BaseMessage<FromField, ToField, GasField, ValueField, InputField, CodeAddressField> {
+  using BaseMessage::BaseMessage;
 };
 
 template<>

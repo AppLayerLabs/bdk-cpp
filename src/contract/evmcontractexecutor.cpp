@@ -4,6 +4,7 @@
 #include "bytes/hex.h"
 #include "common.h"
 #include "outofgas.h"
+#include "precompiledcontractexecutor.h"
 #include "utils/evmcconv.h"
 #include "contract/costs.h"
 
@@ -90,6 +91,8 @@ constexpr evmc_call_kind getEvmcKind(const M& msg) {
     return EVMC_CREATE;
   } else if (concepts::DelegateCallMessage<M>) {
     return EVMC_DELEGATECALL;
+  } else if (concepts::CallCodeMessage<M>) {
+    return EVMC_CALLCODE;
   } else {
     return EVMC_CALL;
   }
@@ -266,6 +269,35 @@ Bytes EvmContractExecutor::execute(EncodedDelegateCallMessage& msg) {
   // We let the VM handle the gas usage
   auto depthGuard = transactional::copy(depth_);
   ++depth_;
+
+  const Bytes output = executeEvmcMessage(this->vm_, &this->get_interface(), this->to_context(),
+    makeEvmcMessage(msg, depth_, context_.isReadOnly()), msg.gas(), context_.getAccount(msg.codeAddress()).getCode());
+
+  return output;
+}
+
+Bytes EvmContractExecutor::execute(EncodedCallCodeMessage& msg) {
+  // CALLCODE runs the code at codeAddress() in the recipient's (to()) storage,
+  // balance and address context. The value is passed to the frame but no
+  // balance transfer happens: sender and recipient are the same account.
+  auto depthGuard = transactional::copy(depth_);
+  ++depth_;
+
+  // Standard precompiles are selected by the independent code address, never
+  // by the recipient. The recipient account is untouched: no transfer, nonce,
+  // code or storage mutation. Direct executor use has no externally seeded
+  // generator, so the custom randomness precompile uses a deterministic seed
+  // here; dispatcher-owned execution keeps its own generator and is unaffected.
+  if (PrecompiledContractExecutor precompiles{RandomGen(Hash{})};
+      precompiles.isPrecompiled(msg.codeAddress())) {
+    return precompiles.execute(msg);
+  }
+
+  // Native code is never entered for CALLCODE. Refuse before any native or
+  // recipient effect so the failure is deterministic and repeatable.
+  if (context_.getAccount(msg.codeAddress()).getContractType() == ContractType::CPP) {
+    throw DynamicException("Callcode not supported for C++ contracts");
+  }
 
   const Bytes output = executeEvmcMessage(this->vm_, &this->get_interface(), this->to_context(),
     makeEvmcMessage(msg, depth_, context_.isReadOnly()), msg.gas(), context_.getAccount(msg.codeAddress()).getCode());
@@ -471,6 +503,7 @@ evmc::Result EvmContractExecutor::call(const evmc_message& msg) noexcept {
   // message or invoking the handler. EVMC_FAILURE consumes the supplied gas.
   switch (msg.kind) {
     case EVMC_DELEGATECALL:
+    case EVMC_CALLCODE:
     case EVMC_CALL:
     case EVMC_CREATE:
     case EVMC_CREATE2:
@@ -521,6 +554,9 @@ evmc::Result EvmContractExecutor::call(const evmc_message& msg) noexcept {
     };
     if (msg.kind == EVMC_DELEGATECALL) {
       EncodedDelegateCallMessage encodedMessage(msg.sender, msg.recipient, gas, value, View<Bytes>(msg.input_data, msg.input_size), msg.code_address);
+      return process(encodedMessage);
+    } else if (msg.kind == EVMC_CALLCODE) {
+      EncodedCallCodeMessage encodedMessage(msg.sender, msg.recipient, gas, value, View<Bytes>(msg.input_data, msg.input_size), msg.code_address);
       return process(encodedMessage);
     } else if (msg.kind == EVMC_CALL && (msg.flags & EVMC_STATIC) != 0) {
       EncodedStaticCallMessage encodedMessage(msg.sender, msg.recipient, gas, View<Bytes>(msg.input_data, msg.input_size));

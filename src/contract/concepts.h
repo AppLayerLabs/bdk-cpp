@@ -79,15 +79,20 @@ inline constexpr bool EnableCallCode = false;
  * Concept of delegate call messages.
  */
 template<typename M>
-concept DelegateCallMessage = CallMessage<M> && requires (M m) {
+concept DelegateCallMessage = CallMessage<M> && EnableDelegate<std::remove_cvref_t<M>> && requires (M m) {
   { m.codeAddress() } -> std::convertible_to<View<Address>>;
 };
 
 /**
- * Concept of delegate call messages.
+ * Concept of call code messages. Like a delegate call the code is loaded from
+ * codeAddress, but the execution context (storage, balance, address) remains
+ * the recipient's, and value is passed to the executing code without a
+ * transfer.
  */
 template<typename M>
-concept CallCodeMessage = CallMessage<M> && EnableCallCode<std::remove_cvref_t<M>>;
+concept CallCodeMessage = CallMessage<M> && EnableCallCode<std::remove_cvref_t<M>> && requires (M m) {
+  { m.codeAddress() } -> std::convertible_to<View<Address>>;
+};
 
 template<typename M>
 concept SaltMessage = CreateMessage<M> && requires (M m) {

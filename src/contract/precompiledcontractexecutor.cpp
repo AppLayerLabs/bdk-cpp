@@ -40,6 +40,15 @@ Bytes PrecompiledContractExecutor::execute(EncodedStaticCallMessage& msg) {
   }
 }
 
+Bytes PrecompiledContractExecutor::execute(EncodedCallCodeMessage& msg) {
+  // A call code message runs the code at codeAddress in the recipient's
+  // context. The precompile is therefore selected by codeAddress, never by
+  // the recipient (to()) which only owns storage and balance here.
+  msg.gas().use(CPP_CONTRACT_CALL_COST);
+  EncodedStaticCallMessage encodedMessage(msg.from(), msg.codeAddress(), msg.gas(), msg.input());
+  return this->execute(encodedMessage);
+}
+
 bool PrecompiledContractExecutor::isPrecompiled(View<Address> address) const {
   if (address == RANDOM_GENERATOR_ADDRESS) {
     return true;

@@ -10,6 +10,7 @@ See the LICENSE.txt file in the project root for more information.
 #include "evmone/evmone.h"
 
 #include "contract/evmcontractexecutor.h"
+#include "contract/precompiledcontractexecutor.h"
 
 #include "bytes/random.h"
 #include "bytes/hex.h"
@@ -403,13 +404,6 @@ namespace TEvmCallKindTotality {
 }
 
 TEST_CASE(
-  "EVM host rejects CALLCODE without effects",
-  "[unit][contract][evmcontractexecutor][evmc-kind-totality]"
-) {
-  TEvmCallKindTotality::requireRejectedInChild(EVMC_CALLCODE);
-}
-
-TEST_CASE(
   "EVM host rejects EOFCREATE without effects",
   "[unit][contract][evmcontractexecutor][evmc-kind-totality]"
 ) {
@@ -442,6 +436,7 @@ TEST_CASE(
   SECTION("CALL") { kind = EVMC_CALL; }
   SECTION("STATICCALL") { kind = EVMC_CALL; isStatic = true; }
   SECTION("DELEGATECALL") { kind = EVMC_DELEGATECALL; }
+  SECTION("CALLCODE") { kind = EVMC_CALLCODE; }
   SECTION("CREATE") { kind = EVMC_CREATE; isCreate = true; }
   SECTION("CREATE2") { kind = EVMC_CREATE2; isCreate = true; }
   auto msg = message(kind);
@@ -743,7 +738,10 @@ TEST_CASE("EVMC static host callbacks reject mutation and restore the caller fra
     CHECK(env.context.getEvents().empty());
   }
   CHECK_FALSE(env.context.isReadOnly());
-  CHECK(env.executor.set_storage(address, slot, value) == EVMC_STORAGE_MODIFIED);
+  // The read-only frame above returns ASSIGNED without storing, so this is a
+  // first-time write with original == current == 0 and new != 0: EVMC classifies
+  // that transition as ADDED, not MODIFIED.
+  CHECK(env.executor.set_storage(address, slot, value) == EVMC_STORAGE_ADDED);
   CHECK(env.context.retrieve(ORIGIN_ADDRESS, bytes::cast<Hash>(slot)) == bytes::cast<Hash>(value));
 }
 
@@ -1132,6 +1130,600 @@ namespace TTransientJournal {
     env.accounts.emplace(address, std::move(account));
     return address;
   }
+}
+
+namespace TEvmCallCode {
+  // CALLCODE(gas, codeOwner, value = 7, no args, no ret), then SSTORE(1,
+  // success) and RETURN the recipient storage slot 0, which the callee wrote
+  // from CALLVALUE. A correct CALLCODE runs the callee code in the recipient's
+  // address/storage/balance context and moves no value between accounts.
+  Bytes parentRuntime(const Address& codeOwner) {
+    Bytes code{
+      0x60, 0x00, // retLength
+      0x60, 0x00, // retOffset
+      0x60, 0x00, // argsLength
+      0x60, 0x00, // argsOffset
+      0x60, 0x07, // value
+      0x73        // PUSH20 codeOwner
+    };
+    const auto raw = bytes::cast<evmc::address>(codeOwner);
+    code.insert(code.end(), raw.bytes, raw.bytes + 20);
+    const Bytes tail{
+      0x61, 0xff, 0xff,             // gas
+      0xf2,                         // CALLCODE
+      0x60, 0x01, 0x55,             // SSTORE(1, success)
+      0x60, 0x00, 0x54,             // SLOAD(0)
+      0x60, 0x00, 0x52,             // MSTORE(0, value)
+      0x60, 0x20, 0x60, 0x00, 0xf3  // RETURN(0, 32)
+    };
+    code.insert(code.end(), tail.begin(), tail.end());
+    return code;
+  }
+
+  // CALLCODE(gas, target, value = 0, no args, no ret). The stack order is
+  // retLength, retOffset, argsLength, argsOffset, value, address, gas.
+  Bytes callCodeTo(const Address& target, uint32_t gasLimit) {
+    Bytes code{
+      0x60, 0x00, // retLength
+      0x60, 0x00, // retOffset
+      0x60, 0x00, // argsLength
+      0x60, 0x00, // argsOffset
+      0x60, 0x00, // value
+      0x73        // PUSH20 target
+    };
+    const auto raw = bytes::cast<evmc::address>(target);
+    code.insert(code.end(), raw.bytes, raw.bytes + 20);
+    code.push_back(0x62); // PUSH3 gas
+    code.push_back(uint8_t((gasLimit >> 16) & 0xff));
+    code.push_back(uint8_t((gasLimit >> 8) & 0xff));
+    code.push_back(uint8_t(gasLimit & 0xff));
+    code.push_back(0xf2); // CALLCODE
+    return code;
+  }
+
+  // CALLVALUE; PUSH0; SSTORE -> slot 0 of the executing context gets the value
+  // passed to the frame.
+  const Bytes valueWriter{0x34, 0x5f, 0x55, 0x00};
+
+  // CALLER; PUSH0; SSTORE -> the executing context records who called it.
+  const Bytes callerWriter{0x33, 0x5f, 0x55, 0x00};
+
+  // ADDRESS; PUSH0; SSTORE -> the executing context records its own address.
+  const Bytes addressWriter{0x30, 0x5f, 0x55, 0x00};
+
+  // PUSH0; PUSH0; REVERT.
+  const Bytes revertWriter{0x5f, 0x5f, 0xfd};
+
+  // MSTORE at an offset whose memory expansion alone exceeds the forwarded
+  // gas, forcing an out-of-gas failure in the CALLCODE frame.
+  const Bytes gasBurner{0x60, 0x00, 0x62, 0xff, 0xff, 0xff, 0x52, 0x00};
+
+  Bytes addressWord(const Address& address) {
+    const auto raw = bytes::cast<evmc::address>(address);
+    Bytes result(32, 0);
+    std::copy_n(raw.bytes, 20, result.begin() + 12);
+    return result;
+  }
+
+  // A reentrant recipient: the first entry marks slot 0 then CALLCODEs the code
+  // owner; the owner CALLCODEs the recipient back. The reentered recipient sees
+  // the marker and returns, so the recursion is bounded while both frames still
+  // execute in the recipient's context. Offset 0x35 is the JUMPDEST below; the
+  // JUMPI branches on the marker being nonzero.
+  Bytes reentrantRecipientRuntime(const Address& codeOwner) {
+    Bytes code{
+      0x60, 0x00, 0x54,             // SLOAD(0)
+      0x60, 0x35,                   // PUSH1 done
+      0x57,                         // JUMPI (taken when slot 0 is nonzero)
+      0x60, 0x01, 0x60, 0x00, 0x55  // SSTORE(0, 1)
+    };
+    const Bytes call = callCodeTo(codeOwner, 0x00030000);
+    code.insert(code.end(), call.begin(), call.end());
+    const Bytes tail{
+      0x60, 0x01, 0x55,             // SSTORE(1, success)
+      0x5f, 0x5f, 0xf3,             // RETURN(0, 0)
+      0x5b,                         // done: JUMPDEST
+      0x5f, 0x5f, 0xf3              // RETURN(0, 0)
+    };
+    code.insert(code.end(), tail.begin(), tail.end());
+    return code;
+  }
+
+  Bytes reentrantCodeOwnerRuntime(const Address& recipient) {
+    Bytes code = callCodeTo(recipient, 0x0000ffff);
+    const Bytes tail{
+      0x60, 0x02, 0x55,             // SSTORE(2, success)
+      0x00                          // STOP
+    };
+    code.insert(code.end(), tail.begin(), tail.end());
+    return code;
+  }
+}
+
+TEST_CASE("EVM CALLCODE runs code in the recipient context without moving value [evmc-callcode-semantics]",
+          "[unit][contract][evmcontractexecutor][evmc-callcode-semantics]") {
+  using namespace TTransientJournal;
+  using namespace TEvmCallCode;
+  MockedEnvironment env;
+  const Address recipient = bytes::hex("0x95000000000000000000000000000000000000c1");
+  const Address codeOwner = bytes::hex("0x95000000000000000000000000000000000000c2");
+
+  installEvm(env, recipient, parentRuntime(codeOwner));
+  installEvm(env, codeOwner, valueWriter);
+  env.accounts.at(recipient)->balance = uint256_t(100);
+  env.accounts.at(codeOwner)->balance = uint256_t(3);
+
+  Gas gas(1'000'000);
+  EncodedCallMessage message(ORIGIN_ADDRESS, recipient, gas, uint256_t(0), Bytes{});
+  const Bytes output = env.executor.execute(message);
+
+  REQUIRE(output.size() == 32);
+  CHECK(output.back() == 0x07);
+  // The callee ran against the recipient's storage, not the code owner's.
+  CHECK(env.executor.get_storage(addressOf(recipient), word(1)) == word(1));
+  CHECK(env.executor.get_storage(addressOf(recipient), word(0)) == word(7));
+  CHECK(env.executor.get_storage(addressOf(codeOwner), word(0)) == evmc::bytes32{});
+  // CALLCODE passes the value to the frame but transfers no balance and does
+  // not bump either nonce.
+  CHECK(env.accounts.at(recipient)->balance == uint256_t(100));
+  CHECK(env.accounts.at(codeOwner)->balance == uint256_t(3));
+  CHECK(env.accounts.at(recipient)->nonce == 0);
+  CHECK(env.accounts.at(codeOwner)->nonce == 0);
+  CHECK(env.accounts.size() == 2);
+  CHECK(env.contracts.empty());
+  CHECK(env.evmContracts.size() == 2);
+  CHECK(env.context.getEvents().empty());
+}
+
+TEST_CASE("EVM CALLCODE reports the recipient as caller [evmc-callcode-semantics]",
+          "[unit][contract][evmcontractexecutor][evmc-callcode-semantics]") {
+  using namespace TTransientJournal;
+  using namespace TEvmCallCode;
+  MockedEnvironment env;
+  const Address recipient = bytes::hex("0x95000000000000000000000000000000000000c3");
+  const Address codeOwner = bytes::hex("0x95000000000000000000000000000000000000c4");
+
+  installEvm(env, recipient, parentRuntime(codeOwner));
+  installEvm(env, codeOwner, callerWriter);
+  // CALLCODE forwards a nonzero value, so the executing account must be able
+  // to cover it even though no balance actually moves.
+  env.accounts.at(recipient)->balance = uint256_t(100);
+
+  Gas gas(1'000'000);
+  EncodedCallMessage message(ORIGIN_ADDRESS, recipient, gas, uint256_t(0), Bytes{});
+  const Bytes output = env.executor.execute(message);
+
+  REQUIRE(output.size() == 32);
+  // In CALLCODE the sender of the executing frame is the recipient itself.
+  CHECK(output == addressWord(recipient));
+  CHECK(env.executor.get_storage(addressOf(recipient), word(1)) == word(1));
+  CHECK(env.executor.get_storage(addressOf(codeOwner), word(0)) == evmc::bytes32{});
+  CHECK(env.accounts.size() == 2);
+  CHECK(env.contracts.empty());
+  CHECK(env.context.getEvents().empty());
+}
+
+TEST_CASE("EVM CALLCODE runs under the recipient address [evmc-callcode-semantics]",
+          "[unit][contract][evmcontractexecutor][evmc-callcode-semantics]") {
+  using namespace TTransientJournal;
+  using namespace TEvmCallCode;
+  MockedEnvironment env;
+  const Address recipient = bytes::hex("0x95000000000000000000000000000000000000c5");
+  const Address codeOwner = bytes::hex("0x95000000000000000000000000000000000000c6");
+
+  installEvm(env, recipient, parentRuntime(codeOwner));
+  installEvm(env, codeOwner, addressWriter);
+  // CALLCODE forwards a nonzero value, so the executing account must be able
+  // to cover it even though no balance actually moves.
+  env.accounts.at(recipient)->balance = uint256_t(100);
+
+  Gas gas(1'000'000);
+  EncodedCallMessage message(ORIGIN_ADDRESS, recipient, gas, uint256_t(0), Bytes{});
+  const Bytes output = env.executor.execute(message);
+
+  REQUIRE(output.size() == 32);
+  // ADDRESS inside the callee frame is the recipient, not the code owner.
+  CHECK(output == addressWord(recipient));
+  CHECK(env.executor.get_storage(addressOf(recipient), word(1)) == word(1));
+  CHECK(env.executor.get_storage(addressOf(codeOwner), word(0)) == evmc::bytes32{});
+  CHECK(env.accounts.size() == 2);
+  CHECK(env.contracts.empty());
+  CHECK(env.context.getEvents().empty());
+}
+
+TEST_CASE("EVM CALLCODE to an account without code succeeds without effects [evmc-callcode-semantics]",
+          "[unit][contract][evmcontractexecutor][evmc-callcode-semantics]") {
+  using namespace TTransientJournal;
+  using namespace TEvmCallCode;
+  MockedEnvironment env;
+  const Address recipient = bytes::hex("0x95000000000000000000000000000000000000d1");
+  const Address codeOwner = bytes::hex("0x95000000000000000000000000000000000000d2");
+
+  installEvm(env, recipient, parentRuntime(codeOwner));
+  installEvm(env, codeOwner, Bytes{});
+  // CALLCODE forwards a nonzero value, so the executing account must be able
+  // to cover it even though no balance actually moves.
+  env.accounts.at(recipient)->balance = uint256_t(100);
+
+  Gas gas(1'000'000);
+  EncodedCallMessage message(ORIGIN_ADDRESS, recipient, gas, uint256_t(0), Bytes{});
+  const Bytes output = env.executor.execute(message);
+
+  REQUIRE(output.size() == 32);
+  CHECK(output.back() == 0x00);
+  CHECK(env.executor.get_storage(addressOf(recipient), word(1)) == word(1));
+  CHECK(env.executor.get_storage(addressOf(recipient), word(0)) == evmc::bytes32{});
+  CHECK(env.accounts.size() == 2);
+  CHECK(env.contracts.empty());
+  CHECK(env.context.getEvents().empty());
+}
+
+TEST_CASE("EVM CALLCODE revert is caught without committing state [evmc-callcode-semantics]",
+          "[unit][contract][evmcontractexecutor][evmc-callcode-semantics]") {
+  using namespace TTransientJournal;
+  using namespace TEvmCallCode;
+  MockedEnvironment env;
+  const Address recipient = bytes::hex("0x95000000000000000000000000000000000000d3");
+  const Address codeOwner = bytes::hex("0x95000000000000000000000000000000000000d4");
+
+  installEvm(env, recipient, parentRuntime(codeOwner));
+  installEvm(env, codeOwner, revertWriter);
+  const Bytes recipientBefore = env.accounts.at(recipient)->serialize();
+  const Bytes codeOwnerBefore = env.accounts.at(codeOwner)->serialize();
+
+  Gas gas(1'000'000);
+  EncodedCallMessage message(ORIGIN_ADDRESS, recipient, gas, uint256_t(0), Bytes{});
+  const Bytes output = env.executor.execute(message);
+
+  REQUIRE(output.size() == 32);
+  CHECK(output == Bytes(32, 0));
+  // The child revert pushes zero success and leaves no storage anywhere.
+  CHECK(env.executor.get_storage(addressOf(recipient), word(1)) == evmc::bytes32{});
+  CHECK(env.executor.get_storage(addressOf(recipient), word(0)) == evmc::bytes32{});
+  CHECK(env.executor.get_storage(addressOf(codeOwner), word(0)) == evmc::bytes32{});
+  CHECK(env.accounts.at(recipient)->serialize() == recipientBefore);
+  CHECK(env.accounts.at(codeOwner)->serialize() == codeOwnerBefore);
+  CHECK(env.accounts.size() == 2);
+  CHECK(env.contracts.empty());
+  CHECK(env.context.getEvents().empty());
+}
+
+TEST_CASE("EVM CALLCODE out of gas is caught without committing state [evmc-callcode-semantics]",
+          "[unit][contract][evmcontractexecutor][evmc-callcode-semantics]") {
+  using namespace TTransientJournal;
+  using namespace TEvmCallCode;
+  MockedEnvironment env;
+  const Address recipient = bytes::hex("0x95000000000000000000000000000000000000d5");
+  const Address codeOwner = bytes::hex("0x95000000000000000000000000000000000000d6");
+
+  installEvm(env, recipient, parentRuntime(codeOwner));
+  installEvm(env, codeOwner, gasBurner);
+  const Bytes recipientBefore = env.accounts.at(recipient)->serialize();
+  const Bytes codeOwnerBefore = env.accounts.at(codeOwner)->serialize();
+
+  Gas gas(1'000'000);
+  EncodedCallMessage message(ORIGIN_ADDRESS, recipient, gas, uint256_t(0), Bytes{});
+  const Bytes output = env.executor.execute(message);
+
+  REQUIRE(output.size() == 32);
+  CHECK(output == Bytes(32, 0));
+  CHECK(env.executor.get_storage(addressOf(recipient), word(1)) == evmc::bytes32{});
+  CHECK(env.executor.get_storage(addressOf(recipient), word(0)) == evmc::bytes32{});
+  CHECK(env.executor.get_storage(addressOf(codeOwner), word(0)) == evmc::bytes32{});
+  CHECK(env.accounts.at(recipient)->serialize() == recipientBefore);
+  CHECK(env.accounts.at(codeOwner)->serialize() == codeOwnerBefore);
+  CHECK(env.accounts.size() == 2);
+  CHECK(env.contracts.empty());
+  CHECK(env.context.getEvents().empty());
+}
+
+TEST_CASE("EVM CALLCODE reentrancy keeps the recipient context and restores depth [evmc-callcode-semantics]",
+          "[unit][contract][evmcontractexecutor][evmc-callcode-semantics]") {
+  using namespace TTransientJournal;
+  using namespace TEvmCallCode;
+  MockedEnvironment env;
+  const Address recipient = bytes::hex("0x95000000000000000000000000000000000000d7");
+  const Address codeOwner = bytes::hex("0x95000000000000000000000000000000000000d8");
+
+  installEvm(env, recipient, reentrantRecipientRuntime(codeOwner));
+  installEvm(env, codeOwner, reentrantCodeOwnerRuntime(recipient));
+  env.accounts.at(recipient)->balance = uint256_t(21);
+  env.accounts.at(codeOwner)->balance = uint256_t(9);
+
+  Gas gas(1'000'000);
+  EncodedCallMessage message(ORIGIN_ADDRESS, recipient, gas, uint256_t(0), Bytes{});
+  const Bytes output = env.executor.execute(message);
+
+  REQUIRE(output.empty());
+  // Both nested CALLCODE frames wrote only the recipient's storage.
+  CHECK(env.executor.get_storage(addressOf(recipient), word(0)) == word(1));
+  CHECK(env.executor.get_storage(addressOf(recipient), word(1)) == word(1));
+  CHECK(env.executor.get_storage(addressOf(recipient), word(2)) == word(1));
+  CHECK(env.executor.get_storage(addressOf(codeOwner), word(0)) == evmc::bytes32{});
+  CHECK(env.executor.get_storage(addressOf(codeOwner), word(1)) == evmc::bytes32{});
+  CHECK(env.executor.get_storage(addressOf(codeOwner), word(2)) == evmc::bytes32{});
+  CHECK(env.accounts.at(recipient)->balance == uint256_t(21));
+  CHECK(env.accounts.at(codeOwner)->balance == uint256_t(9));
+  CHECK(env.accounts.at(recipient)->nonce == 0);
+  CHECK(env.accounts.at(codeOwner)->nonce == 0);
+  CHECK(env.accounts.size() == 2);
+  CHECK(env.contracts.empty());
+  CHECK(env.evmContracts.size() == 2);
+  CHECK(env.context.getEvents().empty());
+}
+
+TEST_CASE("EVM CALLCODE selects the identity precompile by code address [evmc-callcode-semantics]",
+          "[unit][contract][evmcontractexecutor][evmc-callcode-semantics]") {
+  using namespace TTransientJournal;
+  using namespace TEvmCallCode;
+  MockedEnvironment env;
+  const Address recipient = bytes::hex("0x95000000000000000000000000000000000000e1");
+
+  // PUSH4 0xdeadbeef; PUSH0; MSTORE -> input at memory[28..32].
+  // CALLCODE(gas 0xffff, code address 0x04, value 7, args 28/4, ret 28/4);
+  // SSTORE(1, success); RETURNDATACOPY(0, 0, size); RETURN(0, size).
+  const Bytes runtime{
+    0x63, 0xde, 0xad, 0xbe, 0xef,
+    0x5f, 0x52,
+    0x60, 0x04,
+    0x60, 0x1c,
+    0x60, 0x04,
+    0x60, 0x1c,
+    0x60, 0x07,
+    0x60, 0x04,
+    0x61, 0xff, 0xff,
+    0xf2,
+    0x60, 0x01, 0x55,
+    0x3d, 0x5f, 0x5f, 0x3e,
+    0x3d, 0x5f, 0xf3
+  };
+  installEvm(env, recipient, runtime);
+  env.accounts.at(recipient)->balance = uint256_t(100);
+  const Bytes recipientBefore = env.accounts.at(recipient)->serialize();
+
+  Gas gas(1'000'000);
+  EncodedCallMessage message(ORIGIN_ADDRESS, recipient, gas, uint256_t(0), Bytes{});
+  const Bytes output = env.executor.execute(message);
+
+  // The identity precompile is selected by the CALLCODE code address (0x04),
+  // not by the recipient, and returns its input unchanged.
+  REQUIRE(output == Bytes{0xde, 0xad, 0xbe, 0xef});
+  CHECK(env.executor.get_storage(addressOf(recipient), word(1)) == word(1));
+  // CALLCODE to a precompile transfers no value and touches no nonce.
+  CHECK(env.accounts.at(recipient)->serialize() == recipientBefore);
+  CHECK(env.accounts.at(recipient)->balance == uint256_t(100));
+  CHECK(env.accounts.at(recipient)->nonce == 0);
+  CHECK(env.accounts.size() == 1);
+  CHECK(env.contracts.empty());
+  CHECK(env.context.getEvents().empty());
+}
+
+TEST_CASE("EVM CALLCODE custom randomness is selected by code address [evmc-callcode-semantics]",
+          "[unit][contract][evmcontractexecutor][evmc-callcode-semantics]") {
+  using namespace TTransientJournal;
+  using namespace TEvmCallCode;
+  const Address randomGenerator = bytes::hex("0x1000000000000000000000000000100000000001");
+
+  // CALLCODE(gas 0xffff, random generator, value 0, no args, ret 0/32);
+  // SSTORE(1, success); RETURNDATACOPY(0, 0, 32); RETURN(0, 32).
+  Bytes runtime{
+    0x60, 0x20, 0x5f, 0x5f, 0x5f, 0x5f,
+    0x73
+  };
+  const auto raw = bytes::cast<evmc::address>(randomGenerator);
+  runtime.insert(runtime.end(), raw.bytes, raw.bytes + 20);
+  const Bytes tail{
+    0x61, 0xff, 0xff,
+    0xf2,
+    0x60, 0x01, 0x55,
+    0x60, 0x20, 0x5f, 0x5f, 0x3e,
+    0x60, 0x20, 0x5f, 0xf3
+  };
+  runtime.insert(runtime.end(), tail.begin(), tail.end());
+
+  const Address recipient = bytes::hex("0x95000000000000000000000000000000000000e3");
+  MockedEnvironment first;
+  installEvm(first, recipient, runtime);
+  Gas firstGas(1'000'000);
+  EncodedCallMessage firstMessage(ORIGIN_ADDRESS, recipient, firstGas, uint256_t(0), Bytes{});
+  const Bytes firstOutput = first.executor.execute(firstMessage);
+  CHECK(first.executor.get_storage(addressOf(recipient), word(1)) == word(1));
+
+  // A second executor with the same fixed seed must produce the same custom
+  // randomness word, proving the code address selected the generator.
+  MockedEnvironment second;
+  installEvm(second, recipient, runtime);
+  Gas secondGas(1'000'000);
+  EncodedCallMessage secondMessage(ORIGIN_ADDRESS, recipient, secondGas, uint256_t(0), Bytes{});
+  const Bytes secondOutput = second.executor.execute(secondMessage);
+  CHECK(second.executor.get_storage(addressOf(recipient), word(1)) == word(1));
+
+  REQUIRE(firstOutput.size() == 32);
+  REQUIRE(secondOutput.size() == 32);
+  CHECK(firstOutput == secondOutput);
+  CHECK(first.accounts.at(recipient)->balance == uint256_t(0));
+  CHECK(first.accounts.at(recipient)->nonce == 0);
+  CHECK(first.context.getEvents().empty());
+}
+
+TEST_CASE("EVM CALLCODE rejects a native code address without effects [evmc-callcode-native-reject]",
+          "[unit][contract][evmcontractexecutor][evmc-callcode-native-reject]") {
+  MockedEnvironment env;
+  const Address recipient = bytes::hex("0x95000000000000000000000000000000000000f1");
+  const Address native = bytes::hex("0x95000000000000000000000000000000000000f2");
+
+  env.accounts.emplace(recipient, Account(uint256_t(100), 0));
+  env.context.addContract(native, std::make_unique<BaseContract>("ProofNative", native, ORIGIN_ADDRESS, 1));
+  env.context.commit();
+
+  const Bytes recipientBefore = env.accounts.at(recipient)->serialize();
+  const Bytes nativeBefore = env.accounts.at(native)->serialize();
+  const size_t accountsBefore = env.accounts.size();
+  const size_t contractsBefore = env.contracts.size();
+
+  evmc_message msg{};
+  msg.kind = EVMC_CALLCODE;
+  msg.flags = 0;
+  msg.gas = 500000;
+  msg.sender = bytes::cast<evmc_address>(recipient);
+  msg.recipient = bytes::cast<evmc_address>(recipient);
+  msg.code_address = bytes::cast<evmc_address>(native);
+  msg.value.bytes[31] = 7;
+
+  // The native code owner must never be entered: the host path rejects the
+  // frame deterministically, preserving the supplied gas and returning a
+  // non-empty error body.
+  const auto first = env.executor.call(msg);
+  REQUIRE(first.status_code == EVMC_REVERT);
+  REQUIRE(first.gas_left == msg.gas);
+  REQUIRE(first.gas_refund == 0);
+  REQUIRE(first.output_size > 0);
+  REQUIRE(first.output_data != nullptr);
+  const Bytes firstOutput(first.output_data, first.output_data + first.output_size);
+
+  const auto second = env.executor.call(msg);
+  REQUIRE(second.status_code == EVMC_REVERT);
+  REQUIRE(second.gas_left == msg.gas);
+  REQUIRE(second.gas_refund == 0);
+  REQUIRE(second.output_size == first.output_size);
+  REQUIRE(second.output_data != nullptr);
+  const Bytes secondOutput(second.output_data, second.output_data + second.output_size);
+  CHECK(secondOutput == firstOutput);
+
+  CHECK(env.accounts.at(recipient)->serialize() == recipientBefore);
+  CHECK(env.accounts.at(native)->serialize() == nativeBefore);
+  CHECK(env.accounts.size() == accountsBefore);
+  CHECK(env.contracts.size() == contractsBefore);
+  CHECK(env.storage.empty());
+  CHECK(env.evmContracts.empty());
+  CHECK(env.context.getEvents().empty());
+  CHECK_FALSE(env.context.isReadOnly());
+}
+
+TEST_CASE("EVM CALLCODE preserves monotonic static capability [evmc-callcode-static-capability]",
+          "[unit][contract][evmcontractexecutor][evmc-callcode-static-capability]") {
+  using namespace TTransientJournal;
+  using namespace TEvmCallCode;
+  MockedEnvironment env;
+  const Address recipient = bytes::hex("0x95000000000000000000000000000000000000f3");
+  const Address codeOwner = bytes::hex("0x95000000000000000000000000000000000000f4");
+
+  installEvm(env, recipient, Bytes{0x00});
+  installEvm(env, codeOwner, valueWriter);
+  env.accounts.at(recipient)->balance = uint256_t(100);
+  const Bytes recipientBefore = env.accounts.at(recipient)->serialize();
+  const Bytes codeOwnerBefore = env.accounts.at(codeOwner)->serialize();
+
+  evmc_message msg{};
+  msg.kind = EVMC_CALLCODE;
+  msg.flags = EVMC_STATIC;
+  msg.gas = 1'000'000;
+  msg.sender = bytes::cast<evmc_address>(recipient);
+  msg.recipient = bytes::cast<evmc_address>(recipient);
+  msg.code_address = bytes::cast<evmc_address>(codeOwner);
+  msg.value.bytes[31] = 7;
+
+  // A static CALLCODE must reject the SSTORE in the callee and leave no
+  // storage, balance, nonce, event or account effect behind.
+  const auto rejected = env.executor.call(msg);
+  REQUIRE(rejected.status_code == EVMC_REVERT);
+  REQUIRE(rejected.gas_refund == 0);
+  CHECK(env.executor.get_storage(addressOf(recipient), word(0)) == evmc::bytes32{});
+  CHECK(env.executor.get_storage(addressOf(codeOwner), word(0)) == evmc::bytes32{});
+  CHECK(env.accounts.at(recipient)->serialize() == recipientBefore);
+  CHECK(env.accounts.at(codeOwner)->serialize() == codeOwnerBefore);
+  CHECK(env.accounts.size() == 2);
+  CHECK(env.contracts.empty());
+  CHECK(env.storage.empty());
+  CHECK(env.context.getEvents().empty());
+  CHECK_FALSE(env.context.isReadOnly());
+
+  // The read-only capability must not leak: the same frame run mutable writes
+  // the recipient storage slot and never touches the code owner's storage.
+  msg.flags = 0;
+  const auto accepted = env.executor.call(msg);
+  REQUIRE(accepted.status_code == EVMC_SUCCESS);
+  REQUIRE(accepted.gas_refund == 0);
+  CHECK(env.executor.get_storage(addressOf(recipient), word(0)) == word(7));
+  CHECK(env.executor.get_storage(addressOf(codeOwner), word(0)) == evmc::bytes32{});
+  CHECK(env.accounts.at(recipient)->balance == uint256_t(100));
+  CHECK(env.accounts.at(codeOwner)->balance == uint256_t(0));
+  CHECK(env.accounts.at(recipient)->nonce == 0);
+  CHECK(env.accounts.at(codeOwner)->nonce == 0);
+  CHECK(env.accounts.size() == 2);
+  CHECK(env.contracts.empty());
+  CHECK(env.context.getEvents().empty());
+}
+
+TEST_CASE("EVM CALLCODE native rejection identity is stable across entry points [evmc-callcode-reject-identity]",
+          "[unit][contract][evmcontractexecutor][evmc-callcode-reject-identity]") {
+  using namespace TTransientJournal;
+  using namespace TEvmCallCode;
+  MockedEnvironment env;
+  const Address parent = bytes::hex("0x95000000000000000000000000000000000000f5");
+  const Address native = bytes::hex("0x95000000000000000000000000000000000000f6");
+
+  Bytes parentRuntime = callCodeTo(native, 0x0000ffff);
+  const Bytes parentTail{
+    0x60, 0x01, 0x55,             // SSTORE(1, success)
+    0x60, 0x01, 0x54,             // SLOAD(1)
+    0x60, 0x00, 0x52,             // MSTORE(0, value)
+    0x60, 0x20, 0x60, 0x00, 0xf3  // RETURN(0, 32)
+  };
+  parentRuntime.insert(parentRuntime.end(), parentTail.begin(), parentTail.end());
+  installEvm(env, parent, parentRuntime);
+  env.context.addContract(native, std::make_unique<BaseContract>("ProofNative", native, ORIGIN_ADDRESS, 1));
+  env.context.commit();
+
+  const Bytes parentBefore = env.accounts.at(parent)->serialize();
+  const Bytes nativeBefore = env.accounts.at(native)->serialize();
+  const size_t accountsBefore = env.accounts.size();
+  const size_t contractsBefore = env.contracts.size();
+
+  evmc_message msg{};
+  msg.kind = EVMC_CALLCODE;
+  msg.flags = 0;
+  msg.gas = 700000;
+  msg.sender = bytes::cast<evmc_address>(parent);
+  msg.recipient = bytes::cast<evmc_address>(parent);
+  msg.code_address = bytes::cast<evmc_address>(native);
+
+  const auto hostFirst = env.executor.call(msg);
+  REQUIRE(hostFirst.status_code == EVMC_REVERT);
+  REQUIRE(hostFirst.gas_left == msg.gas);
+  REQUIRE(hostFirst.gas_refund == 0);
+  REQUIRE(hostFirst.output_size > 0);
+  REQUIRE(hostFirst.output_data != nullptr);
+  const Bytes hostFirstOutput(hostFirst.output_data, hostFirst.output_data + hostFirst.output_size);
+
+  // The EVM CALLCODE entry point must observe the same rejection as a child
+  // failure (success 0) and continue without any native or recipient effect.
+  Gas gas(2'000'000);
+  EncodedCallMessage parentMessage(ORIGIN_ADDRESS, parent, gas, uint256_t(0), Bytes{});
+  const Bytes output = env.executor.execute(parentMessage);
+  REQUIRE(output.size() == 32);
+  CHECK(output == Bytes(32, 0));
+  CHECK(env.executor.get_storage(addressOf(parent), word(1)) == evmc::bytes32{});
+  CHECK(env.executor.get_storage(addressOf(native), word(0)) == evmc::bytes32{});
+  CHECK(env.accounts.at(parent)->serialize() == parentBefore);
+  CHECK(env.accounts.at(native)->serialize() == nativeBefore);
+  CHECK(env.accounts.size() == accountsBefore);
+  CHECK(env.contracts.size() == contractsBefore);
+  CHECK(env.context.getEvents().empty());
+
+  const auto hostSecond = env.executor.call(msg);
+  REQUIRE(hostSecond.status_code == hostFirst.status_code);
+  REQUIRE(hostSecond.gas_left == hostFirst.gas_left);
+  REQUIRE(hostSecond.gas_refund == hostFirst.gas_refund);
+  REQUIRE(hostSecond.output_size == hostFirst.output_size);
+  REQUIRE(hostSecond.output_data != nullptr);
+  const Bytes hostSecondOutput(hostSecond.output_data, hostSecond.output_data + hostSecond.output_size);
+  CHECK(hostSecondOutput == hostFirstOutput);
+  CHECK(env.accounts.at(parent)->serialize() == parentBefore);
+  CHECK(env.accounts.at(native)->serialize() == nativeBefore);
+  CHECK(env.accounts.size() == accountsBefore);
+  CHECK(env.contracts.size() == contractsBefore);
+  CHECK(env.context.getEvents().empty());
 }
 
 TEST_CASE("Transient storage DELEGATECALL writes the recipient context",
