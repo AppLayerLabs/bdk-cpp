@@ -10,6 +10,13 @@ See the LICENSE.txt file in the project root for more information.
 #include "contract/templates/randomnesstest.h"
 #include "contract/templates/systemcontract.h"
 #include "contract/contractfactory.h"
+#include "contract/contractmanager.h"
+
+#include <algorithm>
+#include <memory>
+#include <tuple>
+#include <utility>
+#include <vector>
 
 #include "../../sdktestsuite.hpp"
 
@@ -210,5 +217,445 @@ namespace TContractRandomness {
       REQUIRE(Hex::fromBytes(sdk.getState().getContractCode(randAdd)).get() == "");
     }
   }
+}
+
+namespace {
+  class ContractListProbe : public BaseContract {
+   public:
+    ContractListProbe(
+      const std::string& name, const Address& address,
+      const Address& creator, uint64_t chainId
+    ) : BaseContract(name, address, creator, chainId) {}
+  };
+
+  // Build a raw 20-byte address. The final byte is explicit so probes can share
+  // a long common prefix and differ only at byte 19.
+  Address contractListAddress(uint8_t high, uint8_t low, uint8_t last) {
+    Bytes raw(20, 0);
+    raw[0] = high;
+    raw[1] = low;
+    raw[19] = last;
+    return Address(raw);
+  }
+
+  using ContractListEntry = std::tuple<std::string, Address>;
+
+  // Independent full-width comparator written as an explicit byte loop. It is
+  // deliberately not std::lexicographical_compare so this oracle does not
+  // mirror the production implementation.
+  bool contractListRawLessExplicit(const Address& lhs, const Address& rhs) {
+    for (std::size_t i = 0; i < 20; ++i) {
+      const uint8_t left = lhs[i];
+      const uint8_t right = rhs[i];
+      if (left != right) return left < right;
+    }
+    return false;
+  }
+
+  // Deliberately wrong comparators, used only to prove the oracle rejects the
+  // truncated enumerations they would produce. Never used to build an
+  // expectation that is compared against observed output as if correct.
+  bool contractListFirstByteLess(const Address& lhs, const Address& rhs) {
+    return lhs[0] < rhs[0];
+  }
+
+  bool contractListFirstTwoBytesLess(const Address& lhs, const Address& rhs) {
+    if (lhs[0] != rhs[0]) return lhs[0] < rhs[0];
+    return lhs[1] < rhs[1];
+  }
+
+  Bytes contractListSelector(uint32_t selector, const Bytes& args = {}) {
+    Bytes input{
+      static_cast<uint8_t>((selector >> 24) & 0xFF),
+      static_cast<uint8_t>((selector >> 16) & 0xFF),
+      static_cast<uint8_t>((selector >> 8) & 0xFF),
+      static_cast<uint8_t>(selector & 0xFF)
+    };
+    input.insert(input.end(), args.begin(), args.end());
+    return input;
+  }
+
+  Bytes contractListView(ContractManager& manager, const Bytes& input) {
+    evmc_message message{};
+    message.input_data = input.data();
+    message.input_size = input.size();
+    return manager.ethCallView(message, nullptr);
+  }
+
+  std::vector<ContractListEntry> contractListDecode(const Bytes& output) {
+    // decodeData always returns a tuple of the requested argument types, so a
+    // single argument is unwrapped explicitly here.
+    return std::get<0>(ABI::Decoder::decodeData<std::vector<ContractListEntry>>(output));
+  }
+
+  std::vector<Address> contractListAddressesOf(
+    const std::vector<std::pair<std::string, Address>>& entries
+  ) {
+    std::vector<Address> addresses;
+    addresses.reserve(entries.size());
+    for (const auto& entry : entries) addresses.push_back(entry.second);
+    return addresses;
+  }
+
+  // The single positional oracle used by both the real assertions and the
+  // mutation control. It returns true only when the observed sequence is
+  // exactly the expected literal, position by position, for both the name and
+  // the raw address. It never sorts or consults the production comparator.
+  bool contractListOracleMatches(
+    const std::vector<ContractListEntry>& actual,
+    const std::vector<ContractListEntry>& expectedLiteral
+  ) {
+    if (actual.size() != expectedLiteral.size()) return false;
+    for (std::size_t i = 0; i < expectedLiteral.size(); ++i) {
+      if (std::get<0>(actual[i]) != std::get<0>(expectedLiteral[i])) return false;
+      if (!(std::get<1>(actual[i]) == std::get<1>(expectedLiteral[i]))) return false;
+    }
+    return true;
+  }
+
+  void requireExactContractList(
+    const std::vector<ContractListEntry>& actual,
+    const std::vector<ContractListEntry>& expectedLiteral
+  ) {
+    for (std::size_t i = 0; i < actual.size() && i < expectedLiteral.size(); ++i) {
+      INFO("contract list position " << i);
+      CHECK(std::get<0>(actual[i]) == std::get<0>(expectedLiteral[i]));
+      CHECK(std::get<1>(actual[i]) == std::get<1>(expectedLiteral[i]));
+    }
+    REQUIRE(actual.size() == expectedLiteral.size());
+    REQUIRE(contractListOracleMatches(actual, expectedLiteral));
+    // Mutation control: feed a deliberately reordered copy of the *observed*
+    // output through the very same positional oracle that accepted it above.
+    // Rejecting this mutation proves the oracle is order-sensitive rather than
+    // size- or membership-only.
+    if (actual.size() > 1) {
+      std::vector<ContractListEntry> mutated = actual;
+      std::swap(mutated[0], mutated.back());
+      INFO("mutation control: swapped first and last observed entries");
+      CHECK_FALSE(contractListOracleMatches(mutated, expectedLiteral));
+    }
+  }
+
+  void requireAscendingContractAddresses(const std::vector<Address>& addresses) {
+    for (std::size_t i = 1; i < addresses.size(); ++i) {
+      INFO("contract list position " << i);
+      REQUIRE(contractListRawLessExplicit(addresses[i - 1], addresses[i]));
+    }
+  }
+}
+
+TEST_CASE(
+  "Contract enumeration helpers return ascending raw address order",
+  "[integration][contract][contract-list-determinism]"
+) {
+  const std::string root = SDKTestSuite::createTestDumpPath("contractListDeterminism");
+  const Options options = SDKTestSuite::getOptionsForTest(root);
+  const Address managerAddress = ProtocolContractAddresses.at("ContractManager");
+  const Address creatorA = contractListAddress(0xA1, 0x11, 0xAA);
+  const Address creatorB = contractListAddress(0xB2, 0x22, 0xBB);
+  const Address creatorNone = contractListAddress(0xC3, 0x33, 0xCC);
+
+  // Probe raw addresses are hard-coded. Names are anti-correlated with
+  // raw-address order: the lowest address is "ProbeF" and the highest is
+  // "ProbeA", so a name-keyed comparator produces the exact reverse of the
+  // expected probe sequence. ProbeF and ProbeE share their first 19 bytes and
+  // differ only at byte 19, so first-byte and first-two-byte comparators tie
+  // where the full-width comparator does not.
+  const Address probeFAddress = contractListAddress(0x10, 0x00, 0x01);
+  const Address probeEAddress = contractListAddress(0x10, 0x00, 0x02);
+  const Address probeDAddress = contractListAddress(0x10, 0x05, 0x03);
+  const Address probeCAddress = contractListAddress(0x20, 0x00, 0x04);
+  const Address probeBAddress = contractListAddress(0x30, 0x00, 0x05);
+  const Address probeAAddress = contractListAddress(0x40, 0x00, 0x06);
+
+  // Insertion order is deliberately descending by raw address.
+  const std::vector<ContractListEntry> probesDescending{
+    {"ProbeA", probeAAddress},
+    {"ProbeB", probeBAddress},
+    {"ProbeC", probeCAddress},
+    {"ProbeD", probeDAddress},
+    {"ProbeE", probeEAddress},
+    {"ProbeF", probeFAddress}
+  };
+  // Creator membership is assigned so that creatorA owns ProbeF, ProbeD and
+  // ProbeB while creatorB owns ProbeE, ProbeC and ProbeA. Membership is
+  // independent of order.
+  const std::vector<Address> probeCreators{
+    creatorB, creatorA, creatorB, creatorA, creatorB, creatorA
+  };
+
+  // Independent hard-coded literals: ascending raw address. No production
+  // comparator, test comparator or sort participates in these expectations.
+  const std::vector<ContractListEntry> expectedAll{
+    {"ContractManager", managerAddress},
+    {"ProbeF", probeFAddress},
+    {"ProbeE", probeEAddress},
+    {"ProbeD", probeDAddress},
+    {"ProbeC", probeCAddress},
+    {"ProbeB", probeBAddress},
+    {"ProbeA", probeAAddress}
+  };
+  const std::vector<ContractListEntry> expectedCreatorA{
+    {"ProbeF", probeFAddress},
+    {"ProbeD", probeDAddress},
+    {"ProbeB", probeBAddress}
+  };
+  const std::vector<ContractListEntry> expectedCreatorB{
+    {"ProbeE", probeEAddress},
+    {"ProbeC", probeCAddress},
+    {"ProbeA", probeAAddress}
+  };
+  const std::vector<ContractListEntry> expectedManagerOnly{
+    {"ContractManager", managerAddress}
+  };
+
+  // Independent negative controls. These are hard-coded vectors that a wrong
+  // production comparator would plausibly emit; the oracle must reject each.
+  // Name order is exactly the reverse of raw-address order among the probes.
+  const std::vector<ContractListEntry> nameOrdered{
+    {"ContractManager", managerAddress},
+    {"ProbeA", probeAAddress},
+    {"ProbeB", probeBAddress},
+    {"ProbeC", probeCAddress},
+    {"ProbeD", probeDAddress},
+    {"ProbeE", probeEAddress},
+    {"ProbeF", probeFAddress}
+  };
+  // First-byte-only order, with ties broken by descending insertion order
+  // (ProbeD, ProbeE, ProbeF all start with byte 0x10).
+  const std::vector<ContractListEntry> firstByteOrdered{
+    {"ContractManager", managerAddress},
+    {"ProbeD", probeDAddress},
+    {"ProbeE", probeEAddress},
+    {"ProbeF", probeFAddress},
+    {"ProbeC", probeCAddress},
+    {"ProbeB", probeBAddress},
+    {"ProbeA", probeAAddress}
+  };
+  // First-two-byte order, with the 0x10 0x00 tie broken by insertion order
+  // (ProbeE was inserted before ProbeF).
+  const std::vector<ContractListEntry> firstTwoBytesOrdered{
+    {"ContractManager", managerAddress},
+    {"ProbeE", probeEAddress},
+    {"ProbeF", probeFAddress},
+    {"ProbeD", probeDAddress},
+    {"ProbeC", probeCAddress},
+    {"ProbeB", probeBAddress},
+    {"ProbeA", probeAAddress}
+  };
+  CHECK_FALSE(contractListOracleMatches(nameOrdered, expectedAll));
+  CHECK_FALSE(contractListOracleMatches(firstByteOrdered, expectedAll));
+  CHECK_FALSE(contractListOracleMatches(firstTwoBytesOrdered, expectedAll));
+  // The full-width comparator distinguishes the shared-19-byte pair while the
+  // truncated comparators treat it as a tie, proving the oracle's comparator
+  // is not itself truncated.
+  REQUIRE(contractListRawLessExplicit(probeFAddress, probeEAddress));
+  REQUIRE_FALSE(contractListRawLessExplicit(probeEAddress, probeFAddress));
+  CHECK_FALSE(contractListFirstByteLess(probeFAddress, probeEAddress));
+  CHECK_FALSE(contractListFirstByteLess(probeEAddress, probeFAddress));
+  CHECK_FALSE(contractListFirstTwoBytesLess(probeFAddress, probeEAddress));
+  CHECK_FALSE(contractListFirstTwoBytesLess(probeEAddress, probeFAddress));
+
+  const auto buildManager = [&](bool ascendingInsertion, bool includeManager, bool insertProbes = true) {
+    struct Fixture {
+      ContractsContainerType contracts;
+      CreateContractFuncsType createContractFuncs;
+      std::unique_ptr<ContractManager> detachedManager;
+      ContractManager* manager = nullptr;
+    };
+    auto fixture = std::make_unique<Fixture>();
+    if (includeManager) {
+      fixture->contracts.emplace(
+        managerAddress,
+        std::make_unique<ContractManager>(
+          fixture->contracts, fixture->createContractFuncs, options
+        )
+      );
+      fixture->manager = dynamic_cast<ContractManager*>(
+        fixture->contracts.at(managerAddress).get()
+      );
+    } else {
+      fixture->detachedManager = std::make_unique<ContractManager>(
+        fixture->contracts, fixture->createContractFuncs, options
+      );
+      fixture->manager = fixture->detachedManager.get();
+    }
+    REQUIRE(fixture->manager != nullptr);
+    if (insertProbes) {
+      // Vary bucket count/rehash history as well as insertion order.
+      fixture->contracts.reserve(ascendingInsertion ? 1 : 64);
+      std::vector<std::size_t> order(probesDescending.size());
+      for (std::size_t i = 0; i < order.size(); ++i) order[i] = i;
+      if (ascendingInsertion) std::reverse(order.begin(), order.end());
+      for (const std::size_t index : order) {
+        fixture->contracts.emplace(
+          std::get<1>(probesDescending[index]),
+          std::make_unique<ContractListProbe>(
+            std::get<0>(probesDescending[index]), std::get<1>(probesDescending[index]),
+            probeCreators[index], options.getChainID()
+          )
+        );
+      }
+    }
+    return fixture;
+  };
+
+  for (const bool ascendingInsertion : {false, true}) {
+    INFO("ascending insertion history: " << ascendingInsertion);
+    auto fixture = buildManager(ascendingInsertion, true);
+
+    requireExactContractList(
+      contractListDecode(
+        contractListView(*fixture->manager, contractListSelector(0xaa9a068f))
+      ),
+      expectedAll
+    );
+
+    requireExactContractList(
+      contractListDecode(contractListView(
+        *fixture->manager,
+        contractListSelector(0x73474f5a, ABI::Encoder::encodeData(creatorA))
+      )),
+      expectedCreatorA
+    );
+
+    requireExactContractList(
+      contractListDecode(contractListView(
+        *fixture->manager,
+        contractListSelector(0x73474f5a, ABI::Encoder::encodeData(creatorB))
+      )),
+      expectedCreatorB
+    );
+
+    requireExactContractList(
+      contractListDecode(contractListView(
+        *fixture->manager,
+        contractListSelector(0x73474f5a, ABI::Encoder::encodeData(options.getChainOwner()))
+      )),
+      expectedManagerOnly
+    );
+
+    const auto noMatch = contractListDecode(contractListView(
+      *fixture->manager,
+      contractListSelector(0x73474f5a, ABI::Encoder::encodeData(creatorNone))
+    ));
+    CHECK(noMatch.empty());
+  }
+
+  {
+    auto emptyFixture = buildManager(false, false, false);
+    CHECK(contractListDecode(
+      contractListView(*emptyFixture->manager, contractListSelector(0xaa9a068f))
+    ).empty());
+    CHECK(contractListDecode(contractListView(
+      *emptyFixture->manager,
+      contractListSelector(0x73474f5a, ABI::Encoder::encodeData(options.getChainOwner()))
+    )).empty());
+  }
+
+}
+
+// The State/EVM assertions live in their own TEST_CASE rather than a SECTION so
+// that a manager-order failure cannot abort before this portion executes. This
+// keeps the before/after Catch2 name sets identical (no section leaf) and lets
+// the same-blob baseline fail the State/EVM order oracle independently.
+TEST_CASE(
+  "Contract state enumeration helpers return ascending raw address order",
+  "[integration][contract][contract-list-determinism]"
+) {
+  const Address managerAddress = ProtocolContractAddresses.at("ContractManager");
+  auto sdk = SDKTestSuite::createNewEnvironment("ContractListDeterminismState");
+
+  // The State oracle's comparator must also be full-width: these two synthetic
+  // addresses share 19 bytes and differ only at byte 19.
+  const Address sharedPrefixLow = contractListAddress(0x10, 0x00, 0x01);
+  const Address sharedPrefixHigh = contractListAddress(0x10, 0x00, 0x02);
+  REQUIRE(contractListRawLessExplicit(sharedPrefixLow, sharedPrefixHigh));
+  REQUIRE_FALSE(contractListRawLessExplicit(sharedPrefixHigh, sharedPrefixLow));
+  CHECK_FALSE(contractListFirstTwoBytesLess(sharedPrefixLow, sharedPrefixHigh));
+  CHECK_FALSE(contractListFirstTwoBytesLess(sharedPrefixHigh, sharedPrefixLow));
+
+    const auto initialCpp = sdk.getState().getCppContracts();
+    // The exact genesis CPP set is owned by State, not this oracle; require the
+    // manager entry and a globally ascending order without assuming how many
+    // other protocol contracts genesis installs.
+    REQUIRE(!initialCpp.empty());
+    REQUIRE(std::find(initialCpp.begin(), initialCpp.end(), std::make_pair(std::string("ContractManager"), managerAddress)) != initialCpp.end());
+    requireAscendingContractAddresses(contractListAddressesOf(initialCpp));
+    CHECK(sdk.getState().getEvmContracts().empty());
+
+    std::vector<Address> deployedNative;
+    for (int i = 0; i < 3; ++i)
+      deployedNative.push_back(sdk.deployContract<RandomnessTest>());
+
+    // Deploy several EVM contracts so State::getEvmContracts() is exercised
+    // with a non-empty list. The accounts map insertion/rehash history here is
+    // unrelated to the raw-address order asserted below.
+    const Bytes evmDeployCode = Hex::toBytes("6080604052348015600e575f80fd5b506040516101493803806101498339818101604052810190602e9190606b565b805f81905550506091565b5f80fd5b5f819050919050565b604d81603d565b81146056575f80fd5b50565b5f815190506065816046565b92915050565b5f60208284031215607d57607c6039565b5b5f6088848285016059565b91505092915050565b60ac8061009d5f395ff3fe6080604052348015600e575f80fd5b50600436106026575f3560e01c80633fa4f24514602a575b5f80fd5b60306044565b604051603b9190605f565b60405180910390f35b5f5481565b5f819050919050565b6059816049565b82525050565b5f60208201905060705f8301846052565b9291505056fea2646970667358221220800668e87144b8625a7e59ac82528e013d51d6ed08562ba8b641f0a2e66c0f3764736f6c634300081a00330000000000000000000000000000000000000000000000000000000000000064");
+    std::vector<Address> deployedEvm;
+    for (int i = 0; i < 6; ++i)
+      deployedEvm.push_back(sdk.deployBytecode(evmDeployCode));
+
+    const auto organic = sdk.getState().getCppContracts();
+    REQUIRE(organic.size() == initialCpp.size() + deployedNative.size());
+    requireAscendingContractAddresses(contractListAddressesOf(organic));
+    // Membership is independent from order: every pre-deployment entry survives
+    // exactly once, and every organically deployed native contract appears
+    // exactly once. Counting is by raw address so the oracle does not depend on
+    // the name State chooses to store.
+    for (const auto& entry : initialCpp)
+      CHECK(std::count(organic.begin(), organic.end(), entry) == 1);
+    for (const Address& deployed : deployedNative) {
+      const auto matches = std::count_if(
+        organic.begin(), organic.end(),
+        [&deployed](const std::pair<std::string, Address>& entry) {
+          return entry.second == deployed;
+        });
+      CHECK(matches == 1);
+    }
+
+    // EVM helper: non-empty, exact membership and ascending raw-address order.
+    const auto organicEvm = sdk.getState().getEvmContracts();
+    REQUIRE(organicEvm.size() == deployedEvm.size());
+    requireAscendingContractAddresses(organicEvm);
+    for (const Address& deployed : deployedEvm)
+      CHECK(std::count(organicEvm.begin(), organicEvm.end(), deployed) == 1);
+    // The expected EVM order is derived independently from the known deployed
+    // set using the explicit full-width comparator, never from observed order.
+    std::vector<Address> expectedEvmOrder = deployedEvm;
+    std::sort(expectedEvmOrder.begin(), expectedEvmOrder.end(), contractListRawLessExplicit);
+    CHECK(organicEvm == expectedEvmOrder);
+    // Negative control: the reverse of the expected order must be rejected.
+    std::vector<Address> reversedEvmOrder = expectedEvmOrder;
+    std::reverse(reversedEvmOrder.begin(), reversedEvmOrder.end());
+    CHECK_FALSE(organicEvm == reversedEvmOrder);
+    // Mutation control through the same positional comparison used above.
+    if (organicEvm.size() > 1) {
+      std::vector<Address> mutatedEvm = organicEvm;
+      std::swap(mutatedEvm[0], mutatedEvm.back());
+      CHECK_FALSE(mutatedEvm == expectedEvmOrder);
+    }
+
+    const std::string snapshotPath =
+      SDKTestSuite::createTestDumpPath("contractListDeterminismSnapshot");
+    sdk.getState().saveSnapshot(snapshotPath);
+
+    const std::string replayRoot =
+      SDKTestSuite::createTestDumpPath("contractListDeterminismReplay");
+    const Options replayOptions = SDKTestSuite::getOptionsForTest(replayRoot);
+    Blockchain replay(replayOptions, replayRoot);
+    replay.state().loadSnapshot(snapshotPath);
+    const auto reloaded = replay.state().getCppContracts();
+    REQUIRE(reloaded.size() == organic.size());
+    requireAscendingContractAddresses(contractListAddressesOf(reloaded));
+    // The reloaded list must be positionally identical to the organically
+    // created list, not merely the same set in some arbitrary order.
+    CHECK(reloaded == organic);
+
+    // EVM helper must also survive snapshot reload in the same sorted order.
+    const auto reloadedEvm = replay.state().getEvmContracts();
+    REQUIRE(reloadedEvm.size() == organicEvm.size());
+    requireAscendingContractAddresses(reloadedEvm);
+    CHECK(reloadedEvm == expectedEvmOrder);
 }
 

@@ -7,6 +7,7 @@ See the LICENSE.txt file in the project root for more information.
 
 #include <evmone/evmone.h>
 
+#include <algorithm>
 #include <limits>
 
 #include "state.h"
@@ -793,6 +794,11 @@ std::vector<std::pair<std::string, Address>> State::getCppContracts() const {
   for (const auto& [address, contract] : this->contracts_) {
     contracts.emplace_back(contract->getContractName(), address);
   }
+  std::sort(contracts.begin(), contracts.end(), [](const auto& lhs, const auto& rhs) {
+    return std::lexicographical_compare(
+      lhs.second.cbegin(), lhs.second.cend(), rhs.second.cbegin(), rhs.second.cend()
+    );
+  });
   return contracts;
 }
 
@@ -802,6 +808,11 @@ std::vector<Address> State::getEvmContracts() const {
   for (const auto& [addr, acc] : this->accounts_) {
     if (acc->contractType == ContractType::EVM) contracts.emplace_back(addr);
   }
+  std::sort(contracts.begin(), contracts.end(), [](const Address& lhs, const Address& rhs) {
+    return std::lexicographical_compare(
+      lhs.cbegin(), lhs.cend(), rhs.cbegin(), rhs.cend()
+    );
+  });
   return contracts;
 }
 

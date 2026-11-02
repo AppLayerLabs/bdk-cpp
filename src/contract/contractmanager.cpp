@@ -9,6 +9,20 @@ See the LICENSE.txt file in the project root for more information.
 #include "contractfactory.h"
 #include "customcontracts.h"
 
+#include <algorithm>
+
+namespace {
+  // Public total order for contract enumeration: ascending lexicographic raw
+  // 20-byte address. Kept independent of unordered-map traversal order,
+  // insertion/rehash history, contract names and pointer values. Addresses are
+  // unique map keys, so no tie-break is required.
+  bool rawAddressLess(const Address& lhs, const Address& rhs) {
+    return std::lexicographical_compare(
+      lhs.cbegin(), lhs.cend(), rhs.cbegin(), rhs.cend()
+    );
+  }
+}
+
 ContractManager::ContractManager(
   ContractsContainerType& contracts,
   CreateContractFuncsType& createContractFuncs,
@@ -48,6 +62,9 @@ std::vector<std::tuple<std::string, Address>> ContractManager::getDeployedContra
     std::tuple contractTuple(contract->getContractName(), address);
     contracts.push_back(contractTuple);
   }
+  std::sort(contracts.begin(), contracts.end(), [](const auto& lhs, const auto& rhs) {
+    return rawAddressLess(std::get<1>(lhs), std::get<1>(rhs));
+  });
   return contracts;
 }
 
@@ -59,6 +76,12 @@ std::vector<std::tuple<std::string, Address>> ContractManager::getDeployedContra
       contracts.push_back(contractTuple);
     }
   }
+  // Filtering happens before sorting; the manager is included when the
+  // requested creator equals its chain-owner creator, matching the earlier
+  // membership rule.
+  std::sort(contracts.begin(), contracts.end(), [](const auto& lhs, const auto& rhs) {
+    return rawAddressLess(std::get<1>(lhs), std::get<1>(rhs));
+  });
   return contracts;
 }
 
