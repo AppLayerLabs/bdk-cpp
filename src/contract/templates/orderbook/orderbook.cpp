@@ -215,8 +215,8 @@ void OrderBook::executeOrder(const Address& askOwner,
                              const uint256_t& tokensToBePaid,
                              const uint256_t& tokenAmount)
 {
-  this->callContractFunction(this->addressAssetB_.get(), &ERC20::transfer, askOwner, tokensToBePaid);
-  this->callContractFunction(this->addressAssetA_.get(), &ERC20::transfer, bidOwner, this->tokensLot(tokenAmount));
+  this->callContractFunctionChecked(this->addressAssetB_.get(), &ERC20::transfer, askOwner, tokensToBePaid);
+  this->callContractFunctionChecked(this->addressAssetA_.get(), &ERC20::transfer, bidOwner, this->tokensLot(tokenAmount));
 }
 
 Order* OrderBook::findMatchAskOrder(const Order& bidOrder)
@@ -395,12 +395,13 @@ void OrderBook::evaluateAskOrder(Order&& askOrder)
       // A false return is also treated as failure here. General false-return
       // token handling is not done here; this guard only protects the
       // custody refund from silently publishing a lost remainder.
-      const bool refunded = this->callContractFunction(
-        this->addressAssetA_.get(),
-        &ERC20::transfer,
-        askOwner,
-        this->tokensLot(askTokenAmount));
-      if (not refunded) {
+      try {
+        this->callContractFunctionChecked(
+          this->addressAssetA_.get(),
+          &ERC20::transfer,
+          askOwner,
+          this->tokensLot(askTokenAmount));
+      } catch (const DynamicException&) {
         throw std::runtime_error("OrderBook::evaluateAskOrder: REFUND_FAILED");
       }
     } else {
@@ -414,7 +415,7 @@ void OrderBook::evaluateAskOrder(Order&& askOrder)
 void OrderBook::transferToContract(const Address& assetAddress,
                                    const uint256_t& tokenAmount)
 {
-  this->callContractFunction(assetAddress,
+  this->callContractFunctionChecked(assetAddress,
                              &ERC20::transferFrom,
                              this->getCaller(),
                              this->getContractAddress(),
@@ -478,7 +479,7 @@ void OrderBook::delBidLimitOrder(const uint256_t& id)
   // Erase the identity before the external transfer so a nested cancellation
   // observes no matching order and cannot refund the same escrow twice.
   this->eraseBidOrderById(id);
-  this->callContractFunction(this->addressAssetB_.get(),
+  this->callContractFunctionChecked(this->addressAssetB_.get(),
                              &ERC20::transfer,
                              bidOwner,
                              tokenAmount);
@@ -539,7 +540,7 @@ void OrderBook::delAskLimitOrder(const uint256_t& id)
   // Erase the identity before the external transfer so a nested cancellation
   // observes no matching order and cannot refund the same escrow twice.
   this->eraseAskOrderById(id);
-  this->callContractFunction(this->addressAssetA_.get(),
+  this->callContractFunctionChecked(this->addressAssetA_.get(),
                              &ERC20::transfer,
                              askOwner,
                              tokenAmount);

@@ -53,7 +53,7 @@ void ERC20Wrapper::withdraw(const Address& token, const uint256_t& value) {
   if (itUser == it->second.end()) throw DynamicException("User not found");
   if (itUser->second <= value) throw DynamicException("ERC20Wrapper: Not enough balance");
   itUser->second -= value;
-  this->callContractFunction(token, &ERC20::transfer, this->getCaller(), value);
+  this->callContractFunctionChecked(token, &ERC20::transfer, this->getCaller(), value);
 }
 
 void ERC20Wrapper::transferTo(const Address& token, const Address& to, const uint256_t& value) {
@@ -63,11 +63,11 @@ void ERC20Wrapper::transferTo(const Address& token, const Address& to, const uin
   if (itUser == it->second.end()) throw DynamicException("User not found");
   if (itUser->second <= value) throw DynamicException("ERC20Wrapper: Not enough balance");
   itUser->second -= value;
-  this->callContractFunction(token, &ERC20::transfer, to, value);
+  this->callContractFunctionChecked(token, &ERC20::transfer, to, value);
 }
 
 void ERC20Wrapper::deposit(const Address& token, const uint256_t& value) {
-  this->callContractFunction(token, &ERC20::transferFrom, this->getCaller(), this->getContractAddress(), value);
+  this->callContractFunctionChecked(token, &ERC20::transferFrom, this->getCaller(), this->getContractAddress(), value);
   this->tokensAndBalances_[token][this->getCaller()] += value;
 }
 

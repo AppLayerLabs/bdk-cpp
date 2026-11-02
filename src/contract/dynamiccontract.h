@@ -507,6 +507,36 @@ class DynamicContract : public BaseContract {
     }
 
     /**
+     * Call a contract function (non-view) requiring a canonical true bool
+     * result, with no value attached.
+     * @throw DynamicException if the call returns anything other than true.
+     */
+    template <typename C, typename... Args>
+    bool callContractFunctionChecked(
+      const Address& targetAddr, bool(C::*func)(const Args&...), const Args&... args
+    ) {
+      if (this->host_ == nullptr) {
+        throw DynamicException("Contracts going haywire! trying to call a contract function without a host!");
+      }
+      return this->host_->callContractFunctionChecked(this, targetAddr, 0, func, args...);
+    }
+
+    /**
+     * Call a contract function (non-view) requiring a canonical true bool
+     * result, with a value attached.
+     * @throw DynamicException if the call returns anything other than true.
+     */
+    template <typename C, typename... Args>
+    bool callContractFunctionChecked(
+      const uint256_t& value, const Address& address, bool(C::*func)(const Args&...), const Args&... args
+    ) {
+      if (this->host_ == nullptr) {
+        throw DynamicException("Contracts going haywire! trying to call a contract function without a host!");
+      }
+      return this->host_->callContractFunctionChecked(this, address, value, func, args...);
+    }
+
+    /**
      * Wrapper for calling a contract function (non-view) based on the basic requirements of a contract call.
      * @tparam R The return type of the function.
      * @tparam C The contract type.

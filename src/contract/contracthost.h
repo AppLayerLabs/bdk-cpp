@@ -142,6 +142,34 @@ class ContractHost {
     }
 
     /**
+     * Call a contract non-view function and require the declared bool result
+     * to be canonical true.
+     *
+     * This is the single checked transfer/transferFrom boundary used
+     * by the ERC20Wrapper, DEXV2Pair, DEXV2Router02 and OrderBook consumers.
+     * Revert, empty and short returndata continue to be rejected by the
+     * underlying decode path; this helper only adds rejection of a
+     * successfully decoded canonical false before the caller publishes any
+     * claims, reserve changes, nominal returns, orders, fills or
+     * cancellations.
+     *
+     * @throw DynamicException if the function returns anything other than true.
+     */
+    template <typename C, typename... Args>
+    bool callContractFunctionChecked(
+      BaseContract* caller, const Address& targetAddr,
+      const uint256_t& value,
+      bool(C::*func)(const Args&...), const Args&... args) {
+
+      const bool result =
+        this->callContractFunction(caller, targetAddr, value, func, args...);
+      if (!result) {
+        throw DynamicException("Contract call returned false");
+      }
+      return true;
+    }
+
+    /**
      * Call the createNewContract function of a contract.
      * Used by DynamicContract to create new contracts.
      * @tparam TContract The contract type.

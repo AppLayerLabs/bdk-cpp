@@ -111,7 +111,7 @@ void DEXV2Pair::registerContractFunctions() {
 }
 
 void DEXV2Pair::_safeTransfer(const Address& token, const Address& to, const uint256_t& value) {
-  this->callContractFunction(token, &ERC20::transfer, to, value);
+  this->callContractFunctionChecked(token, &ERC20::transfer, to, value);
 }
 
 void DEXV2Pair::_update(const uint256_t& balance0, const uint256_t& balance1, const uint256_t& reserve0, const uint256_t& reserve1) {
