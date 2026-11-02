@@ -3456,4 +3456,484 @@ TEST_CASE("Comet config.toml no-override preservation control", "[comet-config-a
   }
 }
 
+// ---------------------------------------------------------------------------
+// Pre-validation of all deterministic Comet configuration before any node key,
+// validator key or genesis file is replaced.
+//
+// The first run seeds a disposable home with the "old" sentinels. A second
+// Comet instance is then constructed from a different Options object (the
+// "new" sentinels) and given configuration that is rejected during the
+// config.toml parse/override phase. The unpatched baseline writes the new
+// key/genesis files before noticing the bad configuration, so the old hashes
+// change and this oracle fails. The fixed build rejects first, leaving every
+// preexisting file byte-identical.
+//
+// This case is socket-free: it pauses at CONFIGURED and never starts the
+// CometBFT node, RPC or P2P listeners.
+// ---------------------------------------------------------------------------
+TEST_CASE("Comet config rejection leaves preexisting files untouched", "[comet-config-prevalidate-files]") {
+  const std::string testDumpPath = SDKTestSuite::createTestDumpPath("CometConfigPrevalidateFiles");
+  const int p2pPort = SDKTestSuite::getTestPort();
+  const int rpcPort = SDKTestSuite::getTestPort();
+
+  const std::string oldNodeSentinel = "BDK_PREVALIDATE_OLD_NODE_KEY";
+  const std::string oldValidatorSentinel = "BDK_PREVALIDATE_OLD_VALIDATOR_KEY";
+  const std::string newNodeSentinel = "BDK_PREVALIDATE_NEW_NODE_KEY";
+  const std::string newValidatorSentinel = "BDK_PREVALIDATE_NEW_VALIDATOR_KEY";
+  const std::string oldGenesisSentinel = "BDK_PREVALIDATE_OLD_APP_HASH";
+  const std::string newGenesisSentinel = "BDK_PREVALIDATE_NEW_APP_HASH";
+
+  const Options oldOptions = SDKTestSuite::getOptionsForTest(
+    testDumpPath, false, oldGenesisSentinel, p2pPort, rpcPort, 0, 1, {}, 0, 1000, "1s", "0s", -1, {},
+    oldNodeSentinel, oldValidatorSentinel
+  );
+  const Options newOptions = SDKTestSuite::getOptionsForTest(
+    testDumpPath, false, "", p2pPort, rpcPort, 0, 1, {}, 0, 1000, "1s", "0s", -1, {},
+    newNodeSentinel, newValidatorSentinel
+  );
+
+  const std::string configTomlPath = oldOptions.getRootPath() + "/comet/config/config.toml";
+  const std::string nodeKeyPath = oldOptions.getRootPath() + "/comet/config/node_key.json";
+  const std::string privValidatorKeyPath = oldOptions.getRootPath() + "/comet/config/priv_validator_key.json";
+  const std::string genesisPath = oldOptions.getRootPath() + "/comet/config/genesis.json";
+
+  auto readFile = [](const std::string& path) {
+    std::ifstream in(path, std::ios::binary);
+    std::ostringstream out;
+    out << in.rdbuf();
+    return out.str();
+  };
+  auto hashFile = [&](const std::string& path) {
+    const std::string data = readFile(path);
+    return Utils::sha256(Bytes(data.begin(), data.end())).hex(false, false).get();
+  };
+
+  // Seed the disposable home with the old sentinels and stop before CometBFT
+  // starts. This is the "preexisting" state every rejection must preserve.
+  {
+    CometListener listener;
+    Comet comet(&listener, "", oldOptions);
+    comet.setPauseState(CometState::CONFIGURED);
+    REQUIRE(comet.start());
+    REQUIRE(comet.waitPauseState(20000) == "");
+    REQUIRE(comet.getState() == CometState::CONFIGURED);
+    comet.stop();
+    REQUIRE(comet.getState() == CometState::STOPPED);
+  }
+  REQUIRE(readFile(nodeKeyPath).find(oldNodeSentinel) != std::string::npos);
+  REQUIRE(readFile(privValidatorKeyPath).find(oldValidatorSentinel) != std::string::npos);
+  REQUIRE(readFile(genesisPath).find(oldGenesisSentinel) != std::string::npos);
+
+  const std::string oldConfigContent = readFile(configTomlPath);
+  const std::string oldConfigHash = hashFile(configTomlPath);
+  const std::string oldNodeKeyHash = hashFile(nodeKeyPath);
+  const std::string oldPrivValidatorKeyHash = hashFile(privValidatorKeyPath);
+  const std::string oldGenesisHash = hashFile(genesisPath);
+
+  // Rejection phase 1: an unsupported JSON override type is detected during
+  // override conversion (CometError::CONFIG).
+  {
+    CometListener listener;
+    Comet comet(&listener, "", newOptions, json::parse(R"JSON({
+      "rpc": { "cors_allowed_origins": [1] }
+    })JSON"));
+    comet.setPauseState(CometState::CONFIGURED);
+    REQUIRE(comet.start());
+    REQUIRE(comet.waitPauseState(20000) != "");
+    REQUIRE(comet.getState() != CometState::CONFIGURED);
+    REQUIRE(comet.getErrorCode() == CometError::CONFIG);
+    comet.stop();
+  }
+  REQUIRE(hashFile(configTomlPath) == oldConfigHash);
+  REQUIRE(hashFile(nodeKeyPath) == oldNodeKeyHash);
+  REQUIRE(hashFile(privValidatorKeyPath) == oldPrivValidatorKeyHash);
+  REQUIRE(hashFile(genesisPath) == oldGenesisHash);
+
+  // Rejection phase 2: an unparsable existing config.toml is a DATA error.
+  // The invalid bytes become the new "preexisting" baseline for this phase.
+  {
+    std::ofstream out(configTomlPath, std::ios::binary | std::ios::trunc);
+    REQUIRE(out.is_open());
+    out << "[broken\n";
+    out.close();
+    REQUIRE(!out.fail());
+  }
+  const std::string brokenConfigHash = hashFile(configTomlPath);
+
+  {
+    CometListener listener;
+    Comet comet(&listener, "", newOptions);
+    comet.setPauseState(CometState::CONFIGURED);
+    REQUIRE(comet.start());
+    REQUIRE(comet.waitPauseState(20000) != "");
+    REQUIRE(comet.getState() != CometState::CONFIGURED);
+    REQUIRE(comet.getErrorCode() == CometError::DATA);
+    comet.stop();
+  }
+  REQUIRE(hashFile(configTomlPath) == brokenConfigHash);
+  REQUIRE(hashFile(nodeKeyPath) == oldNodeKeyHash);
+  REQUIRE(hashFile(privValidatorKeyPath) == oldPrivValidatorKeyHash);
+  REQUIRE(hashFile(genesisPath) == oldGenesisHash);
+
+  // Restore the last valid config.toml so the remaining deterministic-error
+  // phases fail for their own single reason and not because of phase 2 bytes.
+  {
+    std::ofstream out(configTomlPath, std::ios::binary | std::ios::trunc);
+    REQUIRE(out.is_open());
+    out << oldConfigContent;
+    out.close();
+    REQUIRE(!out.fail());
+  }
+  REQUIRE(hashFile(configTomlPath) == oldConfigHash);
+
+  // Rejection phase 3: a malformed priv_validator_key.json pub_key::value is a
+  // DATA error detected before any preexisting file is replaced.
+  const Options malformedPrivKeyOptions = SDKTestSuite::getOptionsForTest(
+    testDumpPath, false, "", p2pPort, rpcPort, 0, 1, {}, 0, 1000, "1s", "0s", -1, {},
+    newNodeSentinel, newValidatorSentinel,
+    json::parse(R"JSON({"priv_validator_key.json": {"pub_key": {"value": 42}}})JSON")
+  );
+  {
+    CometListener listener;
+    Comet comet(&listener, "", malformedPrivKeyOptions);
+    comet.setPauseState(CometState::CONFIGURED);
+    REQUIRE(comet.start());
+    REQUIRE(comet.waitPauseState(20000) != "");
+    REQUIRE(comet.getState() != CometState::CONFIGURED);
+    REQUIRE(comet.getErrorCode() == CometError::DATA);
+    comet.stop();
+  }
+  REQUIRE(hashFile(configTomlPath) == oldConfigHash);
+  REQUIRE(hashFile(nodeKeyPath) == oldNodeKeyHash);
+  REQUIRE(hashFile(privValidatorKeyPath) == oldPrivValidatorKeyHash);
+  REQUIRE(hashFile(genesisPath) == oldGenesisHash);
+
+  // Rejection phase 4: a forced config.toml sub-table given a scalar value is a
+  // CONFIG error detected before any preexisting file is replaced.
+  {
+    CometListener listener;
+    Comet comet(&listener, "", newOptions, json::parse(R"JSON({"storage": "scalar"})JSON"));
+    comet.setPauseState(CometState::CONFIGURED);
+    REQUIRE(comet.start());
+    REQUIRE(comet.waitPauseState(20000) != "");
+    REQUIRE(comet.getState() != CometState::CONFIGURED);
+    REQUIRE(comet.getErrorCode() == CometError::CONFIG);
+    comet.stop();
+  }
+  REQUIRE(hashFile(configTomlPath) == oldConfigHash);
+  REQUIRE(hashFile(nodeKeyPath) == oldNodeKeyHash);
+  REQUIRE(hashFile(privValidatorKeyPath) == oldPrivValidatorKeyHash);
+  REQUIRE(hashFile(genesisPath) == oldGenesisHash);
+
+  // Positive phase: a valid new configuration publishes the intended
+  // node/validator/genesis/TOML set and reaches CONFIGURED. A second start from
+  // the same home with the identical valid configuration restarts to CONFIGURED
+  // and leaves all four published files byte-identical.
+  // The valid candidate carries a distinct genesis app_hash so the positive
+  // phase proves genesis.json was rewritten with the intended content rather
+  // than merely that some (possibly stale or empty) file exists.
+  json validCometBFTOverride = json::parse(R"JSON({"genesis.json": {}})JSON");
+  validCometBFTOverride["genesis.json"]["app_hash"] = newGenesisSentinel;
+  const Options validOptions = SDKTestSuite::getOptionsForTest(
+    testDumpPath, false, "", p2pPort, rpcPort, 0, 1, {}, 0, 1000, "1s", "0s", -1, {},
+    newNodeSentinel, newValidatorSentinel, validCometBFTOverride
+  );
+  const json validOverride = json::parse(R"JSON({"consensus": {"timeout_commit": "2s"}})JSON");
+  auto runValidConfigToConfigured = [&]() {
+    CometListener listener;
+    Comet comet(&listener, "", validOptions, validOverride);
+    comet.setPauseState(CometState::CONFIGURED);
+    REQUIRE(comet.start());
+    REQUIRE(comet.waitPauseState(20000) == "");
+    REQUIRE(comet.getState() == CometState::CONFIGURED);
+    comet.stop();
+    REQUIRE(comet.getState() == CometState::STOPPED);
+  };
+  runValidConfigToConfigured();
+  REQUIRE(readFile(nodeKeyPath).find(newNodeSentinel) != std::string::npos);
+  REQUIRE(readFile(privValidatorKeyPath).find(newValidatorSentinel) != std::string::npos);
+  REQUIRE(readFile(nodeKeyPath).find(oldNodeSentinel) == std::string::npos);
+  REQUIRE(readFile(privValidatorKeyPath).find(oldValidatorSentinel) == std::string::npos);
+  REQUIRE(readFile(configTomlPath).find("2s") != std::string::npos);
+  REQUIRE(hashFile(configTomlPath) != oldConfigHash);
+  const std::string publishedConfigHash = hashFile(configTomlPath);
+  const std::string publishedNodeKeyHash = hashFile(nodeKeyPath);
+  const std::string publishedPrivValidatorKeyHash = hashFile(privValidatorKeyPath);
+  const std::string publishedGenesisHash = hashFile(genesisPath);
+  REQUIRE(publishedNodeKeyHash != oldNodeKeyHash);
+  REQUIRE(publishedPrivValidatorKeyHash != oldPrivValidatorKeyHash);
+  // The published genesis must be the intended new document, not a stale,
+  // missing or empty file. hashFile() never returns an empty string (an absent
+  // file hashes as empty data), so the presence of the new app_hash sentinel
+  // and the absence of the old one are what actually prove genesis.json was
+  // rewritten with the requested override.
+  REQUIRE(readFile(genesisPath).find(newGenesisSentinel) != std::string::npos);
+  REQUIRE(readFile(genesisPath).find(oldGenesisSentinel) == std::string::npos);
+  REQUIRE(publishedGenesisHash != oldGenesisHash);
+
+  runValidConfigToConfigured();
+  REQUIRE(hashFile(configTomlPath) == publishedConfigHash);
+  REQUIRE(hashFile(nodeKeyPath) == publishedNodeKeyHash);
+  REQUIRE(hashFile(privValidatorKeyPath) == publishedPrivValidatorKeyHash);
+  REQUIRE(hashFile(genesisPath) == publishedGenesisHash);
+}
+
+// ---------------------------------------------------------------------------
+// Isolated later config.toml parse failure must not replace preexisting files.
+//
+// The unpatched baseline writes the new node_key.json before it parses
+// config.toml, so the preexisting node-key hash changes even though the start
+// fails with a DATA error. The fixed build parses and validates first and
+// leaves every preexisting file byte-identical.
+//
+// Socket-free: the run pauses at CONFIGURED and never starts CometBFT, RPC or
+// P2P listeners. This is a unit test and may run in parallel.
+// ---------------------------------------------------------------------------
+TEST_CASE(
+  "Comet later config.toml parse failure preserves preexisting files",
+  "[comet-config-prevalidate-files-later-parse]"
+) {
+  const std::string testDumpPath = SDKTestSuite::createTestDumpPath("CometConfigPrevalidateFilesLaterParse");
+  const int p2pPort = SDKTestSuite::getTestPort();
+  const int rpcPort = SDKTestSuite::getTestPort();
+
+  const std::string oldNodeSentinel = "BDK_LATER_PARSE_OLD_NODE_KEY";
+  const std::string oldValidatorSentinel = "BDK_LATER_PARSE_OLD_VALIDATOR_KEY";
+  const std::string newNodeSentinel = "BDK_LATER_PARSE_NEW_NODE_KEY";
+  const std::string newValidatorSentinel = "BDK_LATER_PARSE_NEW_VALIDATOR_KEY";
+  const std::string oldGenesisSentinel = "BDK_LATER_PARSE_OLD_APP_HASH";
+  // A valid hex app_hash keeps this case independent of any genesis-hex check
+  // that might run before the config.toml parse in a future implementation.
+  const std::string newGenesisAppHash =
+    "ccddeeff00112233445566778899aabbccddeeff00112233445566778899aabb";
+
+  const Options oldOptions = SDKTestSuite::getOptionsForTest(
+    testDumpPath, false, oldGenesisSentinel, p2pPort, rpcPort, 0, 1, {}, 0, 1000, "1s", "0s", -1, {},
+    oldNodeSentinel, oldValidatorSentinel
+  );
+  const Options newOptions = SDKTestSuite::getOptionsForTest(
+    testDumpPath, false, newGenesisAppHash, p2pPort, rpcPort, 0, 1, {}, 0, 1000, "1s", "0s", -1, {},
+    newNodeSentinel, newValidatorSentinel
+  );
+
+  const std::string configTomlPath = oldOptions.getRootPath() + "/comet/config/config.toml";
+  const std::string nodeKeyPath = oldOptions.getRootPath() + "/comet/config/node_key.json";
+  const std::string privValidatorKeyPath = oldOptions.getRootPath() + "/comet/config/priv_validator_key.json";
+  const std::string genesisPath = oldOptions.getRootPath() + "/comet/config/genesis.json";
+
+  auto readFile = [](const std::string& path) {
+    std::ifstream in(path, std::ios::binary);
+    std::ostringstream out;
+    out << in.rdbuf();
+    return out.str();
+  };
+  auto hashFile = [&](const std::string& path) {
+    const std::string data = readFile(path);
+    return Utils::sha256(Bytes(data.begin(), data.end())).hex(false, false).get();
+  };
+
+  // Seed the disposable home with the old sentinels and stop at CONFIGURED.
+  {
+    CometListener listener;
+    Comet comet(&listener, "", oldOptions);
+    comet.setPauseState(CometState::CONFIGURED);
+    REQUIRE(comet.start());
+    REQUIRE(comet.waitPauseState(20000) == "");
+    REQUIRE(comet.getState() == CometState::CONFIGURED);
+    comet.stop();
+    REQUIRE(comet.getState() == CometState::STOPPED);
+  }
+  REQUIRE(readFile(nodeKeyPath).find(oldNodeSentinel) != std::string::npos);
+  REQUIRE(readFile(privValidatorKeyPath).find(oldValidatorSentinel) != std::string::npos);
+  REQUIRE(readFile(genesisPath).find(oldGenesisSentinel) != std::string::npos);
+
+  const std::string oldNodeKeyHash = hashFile(nodeKeyPath);
+  const std::string oldPrivValidatorKeyHash = hashFile(privValidatorKeyPath);
+  const std::string oldGenesisHash = hashFile(genesisPath);
+
+  // Make the *first* deterministic failure the config.toml parse itself. The
+  // invalid bytes become the preexisting baseline that must survive the error.
+  {
+    std::ofstream out(configTomlPath, std::ios::binary | std::ios::trunc);
+    REQUIRE(out.is_open());
+    out << "[broken\n";
+    out.close();
+    REQUIRE(!out.fail());
+  }
+  const std::string brokenConfigHash = hashFile(configTomlPath);
+
+  {
+    CometListener listener;
+    Comet comet(&listener, "", newOptions);
+    comet.setPauseState(CometState::CONFIGURED);
+    REQUIRE(comet.start());
+    REQUIRE(comet.waitPauseState(20000) != "");
+    REQUIRE(comet.getState() != CometState::CONFIGURED);
+    REQUIRE(comet.getErrorCode() == CometError::DATA);
+    comet.stop();
+  }
+  REQUIRE(hashFile(configTomlPath) == brokenConfigHash);
+  REQUIRE(hashFile(nodeKeyPath) == oldNodeKeyHash);
+  REQUIRE(hashFile(privValidatorKeyPath) == oldPrivValidatorKeyHash);
+  REQUIRE(hashFile(genesisPath) == oldGenesisHash);
+}
+
+// ---------------------------------------------------------------------------
+// Full pinned-CometBFT start and restart after a seeded old home.
+//
+// The CONFIGURED phase seeds disposable old key/genesis sentinels. A real full
+// startup then publishes the intended valid key/genesis/TOML set (the real
+// disposable key at index 0, a distinct valid hex genesis app_hash and a
+// timeout_commit override), reaches a finalized block, and a second start from
+// the same home leaves all four published files byte-identical.
+//
+// This is a CometBFT/network case: it starts the pinned node, RPC and P2P
+// listeners and must stay serialized.
+// ---------------------------------------------------------------------------
+TEST_CASE(
+  "Comet config prevalidation publishes and restarts pinned node",
+  "[comet-config-prevalidate-files-startup]"
+) {
+  const std::string testDumpPath = SDKTestSuite::createTestDumpPath("CometConfigPrevalidateFilesStartup");
+  const int p2pPort = SDKTestSuite::getTestPort();
+  const int rpcPort = SDKTestSuite::getTestPort();
+
+  const std::string oldNodeSentinel = "BDK_STARTUP_OLD_NODE_KEY";
+  const std::string oldValidatorSentinel = "BDK_STARTUP_OLD_VALIDATOR_KEY";
+  const std::string oldGenesisSentinel = "BDK_STARTUP_OLD_APP_HASH";
+  // CometBFT requires a valid hex app_hash once the node actually starts.
+  const std::string newGenesisAppHash =
+    "aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899";
+
+  const Options oldOptions = SDKTestSuite::getOptionsForTest(
+    testDumpPath, false, oldGenesisSentinel, p2pPort, rpcPort, 0, 1, {}, 0, 1000, "1s", "0s", -1, {},
+    oldNodeSentinel, oldValidatorSentinel
+  );
+  // Empty key sentinels select the real disposable key at index 0 so the
+  // pinned node accepts the published key material.
+  const Options options = SDKTestSuite::getOptionsForTest(
+    testDumpPath, false, newGenesisAppHash, p2pPort, rpcPort, 0, 1, {}, 0, 1000, "1s", "0s", -1, {},
+    "", ""
+  );
+
+  const std::string configTomlPath = options.getRootPath() + "/comet/config/config.toml";
+  const std::string nodeKeyPath = options.getRootPath() + "/comet/config/node_key.json";
+  const std::string privValidatorKeyPath = options.getRootPath() + "/comet/config/priv_validator_key.json";
+  const std::string genesisPath = options.getRootPath() + "/comet/config/genesis.json";
+
+  auto readFile = [](const std::string& path) {
+    std::ifstream in(path, std::ios::binary);
+    std::ostringstream out;
+    out << in.rdbuf();
+    return out.str();
+  };
+  auto hashFile = [&](const std::string& path) {
+    const std::string data = readFile(path);
+    return Utils::sha256(Bytes(data.begin(), data.end())).hex(false, false).get();
+  };
+
+  // Seed the old sentinels at CONFIGURED, before CometBFT is ever started.
+  {
+    CometListener listener;
+    Comet comet(&listener, "", oldOptions);
+    comet.setPauseState(CometState::CONFIGURED);
+    REQUIRE(comet.start());
+    REQUIRE(comet.waitPauseState(20000) == "");
+    REQUIRE(comet.getState() == CometState::CONFIGURED);
+    comet.stop();
+    REQUIRE(comet.getState() == CometState::STOPPED);
+  }
+  REQUIRE(readFile(nodeKeyPath).find(oldNodeSentinel) != std::string::npos);
+  REQUIRE(readFile(privValidatorKeyPath).find(oldValidatorSentinel) != std::string::npos);
+  REQUIRE(readFile(genesisPath).find(oldGenesisSentinel) != std::string::npos);
+  const std::string oldConfigHash = hashFile(configTomlPath);
+  const std::string oldNodeKeyHash = hashFile(nodeKeyPath);
+  const std::string oldPrivValidatorKeyHash = hashFile(privValidatorKeyPath);
+  const std::string oldGenesisHash = hashFile(genesisPath);
+
+  struct PrevalidateStartupListener : public CometListener {
+    std::atomic<bool> gotInitChain{false};
+    std::atomic<uint64_t> finalizedHeight{0};
+    Bytes expectedAppHash;
+    void initChain(
+      const uint64_t genesisTime, const std::string& chainId, const Bytes& initialAppState, const uint64_t initialHeight,
+      const std::vector<CometValidatorUpdate>& initialValidators, Bytes& appHash
+    ) override
+    {
+      appHash = expectedAppHash;
+      gotInitChain = true;
+    }
+    void getCurrentState(uint64_t& height, Bytes& appHash, std::string& appSemVer, uint64_t& appVersion) override
+    {
+      height = finalizedHeight;
+      appHash = expectedAppHash;
+      appSemVer = "1.0.0";
+      appVersion = 0;
+    }
+    void incomingBlock(
+      std::unique_ptr<CometBlock> block, Bytes& appHash,
+      std::vector<CometExecTxResult>& txResults, std::vector<CometValidatorUpdate>& validatorUpdates
+    ) override
+    {
+      finalizedHeight = block->height;
+      appHash = expectedAppHash;
+      txResults.resize(block->txs.size());
+    }
+  };
+
+  const json timeoutOverride = json::parse(R"JSON({"consensus": {"timeout_commit": "2s"}})JSON");
+  auto runFullStartup = [&]() {
+    PrevalidateStartupListener listener;
+    listener.expectedAppHash = Hex::toBytes(newGenesisAppHash);
+    Comet comet(&listener, "", options, timeoutOverride);
+    comet.setPauseState(CometState::CONFIGURED);
+    REQUIRE(comet.start());
+    REQUIRE(comet.waitPauseState(20000) == "");
+    comet.setPauseState(CometState::STARTED_ABCI);
+    REQUIRE(comet.waitPauseState(20000) == "");
+    comet.setPauseState(CometState::STARTED_COMET);
+    REQUIRE(comet.waitPauseState(20000) == "");
+    comet.setPauseState(CometState::TESTED_COMET);
+    REQUIRE(comet.waitPauseState(20000) == "");
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+    while (listener.finalizedHeight < 1 && std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    REQUIRE(listener.gotInitChain);
+    REQUIRE(listener.finalizedHeight >= 1);
+    REQUIRE(comet.getStatus());
+    comet.stop();
+    REQUIRE(comet.getState() == CometState::STOPPED);
+  };
+
+  runFullStartup();
+  // The intended valid set replaced every old sentinel and is now published.
+  REQUIRE(readFile(nodeKeyPath).find(oldNodeSentinel) == std::string::npos);
+  REQUIRE(readFile(privValidatorKeyPath).find(oldValidatorSentinel) == std::string::npos);
+  REQUIRE(readFile(genesisPath).find(oldGenesisSentinel) == std::string::npos);
+  REQUIRE(readFile(genesisPath).find(newGenesisAppHash) != std::string::npos);
+  {
+    toml::table published = toml::parse_file(configTomlPath);
+    toml::table* consensus = published["consensus"].as_table();
+    REQUIRE(consensus != nullptr);
+    REQUIRE(consensus->at("timeout_commit").value<std::string>().value_or("") == "2s");
+  }
+  const std::string publishedConfigHash = hashFile(configTomlPath);
+  const std::string publishedNodeKeyHash = hashFile(nodeKeyPath);
+  const std::string publishedPrivValidatorKeyHash = hashFile(privValidatorKeyPath);
+  const std::string publishedGenesisHash = hashFile(genesisPath);
+  REQUIRE(publishedConfigHash != oldConfigHash);
+  REQUIRE(publishedNodeKeyHash != oldNodeKeyHash);
+  REQUIRE(publishedPrivValidatorKeyHash != oldPrivValidatorKeyHash);
+  REQUIRE(publishedGenesisHash != oldGenesisHash);
+
+  // Restart from the same home with the identical configuration: the pinned
+  // node accepts the published bytes again with no key/genesis rotation.
+  runFullStartup();
+  REQUIRE(hashFile(configTomlPath) == publishedConfigHash);
+  REQUIRE(hashFile(nodeKeyPath) == publishedNodeKeyHash);
+  REQUIRE(hashFile(privValidatorKeyPath) == publishedPrivValidatorKeyHash);
+  REQUIRE(hashFile(genesisPath) == publishedGenesisHash);
+}
+
 

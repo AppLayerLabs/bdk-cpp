@@ -1784,59 +1784,24 @@ void CometImpl::workerLoopInner() {
     // Comet home directory exists; check its configuration is consistent with the current
     //   BDK configuration options. If it isn't then sync them all here.
 
-    // If cometBFT::nodeKey is set in options, write it over the default
-    //   node_key.json comet file to ensure it is the same.
-    if (hasNodeKey) {
-      std::ofstream outputFile(cometConfigNodeKeyPath);
-      if (outputFile.is_open()) {
-        outputFile << nodeKeyJSON.dump(4);
-        outputFile.close();
-      } else {
-        setErrorCode(CometError::FATAL);
-        throw DynamicException("Cannot open comet nodeKey file for writing: " + cometConfigNodeKeyPath);
-      }
-    }
-
-    // If cometBFT::privValidatorKey is set in options, write it over the default
-    //   priv_validator_key.json comet file to ensure it is the same.
+    // Validate the priv_validator_key option before any comet file is replaced.
+    // A malformed pub_key must be a DATA error observed with every preexisting
+    // file untouched, not an error reported only after node_key.json,
+    // priv_validator_key.json or genesis.json have already been overwritten.
     if (hasPrivValidatorKey) {
-      std::ofstream outputFile(cometConfigPrivValidatorKeyPath);
-      if (outputFile.is_open()) {
-        outputFile << privValidatorKeyJSON.dump(4);
-        outputFile.close();
-
-        // Compute the validator address and save it.
-        if (!privValidatorKeyJSON.contains("pub_key") || !privValidatorKeyJSON["pub_key"].is_object()) {
-          setErrorCode(CometError::DATA);
-          throw DynamicException("CometBFT priv_validator_key.json pub_key field is missing or invalid.");
-        }
-        const json& pubKeyObject = privValidatorKeyJSON["pub_key"];
-        if (!pubKeyObject.contains("value") || !pubKeyObject["value"].is_string()) {
-          setErrorCode(CometError::DATA);
-          throw DynamicException("CometBFT priv_validator_key.json pub_key::value field is missing or invalid.");
-        }
-        std::string validatorPubKeyStr = pubKeyObject["value"].get<std::string>();
-        std::scoped_lock scopedLock(this->validatorPubKeyMutex_);
-        validatorPubKey_ = base64::decode_into<Bytes>(validatorPubKeyStr);
-        LOGINFO("Validator public key: " + Hex::fromBytes(validatorPubKey_).get());
-      } else {
-        setErrorCode(CometError::FATAL);
-        throw DynamicException("Cannot open comet privValidatorKey file for writing: " + cometConfigPrivValidatorKeyPath);
+      if (!privValidatorKeyJSON.contains("pub_key") || !privValidatorKeyJSON["pub_key"].is_object()) {
+        setErrorCode(CometError::DATA);
+        throw DynamicException("CometBFT priv_validator_key.json pub_key field is missing or invalid.");
       }
-    }
-
-    // NOTE: If genesis option is required, must test for it earlier.
-    // If cometBFT::genesis is set in options, write it over the default
-    //   genesis.json comet file to ensure it is the same.
-    if (hasGenesis) {
-      std::ofstream outputFile(cometConfigGenesisPath);
-      if (outputFile.is_open()) {
-        outputFile << genesisJSON.dump(4);
-        outputFile.close();
-      } else {
-        setErrorCode(CometError::FATAL);
-        throw DynamicException("Cannot open comet genesis file for writing: " + cometConfigGenesisPath);
+      const json& pubKeyObject = privValidatorKeyJSON["pub_key"];
+      if (!pubKeyObject.contains("value") || !pubKeyObject["value"].is_string()) {
+        setErrorCode(CometError::DATA);
+        throw DynamicException("CometBFT priv_validator_key.json pub_key::value field is missing or invalid.");
       }
+      std::string validatorPubKeyStr = pubKeyObject["value"].get<std::string>();
+      std::scoped_lock scopedLock(this->validatorPubKeyMutex_);
+      validatorPubKey_ = base64::decode_into<Bytes>(validatorPubKeyStr);
+      LOGINFO("Validator public key: " + Hex::fromBytes(validatorPubKey_).get());
     }
 
     // Sanity check the existence of the config.toml file
@@ -2088,6 +2053,60 @@ void CometImpl::workerLoopInner() {
     // Since the RPC port should be made accessible for local (loopback) connections only, it can
     // accept unsafe comands if we need it to.
     //configToml["rpc"].as_table()->insert_or_assign("unsafe", toml::value(true));
+
+    // --------------------------------------------------------------------------------------
+    // Publish the new key/genesis/TOML file set only after every deterministic
+    // configuration check above has succeeded: the existing config.toml was
+    // parsed, every supported JSON override was converted with its type checked,
+    // and the forced sub-table shapes were validated. A rejected configuration
+    // therefore leaves all preexisting comet files byte-identical.
+    //
+    // Remaining limit (documented, not eliminated): a crash between these file
+    // replacements can still leave a mixed old/new set on disk. This change only
+    // guarantees that *deterministic* CONFIG/DATA rejections happen before the
+    // first replacement.
+    if (hasNodeKey) {
+      std::ofstream outputFile(cometConfigNodeKeyPath);
+      if (!outputFile.is_open()) {
+        setErrorCode(CometError::FATAL);
+        throw DynamicException("Cannot open comet nodeKey file for writing: " + cometConfigNodeKeyPath);
+      }
+      outputFile << nodeKeyJSON.dump(4);
+      outputFile.close();
+      if (outputFile.fail()) {
+        setErrorCode(CometError::FATAL);
+        throw DynamicException("Failed to write comet nodeKey file: " + cometConfigNodeKeyPath);
+      }
+    }
+
+    if (hasPrivValidatorKey) {
+      std::ofstream outputFile(cometConfigPrivValidatorKeyPath);
+      if (!outputFile.is_open()) {
+        setErrorCode(CometError::FATAL);
+        throw DynamicException("Cannot open comet privValidatorKey file for writing: " + cometConfigPrivValidatorKeyPath);
+      }
+      outputFile << privValidatorKeyJSON.dump(4);
+      outputFile.close();
+      if (outputFile.fail()) {
+        setErrorCode(CometError::FATAL);
+        throw DynamicException("Failed to write comet privValidatorKey file: " + cometConfigPrivValidatorKeyPath);
+      }
+    }
+
+    // NOTE: If genesis option is required, must test for it earlier.
+    if (hasGenesis) {
+      std::ofstream outputFile(cometConfigGenesisPath);
+      if (!outputFile.is_open()) {
+        setErrorCode(CometError::FATAL);
+        throw DynamicException("Cannot open comet genesis file for writing: " + cometConfigGenesisPath);
+      }
+      outputFile << genesisJSON.dump(4);
+      outputFile.close();
+      if (outputFile.fail()) {
+        setErrorCode(CometError::FATAL);
+        throw DynamicException("Failed to write comet genesis file: " + cometConfigGenesisPath);
+      }
+    }
 
     // Overwrite updated config.toml
     std::ofstream configTomlOutFile(cometConfigTomlPath);

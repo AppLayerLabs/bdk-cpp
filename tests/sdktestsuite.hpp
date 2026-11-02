@@ -247,7 +247,8 @@ class SDKTestSuite : public Blockchain {
       int bdkHttpPort = -1,
       const json defaultConfigTomlOptions = {},
       const std::string nodeKeySentinel = "",
-      const std::string privValidatorKeySentinel = ""
+      const std::string privValidatorKeySentinel = "",
+      const json cometBFTOptionsOverride = json()
     );
 
     /**

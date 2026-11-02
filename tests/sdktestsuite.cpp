@@ -385,7 +385,8 @@ Options SDKTestSuite::getOptionsForTest(
   int bdkHttpPort,
   const json defaultConfigTomlOptions,
   const std::string nodeKeySentinel,
-  const std::string privValidatorKeySentinel
+  const std::string privValidatorKeySentinel,
+  const json cometBFTOptionsOverride
 ) {
   // Sanity check arguments
   if (numKeys < 1 || numKeys > cometTestKeys.size() || keyNumber < 0 || keyNumber > numKeys - 1) {
@@ -543,6 +544,24 @@ Options SDKTestSuite::getOptionsForTest(
   defaultCometBFTOptions["genesis.json"]["validators"] = validators;
 
   defaultCometBFTOptions["genesis.json"]["app_hash"] = appHash;
+
+  // Apply an optional caller-supplied cometBFT JSON override on top of the fully
+  // built default file set. This lets regression cases inject an otherwise valid
+  // default home with exactly one malformed deterministic field (for example a
+  // non-string priv_validator_key.json pub_key::value) without duplicating the
+  // whole default document in the test.
+  if (cometBFTOptionsOverride.is_object()) {
+    std::function<void(json&, const json&)> mergeOverrideFn = [&](json& target, const json& source) {
+      for (auto& [key, value] : source.items()) {
+        if (target.contains(key) && target[key].is_object() && value.is_object()) {
+          mergeOverrideFn(target[key], value);
+        } else {
+          target[key] = value;
+        }
+      }
+    };
+    mergeOverrideFn(defaultCometBFTOptions, cometBFTOptionsOverride);
+  }
 
   const Options options = Options(
     rootPath,
