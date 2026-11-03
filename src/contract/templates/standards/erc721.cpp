@@ -278,9 +278,9 @@ void ERC721::requireMinted_(const uint256_t& tokenId) const {
   }
 }
 
-void ERC721::checkOnERC721Received_(const Address& from, const Address& to, const uint256_t& tokenId, const Bytes& data) {
+void ERC721::checkOnERC721Received_(const Address& operatorAddress, const Address& from, const Address& to, const uint256_t& tokenId, const Bytes& data) {
   if (this->isContract(to)) {
-    auto result = this->callContractFunction(to, &IERC721Receiver::onERC721Received, from, to, tokenId, data);
+    auto result = this->callContractFunction(to, &IERC721Receiver::onERC721Received, operatorAddress, from, tokenId, data);
     if (result != IERC721Receiver::onERC721ReceiverSelector()) {
       throw DynamicException("ERC721::checkOnERC721Received_: transfer to non ERC721Receiver implementer");
     }
@@ -300,8 +300,14 @@ void ERC721::transferFrom(const Address& from, const Address& to, const uint256_
 }
 
 void ERC721::safeTransferFrom(const Address& from, const Address& to, const uint256_t& tokenId, const Bytes& data) {
+  // Capture the initiating caller before any state mutation: the ERC-721
+  // receiver callback's `operator` argument is the account that called
+  // safeTransferFrom, not the prior owner and not the receiver itself.
+  const Address operatorAddress = this->getCaller();
   this->transfer_(from, to, tokenId);
-  this->checkOnERC721Received_(from, to, tokenId, data);
+  // transfer_ validates that `from` is the prior owner, so the shared callback
+  // path receives the initiating operator plus the validated prior owner.
+  this->checkOnERC721Received_(operatorAddress, from, to, tokenId, data);
 }
 
 void ERC721::safeTransferFrom(const Address& from, const Address& to, const uint256_t& tokenId) {
