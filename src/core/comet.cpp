@@ -11,6 +11,7 @@ See the LICENSE.txt file in the project root for more information.
 #include "../libs/base64.hpp"
 
 #include "../utils/utils.h"
+#include "../utils/dynamicexception.h"
 
 #include "../net/abci/abciserver.h"
 #include "../net/abci/abcihandler.h"
@@ -2623,9 +2624,44 @@ std::string toStringForProtobuf(const Bytes& bytes) {
 }
 
 // Helper to convert a google.protobuf.Timestamp to uint64_t nanoseconds since epoch.
+//
+// A protobuf Timestamp carries a signed seconds value and a signed nanos value.
+// Converting either one directly to uint64_t, or multiplying an out-of-range
+// seconds value, silently wraps and hands a bogus block time to the listener.
+// Reject everything that cannot be represented exactly as a nonnegative uint64
+// nanosecond count before any listener or state code observes it.
 uint64_t toNanosSinceEpoch(const google::protobuf::Timestamp& timestamp) {
-  uint64_t nanoseconds_since_epoch = static_cast<uint64_t>(timestamp.seconds()) * 1000000000ULL + static_cast<uint64_t>(timestamp.nanos());
-  return nanoseconds_since_epoch;
+  const int64_t seconds = timestamp.seconds();
+  const int32_t nanos = timestamp.nanos();
+  // These helpers are file-local free functions, not members, so the
+  // member-context LOG*P macros (which reference `this`) cannot be used here.
+  if (seconds < 0) {
+    SLOGFATALP_THROW("ABCI timestamp has negative seconds: " + std::to_string(seconds));
+  }
+  if (nanos < 0 || nanos >= 1000000000) {
+    SLOGFATALP_THROW("ABCI timestamp nanos out of range [0, 1000000000): " + std::to_string(nanos));
+  }
+  const uint64_t secondsUnsigned = static_cast<uint64_t>(seconds);
+  const uint64_t nanosUnsigned = static_cast<uint64_t>(nanos);
+  if (secondsUnsigned > (std::numeric_limits<uint64_t>::max() - nanosUnsigned) / 1000000000ULL) {
+    SLOGFATALP_THROW("ABCI timestamp overflows uint64 nanoseconds: seconds=" + std::to_string(seconds) + " nanos=" + std::to_string(nanos));
+  }
+  return secondsUnsigned * 1000000000ULL + nanosUnsigned;
+}
+
+// Helper to validate the genesis timestamp seconds before they are converted to
+// the uint64 microsecond domain used by State::initChain. The genesis handler
+// ignores the nanos component, so only the seconds value is validated here.
+uint64_t toGenesisEpochSeconds(const google::protobuf::Timestamp& timestamp) {
+  const int64_t seconds = timestamp.seconds();
+  if (seconds < 0) {
+    SLOGFATALP_THROW("ABCI genesis timestamp has negative seconds: " + std::to_string(seconds));
+  }
+  const uint64_t secondsUnsigned = static_cast<uint64_t>(seconds);
+  if (secondsUnsigned > std::numeric_limits<uint64_t>::max() / 1000000ULL) {
+    SLOGFATALP_THROW("ABCI genesis timestamp overflows uint64 microseconds: seconds=" + std::to_string(seconds));
+  }
+  return secondsUnsigned;
 }
 
 void CometImpl::echo(const tendermint::abci::RequestEcho& req, tendermint::abci::ResponseEcho* res) {
@@ -2671,8 +2707,10 @@ void CometImpl::init_chain(const tendermint::abci::RequestInitChain& req, tender
     validatorUpdates.push_back(validatorUpdate);
   }
 
+  const uint64_t genesisEpochSeconds = toGenesisEpochSeconds(req.time());
+
   Bytes hashBytes;
-  listener_->initChain(req.time().seconds(), req.chain_id(), toBytes(req.app_state_bytes()), req.initial_height(), validatorUpdates, hashBytes);
+  listener_->initChain(genesisEpochSeconds, req.chain_id(), toBytes(req.app_state_bytes()), req.initial_height(), validatorUpdates, hashBytes);
 
   std::string hashString(hashBytes.begin(), hashBytes.end());
   res->set_app_hash(hashString);

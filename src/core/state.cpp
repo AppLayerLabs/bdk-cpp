@@ -19,6 +19,7 @@ See the LICENSE.txt file in the project root for more information.
 #include "../contract/customcontracts.h" // ContractTypes
 
 #include "../utils/uintconv.h"
+#include "../utils/dynamicexception.h"
 #include "bytes/random.h"
 #include "libs/base64.hpp" // To decode the base64-encoded key strings
 
@@ -102,6 +103,12 @@ void State::initChain(
 ) {
   LOGTRACE("State::initChain(): Height (BDK, -1) = " + std::to_string(initialHeight));
 
+  // Guard the seconds -> microseconds conversion. Callers are expected to have
+  // validated the signed ABCI timestamp already, but State::initChain is public
+  // and this multiply must not wrap into a bogus genesis time.
+  if (initialTimeEpochSeconds > std::numeric_limits<uint64_t>::max() / 1'000'000ULL) {
+    throw DynamicException("State::initChain: genesis time seconds overflow uint64 microseconds: " + std::to_string(initialTimeEpochSeconds));
+  }
   const uint64_t initialTimeMicros = initialTimeEpochSeconds * 1'000'000;
 
   // Reset the State (accounts, vmstorage, contracts) and set the genesis
