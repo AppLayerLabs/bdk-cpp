@@ -237,9 +237,13 @@ Order* OrderBook::findMatchAskOrder(const Order& bidOrder)
   case OrderType::MARKET: {
     return const_cast<Order*>(askOrder);
   }
-    // we want to buy for the lowest price
+    // we want to buy for the lowest price, but never above the bid limit:
+    // a bid may only cross an ask whose price is at or below its own limit.
+    // The previous `<=` here matched bids to strictly more expensive asks,
+    // paying out of the contract more asset B than the bid had escrowed (i.e.
+    // other users' escrow) and refusing every genuine crossing.
   case OrderType::LIMIT: {
-    return ((bidTokenPrice <= askTokenPrice) ? const_cast<Order*>(askOrder) : nullptr);
+    return ((bidTokenPrice >= askTokenPrice) ? const_cast<Order*>(askOrder) : nullptr);
   }
     // default do nothing
   default:
@@ -322,10 +326,17 @@ void OrderBook::evaluateMarketBidOrder(Order&& bidOrder)
 void OrderBook::evaluateBidOrder(Order&& bidOrder)
 {
   Order *matchAskOrder;
-  // get bid order attributes values
-  const auto& bidOwner = std::get<2>(bidOrder);
+  // Copy every value needed after the possible move of bidOrder into the book;
+  // reading std::get on a moved-from tuple is not a stable read.
+  const Address bidOwner = std::get<2>(bidOrder);
+  const uint256_t bidTokenAmountTotal = std::get<3>(bidOrder);
+  const uint256_t bidTokenPrice = std::get<4>(bidOrder);
   auto& bidTokenAmount = std::get<3>(bidOrder);
-  // auto& bidTokenPrice = std::get<4>(bidOrder);
+  // Asset B is escrowed at the bid's limit price, but each fill pays the ask
+  // price. The difference is price improvement that still belongs to the bid
+  // owner. Track the real payment so the unused escrow can be returned instead
+  // of being stranded in the contract and later spent by other callers.
+  uint256_t bidTokensPaid = 0;
   while(((matchAskOrder = findMatchAskOrder(bidOrder)) != nullptr) and
         (bidTokenAmount > 0)) {
     // Copy the matched fields and stable identity before any external call;
@@ -342,14 +353,34 @@ void OrderBook::evaluateBidOrder(Order&& bidOrder)
     this->consumeAskOrder(matchAskId, tokenAmount);
     // executes the order, transfer the tokens from ask owner to bid owner
     this->executeOrder(askOwner, bidOwner, tokensToBePaid, tokenAmount);
+    bidTokensPaid += tokensToBePaid;
     // update amount information
     bidTokenAmount -= tokenAmount;
     // update the current price
     this->updateLastPrice(askTokenPrice);
   }
+  const uint256_t bidTokenAmountRemaining = bidTokenAmount;
   // handle the bid order that was not filled (remainder)
-  if (bidTokenAmount > 0) {
+  if (bidTokenAmountRemaining > 0) {
     this->insertBidOrder(std::move(bidOrder));
+  }
+  // Exactly the remainder's escrow must stay locked for the resting order;
+  // everything else was paid to ask owners or is improvement owed back. The
+  // refund is a single checked transfer: if it fails, native execution rolls
+  // back the fills and the insertion so no partial settlement is published.
+  const uint256_t escrowed = this->tokensToBePaid(bidTokenAmountTotal, bidTokenPrice);
+  const uint256_t remainderEscrow =
+    this->tokensToBePaid(bidTokenAmountRemaining, bidTokenPrice);
+  if (escrowed > bidTokensPaid + remainderEscrow) {
+    const uint256_t refund = escrowed - bidTokensPaid - remainderEscrow;
+    try {
+      this->callContractFunctionChecked(this->addressAssetB_.get(),
+                                        &ERC20::transfer,
+                                        bidOwner,
+                                        refund);
+    } catch (const DynamicException&) {
+      throw std::runtime_error("OrderBook::evaluateBidOrder: REFUND_FAILED");
+    }
   }
   // update spread and mid price
   this->updateSpreadAndMidPrice();

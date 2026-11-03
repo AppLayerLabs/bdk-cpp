@@ -1038,6 +1038,233 @@ namespace TORDERBOOK {
       REQUIRE(sdk.getEvents(0, 1000000, tokenB, {}).size() == eventsBBefore);
       REQUIRE(sdk.getEvents(0, 1000000, failingBook, {}).size() == eventsBookBefore);
     }
+
+    SECTION("failed cancellation refund preserves the exact ask identity and escrow") {
+      // A stateful mock asset A whose balanceOf is large, whose transferFrom
+      // succeeds, and whose second transfer returns zero. The first transfer
+      // below is consumed by the test itself, so the cancellation refund is
+      // the next transfer and is rejected by the checked refund guard. The
+      // whole cancellation must revert, leaving the exact identity and escrow
+      // in place; no equivalent or unrelated order may disappear.
+      const std::string mockRuntime =
+        std::string("60003560e01c806370a0823114602d578063a9059cbb146062576323b872dd14605757")
+        + "600060005260206000f35b7f" + "01" + std::string(62, '0')
+        + "60005260206000f35b600160005260206000f35b6000546078576001600055600160005260206000f35b600060005260206000f3";
+      const Address failingTokenA = sdk.deployBytecode(Hex::toBytes(
+        std::string("0x6083600c60003960836000f3") + mockRuntime));
+      const Address failingBook = sdk.deployContract<OrderBook>(
+        failingTokenA, std::string("FAIL_A"), uint8_t(18),
+        tokenB, std::string("TKN_B"), decB);
+      // No bid is resting, so the escrowed ask is published and stays open.
+      sdk.callFunction(failingBook, askOwner, &OrderBook::addAskLimitOrder,
+                       uint256_t("100"), uint256_t("20"));
+      const auto asksBefore = sdk.callViewFunction(failingBook, &OrderBook::getAsks);
+      REQUIRE(asksBefore.size() == 1);
+      const uint256_t askId = std::get<0>(asksBefore[0]);
+      REQUIRE(std::get<2>(asksBefore[0]) == askOwner.address);
+      REQUIRE(std::get<3>(asksBefore[0]) == uint256_t("100"));
+      REQUIRE(std::get<4>(asksBefore[0]) == uint256_t("20"));
+      // Consume the mock's one successful transfer so the cancellation refund
+      // is the next transfer and returns zero.
+      sdk.callFunction(failingTokenA, askOwner, &ERC20::transfer,
+                       askOwner.address, uint256_t("0"));
+      const size_t eventsBefore = sdk.getEvents(0, 1000000, failingBook, {}).size();
+      REQUIRE_THROWS(sdk.callFunction(failingBook, 0, askOwner,
+                                      &OrderBook::delAskLimitOrder, askId));
+      // The rejected cancellation reverted atomically: the exact identity,
+      // owner, amount and price survive and no event was published.
+      const auto asksAfter = sdk.callViewFunction(failingBook, &OrderBook::getAsks);
+      REQUIRE(asksAfter.size() == 1);
+      REQUIRE(std::get<0>(asksAfter[0]) == askId);
+      REQUIRE(std::get<2>(asksAfter[0]) == askOwner.address);
+      REQUIRE(std::get<3>(asksAfter[0]) == uint256_t("100"));
+      REQUIRE(std::get<4>(asksAfter[0]) == uint256_t("20"));
+      REQUIRE(sdk.getEvents(0, 1000000, failingBook, {}).size() == eventsBefore);
+    }
+
+    SECTION("a limit bid at or above the ask limit crosses a cheaper resting ask") {
+      // Rest a 40-unit ask at price 10, then submit a 100-unit limit bid at
+      // price 20. A limit bid may only cross an ask whose price is at or below
+      // its own limit, so this bid must consume the whole ask and leave only
+      // its own 60-unit remainder resting. The old code compares
+      // `bidPrice <= askPrice`, refuses this genuine crossing, and leaves the
+      // ask untouched while the whole bid rests.
+      const uint256_t tickSize =
+        sdk.callViewFunction(orderBook, &OrderBook::getTickSize);
+      const uint256_t precision =
+        sdk.callViewFunction(orderBook, &OrderBook::getPrecision);
+      const auto toBePaid = [&tickSize, &precision](const uint256_t& amount,
+                                                    const uint256_t& price) {
+        return amount * price * tickSize / precision;
+      };
+      // The open-obligation invariant: the book's custody must equal the exact
+      // sum of what every resting order is owed, never more and never less.
+      const auto assertEscrowCoversOpenObligations = [&]() {
+        uint256_t bidObligation = 0;
+        for (const auto& bid : sdk.callViewFunction(orderBook, &OrderBook::getBids)) {
+          bidObligation += toBePaid(std::get<3>(bid), std::get<4>(bid));
+        }
+        uint256_t askObligation = 0;
+        for (const auto& ask : sdk.callViewFunction(orderBook, &OrderBook::getAsks)) {
+          askObligation += lotSize * std::get<3>(ask);
+        }
+        REQUIRE(sdk.callViewFunction(tokenB, &ERC20::balanceOf, orderBook) ==
+                bidObligation);
+        REQUIRE(sdk.callViewFunction(tokenA, &ERC20::balanceOf, orderBook) ==
+                askObligation);
+      };
+
+      const uint256_t askABefore =
+        sdk.callViewFunction(tokenA, &ERC20::balanceOf, askOwner.address);
+      const uint256_t bidABefore =
+        sdk.callViewFunction(tokenA, &ERC20::balanceOf, bidOwner.address);
+      const uint256_t bookABefore =
+        sdk.callViewFunction(tokenA, &ERC20::balanceOf, orderBook);
+      const uint256_t askBBefore =
+        sdk.callViewFunction(tokenB, &ERC20::balanceOf, askOwner.address);
+      const uint256_t bidBBefore =
+        sdk.callViewFunction(tokenB, &ERC20::balanceOf, bidOwner.address);
+      const uint256_t bookBBefore =
+        sdk.callViewFunction(tokenB, &ERC20::balanceOf, orderBook);
+
+      sdk.callFunction(orderBook, askOwner, &OrderBook::addAskLimitOrder,
+                       uint256_t("40"), uint256_t("10"));
+      REQUIRE(sdk.callViewFunction(orderBook, &OrderBook::getAsks).size() == 1);
+      assertEscrowCoversOpenObligations();
+      sdk.callFunction(orderBook, bidOwner, &OrderBook::addBidLimitOrder,
+                       uint256_t("100"), uint256_t("20"));
+      // The cheaper ask was crossed and fully consumed.
+      REQUIRE(sdk.callViewFunction(orderBook, &OrderBook::getAsks).empty());
+      const auto bidsAfterCross =
+        sdk.callViewFunction(orderBook, &OrderBook::getBids);
+      REQUIRE(bidsAfterCross.size() == 1);
+      REQUIRE(std::get<3>(bidsAfterCross[0]) == uint256_t("60"));
+      REQUIRE(std::get<4>(bidsAfterCross[0]) == uint256_t("20"));
+
+      // Both settlement legs are exact: the taker delivers 40 lots of asset A
+      // and receives exactly 40 lots at the cheaper ask price in asset B.
+      const uint256_t fillB = toBePaid(uint256_t("40"), uint256_t("10"));
+      REQUIRE(sdk.callViewFunction(tokenA, &ERC20::balanceOf, askOwner.address) ==
+              askABefore - lotSize * uint256_t("40"));
+      REQUIRE(sdk.callViewFunction(tokenA, &ERC20::balanceOf, bidOwner.address) ==
+              bidABefore + lotSize * uint256_t("40"));
+      REQUIRE(sdk.callViewFunction(tokenA, &ERC20::balanceOf, orderBook) == bookABefore);
+      REQUIRE(sdk.callViewFunction(tokenB, &ERC20::balanceOf, askOwner.address) ==
+              askBBefore + fillB);
+
+      // The bid escrowed 100 @ 20, paid 40 @ 10 and keeps 60 @ 20 locked. The
+      // remaining 400 of price improvement must be refunded to the bid owner:
+      // without the refund the book would still hold the whole 2000 escrow.
+      const uint256_t remainderEscrow = toBePaid(uint256_t("60"), uint256_t("20"));
+      REQUIRE(sdk.callViewFunction(tokenB, &ERC20::balanceOf, bidOwner.address) ==
+              bidBBefore - fillB - remainderEscrow);
+      REQUIRE(sdk.callViewFunction(tokenB, &ERC20::balanceOf, orderBook) ==
+              bookBBefore + remainderEscrow);
+      // Custody is exactly the sum of the surviving obligations, not a unit more.
+      assertEscrowCoversOpenObligations();
+    }
+  }
+
+  TEST_CASE("OrderBook bid price-improvement refund failure restores orders and balances",
+            "[contract][orderbook][orderbook-bid-refund-atomicity]") {
+    // A bid escrows asset B at its own limit price while each fill pays the ask
+    // price, so the difference is price improvement owed back to the bid owner.
+    // If that refund reverts, the whole native execution must roll back: both
+    // orders, every balance and every event must be exactly as before.
+    const std::string dumpPath = testDumpPath + "/testOrderBookBidRefundAtomicity";
+    TestAccount askOwner = TestAccount::newRandomAccount();
+    TestAccount bidOwner = TestAccount::newRandomAccount();
+    std::vector<TestAccount> participants = { askOwner, bidOwner };
+    SDKTestSuite sdk = SDKTestSuite::createNewEnvironment(dumpPath, participants);
+
+    Address tokenA = sdk.deployContract<ERC20>(std::string("A_Token"), std::string("TKN_A"),
+                                               uint8_t(18), uint256_t("10000000000000000000000"));
+    // Stateful mock asset B. balanceOf always reports a huge balance so the
+    // pre-escrow balance check passes, transferFrom reports success so the
+    // escrow succeeds, the first transfer (the fill to the ask owner) succeeds,
+    // and every later transfer (the price-improvement refund) returns zero so
+    // the checked refund guard rejects it. Runtime layout (131 bytes):
+    //   selector == balanceOf    -> return 2^248
+    //   selector == transferFrom -> return 1
+    //   selector == transfer     -> first call: slot0 = 1, return 1
+    //                               later call: return 0
+    //   otherwise                -> return 0
+    const std::string mockRuntime =
+      std::string("60003560e01c806370a0823114602d578063a9059cbb146062576323b872dd14605757")
+      + "600060005260206000f35b7f" + "01" + std::string(62, '0')
+      + "60005260206000f35b600160005260206000f35b6000546078576001600055600160005260206000f35b600060005260206000f3";
+    const Address failingTokenB = sdk.deployBytecode(Hex::toBytes(
+      std::string("0x6083600c60003960836000f3") + mockRuntime));
+    // The mock implements no decimals(); the constructor only needs the scale
+    // to derive lot/tick/precision, so supply 18 for both assets.
+    const Address failingBook = sdk.deployContract<OrderBook>(
+      tokenA, std::string("TKN_A"), uint8_t(18),
+      failingTokenB, std::string("TKN_B"), uint8_t(18));
+    const uint256_t lotSize = sdk.callViewFunction(failingBook, &OrderBook::getLotSize);
+    const uint256_t funding = uint256_t("100000000000000000000");
+    sdk.callFunction(tokenA, &ERC20::transfer, askOwner.address, funding);
+    sdk.callFunction(tokenA, askOwner, &ERC20::approve, failingBook, funding);
+
+    // A real 40-unit ask rests at price 10 and is escrowed in real asset A.
+    sdk.callFunction(failingBook, askOwner, &OrderBook::addAskLimitOrder,
+                     uint256_t("40"), uint256_t("10"));
+    const auto asksBefore = sdk.callViewFunction(failingBook, &OrderBook::getAsks);
+    REQUIRE(asksBefore.size() == 1);
+    const uint256_t askId = std::get<0>(asksBefore[0]);
+    REQUIRE(std::get<2>(asksBefore[0]) == askOwner.address);
+    REQUIRE(std::get<3>(asksBefore[0]) == uint256_t("40"));
+    REQUIRE(std::get<4>(asksBefore[0]) == uint256_t("10"));
+    REQUIRE(sdk.callViewFunction(failingBook, &OrderBook::getBids).empty());
+
+    const uint256_t askABefore =
+      sdk.callViewFunction(tokenA, &ERC20::balanceOf, askOwner.address);
+    const uint256_t bidABefore =
+      sdk.callViewFunction(tokenA, &ERC20::balanceOf, bidOwner.address);
+    const uint256_t bookABefore =
+      sdk.callViewFunction(tokenA, &ERC20::balanceOf, failingBook);
+    const uint256_t askBBefore =
+      sdk.callViewFunction(failingTokenB, &ERC20::balanceOf, askOwner.address);
+    const uint256_t bidBBefore =
+      sdk.callViewFunction(failingTokenB, &ERC20::balanceOf, bidOwner.address);
+    const uint256_t bookBBefore =
+      sdk.callViewFunction(failingTokenB, &ERC20::balanceOf, failingBook);
+    const size_t eventsABefore = sdk.getEvents(0, 1000000, tokenA, {}).size();
+    const size_t eventsBBefore = sdk.getEvents(0, 1000000, failingTokenB, {}).size();
+    const size_t eventsBookBefore = sdk.getEvents(0, 1000000, failingBook, {}).size();
+
+    // The 100 @ 20 bid crosses the 40 @ 10 ask: the fill transfers asset B to
+    // the ask owner (mock transfer #1 succeeds) and asset A to the bid owner,
+    // then the 400 price-improvement refund is mock transfer #2 and returns
+    // zero. The checked refund guard throws, so the whole execution reverts.
+    REQUIRE_THROWS(sdk.callFunction(failingBook, bidOwner,
+                                    &OrderBook::addBidLimitOrder,
+                                    uint256_t("100"), uint256_t("20")));
+
+    // The ask keeps its exact identity, owner, amount, price and escrow.
+    const auto asksAfter = sdk.callViewFunction(failingBook, &OrderBook::getAsks);
+    REQUIRE(asksAfter.size() == 1);
+    REQUIRE(std::get<0>(asksAfter[0]) == askId);
+    REQUIRE(std::get<2>(asksAfter[0]) == askOwner.address);
+    REQUIRE(std::get<3>(asksAfter[0]) == uint256_t("40"));
+    REQUIRE(std::get<4>(asksAfter[0]) == uint256_t("10"));
+    // The bid was never published, so no unbacked or half-settled order exists.
+    REQUIRE(sdk.callViewFunction(failingBook, &OrderBook::getBids).empty());
+    // Both fill legs were undone: no asset A moved at all.
+    REQUIRE(sdk.callViewFunction(tokenA, &ERC20::balanceOf, askOwner.address) == askABefore);
+    REQUIRE(sdk.callViewFunction(tokenA, &ERC20::balanceOf, bidOwner.address) == bidABefore);
+    REQUIRE(sdk.callViewFunction(tokenA, &ERC20::balanceOf, failingBook) == bookABefore);
+    REQUIRE(bookABefore == lotSize * uint256_t("40"));
+    // The mock asset B balances are unchanged by the reverted execution.
+    REQUIRE(sdk.callViewFunction(failingTokenB, &ERC20::balanceOf, askOwner.address) ==
+            askBBefore);
+    REQUIRE(sdk.callViewFunction(failingTokenB, &ERC20::balanceOf, bidOwner.address) ==
+            bidBBefore);
+    REQUIRE(sdk.callViewFunction(failingTokenB, &ERC20::balanceOf, failingBook) ==
+            bookBBefore);
+    // No order or transfer event from the failed execution was published.
+    REQUIRE(sdk.getEvents(0, 1000000, tokenA, {}).size() == eventsABefore);
+    REQUIRE(sdk.getEvents(0, 1000000, failingTokenB, {}).size() == eventsBBefore);
+    REQUIRE(sdk.getEvents(0, 1000000, failingBook, {}).size() == eventsBookBefore);
   }
 
   TEST_CASE("OrderBook rejects unsupported token decimals before publication",
