@@ -46,29 +46,56 @@ uint256_t ERC20Wrapper::getUserBalance(const Address& token, const Address& user
   return itUser->second;
 }
 
+void ERC20Wrapper::setUserBalance(const Address& token, const Address& user, const uint256_t& value) {
+  auto claims = this->tokensAndBalances_.get().find(token);
+  boost::unordered_flat_map<Address, uint256_t, SafeHash> userClaims;
+  if (claims != this->tokensAndBalances_.get().end()) userClaims = claims->second;
+  userClaims.insert_or_assign(user, value);
+  this->tokensAndBalances_.insert_or_assign(token, std::move(userClaims));
+}
+
 void ERC20Wrapper::withdraw(const Address& token, const uint256_t& value) {
-  auto it = this->tokensAndBalances_.find(token);
-  if (it == this->tokensAndBalances_.cend()) throw DynamicException("Token not found");
-  auto itUser = it->second.find(this->getCaller());
-  if (itUser == it->second.end()) throw DynamicException("User not found");
-  if (itUser->second <= value) throw DynamicException("ERC20Wrapper: Not enough balance");
-  itUser->second -= value;
-  this->callContractFunctionChecked(token, &ERC20::transfer, this->getCaller(), value);
+  const Address caller = this->getCaller();
+  const uint256_t userBalance = this->getUserBalance(token, caller);
+  if (userBalance < value) throw DynamicException("ERC20Wrapper: Not enough balance");
+  const uint256_t reserveBefore = this->getContractBalance(token);
+  if (reserveBefore < value) throw DynamicException("ERC20Wrapper: Not enough reserve");
+  const uint256_t recipientBefore = this->callContractViewFunction(token, &ERC20::balanceOf, caller);
+  this->callContractFunctionChecked(token, &ERC20::transfer, caller, value);
+  const uint256_t reserveAfter = this->getContractBalance(token);
+  if (reserveAfter != reserveBefore - value)
+    throw DynamicException("ERC20Wrapper: Reserve movement does not match withdraw amount");
+  const uint256_t recipientAfter = this->callContractViewFunction(token, &ERC20::balanceOf, caller);
+  if (recipientAfter < recipientBefore || recipientAfter - recipientBefore != value)
+    throw DynamicException("ERC20Wrapper: Recipient movement does not match withdraw amount");
+  this->setUserBalance(token, caller, userBalance - value);
 }
 
 void ERC20Wrapper::transferTo(const Address& token, const Address& to, const uint256_t& value) {
-  auto it = this->tokensAndBalances_.find(token);
-  if (it == this->tokensAndBalances_.cend()) throw DynamicException("Token not found");
-  auto itUser = it->second.find(this->getCaller());
-  if (itUser == it->second.end()) throw DynamicException("User not found");
-  if (itUser->second <= value) throw DynamicException("ERC20Wrapper: Not enough balance");
-  itUser->second -= value;
+  const Address caller = this->getCaller();
+  const uint256_t userBalance = this->getUserBalance(token, caller);
+  if (userBalance < value) throw DynamicException("ERC20Wrapper: Not enough balance");
+  const uint256_t reserveBefore = this->getContractBalance(token);
+  if (reserveBefore < value) throw DynamicException("ERC20Wrapper: Not enough reserve");
+  const uint256_t recipientBefore = this->callContractViewFunction(token, &ERC20::balanceOf, to);
   this->callContractFunctionChecked(token, &ERC20::transfer, to, value);
+  const uint256_t reserveAfter = this->getContractBalance(token);
+  if (reserveAfter != reserveBefore - value)
+    throw DynamicException("ERC20Wrapper: Reserve movement does not match transfer amount");
+  const uint256_t recipientAfter = this->callContractViewFunction(token, &ERC20::balanceOf, to);
+  if (recipientAfter < recipientBefore || recipientAfter - recipientBefore != value)
+    throw DynamicException("ERC20Wrapper: Recipient movement does not match transfer amount");
+  this->setUserBalance(token, caller, userBalance - value);
 }
 
 void ERC20Wrapper::deposit(const Address& token, const uint256_t& value) {
-  this->callContractFunctionChecked(token, &ERC20::transferFrom, this->getCaller(), this->getContractAddress(), value);
-  this->tokensAndBalances_[token][this->getCaller()] += value;
+  const Address caller = this->getCaller();
+  const uint256_t reserveBefore = this->getContractBalance(token);
+  this->callContractFunctionChecked(token, &ERC20::transferFrom, caller, this->getContractAddress(), value);
+  const uint256_t reserveAfter = this->getContractBalance(token);
+  if (reserveAfter < reserveBefore || reserveAfter - reserveBefore != value)
+    throw DynamicException("ERC20Wrapper: Reserve movement does not match deposit amount");
+  this->setUserBalance(token, caller, this->getUserBalance(token, caller) + value);
 }
 
 void ERC20Wrapper::registerContractFunctions() {

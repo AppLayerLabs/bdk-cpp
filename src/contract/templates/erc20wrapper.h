@@ -28,6 +28,16 @@ class ERC20Wrapper : public DynamicContract {
      */
     SafeUnorderedMap<Address, boost::unordered_flat_map<Address, uint256_t, SafeHash>> tokensAndBalances_;
 
+    /**
+     * Journaled write of a single user claim. Reads the current inner map with
+     * SafeUnorderedMap::get() and writes it back with insert_or_assign so the
+     * prior value is captured for rollback (no raw nested-map mutation).
+     * @param token The address of the token.
+     * @param user The address of the user.
+     * @param value The new claim value.
+     */
+    void setUserBalance(const Address& token, const Address& user, const uint256_t& value);
+
     /// Function for calling the register functions for contracts.
     void registerContractFunctions() override;
 
