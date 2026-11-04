@@ -80,7 +80,27 @@ struct TestAccount {
  * Helper class for seamlessly managing blockchain components during testing
  * (performing txs, creating and calling contracts).
  */
+// Marks the inclusion/execution status API added to SDKTestSuite::advanceChain().
+#define SDKTESTSUITE_ADVANCE_CHAIN_STATUS_API 1
+
 class SDKTestSuite : public Blockchain {
+  public:
+    /// Inclusion and execution outcome of one transaction submitted through advanceChain().
+    enum class AdvanceChainTxStatus {
+      NotIncluded,       ///< No block containing this transaction was observed before the deadline.
+      IncludedSucceeded, ///< Included in a finalized block and executed with code 0.
+      IncludedFailed,    ///< Included in a finalized block but execution failed (non-zero code).
+    };
+
+    /// Per-transaction receipt reported by advanceChainWithStatus().
+    struct AdvanceChainTxResult {
+      Hash hash;                                              ///< Hash of the serialized transaction.
+      AdvanceChainTxStatus status = AdvanceChainTxStatus::NotIncluded;
+      uint64_t height = 0;                                    ///< Height of the including block (0 if not included).
+      int64_t gasUsed = -1;                                   ///< Gas used by the executed transaction (-1 if unknown).
+      uint32_t code = 0;                                      ///< CometExecTxResult code (0 == success).
+    };
+
   private:
     // Test listen P2P port number generator needs to be in SDKTestSuite due to createNewEnvironment(), which selects the port for the caller.
     // This should be used by all tests that open a node listen port, not only SDKTestSuite tests.
@@ -93,6 +113,16 @@ class SDKTestSuite : public Blockchain {
     std::mutex advanceChainMutex_;
     uint64_t advanceChainHeight_ = 0;
     std::set<Hash> advanceChainPendingTxs_;
+    // Inclusion/execution receipts per tx hash, recorded by incomingBlock().
+    std::vector<std::pair<Hash, AdvanceChainTxResult>> advanceChainResults_;
+    // Deadline for the bounded wait in advanceChain().
+    uint64_t advanceChainTimeoutMs_ = 15000;
+
+    // Shared receipt recorder used by incomingBlock() and the test-only seam
+    // below. Caller must hold advanceChainMutex_.
+    void recordAdvanceChainReceiptLocked(
+      const Hash& txHash, uint64_t height, int64_t gasUsed, uint32_t code
+    );
 
     // List of accounts that need test balances is built on ctor, but needs to be set
     // on initChain() since State ctor now force-resets accounts_.
@@ -261,6 +291,37 @@ class SDKTestSuite : public Blockchain {
      * @param txs (optional) List of transactions to include in the block. Defaults to none (empty vector).
      */
     void advanceChain(std::vector<TxBlock>&& txs = {});
+
+    /**
+     * Like advanceChain(), but returns the per-transaction inclusion and execution status
+     * instead of only waiting for inclusion.
+     * A transaction that is already known (the inclusion callback raced ahead of this call)
+     * reuses its recorded receipt and is not dispatched again.
+     * A transaction that is not included before `timeoutMs` is reported as NotIncluded;
+     * a preflight rejection or a dispatch failure (Comet::sendTransaction() returning 0)
+     * throws, because those are not inclusion outcomes.
+     * @param txs Transactions to send and wait for.
+     * @param timeoutMs Deadline in milliseconds (0 means the default bounded wait).
+     * @return One result per input transaction, in input order.
+     */
+    std::vector<AdvanceChainTxResult> advanceChainWithStatus(
+      std::vector<TxBlock>&& txs, uint64_t timeoutMs = 0
+    );
+
+    /**
+     * Test-only seam that records an inclusion/execution receipt exactly as
+     * incomingBlock() does, without dispatching or executing anything.
+     * It lets a test deterministically simulate the inclusion callback arriving
+     * before advanceChain() registers the transaction, so the callback-ordering
+     * race can be exercised without relying on real node timing.
+     * @param txHash Hash of the serialized transaction.
+     * @param height Height of the including block.
+     * @param gasUsed Gas used by the transaction.
+     * @param code CometExecTxResult code (0 == success, non-zero == included failure).
+     */
+    void recordAdvanceChainReceiptForTest(
+      const Hash& txHash, uint64_t height, int64_t gasUsed, uint32_t code
+    );
 
     /**
      * Create a new TxBlock object based on the provided account and given the current state (for nonce).

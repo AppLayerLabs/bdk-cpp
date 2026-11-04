@@ -15,6 +15,9 @@ See the LICENSE.txt file in the project root for more information.
 
 #include "sdktestsuite.hpp"
 
+#include <chrono>
+#include <thread>
+
 // ----------------------------------------------------------------------
 // Initialize static listen port generator parameters
 // ----------------------------------------------------------------------
@@ -162,35 +165,160 @@ const uint64_t SDKTestSuite::getNativeNonce(const Address& address) const {
 
 // Compatibility method for tests that want to advance a cometbft blockchain.
 void SDKTestSuite::advanceChain(std::vector<TxBlock>&& txs) {
-  // Save the current SDKTestSuite-tracked height which is updated by incomingBlock().
-  std::unique_lock<std::mutex> lock(advanceChainMutex_);
-  uint64_t startingHeight = advanceChainHeight_;
-  lock.unlock();
-
-  // Send all transactions (if any)
-  for (const auto& tx : txs) {
-    // Validate it first
-    if (!state_.validateTransaction(tx, false)) {
-      throw DynamicException("Transaction " + tx.hash().hex().get() + " is invalid");
+  // Inclusion-only compatibility wrapper: keeps the historical contract (return once every
+  // submitted transaction has been included and the chain advanced at least one block), but the
+  // wait is bounded and every non-success outcome is reported through a clear exception instead
+  // of an unbounded spin. Execution failure is deliberately NOT an exception here, so callers
+  // that intentionally include a failing transaction keep their existing expectations; use
+  // advanceChainWithStatus() to tell included success from included failure.
+  std::vector<AdvanceChainTxResult> results =
+    advanceChainWithStatus(std::move(txs), advanceChainTimeoutMs_);
+  for (const AdvanceChainTxResult& result : results) {
+    if (result.status == AdvanceChainTxStatus::NotIncluded) {
+      throw DynamicException(
+        "advanceChain() timed out after " + std::to_string(advanceChainTimeoutMs_) +
+        " ms waiting for transaction " + result.hash.hex().get() + " to be included in a block"
+      );
     }
-    // Serialize it, send it, take the sha3 of the serialized tx and add it to set of expected txs
+  }
+}
+
+std::vector<SDKTestSuite::AdvanceChainTxResult> SDKTestSuite::advanceChainWithStatus(
+  std::vector<TxBlock>&& txs, uint64_t timeoutMs
+) {
+  if (timeoutMs == 0) timeoutMs = advanceChainTimeoutMs_;
+
+  std::vector<AdvanceChainTxResult> results;
+  std::vector<Hash> requested;
+
+  std::unique_lock<std::mutex> lock(advanceChainMutex_);
+  const uint64_t startingHeight = advanceChainHeight_;
+
+  for (const TxBlock& tx : txs) {
     Bytes txBytes = tx.rlpSerialize();
-    [[maybe_unused]] uint64_t tId = comet_.sendTransaction(txBytes);
-    Hash txHash = Utils::sha3(txBytes);
-    lock.lock();
-    advanceChainPendingTxs_.insert(txHash);
-    lock.unlock();
+    const Hash txHash = Utils::sha3(txBytes);
+
+    AdvanceChainTxResult result;
+    result.hash = txHash;
+
+    // Reuse an already observed receipt first: the inclusion callback may have raced ahead of
+    // this registration (including for a transaction submitted before this call). A receipt is
+    // also authoritative evidence that the transaction was already included, so it must not be
+    // re-validated against a state where its nonce has already been consumed.
+    bool alreadyKnown = false;
+    for (const auto& [knownHash, knownResult] : advanceChainResults_) {
+      if (knownHash == txHash) { result = knownResult; alreadyKnown = true; break; }
+    }
+
+    // Otherwise validate before dispatch: a preflight rejection never reaches the mempool, so it
+    // is reported before (and distinctly from) any inclusion or execution outcome.
+    if (!alreadyKnown && !state_.validateTransaction(tx, false)) {
+      throw DynamicException("Transaction " + txHash.hex().get() + " is invalid");
+    }
+
+    if (!alreadyKnown) {
+      // Register the pending hash *before* dispatching, so an inclusion callback that runs
+      // between dispatch and the wait below already finds (and clears) the entry.
+      advanceChainPendingTxs_.insert(txHash);
+      lock.unlock();
+      uint64_t tId = 0;
+      try {
+        tId = comet_.sendTransaction(txBytes);
+      } catch (...) {
+        lock.lock();
+        advanceChainPendingTxs_.erase(txHash);
+        throw;
+      }
+      lock.lock();
+      if (tId == 0) {
+        // Comet::sendTransaction() returns 0 when the local node is not RUNNING, i.e. the
+        // transaction was never queued. Never wait for a transaction that was not dispatched.
+        advanceChainPendingTxs_.erase(txHash);
+        throw DynamicException(
+          "advanceChain() failed to dispatch transaction " + txHash.hex().get() +
+          ": Comet::sendTransaction() returned 0 (local CometBFT node is not RUNNING)"
+        );
+      }
+    }
+
+    results.push_back(result);
+    requested.push_back(txHash);
   }
 
-  // Blocking/sync wait until the chain advanced by at least one block and all transactions
-  // we sent above are included in blocks we have already received.
-  // (height check is so that this method does something even with an empty txs arg)
+  // Bounded wait for inclusion. An empty transaction list still waits for one new block, which
+  // is the historical "advance the chain" behavior.
+  const auto deadline =
+    std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
+  bool timedOut = false;
   while (true) {
-    lock.lock();
-    if (advanceChainPendingTxs_.empty() && advanceChainHeight_ > startingHeight) break;
+    bool allIncluded = true;
+    for (size_t i = 0; i < requested.size(); ++i) {
+      if (results[i].status != AdvanceChainTxStatus::NotIncluded) continue;
+      bool found = false;
+      for (const auto& [knownHash, knownResult] : advanceChainResults_) {
+        if (knownHash == requested[i]) { results[i] = knownResult; found = true; break; }
+      }
+      if (!found) allIncluded = false;
+    }
+    // Every requested transaction already has a receipt: an already-included transaction whose
+    // inclusion callback raced ahead of this registration must return promptly instead of waiting
+    // for a block that will never contain it again. An empty request keeps the historical
+    // "advance the chain by at least one block" behavior.
+    if (allIncluded && (requested.empty() ? advanceChainHeight_ > startingHeight : true)) break;
+    if (std::chrono::steady_clock::now() >= deadline) { timedOut = true; break; }
     lock.unlock();
     std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    lock.lock();
   }
+
+  // Drop pending markers for anything that never made it into a block: a late block must not
+  // silently satisfy a future advanceChain() call, and a timed-out call must not keep spinning.
+  for (size_t i = 0; i < requested.size(); ++i) {
+    if (results[i].status == AdvanceChainTxStatus::NotIncluded) {
+      advanceChainPendingTxs_.erase(requested[i]);
+      for (const auto& [knownHash, knownResult] : advanceChainResults_) {
+        if (knownHash == requested[i]) { results[i] = knownResult; break; }
+      }
+    }
+  }
+  lock.unlock();
+
+  if (timedOut && requested.empty()) {
+    throw DynamicException(
+      "advanceChain() timed out after " + std::to_string(timeoutMs) +
+      " ms waiting for the chain to advance a block"
+    );
+  }
+  return results;
+}
+
+// Record (or replace) the receipt for one transaction. Caller holds advanceChainMutex_.
+void SDKTestSuite::recordAdvanceChainReceiptLocked(
+  const Hash& txHash, const uint64_t height, const int64_t gasUsed, const uint32_t code
+) {
+  AdvanceChainTxResult result;
+  result.hash = txHash;
+  result.status = (code == 0)
+    ? AdvanceChainTxStatus::IncludedSucceeded
+    : AdvanceChainTxStatus::IncludedFailed;
+  result.height = height;
+  result.gasUsed = gasUsed;
+  result.code = code;
+
+  bool replaced = false;
+  for (auto& [knownHash, knownResult] : advanceChainResults_) {
+    if (knownHash == txHash) { knownResult = result; replaced = true; break; }
+  }
+  if (!replaced) advanceChainResults_.push_back({txHash, result});
+}
+
+// Test-only receipt injection: same state transition as incomingBlock(), no dispatch/execution.
+void SDKTestSuite::recordAdvanceChainReceiptForTest(
+  const Hash& txHash, const uint64_t height, const int64_t gasUsed, const uint32_t code
+) {
+  std::lock_guard<std::mutex> lock(advanceChainMutex_);
+  advanceChainPendingTxs_.erase(txHash);
+  recordAdvanceChainReceiptLocked(txHash, height, gasUsed, code);
 }
 
 // Initialize all components of a full blockchain node.
@@ -626,11 +754,20 @@ void SDKTestSuite::incomingBlock(
 
   // *After* the block has been processed into the state:
   // Trapping incomingBlock here allows the test suite to figure out what transactions have just been
-  // applied to the state machine (in SDKTestSuite::advanceChain(), which is a blocking call).
+  // applied to the state machine (in SDKTestSuite::advanceChain(), which is a blocking call), and
+  // to keep the execution receipt (included success vs included failure) for later inspection.
   std::unique_lock<std::mutex> lock(advanceChainMutex_);
   advanceChainHeight_ = blockHeight;
-  for (const auto& txHash : txHashes) {
-    advanceChainPendingTxs_.erase(txHash); // In case this tx was pending, then it is no longer pending.
+  for (size_t i = 0; i < txHashes.size(); ++i) {
+    advanceChainPendingTxs_.erase(txHashes[i]); // In case this tx was pending, it is no longer pending.
+
+    int64_t gasUsed = -1;
+    uint32_t code = 0;
+    if (i < txResults.size()) {
+      gasUsed = txResults[i].gasUsed;
+      code = txResults[i].code;
+    }
+    recordAdvanceChainReceiptLocked(txHashes[i], blockHeight, gasUsed, code);
   }
   lock.unlock();
 }
