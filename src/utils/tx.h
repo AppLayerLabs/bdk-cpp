@@ -11,6 +11,7 @@ See the LICENSE.txt file in the project root for more information.
 #include "ecdsa.h" // utils.h -> strings.h, (bytes/join.h -> bytes/view.h)
 #include "uintconv.h"
 #include "contract/encodedmessages.h"
+#include <optional>
 
 /**
  * Abstraction of a block transaction.
@@ -21,6 +22,7 @@ See the LICENSE.txt file in the project root for more information.
 class TxBlock {
   private:
     Address to_;                      ///< Receiver address.
+    bool toPresent_;                  ///< Whether the RLP "to" item was present (CALL) or absent (CREATE).
     Address from_;                    ///< Sender address.
     Bytes data_;                      ///< Arbitrary data (e.g. for contracts).
     uint64_t chainId_;                ///< Chain ID where the tx will be broadcast.
@@ -105,9 +107,32 @@ class TxBlock {
       const uint256_t& gasLimit, const PrivKey& privKey
     );
 
+    /**
+     * Manual constructor with an explicit destination-presence decision.
+     * A disengaged optional is a CREATE (empty RLP "to" item); an engaged
+     * optional is a CALL, including when it holds the all-zero address.
+     * @param to The receiver address, or std::nullopt for contract creation.
+     * @param from The sender address.
+     * @param data The arbitrary data string.
+     * @param chainId The chain ID of the transaction.
+     * @param nonce The nonce of the transaction.
+     * @param value The value of the transaction.
+     * @param maxPriorityFeePerGas The maximum priority fee per gas of the transaction.
+     * @param maxFeePerGas The maximum fee per gas of the transaction.
+     * @param gasLimit The gas limit of the transaction.
+     * @param privKey The private key used to sign the transaction.
+     * @throw DynamicException on signing failure or sender mismatch.
+     */
+    TxBlock(
+      const std::optional<Address>& to, const Address& from, const Bytes& data,
+      const uint64_t& chainId, const uint256_t& nonce, const uint256_t& value,
+      const uint256_t& maxPriorityFeePerGas, const uint256_t& maxFeePerGas,
+      const uint256_t& gasLimit, const PrivKey& privKey
+    );
+
     /// Copy constructor.
     TxBlock(const TxBlock& other) noexcept
-    : to_(other.to_), from_(other.from_), data_(other.data_),
+    : to_(other.to_), toPresent_(other.toPresent_), from_(other.from_), data_(other.data_),
     chainId_(other.chainId_), nonce_(other.nonce_), value_(other.value_),
     maxPriorityFeePerGas_(other.maxPriorityFeePerGas_),
     maxFeePerGas_(other.maxFeePerGas_), gasLimit_(other.gasLimit_),
@@ -115,7 +140,7 @@ class TxBlock {
 
     /// Move constructor.
     TxBlock(TxBlock&& other) noexcept
-    : to_(std::move(other.to_)), from_(std::move(other.from_)),
+    : to_(std::move(other.to_)), toPresent_(other.toPresent_), from_(std::move(other.from_)),
     data_(std::move(other.data_)), chainId_(std::move(other.chainId_)),
     nonce_(std::move(other.nonce_)), value_(std::move(other.value_)),
     maxPriorityFeePerGas_(std::move(other.maxPriorityFeePerGas_)),
@@ -126,6 +151,8 @@ class TxBlock {
     ///@{
     /** Getter. */
     inline const Address& getTo() const { return this->to_; }
+    /** Whether the transaction has an explicit destination (CALL) rather than CREATE. */
+    inline bool hasTo() const { return this->toPresent_; }
     inline const Address& getFrom() const { return this->from_; }
     inline const Bytes& getData() const { return this->data_; }
     inline const uint64_t& getChainId() const { return this->chainId_; }
@@ -157,6 +184,13 @@ class TxBlock {
     Bytes rlpSerialize() const { return rlpSerializeInternal(true); }
 
     /**
+     * Serialize the unsigned transaction preimage in RLP format.
+     * This is the exact byte string whose keccak256 hash is signed.
+     * @return The unsigned serialized transaction string.
+     */
+    Bytes rlpSerializeUnsigned() const { return rlpSerializeInternal(false); }
+
+    /**
      * Convert a TxBlock to a evmc_message object.
      * @return The equivalent evmc_message object.
      */
@@ -167,6 +201,7 @@ class TxBlock {
     /// Copy assignment operator.
     TxBlock& operator=(const TxBlock& other) {
       this->to_ = other.to_;
+      this->toPresent_ = other.toPresent_;
       this->from_ = other.from_;
       this->data_ = other.data_;
       this->chainId_ = other.chainId_;
@@ -185,6 +220,7 @@ class TxBlock {
     /// Move assignment operator.
     TxBlock& operator=(TxBlock&& other) {
       this->to_ = std::move(other.to_);
+      this->toPresent_ = other.toPresent_;
       this->from_ = std::move(other.from_);
       this->data_ = std::move(other.data_);
       this->chainId_ = std::move(other.chainId_);

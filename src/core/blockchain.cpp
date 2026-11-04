@@ -1148,7 +1148,7 @@ json Blockchain::getEIP1559TransactionJson(const TxBlock& transaction, const Has
   ret["type"] = "0x2"; // Only EIP-1559 transaction types are supported.
   ret["nonce"] = Hex::fromBytes(Utils::uintToBytes(transaction.getNonce()), true).forRPC();
   // If the transaction created a EVM contract, the "to" field is null.
-  if (transaction.getTo()) {
+  if (transaction.hasTo()) {
     ret["to"] = transaction.getTo().hex(true);
   } else {
     ret["to"] = json::value_t::null; // If the transaction is a contract creation, the "to" field is null.
@@ -1606,10 +1606,10 @@ json Blockchain::eth_getTransactionReceipt(const json& request) {
     ret["blockHash"] = blockHash.hex(true);
     ret["blockNumber"] = Hex::fromBytes(Utils::uintToBytes(blockHeight), true).forRPC();
     ret["from"] = tx->getFrom().hex(true);
-    if (txAddData.contractAddress) {
-      ret["to"] = json::value_t::null; // If the transaction created a contract, the "to" field is null.
-    } else {
+    if (tx->hasTo()) {
       ret["to"] = tx->getTo().hex(true);
+    } else {
+      ret["to"] = json::value_t::null; // If the transaction created a contract, the "to" field is null.
     }
     ret["cumulativeGasUsed"] = Hex::fromBytes(Utils::uintToBytes(txAddData.gasUsed), true).forRPC(); // TODO: Fix this, cumulativeGasUsed is not the same as gasUsed
     ret["gasUsed"] =  Hex::fromBytes(Utils::uintToBytes(txAddData.gasUsed), true).forRPC();

@@ -12,7 +12,13 @@ See the LICENSE.txt file in the project root for more information.
 #include "bytes/random.h"
 #include <algorithm>
 #include <array>
+#include <cstddef>
 #include <limits>
+#include <optional>
+#include <type_traits>
+#include <utility>
+#include <variant>
+#include <vector>
 
 using Catch::Matchers::Equals;
 
@@ -1229,4 +1235,311 @@ TEST_CASE("Root length canonicality and one-byte data boundary [tx-rlp] [tx-rlp]
 }
 
 } // namespace TTXEnvelope
+
+// Destination-presence oracle. The three signed type-2 envelopes below are
+// assembled here from authored unsigned preimages, independently of TxBlock's
+// own encoder, so the oracle cannot inherit a serializer bug.
+namespace TTXTargetPresence {
+
+template <typename T, typename = void>
+struct HasHasTo : std::false_type {};
+template <typename T>
+struct HasHasTo<T, std::void_t<decltype(std::declval<const T&>().hasTo())>> : std::true_type {};
+
+template <typename T, typename = void>
+struct HasUnsignedSerializer : std::false_type {};
+template <typename T>
+struct HasUnsignedSerializer<T, std::void_t<decltype(std::declval<const T&>().rlpSerializeUnsigned())>> : std::true_type {};
+
+template <typename T, typename = void>
+struct HasOptionalTargetConstructor : std::false_type {};
+template <typename T>
+struct HasOptionalTargetConstructor<T, std::void_t<decltype(T(
+  std::declval<const std::optional<Address>&>(), std::declval<const Address&>(),
+  std::declval<const Bytes&>(), std::declval<const uint64_t&>(),
+  std::declval<const uint256_t&>(), std::declval<const uint256_t&>(),
+  std::declval<const uint256_t&>(), std::declval<const uint256_t&>(),
+  std::declval<const uint256_t&>(), std::declval<const PrivKey&>()))>> : std::true_type {};
+
+inline Bytes rlpLengthHeader(const size_t length, const uint8_t offset) {
+  if (length <= 55) return Bytes{static_cast<uint8_t>(offset + length)};
+  Bytes lenBytes;
+  size_t remaining = length;
+  while (remaining > 0) {
+    lenBytes.insert(lenBytes.begin(), static_cast<uint8_t>(remaining & 0xff));
+    remaining >>= 8;
+  }
+  Bytes ret{static_cast<uint8_t>(offset + 55 + lenBytes.size())};
+  ret.insert(ret.end(), lenBytes.begin(), lenBytes.end());
+  return ret;
+}
+
+inline Bytes rlpBytes(const Bytes& value) {
+  if (value.size() == 1 && value[0] < 0x80) return value;
+  Bytes ret = rlpLengthHeader(value.size(), 0x80);
+  ret.insert(ret.end(), value.begin(), value.end());
+  return ret;
+}
+
+inline Bytes rlpList(const std::vector<Bytes>& items) {
+  Bytes payload;
+  for (const Bytes& item : items) payload.insert(payload.end(), item.begin(), item.end());
+  Bytes ret = rlpLengthHeader(payload.size(), 0xc0);
+  ret.insert(ret.end(), payload.begin(), payload.end());
+  return ret;
+}
+
+inline Bytes stripLeadingZeros(const Bytes& value) {
+  size_t start = 0;
+  while (start < value.size() && value[start] == 0x00) ++start;
+  return Bytes(value.begin() + static_cast<std::ptrdiff_t>(start), value.end());
+}
+
+inline Bytes rlpScalar(const Bytes& bigEndian) { return rlpBytes(stripLeadingZeros(bigEndian)); }
+
+// Unsigned type-2 preimage: chainId 1, nonce/priority/maxFee/gas/value zero,
+// empty data and access list, with the "to" item supplied by the caller.
+inline Bytes makeUnsignedPreimage(const Bytes& encodedToItem) {
+  const std::vector<Bytes> fields{
+    rlpBytes(Bytes{0x01}),
+    rlpBytes(Bytes{}),
+    rlpBytes(Bytes{}),
+    rlpBytes(Bytes{}),
+    rlpBytes(Bytes{}),
+    encodedToItem,
+    rlpBytes(Bytes{}),
+    rlpBytes(Bytes{}),
+    rlpList({})
+  };
+  Bytes ret{0x02};
+  const Bytes list = rlpList(fields);
+  ret.insert(ret.end(), list.begin(), list.end());
+  return ret;
+}
+
+// Append the signature fields to the unsigned list. The unsigned list header
+// is one byte for every preimage used here (payload length below 56).
+inline Bytes signedEnvelope(const Bytes& preimage, Signature signature) {
+  const Bytes unsignedPayload(preimage.begin() + 2, preimage.end());
+  const auto rView = signature.view(0, 32);
+  const auto sView = signature.view(32, 32);
+  const Bytes v = rlpScalar(Bytes{signature[64]});
+  const Bytes r = rlpScalar(Bytes(rView.begin(), rView.end()));
+  const Bytes s = rlpScalar(Bytes(sView.begin(), sView.end()));
+  Bytes payload;
+  payload.insert(payload.end(), unsignedPayload.begin(), unsignedPayload.end());
+  payload.insert(payload.end(), v.begin(), v.end());
+  payload.insert(payload.end(), r.begin(), r.end());
+  payload.insert(payload.end(), s.begin(), s.end());
+  Bytes ret{0x02};
+  const Bytes header = rlpLengthHeader(payload.size(), 0xc0);
+  ret.insert(ret.end(), header.begin(), header.end());
+  ret.insert(ret.end(), payload.begin(), payload.end());
+  return ret;
+}
+
+struct TargetFixture {
+  PrivKey key;
+  Address from;
+  Address zero;
+  Address nonzero;
+  Bytes absentPreimage;
+  Bytes presentZeroPreimage;
+  Bytes presentNonzeroPreimage;
+  Bytes absentRaw;
+  Bytes presentZeroRaw;
+  Bytes presentNonzeroRaw;
+
+  TargetFixture()
+    : key(Hex::toBytes("ce974dad85cf9593db9d5c3e89ca8c67ca0f841dc97f2c58c6ea2038e4fa6d8d")),
+      // Literal sender anchored in the pre-existing "Sign Advanced Transaction 1"
+      // baseline vector for this key (tests/unit/utils/tx.cpp line 177), not
+      // derived from the recovery path under test.
+      from(Hex::toBytes("0x31Af43C5E5924610a9c02B669c7980D9eBdB9719")),
+      zero(),
+      nonzero(Hex::toBytes("13b5c424686de186bc5268d5cfe6aa4200ca9aee")),
+      absentPreimage(makeUnsignedPreimage(rlpBytes(Bytes{}))),
+      presentZeroPreimage(makeUnsignedPreimage(rlpBytes(Bytes(20, 0x00)))),
+      presentNonzeroPreimage(makeUnsignedPreimage(rlpBytes(Hex::toBytes("13b5c424686de186bc5268d5cfe6aa4200ca9aee")))),
+      absentRaw(signedEnvelope(absentPreimage, Secp256k1::sign(Utils::sha3(absentPreimage), key))),
+      presentZeroRaw(signedEnvelope(presentZeroPreimage, Secp256k1::sign(Utils::sha3(presentZeroPreimage), key))),
+      presentNonzeroRaw(signedEnvelope(presentNonzeroPreimage, Secp256k1::sign(Utils::sha3(presentNonzeroPreimage), key)))
+  {}
+};
+
+// Capability-gated so this oracle still compiles against the old code,
+// where the presence accessor and unsigned serializer do not exist yet. These
+// MUST be templates: a plain inline overload would compile the fixed-only
+// member references even when the old code selects the false branch.
+// `if constexpr` discards the fixed-only body when the capability is absent.
+template <typename T, typename Has>
+void requirePresence(const T& tx, const bool present, const bool, Has) {
+  if constexpr (Has::value) REQUIRE(tx.hasTo() == present);
+}
+
+template <typename T, typename Has>
+void requireUnsigned(const T& tx, const Bytes& expected, Has) {
+  if constexpr (Has::value) REQUIRE(tx.rlpSerializeUnsigned() == expected);
+}
+
+TEST_CASE("Type-2 destination presence round trip [target-presence]", "[target-presence][target-presence-zero]") {
+  const TargetFixture f;
+
+  // Frozen structural guards for the authored preimages.
+  REQUIRE(f.absentPreimage.size() == 11);
+  REQUIRE(f.absentPreimage[0] == 0x02);
+  REQUIRE(f.absentPreimage[1] == 0xc9);
+  REQUIRE(f.presentZeroPreimage.size() == 31);
+  REQUIRE(f.presentZeroPreimage[0] == 0x02);
+  REQUIRE(f.presentZeroPreimage[1] == 0xdd);
+  REQUIRE(f.presentZeroPreimage[7] == 0x94);
+  for (size_t i = 8; i < 28; ++i) REQUIRE(f.presentZeroPreimage[i] == 0x00);
+  REQUIRE(f.presentNonzeroPreimage.size() == 31);
+  REQUIRE(f.presentNonzeroPreimage[1] == 0xdd);
+  REQUIRE(f.presentNonzeroPreimage[7] == 0x94);
+
+  // Frozen literal unsigned preimages: hand-authored hex, independent of both
+  // the production serializer and the test-local encoder above.
+  REQUIRE(f.absentPreimage == Hex::toBytes(
+    "0x02c901" "80" "80" "80" "80" "80" "80" "80" "c0"));
+  REQUIRE(f.presentZeroPreimage == Hex::toBytes(
+    "0x02dd0180808080" "94"
+    "0000000000" "0000000000" "0000000000" "0000000000"
+    "8080c0"));
+  REQUIRE(f.presentNonzeroPreimage == Hex::toBytes(
+    "0x02dd0180808080" "94"
+    "13b5c424686de186bc5268d5cfe6aa4200ca9aee"
+    "8080c0"));
+
+  struct Case {
+    const Bytes* preimage;
+    const Bytes* raw;
+    const Address* to;
+    bool present;
+  };
+  const std::array<Case, 3> cases{{
+    {&f.absentPreimage, &f.absentRaw, &f.zero, false},
+    {&f.presentZeroPreimage, &f.presentZeroRaw, &f.zero, true},
+    {&f.presentNonzeroPreimage, &f.presentNonzeroRaw, &f.nonzero, true}
+  }};
+
+  for (const Case& c : cases) {
+    INFO("present=" << c.present);
+    const bool presentZero = c.present && (c.to == &f.zero);
+    for (bool verifySig : {false, true}) {
+      INFO("verifySig=" << verifySig);
+      const TxBlock tx(*c.raw, 1, verifySig);
+      // Serialization assertions come first: a present zero destination must be
+      // re-emitted byte for byte. On a tree without destination presence this
+      // is the assertion that fails (the zero address collapses to CREATE),
+      // rather than an incidental sender-recovery difference.
+      REQUIRE(tx.rlpSerialize() == *c.raw);
+      REQUIRE(tx.hash() == Utils::sha3(*c.raw));
+      REQUIRE(tx.txToMessage().kind == (c.present ? EVMC_CALL : EVMC_CREATE));
+      REQUIRE(tx.getTo() == *c.to);
+      REQUIRE(tx.getFrom() == f.from);
+      requirePresence(tx, c.present, presentZero, HasHasTo<TxBlock>{});
+      requireUnsigned(tx, *c.preimage, HasUnsignedSerializer<TxBlock>{});
+
+      Gas gas;
+      const EncodedMessageVariant message = tx.toMessage(gas);
+      REQUIRE(std::holds_alternative<EncodedCallMessage>(message) == c.present);
+      REQUIRE(std::holds_alternative<EncodedCreateMessage>(message) == !c.present);
+
+      TxBlock copied(tx);
+      requirePresence(copied, c.present, presentZero, HasHasTo<TxBlock>{});
+      REQUIRE(copied.rlpSerialize() == *c.raw);
+
+      TxBlock moved(std::move(copied));
+      requirePresence(moved, c.present, presentZero, HasHasTo<TxBlock>{});
+      REQUIRE(moved.rlpSerialize() == *c.raw);
+
+      TxBlock assigned(*c.raw, 1, verifySig);
+      assigned = tx;
+      requirePresence(assigned, c.present, presentZero, HasHasTo<TxBlock>{});
+      REQUIRE(assigned.rlpSerialize() == *c.raw);
+
+      TxBlock moveAssigned(*c.raw, 1, verifySig);
+      moveAssigned = std::move(assigned);
+      requirePresence(moveAssigned, c.present, presentZero, HasHasTo<TxBlock>{});
+      REQUIRE(moveAssigned.rlpSerialize() == *c.raw);
+    }
+  }
+}
+
+// Capability-gated template, like requirePresence/requireUnsigned above: the
+// optional-target constructor and its accessors only exist on a tree with
+// destination presence, and `if constexpr` keeps the baseline from
+// instantiating (or asserting on) a path it cannot compile or satisfy.
+template <typename T, typename Has>
+void checkExplicitPresentZero(const TargetFixture& f, Has) {
+  if constexpr (Has::value) {
+    const T tx(std::optional<Address>{f.zero}, f.from, Bytes{}, 1, 0, 0, 0, 0, 0, f.key);
+    REQUIRE(tx.hasTo());
+    REQUIRE(tx.getTo() == f.zero);
+    REQUIRE(tx.rlpSerializeUnsigned() == f.presentZeroPreimage);
+    REQUIRE(tx.rlpSerialize() == f.presentZeroRaw);
+    REQUIRE(tx.hash() == Utils::sha3(f.presentZeroRaw));
+    REQUIRE(tx.txToMessage().kind == EVMC_CALL);
+    Gas gas;
+    REQUIRE(std::holds_alternative<EncodedCallMessage>(tx.toMessage(gas)));
+  }
+}
+
+TEST_CASE("Type-2 destination presence explicit constructor [target-presence]", "[target-presence]") {
+  const TargetFixture f;
+  checkExplicitPresentZero<TxBlock>(f, HasOptionalTargetConstructor<TxBlock>{});
+
+  // The legacy zero-address constructor keeps the CREATE convention byte for
+  // byte: its output must equal the independently built absent envelope.
+  const TxBlock legacy(f.zero, f.from, Bytes{}, 1, 0, 0, 0, 0, 0, f.key);
+  REQUIRE(legacy.getTo() == f.zero);
+  REQUIRE(legacy.rlpSerialize() == f.absentRaw);
+  REQUIRE(legacy.txToMessage().kind == EVMC_CREATE);
+  Gas gas;
+  REQUIRE(std::holds_alternative<EncodedCreateMessage>(legacy.toMessage(gas)));
+}
+
+TEST_CASE("Type-2 destination presence rejects malformed destinations [target-presence]", "[target-presence]") {
+  const TargetFixture f;
+
+  for (size_t width : {size_t(19), size_t(21)}) {
+    const Bytes preimage = makeUnsignedPreimage(rlpBytes(Bytes(width, 0x00)));
+    const Bytes raw = signedEnvelope(preimage, Secp256k1::sign(Utils::sha3(preimage), f.key));
+    for (bool verifySig : {false, true}) {
+      INFO("width=" << width << " verifySig=" << verifySig);
+      REQUIRE_THROWS_AS(TxBlock(raw, 1, verifySig), DynamicException);
+    }
+  }
+
+  {
+    const Bytes preimage = makeUnsignedPreimage(rlpList({rlpBytes(Bytes{})}));
+    const Bytes raw = signedEnvelope(preimage, Secp256k1::sign(Utils::sha3(preimage), f.key));
+    for (bool verifySig : {false, true}) {
+      INFO("nested-list destination verifySig=" << verifySig);
+      REQUIRE_THROWS_AS(TxBlock(raw, 1, verifySig), DynamicException);
+    }
+  }
+
+  {
+    // A signature over the present-zero preimage must not authenticate the
+    // absent preimage as the pinned sender.
+    const Signature zeroSignature = Secp256k1::sign(Utils::sha3(f.presentZeroPreimage), f.key);
+    const Bytes grafted = signedEnvelope(f.absentPreimage, zeroSignature);
+    try {
+      const TxBlock tx(grafted, 1, false);
+      CHECK(tx.getFrom() != f.from);
+    } catch (const DynamicException&) {
+      SUCCEED("transplanted signature rejected");
+    }
+  }
+
+  for (const uint8_t type : {uint8_t(0x00), uint8_t(0x01)}) {
+    INFO("type=" << static_cast<unsigned>(type));
+    const Bytes raw{type, 0xc0};
+    REQUIRE_THROWS_AS(TxBlock(raw, 1, false), DynamicException);
+  }
+}
+
+} // namespace TTXTargetPresence
 

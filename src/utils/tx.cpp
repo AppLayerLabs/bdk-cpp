@@ -115,9 +115,13 @@ TxBlock::TxBlock(const View<Bytes> bytes, const uint64_t& requiredChainId, bool 
   this->maxFeePerGas_ = integerField<uint256_t>(fields, 32);
   this->gasLimit_ = integerField<uint256_t>(fields, 32);
   const View<Bytes> to = stringField(fields);
-  if (to.empty()) this->to_ = Address();
-  else if (to.size() == 20) this->to_ = Address(to);
-  else throw DynamicException("Receiver address is not 20 bytes");
+  this->toPresent_ = !to.empty();
+  if (this->toPresent_) {
+    if (to.size() != 20) throw DynamicException("Receiver address is not 20 bytes");
+    this->to_ = Address(to);
+  } else {
+    this->to_ = Address();
+  }
   this->value_ = integerField<uint256_t>(fields, 32);
   const View<Bytes> data = stringField(fields);
   this->data_.assign(data.begin(), data.end());
@@ -153,7 +157,17 @@ TxBlock::TxBlock(
   const Address& to, const Address& from, const Bytes& data,
   const uint64_t& chainId, const uint256_t& nonce, const uint256_t& value,
   const uint256_t& maxPriorityFeePerGas, const uint256_t& maxFeePerGas, const uint256_t& gasLimit, const PrivKey& privKey
-) : to_(to), from_(from), data_(data), chainId_(chainId), nonce_(nonce),
+) : TxBlock(
+  (to == Address()) ? std::optional<Address>() : std::optional<Address>(to),
+  from, data, chainId, nonce, value, maxPriorityFeePerGas, maxFeePerGas, gasLimit, privKey
+) {}
+
+TxBlock::TxBlock(
+  const std::optional<Address>& to, const Address& from, const Bytes& data,
+  const uint64_t& chainId, const uint256_t& nonce, const uint256_t& value,
+  const uint256_t& maxPriorityFeePerGas, const uint256_t& maxFeePerGas, const uint256_t& gasLimit, const PrivKey& privKey
+) : to_(to.value_or(Address())), toPresent_(to.has_value()), from_(from), data_(data),
+  chainId_(chainId), nonce_(nonce),
   value_(value), maxPriorityFeePerGas_(maxPriorityFeePerGas), maxFeePerGas_(maxFeePerGas), gasLimit_(gasLimit)
 {
   UPubKey pubKey = Secp256k1::toUPub(privKey);
@@ -192,7 +206,7 @@ uint64_t TxBlock::rlpSize() const {
   total_size += (this->maxPriorityFeePerGas_ < 0x80) ? 1 : 1 + reqBytesMaxPriorityFeePerGas;
   total_size += (this->maxFeePerGas_ < 0x80) ? 1 : 1 + reqBytesMaxFeePerGas;
   total_size += (this->gasLimit_ < 0x80) ? 1 : 1 + reqBytesGasLimit;
-  total_size += (this->to_ == Address()) ? 1 : 1 + 20;
+  total_size += this->toPresent_ ? 1 + 20 : 1;
   total_size += (this->value_ < 0x80) ? 1 : 1 + reqBytesValue;
   total_size += 1; // Access List
 
@@ -229,7 +243,7 @@ Bytes TxBlock::rlpSerializeInternal(bool includeSig) const {
   total_size += (this->maxPriorityFeePerGas_ < 0x80) ? 1 : 1 + reqBytesMaxPriorityFeePerGas;
   total_size += (this->maxFeePerGas_ < 0x80) ? 1 : 1 + reqBytesMaxFeePerGas;
   total_size += (this->gasLimit_ < 0x80) ? 1 : 1 + reqBytesGasLimit;
-  total_size += (this->to_ == Address()) ? 1 : 1 + 20;
+  total_size += this->toPresent_ ? 1 + 20 : 1;
   total_size += (this->value_ < 0x80) ? 1 : 1 + reqBytesValue;
   total_size += 1; // Access List
 
@@ -329,7 +343,7 @@ void TxBlock::serializeGasLimit(Bytes& ret, const uint64_t& reqBytes) const {
 }
 
 void TxBlock::serializeTo(Bytes& ret) const {
-  if (this->to_ == Address()) {
+  if (!this->toPresent_) {
     ret.insert(ret.end(), 0x80);
   } else {
     ret.insert(ret.end(), 0x94);
@@ -396,7 +410,7 @@ evmc_message TxBlock::txToMessage() const {
   //   evmc_address code_address;
   // };
   evmc_message msg;
-  msg.kind = (this->to_ == Address()) ? EVMC_CREATE : EVMC_CALL;
+  msg.kind = this->toPresent_ ? EVMC_CALL : EVMC_CREATE;
   msg.flags = 0;
   msg.depth = 1;
   msg.gas = static_cast<int64_t>(this->gasLimit_);
@@ -411,7 +425,7 @@ evmc_message TxBlock::txToMessage() const {
 }
 
 EncodedMessageVariant TxBlock::toMessage(Gas& gas) const {
-  if (this->to_ == Address()) {
+  if (!this->toPresent_) {
     return EncodedCreateMessage(this->from_, gas, this->value_, this->data_);
   } else {
     return EncodedCallMessage(this->from_, this->to_, gas, this->value_, this->data_);
