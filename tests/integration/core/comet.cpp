@@ -3781,15 +3781,25 @@ TEST_CASE(
       CometListener listener;
       Comet comet(&listener, "", options, bigOverride);
       comet.setPauseState(CometState::CONFIGURED);
-      const bool started = comet.start();
-      // Reaching CONFIGURED would mean the bounded write unexpectedly
-      // succeeded; report that as a setup failure to the parent.
-      if (started && comet.getState() == CometState::CONFIGURED) _exit(3);
+      if (!comet.start()) _exit(5);
+      // Wait for the worker to either pause at CONFIGURED (the bounded write
+      // unexpectedly succeeded) or report a failure. Without this wait the
+      // child can call stop() before the worker enters the configuration
+      // step, which leaves config.toml untouched on both the fixed and the
+      // unfixed build and would let the regression pass on the baseline.
+      const std::string waitResult = comet.waitPauseState(20000);
+      if (waitResult.empty()) _exit(3);
+      // The injected failure must be the config.toml publication itself, not
+      // an earlier deterministic validation error: an earlier error would
+      // also leave the prior file untouched and would not distinguish the
+      // truncating baseline from the staged replacement.
+      if (waitResult.find("config.toml") == std::string::npos) _exit(6);
       comet.stop();
     } catch (const std::exception&) {
-      // The bounded write is expected to abort configuration. The parent
-      // inspects the files this run left behind either way.
-      _exit(0);
+      // An exception escaping the public calls is not the bounded write
+      // failure this oracle injects; report it as a setup failure instead of
+      // allowing the parent to mistake an untouched file for a safe failure.
+      _exit(7);
     }
     _exit(0);
   }
