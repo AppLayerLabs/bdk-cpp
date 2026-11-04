@@ -124,7 +124,7 @@ namespace {
 }
 
 namespace TERC20Wrapper {
-  TEST_CASE("ERC20Wrapper Class", "[integration][contract][erc20wrapper]") {
+  TEST_CASE("ERC20Wrapper Class", "[integration][contract][erc20wrapper][exact-reserve-accounting]") {
     SECTION("ERC20Wrapper creation") {
       SDKTestSuite sdk = SDKTestSuite::createNewEnvironment("testERC20WrapperCreation");
       Address erc20 = sdk.deployContract<ERC20>(
@@ -564,7 +564,7 @@ namespace TERC20Wrapper {
 
   TEST_CASE(
     "ERC20Wrapper estimateGas discards SafeUnorderedMap iterator mutations",
-    "[integration][contract][erc20wrapper][safeunorderedmap-host-regression]"
+    "[integration][contract][erc20wrapper][safeunorderedmap-host-regression][exact-reserve-accounting]"
   ) {
     SDKTestSuite sdk = SDKTestSuite::createNewEnvironment(
       "testERC20WrapperSafeUnorderedMapSimulationRollback"

@@ -12,7 +12,15 @@ ERC20Wrapper::ERC20Wrapper(const Address& contractAddress, const DB& db
 {
   for (const auto& dbEntry : db.getBatch(this->getNewPrefix("tokensAndBalances_"))) {
     View<Bytes> valueView(dbEntry.value);
-    this->tokensAndBalances_[Address(dbEntry.key)][Address(valueView.subspan(0, 20))] = Utils::fromBigEndian<uint256_t>(valueView.subspan(20));
+    const Address token(dbEntry.key);
+    const Address user(valueView.subspan(0, 20));
+    // Build the complete per-token map locally and write it back through the
+    // journaled outer map instead of mutating the nested map in place.
+    const auto claims = this->tokensAndBalances_.get();
+    boost::unordered_flat_map<Address, uint256_t, SafeHash> userClaims;
+    if (auto it = claims.find(token); it != claims.end()) userClaims = it->second;
+    userClaims.insert_or_assign(user, Utils::fromBigEndian<uint256_t>(valueView.subspan(20)));
+    this->tokensAndBalances_.insert_or_assign(token, std::move(userClaims));
   }
 
   this->tokensAndBalances_.commit();
@@ -47,9 +55,15 @@ uint256_t ERC20Wrapper::getUserBalance(const Address& token, const Address& user
 }
 
 void ERC20Wrapper::setUserBalance(const Address& token, const Address& user, const uint256_t& value) {
-  auto claims = this->tokensAndBalances_.get().find(token);
+  // Materialize the current per-token map before editing it. get() returns by
+  // value, so comparing or dereferencing a find() iterator taken from that
+  // temporary after the full expression is undefined behavior and can silently
+  // drop every other user's claim. Build the complete replacement map locally,
+  // then journal it through SafeUnorderedMap::insert_or_assign so rollback
+  // restores the prior inner map (no raw nested-map mutation).
+  const auto claims = this->tokensAndBalances_.get();
   boost::unordered_flat_map<Address, uint256_t, SafeHash> userClaims;
-  if (claims != this->tokensAndBalances_.get().end()) userClaims = claims->second;
+  if (auto it = claims.find(token); it != claims.end()) userClaims = it->second;
   userClaims.insert_or_assign(user, value);
   this->tokensAndBalances_.insert_or_assign(token, std::move(userClaims));
 }
