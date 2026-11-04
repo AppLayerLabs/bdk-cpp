@@ -32,6 +32,7 @@ See the LICENSE.txt file in the project root for more information.
 #include <fstream>     // For reading/writing config.toml in the forced-tables regression
 #include <sstream>     // For std::ostringstream in the forced-tables regression
 #include <fcntl.h>     // For open/O_APPEND in the disposable child process
+#include <stdlib.h>    // For setenv in the close-failure injection child
 #include <unistd.h>    // For dup2/close/_exit in the disposable child process
 
 #include "utils/utils.h" // For Utils::sha256 and Utils::getSignalName
@@ -3680,16 +3681,29 @@ TEST_CASE("Comet config rejection leaves preexisting files untouched", "[comet-c
 }
 
 // ---------------------------------------------------------------------------
-// Atomic config.toml replacement under an injected bounded write failure.
+// Atomic config.toml replacement under injected bounded write and close
+// failures and an abrupt process interruption.
 //
-// A seed run publishes a complete config.toml. A second run in a disposable
-// child process is bounded with RLIMIT_FSIZE so the config.toml write fails
-// after a fixed number of bytes. The unpatched baseline opens the destination
-// with truncation, so the prior complete document is destroyed and a partial
-// file remains. The fixed build stages the whole document in a same-directory
-// temporary file, so the bounded failure leaves config.toml byte-identical and
-// removes the temporary file. A final unbounded run proves the same home still
-// publishes a complete new config.toml for the pinned custom Comet.
+// A seed run publishes a complete config.toml. Bounded child runs then exercise
+// the publication path in disposable processes:
+//
+//   1. RLIMIT_FSIZE with SIGXFSZ ignored: the write of the staged document fails
+//      with EFBIG. The unpatched baseline truncates the destination before
+//      writing, so the prior complete document is destroyed and a partial file
+//      remains. The fixed build stages the whole document in a same-directory
+//      temporary file and removes it, leaving config.toml byte-identical.
+//   2. The test-only BDK_TEST_ONLY_COMET_CONFIG_CLOSE_FAILURE seam forces the
+//      close(2) of the staged file to be reported as failed after the write and
+//      fsync succeeded. The fixed build must remove the staging file and keep
+//      the prior config.toml byte-identical, proving the close-verification
+//      branch is not a no-op.
+//   3. RLIMIT_FSIZE with the default SIGXFSZ disposition: the kernel terminates
+//      the process in the middle of the staged write, so no cleanup code can
+//      run. The fixed build leaves only a stale ".bdk-tmp" staging file, never a
+//      partial destination; the baseline leaves a truncated config.toml.
+//
+// A normal run afterwards must remove the stale staging file and publish a
+// complete new config.toml.
 //
 // Socket-free: every run pauses at CONFIGURED and never starts CometBFT, RPC
 // or P2P listeners. This is a unit test and may run in parallel.
@@ -3764,53 +3778,67 @@ TEST_CASE(
   const std::size_t monikerBytes = 4u * 1024u * 1024u;
   REQUIRE(boundedLimit < monikerBytes);
 
-  // Bounded failure run in a disposable child process.
-  pid_t pid = fork();
-  REQUIRE(pid != -1);
-  if (pid == 0) {
-    // A write past RLIMIT_FSIZE must surface as a stream error, not as the
-    // default SIGXFSZ termination.
-    signal(SIGXFSZ, SIG_IGN);
-    struct rlimit limitSpec;
-    limitSpec.rlim_cur = static_cast<rlim_t>(boundedLimit);
-    limitSpec.rlim_max = static_cast<rlim_t>(boundedLimit);
-    if (setrlimit(RLIMIT_FSIZE, &limitSpec) != 0) _exit(4);
-    try {
-      json bigOverride = json::object();
-      bigOverride["moniker"] = std::string(monikerBytes, 'x');
-      CometListener listener;
-      Comet comet(&listener, "", options, bigOverride);
-      comet.setPauseState(CometState::CONFIGURED);
-      if (!comet.start()) _exit(5);
-      // Wait for the worker to either pause at CONFIGURED (the bounded write
-      // unexpectedly succeeded) or report a failure. Without this wait the
-      // child can call stop() before the worker enters the configuration
-      // step, which leaves config.toml untouched on both the fixed and the
-      // unfixed build and would let the regression pass on the baseline.
-      const std::string waitResult = comet.waitPauseState(20000);
-      if (waitResult.empty()) _exit(3);
-      // The injected failure must be the config.toml publication itself, not
-      // an earlier deterministic validation error: an earlier error would
-      // also leave the prior file untouched and would not distinguish the
-      // truncating baseline from the staged replacement.
-      if (waitResult.find("config.toml") == std::string::npos) _exit(6);
-      comet.stop();
-    } catch (const std::exception&) {
-      // An exception escaping the public calls is not the bounded write
-      // failure this oracle injects; report it as a setup failure instead of
-      // allowing the parent to mistake an untouched file for a safe failure.
-      _exit(7);
+  // Run the configuration phase in a disposable child. `ignoreSigxfsz` selects
+  // between a surfaced stream error (write failure) and an abrupt SIGXFSZ
+  // termination in the middle of the write. `injectCloseFailure` enables the
+  // test-only close-failure seam instead of an RLIMIT bound.
+  auto runBoundedChild = [&](bool ignoreSigxfsz, bool injectCloseFailure) {
+    pid_t pid = fork();
+    REQUIRE(pid != -1);
+    if (pid == 0) {
+      if (injectCloseFailure) {
+        if (setenv("BDK_TEST_ONLY_COMET_CONFIG_CLOSE_FAILURE", "1", 1) != 0) _exit(8);
+      } else {
+        if (ignoreSigxfsz) signal(SIGXFSZ, SIG_IGN);
+        struct rlimit limitSpec;
+        limitSpec.rlim_cur = static_cast<rlim_t>(boundedLimit);
+        limitSpec.rlim_max = static_cast<rlim_t>(boundedLimit);
+        if (setrlimit(RLIMIT_FSIZE, &limitSpec) != 0) _exit(4);
+      }
+      try {
+        json bigOverride = json::object();
+        bigOverride["moniker"] = std::string(monikerBytes, 'x');
+        CometListener listener;
+        Comet comet(&listener, "", options, bigOverride);
+        comet.setPauseState(CometState::CONFIGURED);
+        if (!comet.start()) _exit(5);
+        // Wait for the worker to either pause at CONFIGURED (the injected
+        // failure unexpectedly did not happen) or report a failure. Without
+        // this wait the child can call stop() before the worker enters the
+        // configuration step, which leaves config.toml untouched on both the
+        // fixed and the unfixed build and would let the regression pass on the
+        // baseline.
+        const std::string waitResult = comet.waitPauseState(20000);
+        if (waitResult.empty()) _exit(3);
+        // The injected failure must be the config.toml publication itself, not
+        // an earlier deterministic validation error: an earlier error would
+        // also leave the prior file untouched and would not distinguish the
+        // truncating baseline from the staged replacement.
+        if (waitResult.find("config.toml") == std::string::npos) _exit(6);
+        // The close-failure phase must surface through the close-verification
+        // branch, not through an earlier write/fsync error.
+        if (injectCloseFailure && waitResult.find("close") == std::string::npos) _exit(9);
+        comet.stop();
+      } catch (const std::exception&) {
+        // An exception escaping the public calls is not the bounded write
+        // failure this oracle injects; report it as a setup failure instead of
+        // allowing the parent to mistake an untouched file for a safe failure.
+        _exit(7);
+      }
+      _exit(0);
     }
-    _exit(0);
-  }
-  int status = 0;
-  REQUIRE(waitpid(pid, &status, 0) == pid);
-  REQUIRE(WIFEXITED(status));
-  REQUIRE(WEXITSTATUS(status) == 0);
+    int status = 0;
+    REQUIRE(waitpid(pid, &status, 0) == pid);
+    return status;
+  };
 
-  // The bounded failure must not have published a partial destination and must
-  // not leave the staging file behind. This is the oracle that fails on the
-  // truncating baseline, where config.toml is cut down to the byte limit.
+  // Phase 1: a bounded write failure surfaces as an error and the prior
+  // complete document survives untouched with no staging file left. This is the
+  // oracle that fails on the truncating baseline, where config.toml is cut down
+  // to the byte limit.
+  const int writeFailureStatus = runBoundedChild(true, false);
+  REQUIRE(WIFEXITED(writeFailureStatus));
+  REQUIRE(WEXITSTATUS(writeFailureStatus) == 0);
   REQUIRE(readFile(configTomlPath) == oldConfigContent);
   REQUIRE(fileSha256(configTomlPath) == oldConfigHash);
   REQUIRE(!std::filesystem::exists(tempPath));
@@ -3819,8 +3847,40 @@ TEST_CASE(
   REQUIRE(fileSha256(privValidatorKeyPath) == oldPrivValidatorKeyHash);
   REQUIRE(fileSha256(genesisPath) == oldGenesisHash);
 
-  // Positive phase: the same home and pinned custom Comet still publish a
-  // complete new config.toml, parsed back independently.
+  // Phase 2: the close-verification branch. The staged write and fsync succeed,
+  // then the close of the staging file is reported as failed. The fixed build
+  // must remove the staging file and leave the prior config.toml byte-identical;
+  // a close failure that was ignored would rename the staged file over the
+  // destination or leak the staging file.
+  const int closeFailureStatus = runBoundedChild(true, true);
+  REQUIRE(WIFEXITED(closeFailureStatus));
+  REQUIRE(WEXITSTATUS(closeFailureStatus) == 0);
+  REQUIRE(readFile(configTomlPath) == oldConfigContent);
+  REQUIRE(fileSha256(configTomlPath) == oldConfigHash);
+  REQUIRE(!std::filesystem::exists(tempPath));
+  REQUIRE(std::filesystem::status(configTomlPath).permissions() == priorPermissions);
+  REQUIRE(fileSha256(nodeKeyPath) == oldNodeKeyHash);
+  REQUIRE(fileSha256(privValidatorKeyPath) == oldPrivValidatorKeyHash);
+  REQUIRE(fileSha256(genesisPath) == oldGenesisHash);
+
+  // Phase 3: an abrupt SIGXFSZ termination in the middle of the write leaves
+  // the prior complete document untouched. A killed process cannot clean up,
+  // so the fixed build may leave a stale staging file behind, but never a
+  // partial destination.
+  const int interruptionStatus = runBoundedChild(false, false);
+  REQUIRE(WIFSIGNALED(interruptionStatus));
+  REQUIRE(WTERMSIG(interruptionStatus) == SIGXFSZ);
+  REQUIRE(readFile(configTomlPath) == oldConfigContent);
+  REQUIRE(fileSha256(configTomlPath) == oldConfigHash);
+  REQUIRE(std::filesystem::exists(tempPath));
+  REQUIRE(readFile(tempPath) != oldConfigContent);
+  REQUIRE(fileSha256(nodeKeyPath) == oldNodeKeyHash);
+  REQUIRE(fileSha256(privValidatorKeyPath) == oldPrivValidatorKeyHash);
+  REQUIRE(fileSha256(genesisPath) == oldGenesisHash);
+
+  // Phase 4: a later normal run removes the stale staging file left by the
+  // interrupted process and publishes a complete new config.toml, parsed back
+  // independently, while every other published file stays byte-identical.
   {
     CometListener listener;
     json successOverride = json::object();
@@ -3843,6 +3903,152 @@ TEST_CASE(
   REQUIRE(fileSha256(nodeKeyPath) == oldNodeKeyHash);
   REQUIRE(fileSha256(privValidatorKeyPath) == oldPrivValidatorKeyHash);
   REQUIRE(fileSha256(genesisPath) == oldGenesisHash);
+}
+
+// ---------------------------------------------------------------------------
+// The atomically replaced config.toml is accepted by the pinned CometBFT node,
+// and a restart with the same configuration keeps it byte-identical.
+//
+// A CONFIGURED-only run publishes a config.toml carrying a timeout_commit
+// override. A full pinned-node startup then consumes that already-published
+// file, reaches a finalized block, and a second startup from the same home
+// leaves the replaced bytes untouched. This closes the positive gap where an
+// atomic replacement was only proven to reach CONFIGURED.
+//
+// This is a CometBFT/network case: it starts the pinned node, RPC and P2P
+// listeners and must stay serialized.
+// ---------------------------------------------------------------------------
+TEST_CASE(
+  "Comet atomically replaced config.toml starts and restarts pinned node",
+  "[comet-config-atomic-replace-node]"
+) {
+  const std::string testDumpPath = SDKTestSuite::createTestDumpPath("CometConfigAtomicReplaceNode");
+  const int p2pPort = SDKTestSuite::getTestPort();
+  const int rpcPort = SDKTestSuite::getTestPort();
+
+  // CometBFT requires a valid hex app_hash once the node actually starts.
+  const std::string genesisAppHash =
+    "11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff";
+  // Empty key sentinels select the real disposable keys so the pinned node
+  // accepts the published key material.
+  const Options options = SDKTestSuite::getOptionsForTest(
+    testDumpPath, false, genesisAppHash, p2pPort, rpcPort, 0, 1, {}, 0, 1000, "1s", "0s", -1, {},
+    "", ""
+  );
+
+  const std::string configTomlPath = options.getRootPath() + "/comet/config/config.toml";
+
+  auto readFile = [](const std::string& path) {
+    std::ifstream in(path, std::ios::binary);
+    std::ostringstream out;
+    out << in.rdbuf();
+    return out.str();
+  };
+  auto hashFile = [&](const std::string& path) {
+    const std::string data = readFile(path);
+    return Utils::sha256(Bytes(data.begin(), data.end())).hex(false, false).get();
+  };
+
+  const json timeoutOverride = json::parse(R"JSON({"consensus": {"timeout_commit": "2s"}})JSON");
+
+  // Publish the replacement config.toml without starting CometBFT.
+  {
+    CometListener listener;
+    Comet comet(&listener, "", options, timeoutOverride);
+    comet.setPauseState(CometState::CONFIGURED);
+    REQUIRE(comet.start());
+    REQUIRE(comet.waitPauseState(20000) == "");
+    REQUIRE(comet.getState() == CometState::CONFIGURED);
+    comet.stop();
+    REQUIRE(comet.getState() == CometState::STOPPED);
+  }
+  const std::string replacedConfigContent = readFile(configTomlPath);
+  REQUIRE(!replacedConfigContent.empty());
+  {
+    toml::table published = toml::parse_file(configTomlPath);
+    toml::table* consensus = published["consensus"].as_table();
+    REQUIRE(consensus != nullptr);
+    REQUIRE(consensus->at("timeout_commit").value<std::string>().value_or("") == "2s");
+  }
+  const std::string replacedConfigHash = hashFile(configTomlPath);
+
+  struct AtomicRestartListener : public CometListener {
+    std::atomic<bool> gotInitChain{false};
+    std::atomic<uint64_t> finalizedHeight{0};
+    Bytes expectedAppHash;
+    void initChain(
+      const uint64_t genesisTime, const std::string& chainId, const Bytes& initialAppState, const uint64_t initialHeight,
+      const std::vector<CometValidatorUpdate>& initialValidators, Bytes& appHash
+    ) override
+    {
+      appHash = expectedAppHash;
+      gotInitChain = true;
+    }
+    void getCurrentState(uint64_t& height, Bytes& appHash, std::string& appSemVer, uint64_t& appVersion) override
+    {
+      height = finalizedHeight;
+      appHash = expectedAppHash;
+      appSemVer = "1.0.0";
+      appVersion = 0;
+    }
+    void incomingBlock(
+      std::unique_ptr<CometBlock> block, Bytes& appHash,
+      std::vector<CometExecTxResult>& txResults, std::vector<CometValidatorUpdate>& validatorUpdates
+    ) override
+    {
+      finalizedHeight = block->height;
+      appHash = expectedAppHash;
+      txResults.resize(block->txs.size());
+    }
+  };
+
+  auto runFullStartup = [&]() {
+    AtomicRestartListener listener;
+    listener.expectedAppHash = Hex::toBytes(genesisAppHash);
+    Comet comet(&listener, "", options, timeoutOverride);
+    comet.setPauseState(CometState::CONFIGURED);
+    REQUIRE(comet.start());
+    REQUIRE(comet.waitPauseState(20000) == "");
+    comet.setPauseState(CometState::STARTED_ABCI);
+    REQUIRE(comet.waitPauseState(20000) == "");
+    comet.setPauseState(CometState::STARTED_COMET);
+    REQUIRE(comet.waitPauseState(20000) == "");
+    comet.setPauseState(CometState::TESTED_COMET);
+    REQUIRE(comet.waitPauseState(20000) == "");
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+    while (listener.finalizedHeight < 1 && std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    REQUIRE(listener.gotInitChain);
+    REQUIRE(listener.finalizedHeight >= 1);
+    REQUIRE(comet.getStatus());
+    comet.stop();
+    REQUIRE(comet.getState() == CometState::STOPPED);
+  };
+
+  // First full startup consumes the replaced config.toml and the publication
+  // path leaves those exact bytes in place.
+  runFullStartup();
+  REQUIRE(hashFile(configTomlPath) == replacedConfigHash);
+  REQUIRE(readFile(configTomlPath) == replacedConfigContent);
+  {
+    toml::table published = toml::parse_file(configTomlPath);
+    toml::table* consensus = published["consensus"].as_table();
+    REQUIRE(consensus != nullptr);
+    REQUIRE(consensus->at("timeout_commit").value<std::string>().value_or("") == "2s");
+  }
+
+  // Restart from the same home: the pinned node accepts the replaced bytes
+  // again and the publication path leaves them byte-identical.
+  runFullStartup();
+  REQUIRE(hashFile(configTomlPath) == replacedConfigHash);
+  REQUIRE(readFile(configTomlPath) == replacedConfigContent);
+  {
+    toml::table published = toml::parse_file(configTomlPath);
+    toml::table* consensus = published["consensus"].as_table();
+    REQUIRE(consensus != nullptr);
+    REQUIRE(consensus->at("timeout_commit").value<std::string>().value_or("") == "2s");
+  }
 }
 
 // ---------------------------------------------------------------------------
