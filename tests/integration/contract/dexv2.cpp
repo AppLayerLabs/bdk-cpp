@@ -2776,5 +2776,1130 @@ namespace TDEXV2 {
       );
     }
   }
+
+  // ---------------------------------------------------------------------------
+  // Checked token settlement.
+  //
+  // The fixtures below deploy a token that answers balanceOf() with a constant
+  // 2000 and answers transfer()/transferFrom() with canonical true while moving
+  // nothing. It is a deterministic one-sided/failed settlement leg: a consumer
+  // that only decodes the boolean result accepts it, while a consumer that
+  // measures the actual debit and credit rejects it. Every rejection is asserted
+  // by reason (SHORT_TRANSFER) so a downstream incidental failure such as the
+  // pair K check or INSUFFICIENT_LIQUIDITY_MINTED cannot be mistaken for proof
+  // of checked settlement. Assertions are non-fatal CHECKs so a defective build
+  // reports every failed invariant instead of stopping at the first one.
+  // ---------------------------------------------------------------------------
+  namespace {
+    Bytes checkedSettlementInitCode(const Bytes& runtime) {
+      const uint8_t n = static_cast<uint8_t>(runtime.size());
+      Bytes code{0x60, n, 0x60, 0x0c, 0x60, 0x00, 0x39, 0x60, n, 0x60, 0x00, 0xf3};
+      code.insert(code.end(), runtime.begin(), runtime.end());
+      return code;
+    }
+
+    // balanceOf (calldata size 36) -> 2000; every other selector -> true (1).
+    Bytes checkedSettlementNoOpRuntime() {
+      return Bytes{
+        0x36, 0x60, 0x24, 0x14, 0x60, 0x11, 0x57,
+        0x60, 0x01, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3,
+        0x5b,
+        0x61, 0x07, 0xd0, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3
+      };
+    }
+
+    Address deployCheckedSettlementNoOpToken(SDKTestSuite& sdk) {
+      return sdk.deployBytecode(
+        checkedSettlementInitCode(checkedSettlementNoOpRuntime())
+      );
+    }
+
+    // Same constant balanceOf, but transfer()/transferFrom() re-enters the
+    // caller with the getReserves() view selector before returning canonical
+    // true. The reentrant view call succeeds, yet the token moves nothing; a
+    // consumer that only reads the boolean result still cannot notice that no
+    // value settled, so only the debit/credit measurement can reject it.
+    Address deployCheckedSettlementReentrantToken(SDKTestSuite& sdk) {
+      return sdk.deployBytecode(Hex::toBytes(
+        "0x6036600c60003960366000f3"
+        "36602414602a57630902f1ac60e01b60005260006000600460006000335af1"
+        "50600160005260206000f35b6107d060005260206000f3"
+      ));
+    }
+
+    // Same constant balanceOf and canonical true return, but the callback is a
+    // *state-changing* pair entry point (`sync()` selector 0xfff6cae9) rather
+    // than the read-only getReserves() view. The pair's reentrancy guard rejects
+    // the nested sync while the outer burn still holds the lock; the token
+    // ignores the failed call and reports success without moving value, so only
+    // the measured settlement delta can reject the leg.
+    Address deployCheckedSettlementReentrantSyncToken(SDKTestSuite& sdk) {
+      return sdk.deployBytecode(Hex::toBytes(
+        "0x6036600c60003960366000f3"
+        "36602414602a5763fff6cae960e01b60005260006000600460006000335af1"
+        "50600160005260206000f35b6107d060005260206000f3"
+      ));
+    }
+
+    uint256_t checkedSettlementDeadline() {
+      return std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::system_clock::now().time_since_epoch()
+      ).count() + 60000000;
+    }
+
+    Address checkedSettlementRecipient() {
+      return Address(bytes::hex("0x00000000000000000000000000000000000000aa"));
+    }
+
+    template <typename Fn>
+    void requireCheckedSettlementRejection(Fn action, const std::string& expected) {
+      bool rejected = false;
+      std::string message;
+      try {
+        action();
+      } catch (const std::exception& error) {
+        rejected = true;
+        message = error.what();
+      }
+      CAPTURE(message);
+      CHECK(rejected);
+      CHECK(message.find(expected) != std::string::npos);
+    }
+
+    struct CheckedSettlementMockPair {
+      Address mock;
+      Address other;
+      Address factory;
+      Address pair;
+      Address router;
+    };
+
+    // Builds a pair between the no-op token and a real ERC20 (or the native
+    // wrapper), seeds the real side so the pair has live reserves, then syncs.
+    // `donation` adds real-side excess so the baseline pair K check is satisfied
+    // even when the mock-side input leg moves nothing.
+    CheckedSettlementMockPair deployCheckedSettlementMockPair(
+      SDKTestSuite& sdk, bool otherIsWrapped,
+      const uint256_t& otherSeed, const uint256_t& donation
+    ) {
+      CheckedSettlementMockPair context;
+      context.mock = deployCheckedSettlementNoOpToken(sdk);
+      if (otherIsWrapped) {
+        context.other = sdk.deployContract<NativeWrapper>(
+          std::string("CheckedSettlementWrapped"), std::string("CSW"), uint8_t(18)
+        );
+      } else {
+        context.other = sdk.deployContract<ERC20>(
+          std::string("CheckedSettlementReal"), std::string("CSR"), uint8_t(18),
+          uint256_t("1000000")
+        );
+      }
+      context.factory = sdk.deployContract<DEXV2Factory>(Address());
+      context.router = sdk.deployContract<DEXV2Router02>(
+        context.factory, otherIsWrapped ? context.other : Address()
+      );
+      sdk.callFunction(context.factory, &DEXV2Factory::createPair, context.mock, context.other);
+      context.pair = sdk.callViewFunction(
+        context.factory, &DEXV2Factory::getPair, context.mock, context.other
+      );
+      if (otherIsWrapped) {
+        // deposit() takes no arguments, so the trailing uint256_t is the call
+        // value, not an encoded argument (value + zero-arg function overload).
+        // Fund the seed and the later donation so the donation transfer cannot
+        // underflow the wrapper owner balance during fixture setup.
+        sdk.callFunction(context.other, &NativeWrapper::deposit, otherSeed + donation);
+      }
+      if (otherSeed > uint256_t(0)) {
+        sdk.callFunction(context.other, &ERC20::transfer, context.pair, otherSeed);
+      }
+      sdk.callFunction(context.pair, &DEXV2Pair::sync);
+      if (donation > uint256_t(0)) {
+        sdk.callFunction(context.other, &ERC20::transfer, context.pair, donation);
+      }
+      return context;
+    }
+
+    void checkCheckedSettlementReserves(
+      SDKTestSuite& sdk, const Address& pair,
+      const uint256_t& expected0, const uint256_t& expected1
+    ) {
+      auto reserves = sdk.callViewFunction(pair, &DEXV2Pair::getReserves);
+      CHECK(std::get<0>(reserves) == expected0);
+      CHECK(std::get<1>(reserves) == expected1);
+    }
+
+    struct CheckedSettlementNativeFixture {
+      Address token;
+      Address wrapped;
+      Address factory;
+      Address router;
+      Address pair;
+      Address owner;
+      uint256_t deadline;
+    };
+
+    // Deploys a token/native pair through the router and seeds both sides with
+    // `seed`, so the pair holds `seed`/`seed` and the owner holds `seed - 1000`
+    // LP (the 1000 minimum is permanently locked).
+    CheckedSettlementNativeFixture deployCheckedSettlementNativeFixture(
+      SDKTestSuite& sdk, const std::string& prefix, const uint256_t& seed
+    ) {
+      CheckedSettlementNativeFixture fixture;
+      fixture.token = sdk.deployContract<ERC20>(
+        prefix + "Token", prefix + "TK", uint8_t(18), uint256_t("1000000")
+      );
+      fixture.wrapped = sdk.deployContract<NativeWrapper>(
+        prefix + "Wrapped", prefix + "WR", uint8_t(18)
+      );
+      fixture.factory = sdk.deployContract<DEXV2Factory>(Address());
+      fixture.router = sdk.deployContract<DEXV2Router02>(fixture.factory, fixture.wrapped);
+      fixture.owner = sdk.getChainOwnerAccount().address;
+      fixture.deadline = checkedSettlementDeadline();
+      sdk.callFunction(fixture.token, &ERC20::approve, fixture.router, uint256_t("1000000"));
+      sdk.callFunction(
+        fixture.factory, &DEXV2Factory::createPair, fixture.token, fixture.wrapped
+      );
+      fixture.pair = sdk.callViewFunction(
+        fixture.factory, &DEXV2Factory::getPair, fixture.token, fixture.wrapped
+      );
+      sdk.callFunction(
+        fixture.router, seed, &DEXV2Router02::addLiquidityNative,
+        fixture.token, seed, uint256_t(0), uint256_t(0), fixture.owner, fixture.deadline
+      );
+      return fixture;
+    }
+  }
+
+  TEST_CASE(
+    "DEXV2 pair burn rejects one-sided token settlement",
+    "[dexv2-checked-settlement]"
+  ) {
+    SECTION("burn with a no-op true token does not pay only the real side") {
+      SDKTestSuite sdk = SDKTestSuite::createNewEnvironment(
+        "testCheckedSettlementPairBurn"
+      );
+      Address mock = deployCheckedSettlementNoOpToken(sdk);
+      Address real = sdk.deployContract<ERC20>(
+        std::string("BurnReal"), std::string("BR"), uint8_t(18), uint256_t("1000000")
+      );
+      Address factory = sdk.deployContract<DEXV2Factory>(Address());
+      sdk.callFunction(factory, &DEXV2Factory::createPair, mock, real);
+      Address pair = sdk.callViewFunction(factory, &DEXV2Factory::getPair, mock, real);
+      sdk.callFunction(real, &ERC20::transfer, pair, uint256_t(2000));
+      sdk.callFunction(pair, &DEXV2Pair::mint, pair);
+      // mint() is state-changing, so observe the LP supply and the pair's own
+      // LP balance instead of decoding a return value the SDK does not expose.
+      CHECK(sdk.callViewFunction(pair, &ERC20::totalSupply) == uint256_t(2000));
+      uint256_t lpBefore = sdk.callViewFunction(pair, &ERC20::balanceOf, pair);
+      CHECK(lpBefore == uint256_t(1000));
+      Address recipient = checkedSettlementRecipient();
+      uint256_t realBefore = sdk.callViewFunction(real, &ERC20::balanceOf, recipient);
+      uint256_t mockBefore = sdk.callViewFunction(mock, &ERC20::balanceOf, recipient);
+
+      requireCheckedSettlementRejection([&]() {
+        sdk.callFunction(pair, &DEXV2Pair::burn, recipient);
+      }, "SHORT_TRANSFER");
+
+      // A failed token leg must not burn LP, pay the real side, or move the
+      // stored reserves. The mock side cannot deliver, so the whole burn must
+      // roll back.
+      CHECK(sdk.callViewFunction(pair, &ERC20::balanceOf, pair) == lpBefore);
+      CHECK(sdk.callViewFunction(real, &ERC20::balanceOf, recipient) == realBefore);
+      CHECK(sdk.callViewFunction(mock, &ERC20::balanceOf, recipient) == mockBefore);
+      checkCheckedSettlementReserves(sdk, pair, uint256_t(2000), uint256_t(2000));
+    }
+  }
+
+  TEST_CASE(
+    "DEXV2 pair swap rejects an undelivered output token",
+    "[dexv2-checked-settlement]"
+  ) {
+    SECTION("swap with a no-op true output token") {
+      SDKTestSuite sdk = SDKTestSuite::createNewEnvironment(
+        "testCheckedSettlementPairSwap"
+      );
+      Address mock = deployCheckedSettlementNoOpToken(sdk);
+      Address real = sdk.deployContract<ERC20>(
+        std::string("SwapReal"), std::string("SR"), uint8_t(18), uint256_t("1000000")
+      );
+      Address factory = sdk.deployContract<DEXV2Factory>(Address());
+      sdk.callFunction(factory, &DEXV2Factory::createPair, mock, real);
+      Address pair = sdk.callViewFunction(factory, &DEXV2Factory::getPair, mock, real);
+      sdk.callFunction(real, &ERC20::transfer, pair, uint256_t(2000));
+      sdk.callFunction(pair, &DEXV2Pair::sync);
+      // Real-side input so the baseline K check is satisfied by the real leg.
+      sdk.callFunction(real, &ERC20::transfer, pair, uint256_t(100));
+      Address token0 = sdk.callViewFunction(pair, &DEXV2Pair::token0);
+      bool mockIsToken0 = (token0 == mock);
+      Address recipient = checkedSettlementRecipient();
+      uint256_t mockBefore = sdk.callViewFunction(mock, &ERC20::balanceOf, recipient);
+
+      requireCheckedSettlementRejection([&]() {
+        if (mockIsToken0) {
+          sdk.callFunction(pair, &DEXV2Pair::swap, uint256_t(50), uint256_t(0), recipient);
+        } else {
+          sdk.callFunction(pair, &DEXV2Pair::swap, uint256_t(0), uint256_t(50), recipient);
+        }
+      }, "SHORT_TRANSFER");
+
+      CHECK(sdk.callViewFunction(mock, &ERC20::balanceOf, recipient) == mockBefore);
+      checkCheckedSettlementReserves(sdk, pair, uint256_t(2000), uint256_t(2000));
+    }
+  }
+
+  TEST_CASE(
+    "DEXV2 pair skim rejects an undelivered excess token",
+    "[dexv2-checked-settlement]"
+  ) {
+    SECTION("skim with a no-op true token does not silently succeed") {
+      SDKTestSuite sdk = SDKTestSuite::createNewEnvironment(
+        "testCheckedSettlementPairSkim"
+      );
+      Address realA = sdk.deployContract<ERC20>(
+        std::string("SkimA"), std::string("SKA"), uint8_t(18), uint256_t("1000000")
+      );
+      Address realB = sdk.deployContract<ERC20>(
+        std::string("SkimB"), std::string("SKB"), uint8_t(18), uint256_t("1000000")
+      );
+      Address pair = sdk.deployContract<DEXV2Pair>();
+      sdk.callFunction(pair, &DEXV2Pair::initialize, realA, realB);
+      Address token0 = sdk.callViewFunction(pair, &DEXV2Pair::token0);
+      Address token1 = sdk.callViewFunction(pair, &DEXV2Pair::token1);
+      sdk.callFunction(token0, &ERC20::transfer, pair, uint256_t(1000));
+      sdk.callFunction(token1, &ERC20::transfer, pair, uint256_t(1000));
+      sdk.callFunction(pair, &DEXV2Pair::sync);
+      Address mock0 = deployCheckedSettlementNoOpToken(sdk);
+      Address mock1 = deployCheckedSettlementNoOpToken(sdk);
+      // initialize() is callable by the pair's factory_, which is the chain
+      // owner for a standalone pair. Stored reserves stay at the real seed while
+      // both token calls now hit the constant-balance no-op contracts.
+      sdk.callFunction(pair, &DEXV2Pair::initialize, mock0, mock1);
+      Address mockToken0 = sdk.callViewFunction(pair, &DEXV2Pair::token0);
+      Address mockToken1 = sdk.callViewFunction(pair, &DEXV2Pair::token1);
+      // initialize() may store the two addresses in either order; both legs are
+      // the constant-balance no-op token, so assert membership rather than order.
+      CHECK((mockToken0 == mock0 || mockToken0 == mock1));
+      CHECK((mockToken1 == mock0 || mockToken1 == mock1));
+      CHECK(mockToken0 != mockToken1);
+      Address recipient = checkedSettlementRecipient();
+      uint256_t mock0Before = sdk.callViewFunction(mock0, &ERC20::balanceOf, recipient);
+      uint256_t mock1Before = sdk.callViewFunction(mock1, &ERC20::balanceOf, recipient);
+
+      requireCheckedSettlementRejection([&]() {
+        sdk.callFunction(pair, &DEXV2Pair::skim, recipient);
+      }, "SHORT_TRANSFER");
+
+      CHECK(sdk.callViewFunction(mock0, &ERC20::balanceOf, recipient) == mock0Before);
+      CHECK(sdk.callViewFunction(mock1, &ERC20::balanceOf, recipient) == mock1Before);
+      checkCheckedSettlementReserves(sdk, pair, uint256_t(1000), uint256_t(1000));
+    }
+  }
+
+  TEST_CASE(
+    "DEXV2 reserve guard is isolated from token failures",
+    "[dexv2-checked-settlement]"
+  ) {
+    SECTION("reserve guard rejects before any token leg is attempted") {
+      SDKTestSuite sdk = SDKTestSuite::createNewEnvironment(
+        "testCheckedSettlementReserveGuard"
+      );
+      OutputGuardContext context = deployOutputGuardPair(sdk, "ReserveGuard");
+      seedAndArmOutputGuardSentinels(sdk, context, uint256_t(1000), uint256_t(1000));
+      // The sentinels revert on any call. A swap that reached _safeTransfer
+      // would surface an EVM failure instead of the pair's own guard reason, so
+      // observing INSUFFICIENT_LIQUIDITY proves the reserve guard fired first.
+      requireOutputGuardSentinelRejection(
+        sdk, context.pair, uint256_t(1000), uint256_t(0),
+        uint256_t(1000), uint256_t(1000)
+      );
+    }
+  }
+
+  TEST_CASE(
+    "DEXV2 router rejects one-sided token settlement",
+    "[dexv2-checked-settlement]"
+  ) {
+    SECTION("addLiquidity rejects a token pull that moves nothing") {
+      SDKTestSuite sdk = SDKTestSuite::createNewEnvironment(
+        "testCheckedSettlementAddLiquidity"
+      );
+      Address tokenA = deployCheckedSettlementNoOpToken(sdk);
+      Address tokenB = deployCheckedSettlementNoOpToken(sdk);
+      Address factory = sdk.deployContract<DEXV2Factory>(Address());
+      Address router = sdk.deployContract<DEXV2Router02>(factory, Address());
+      Address owner = sdk.getChainOwnerAccount().address;
+      uint256_t deadline = checkedSettlementDeadline();
+      sdk.callFunction(factory, &DEXV2Factory::createPair, tokenA, tokenB);
+      Address pair = sdk.callViewFunction(factory, &DEXV2Factory::getPair, tokenA, tokenB);
+
+      requireCheckedSettlementRejection([&]() {
+        sdk.callFunction(router, &DEXV2Router02::addLiquidity,
+          tokenA, tokenB, uint256_t(2000), uint256_t(2000),
+          uint256_t(0), uint256_t(0), owner, deadline);
+      }, "SHORT_TRANSFER");
+
+      CHECK(sdk.callViewFunction(pair, &ERC20::balanceOf, owner) == uint256_t(0));
+      checkCheckedSettlementReserves(sdk, pair, uint256_t(0), uint256_t(0));
+    }
+
+    SECTION("addLiquidityNative rejects a token pull that moves nothing") {
+      SDKTestSuite sdk = SDKTestSuite::createNewEnvironment(
+        "testCheckedSettlementAddLiquidityNative"
+      );
+      Address mock = deployCheckedSettlementNoOpToken(sdk);
+      Address wrapped = sdk.deployContract<NativeWrapper>(
+        std::string("AddLiquidityWrapped"), std::string("ALW"), uint8_t(18)
+      );
+      Address factory = sdk.deployContract<DEXV2Factory>(Address());
+      Address router = sdk.deployContract<DEXV2Router02>(factory, wrapped);
+      Address owner = sdk.getChainOwnerAccount().address;
+      uint256_t deadline = checkedSettlementDeadline();
+      sdk.callFunction(factory, &DEXV2Factory::createPair, mock, wrapped);
+      Address pair = sdk.callViewFunction(factory, &DEXV2Factory::getPair, mock, wrapped);
+
+      requireCheckedSettlementRejection([&]() {
+        sdk.callFunction(router, uint256_t(2000), &DEXV2Router02::addLiquidityNative,
+          mock, uint256_t(2000), uint256_t(0), uint256_t(0), owner, deadline);
+      }, "SHORT_TRANSFER");
+
+      CHECK(sdk.callViewFunction(pair, &ERC20::balanceOf, owner) == uint256_t(0));
+      checkCheckedSettlementReserves(sdk, pair, uint256_t(0), uint256_t(0));
+    }
+
+    SECTION("removeLiquidity rejects an underlying burn that short-delivers") {
+      SDKTestSuite sdk = SDKTestSuite::createNewEnvironment(
+        "testCheckedSettlementRemoveLiquidity"
+      );
+      Address mock = deployCheckedSettlementNoOpToken(sdk);
+      Address real = sdk.deployContract<ERC20>(
+        std::string("RemoveReal"), std::string("RR"), uint8_t(18), uint256_t("1000000")
+      );
+      Address factory = sdk.deployContract<DEXV2Factory>(Address());
+      Address router = sdk.deployContract<DEXV2Router02>(factory, Address());
+      Address owner = sdk.getChainOwnerAccount().address;
+      uint256_t deadline = checkedSettlementDeadline();
+      sdk.callFunction(factory, &DEXV2Factory::createPair, mock, real);
+      Address pair = sdk.callViewFunction(factory, &DEXV2Factory::getPair, mock, real);
+      sdk.callFunction(real, &ERC20::transfer, pair, uint256_t(2000));
+      sdk.callFunction(pair, &DEXV2Pair::mint, owner);
+      uint256_t lp = sdk.callViewFunction(pair, &ERC20::balanceOf, owner);
+      CHECK(lp == uint256_t(1000));
+      sdk.callFunction(pair, &ERC20::approve, router, lp);
+      Address recipient = checkedSettlementRecipient();
+      uint256_t realBefore = sdk.callViewFunction(real, &ERC20::balanceOf, recipient);
+
+      requireCheckedSettlementRejection([&]() {
+        sdk.callFunction(router, &DEXV2Router02::removeLiquidity,
+          mock, real, lp, uint256_t(0), uint256_t(0), recipient, deadline);
+      }, "SHORT_TRANSFER");
+
+      CHECK(sdk.callViewFunction(pair, &ERC20::balanceOf, owner) == lp);
+      CHECK(sdk.callViewFunction(real, &ERC20::balanceOf, recipient) == realBefore);
+      checkCheckedSettlementReserves(sdk, pair, uint256_t(2000), uint256_t(2000));
+    }
+
+    SECTION("removeLiquidityNative rejects an underlying burn that short-delivers") {
+      SDKTestSuite sdk = SDKTestSuite::createNewEnvironment(
+        "testCheckedSettlementRemoveLiquidityNative"
+      );
+      Address mock = deployCheckedSettlementNoOpToken(sdk);
+      Address wrapped = sdk.deployContract<NativeWrapper>(
+        std::string("RemoveWrapped"), std::string("RMW"), uint8_t(18)
+      );
+      Address factory = sdk.deployContract<DEXV2Factory>(Address());
+      Address router = sdk.deployContract<DEXV2Router02>(factory, wrapped);
+      Address owner = sdk.getChainOwnerAccount().address;
+      uint256_t deadline = checkedSettlementDeadline();
+      sdk.callFunction(factory, &DEXV2Factory::createPair, mock, wrapped);
+      Address pair = sdk.callViewFunction(factory, &DEXV2Factory::getPair, mock, wrapped);
+      sdk.callFunction(wrapped, &NativeWrapper::deposit, uint256_t(2000));
+      sdk.callFunction(wrapped, &ERC20::transfer, pair, uint256_t(2000));
+      sdk.callFunction(pair, &DEXV2Pair::mint, owner);
+      uint256_t lp = sdk.callViewFunction(pair, &ERC20::balanceOf, owner);
+      CHECK(lp == uint256_t(1000));
+      sdk.callFunction(pair, &ERC20::approve, router, lp);
+      Address recipient = checkedSettlementRecipient();
+      uint256_t nativeBefore = sdk.getNativeBalance(recipient);
+
+      requireCheckedSettlementRejection([&]() {
+        sdk.callFunction(router, &DEXV2Router02::removeLiquidityNative,
+          mock, lp, uint256_t(0), uint256_t(0), recipient, deadline);
+      }, "SHORT_TRANSFER");
+
+      CHECK(sdk.callViewFunction(pair, &ERC20::balanceOf, owner) == lp);
+      CHECK(sdk.getNativeBalance(recipient) == nativeBefore);
+      checkCheckedSettlementReserves(sdk, pair, uint256_t(2000), uint256_t(2000));
+    }
+
+    SECTION("swapExactTokensForTokens rejects a failed input leg") {
+      SDKTestSuite sdk = SDKTestSuite::createNewEnvironment(
+        "testCheckedSettlementSwapExactTokensForTokens"
+      );
+      CheckedSettlementMockPair context = deployCheckedSettlementMockPair(
+        sdk, false, uint256_t(2000), uint256_t(100)
+      );
+      std::vector<Address> path = {context.mock, context.other};
+      Address recipient = checkedSettlementRecipient();
+      uint256_t recipientBefore = sdk.callViewFunction(
+        context.other, &ERC20::balanceOf, recipient
+      );
+
+      requireCheckedSettlementRejection([&]() {
+        sdk.callFunction(context.router, &DEXV2Router02::swapExactTokensForTokens,
+          uint256_t(100), uint256_t(0), path, recipient, checkedSettlementDeadline());
+      }, "SHORT_TRANSFER");
+
+      CHECK(sdk.callViewFunction(context.other, &ERC20::balanceOf, recipient) == recipientBefore);
+      checkCheckedSettlementReserves(sdk, context.pair, uint256_t(2000), uint256_t(2000));
+    }
+
+    SECTION("swapExactTokensForTokens rejects a failed output leg") {
+      SDKTestSuite sdk = SDKTestSuite::createNewEnvironment(
+        "testCheckedSettlementSwapExactTokensForTokensOutput"
+      );
+      CheckedSettlementMockPair context = deployCheckedSettlementMockPair(
+        sdk, false, uint256_t(2000), uint256_t(0)
+      );
+      std::vector<Address> path = {context.other, context.mock};
+      Address recipient = checkedSettlementRecipient();
+      Address owner = sdk.getChainOwnerAccount().address;
+      sdk.callFunction(context.other, &ERC20::approve, context.router, uint256_t(1000));
+      uint256_t ownerBefore = sdk.callViewFunction(context.other, &ERC20::balanceOf, owner);
+
+      requireCheckedSettlementRejection([&]() {
+        sdk.callFunction(context.router, &DEXV2Router02::swapExactTokensForTokens,
+          uint256_t(100), uint256_t(0), path, recipient, checkedSettlementDeadline());
+      }, "SHORT_TRANSFER");
+
+      // The failed output leg rolled the whole call back: the real input token
+      // was not spent and the stored reserves were not rewritten.
+      CHECK(sdk.callViewFunction(context.other, &ERC20::balanceOf, owner) == ownerBefore);
+      checkCheckedSettlementReserves(sdk, context.pair, uint256_t(2000), uint256_t(2000));
+    }
+
+    SECTION("swapTokensForExactTokens rejects a failed output leg") {
+      SDKTestSuite sdk = SDKTestSuite::createNewEnvironment(
+        "testCheckedSettlementSwapTokensForExactTokensOutput"
+      );
+      CheckedSettlementMockPair context = deployCheckedSettlementMockPair(
+        sdk, false, uint256_t(2000), uint256_t(0)
+      );
+      std::vector<Address> path = {context.other, context.mock};
+      Address recipient = checkedSettlementRecipient();
+      Address owner = sdk.getChainOwnerAccount().address;
+      sdk.callFunction(context.other, &ERC20::approve, context.router, uint256_t(1000));
+      uint256_t ownerBefore = sdk.callViewFunction(context.other, &ERC20::balanceOf, owner);
+
+      requireCheckedSettlementRejection([&]() {
+        sdk.callFunction(context.router, &DEXV2Router02::swapTokensForExactTokens,
+          uint256_t(90), uint256_t(1000), path, recipient, checkedSettlementDeadline());
+      }, "SHORT_TRANSFER");
+
+      CHECK(sdk.callViewFunction(context.other, &ERC20::balanceOf, owner) == ownerBefore);
+      checkCheckedSettlementReserves(sdk, context.pair, uint256_t(2000), uint256_t(2000));
+    }
+
+    SECTION("swapTokensForExactTokens rejects a failed input leg") {
+      SDKTestSuite sdk = SDKTestSuite::createNewEnvironment(
+        "testCheckedSettlementSwapTokensForExactTokens"
+      );
+      CheckedSettlementMockPair context = deployCheckedSettlementMockPair(
+        sdk, false, uint256_t(2000), uint256_t(100)
+      );
+      std::vector<Address> path = {context.mock, context.other};
+      Address recipient = checkedSettlementRecipient();
+      uint256_t recipientBefore = sdk.callViewFunction(
+        context.other, &ERC20::balanceOf, recipient
+      );
+
+      requireCheckedSettlementRejection([&]() {
+        sdk.callFunction(context.router, &DEXV2Router02::swapTokensForExactTokens,
+          uint256_t(90), uint256_t(1000), path, recipient, checkedSettlementDeadline());
+      }, "SHORT_TRANSFER");
+
+      CHECK(sdk.callViewFunction(context.other, &ERC20::balanceOf, recipient) == recipientBefore);
+      checkCheckedSettlementReserves(sdk, context.pair, uint256_t(2000), uint256_t(2000));
+    }
+
+    SECTION("swapExactTokensForNative rejects a failed input leg") {
+      SDKTestSuite sdk = SDKTestSuite::createNewEnvironment(
+        "testCheckedSettlementSwapExactTokensForNative"
+      );
+      CheckedSettlementMockPair context = deployCheckedSettlementMockPair(
+        sdk, true, uint256_t(2000), uint256_t(100)
+      );
+      std::vector<Address> path = {context.mock, context.other};
+      Address recipient = checkedSettlementRecipient();
+      uint256_t nativeBefore = sdk.getNativeBalance(recipient);
+
+      requireCheckedSettlementRejection([&]() {
+        sdk.callFunction(context.router, &DEXV2Router02::swapExactTokensForNative,
+          uint256_t(100), uint256_t(0), path, recipient, checkedSettlementDeadline());
+      }, "SHORT_TRANSFER");
+
+      CHECK(sdk.getNativeBalance(recipient) == nativeBefore);
+      checkCheckedSettlementReserves(sdk, context.pair, uint256_t(2000), uint256_t(2000));
+    }
+
+    SECTION("swapTokensForExactNative rejects a failed input leg") {
+      SDKTestSuite sdk = SDKTestSuite::createNewEnvironment(
+        "testCheckedSettlementSwapTokensForExactNative"
+      );
+      CheckedSettlementMockPair context = deployCheckedSettlementMockPair(
+        sdk, true, uint256_t(2000), uint256_t(100)
+      );
+      std::vector<Address> path = {context.mock, context.other};
+      Address recipient = checkedSettlementRecipient();
+      uint256_t nativeBefore = sdk.getNativeBalance(recipient);
+
+      requireCheckedSettlementRejection([&]() {
+        sdk.callFunction(context.router, &DEXV2Router02::swapTokensForExactNative,
+          uint256_t(90), uint256_t(1000), path, recipient, checkedSettlementDeadline());
+      }, "SHORT_TRANSFER");
+
+      CHECK(sdk.getNativeBalance(recipient) == nativeBefore);
+      checkCheckedSettlementReserves(sdk, context.pair, uint256_t(2000), uint256_t(2000));
+    }
+
+    SECTION("swapExactNativeForTokens rejects an undelivered output leg") {
+      SDKTestSuite sdk = SDKTestSuite::createNewEnvironment(
+        "testCheckedSettlementSwapExactNativeForTokens"
+      );
+      CheckedSettlementMockPair context = deployCheckedSettlementMockPair(
+        sdk, true, uint256_t(2000), uint256_t(0)
+      );
+      std::vector<Address> path = {context.other, context.mock};
+      Address recipient = checkedSettlementRecipient();
+      uint256_t mockBefore = sdk.callViewFunction(context.mock, &ERC20::balanceOf, recipient);
+
+      requireCheckedSettlementRejection([&]() {
+        sdk.callFunction(context.router, uint256_t(100),
+          &DEXV2Router02::swapExactNativeForTokens,
+          uint256_t(0), path, recipient, checkedSettlementDeadline());
+      }, "SHORT_TRANSFER");
+
+      CHECK(sdk.callViewFunction(context.mock, &ERC20::balanceOf, recipient) == mockBefore);
+      checkCheckedSettlementReserves(sdk, context.pair, uint256_t(2000), uint256_t(2000));
+    }
+
+    SECTION("swapNativeForExactTokens rejects an undelivered output leg") {
+      SDKTestSuite sdk = SDKTestSuite::createNewEnvironment(
+        "testCheckedSettlementSwapNativeForExactTokens"
+      );
+      CheckedSettlementMockPair context = deployCheckedSettlementMockPair(
+        sdk, true, uint256_t(2000), uint256_t(0)
+      );
+      std::vector<Address> path = {context.other, context.mock};
+      Address recipient = checkedSettlementRecipient();
+      uint256_t mockBefore = sdk.callViewFunction(context.mock, &ERC20::balanceOf, recipient);
+
+      requireCheckedSettlementRejection([&]() {
+        sdk.callFunction(context.router, uint256_t(1000),
+          &DEXV2Router02::swapNativeForExactTokens,
+          uint256_t(90), uint256_t(1000), path, recipient, checkedSettlementDeadline());
+      }, "SHORT_TRANSFER");
+
+      CHECK(sdk.callViewFunction(context.mock, &ERC20::balanceOf, recipient) == mockBefore);
+      checkCheckedSettlementReserves(sdk, context.pair, uint256_t(2000), uint256_t(2000));
+    }
+  }
+
+  TEST_CASE(
+    "DEXV2 checked settlement blocks reentrant short delivery",
+    "[dexv2-checked-settlement]"
+  ) {
+    SECTION("burn with a reentrant no-op token rejects without effects") {
+      SDKTestSuite sdk = SDKTestSuite::createNewEnvironment(
+        "testCheckedSettlementReentrantBurn"
+      );
+      Address reentrant = deployCheckedSettlementReentrantToken(sdk);
+      Address real = sdk.deployContract<ERC20>(
+        std::string("ReentrantReal"), std::string("RER"), uint8_t(18), uint256_t("1000000")
+      );
+      Address factory = sdk.deployContract<DEXV2Factory>(Address());
+      sdk.callFunction(factory, &DEXV2Factory::createPair, reentrant, real);
+      Address pair = sdk.callViewFunction(factory, &DEXV2Factory::getPair, reentrant, real);
+      sdk.callFunction(real, &ERC20::transfer, pair, uint256_t(2000));
+      sdk.callFunction(pair, &DEXV2Pair::mint, pair);
+      uint256_t lpBefore = sdk.callViewFunction(pair, &ERC20::balanceOf, pair);
+      Address recipient = checkedSettlementRecipient();
+      uint256_t realBefore = sdk.callViewFunction(real, &ERC20::balanceOf, recipient);
+
+      // The token re-enters the pair with the getReserves() view selector during
+      // transfer. That callback succeeds, but the token ignores it and still
+      // moves nothing. Only the debit/credit measurement can tell that nothing
+      // settled.
+      requireCheckedSettlementRejection([&]() {
+        sdk.callFunction(pair, &DEXV2Pair::burn, recipient);
+      }, "SHORT_TRANSFER");
+
+      CHECK(sdk.callViewFunction(pair, &ERC20::balanceOf, pair) == lpBefore);
+      CHECK(sdk.callViewFunction(real, &ERC20::balanceOf, recipient) == realBefore);
+      checkCheckedSettlementReserves(sdk, pair, uint256_t(2000), uint256_t(2000));
+    }
+
+    SECTION("burn with a state-changing reentrant no-op token rejects without effects") {
+      SDKTestSuite sdk = SDKTestSuite::createNewEnvironment(
+        "testCheckedSettlementReentrantSyncBurn"
+      );
+      Address reentrant = deployCheckedSettlementReentrantSyncToken(sdk);
+      Address real = sdk.deployContract<ERC20>(
+        std::string("ReentrantSyncReal"), std::string("RSR"), uint8_t(18),
+        uint256_t("1000000")
+      );
+      Address factory = sdk.deployContract<DEXV2Factory>(Address());
+      sdk.callFunction(factory, &DEXV2Factory::createPair, reentrant, real);
+      Address pair = sdk.callViewFunction(factory, &DEXV2Factory::getPair, reentrant, real);
+      sdk.callFunction(real, &ERC20::transfer, pair, uint256_t(2000));
+      sdk.callFunction(pair, &DEXV2Pair::mint, pair);
+      uint256_t lpBefore = sdk.callViewFunction(pair, &ERC20::balanceOf, pair);
+      Address recipient = checkedSettlementRecipient();
+      uint256_t realBefore = sdk.callViewFunction(real, &ERC20::balanceOf, recipient);
+
+      // The token re-enters the pair through the state-changing sync() entry
+      // point while burn() holds the pair lock. The nested sync is rejected by
+      // the pair reentrancy guard, but the token swallows that failure and
+      // returns canonical true without moving value. The dispatcher records
+      // the nested C++ revert and surfaces the outer burn as a generic revert
+      // message, so the exact SHORT_TRANSFER reason is masked here; the
+      // read-only reentrant case above still asserts that reason. This section
+      // therefore asserts the observable outcome: the burn is rejected and no
+      // LP, token or reserve state changes.
+      bool rejected = false;
+      std::string message;
+      try {
+        sdk.callFunction(pair, &DEXV2Pair::burn, recipient);
+      } catch (const std::exception& error) {
+        rejected = true;
+        message = error.what();
+      }
+      CAPTURE(message);
+      CHECK(rejected);
+
+      CHECK(sdk.callViewFunction(pair, &ERC20::balanceOf, pair) == lpBefore);
+      CHECK(sdk.callViewFunction(real, &ERC20::balanceOf, recipient) == realBefore);
+      checkCheckedSettlementReserves(sdk, pair, uint256_t(2000), uint256_t(2000));
+    }
+  }
+
+  TEST_CASE(
+    "DEXV2 checked settlement positive controls",
+    "[dexv2-checked-settlement]"
+  ) {
+    SECTION("pair burn, swap and skim deliver exactly and conserve reserves") {
+      SDKTestSuite sdk = SDKTestSuite::createNewEnvironment(
+        "testCheckedSettlementPairPositive"
+      );
+      Address tokenA = sdk.deployContract<ERC20>(
+        std::string("PosA"), std::string("PSA"), uint8_t(18), uint256_t("1000000")
+      );
+      Address tokenB = sdk.deployContract<ERC20>(
+        std::string("PosB"), std::string("PSB"), uint8_t(18), uint256_t("1000000")
+      );
+      Address factory = sdk.deployContract<DEXV2Factory>(Address());
+      sdk.callFunction(factory, &DEXV2Factory::createPair, tokenA, tokenB);
+      Address pair = sdk.callViewFunction(factory, &DEXV2Factory::getPair, tokenA, tokenB);
+      sdk.callFunction(tokenA, &ERC20::transfer, pair, uint256_t(10000));
+      sdk.callFunction(tokenB, &ERC20::transfer, pair, uint256_t(10000));
+      sdk.callFunction(pair, &DEXV2Pair::mint, pair);
+      // sqrt(10000 * 10000) = 10000, minus the permanently locked 1000.
+      CHECK(sdk.callViewFunction(pair, &ERC20::totalSupply) == uint256_t(10000));
+      CHECK(sdk.callViewFunction(pair, &ERC20::balanceOf, pair) == uint256_t(9000));
+      checkCheckedSettlementReserves(sdk, pair, uint256_t(10000), uint256_t(10000));
+
+      Address burnRecipient = checkedSettlementRecipient();
+      sdk.callFunction(pair, &DEXV2Pair::burn, burnRecipient);
+      // The burn must deliver exactly the measured share to the recipient and
+      // leave the pair holding exactly the remainder.
+      CHECK(sdk.callViewFunction(tokenA, &ERC20::balanceOf, burnRecipient) == uint256_t(9000));
+      CHECK(sdk.callViewFunction(tokenB, &ERC20::balanceOf, burnRecipient) == uint256_t(9000));
+      CHECK(sdk.callViewFunction(pair, &ERC20::balanceOf, pair) == uint256_t(0));
+      CHECK(sdk.callViewFunction(tokenA, &ERC20::balanceOf, pair) == uint256_t(1000));
+      CHECK(sdk.callViewFunction(tokenB, &ERC20::balanceOf, pair) == uint256_t(1000));
+      checkCheckedSettlementReserves(sdk, pair, uint256_t(1000), uint256_t(1000));
+
+      Address token0 = sdk.callViewFunction(pair, &DEXV2Pair::token0);
+      Address token1 = sdk.callViewFunction(pair, &DEXV2Pair::token1);
+      sdk.callFunction(token0, &ERC20::transfer, pair, uint256_t(1000));
+      Address swapRecipient = Address(bytes::hex("0x00000000000000000000000000000000000000bb"));
+      sdk.callFunction(pair, &DEXV2Pair::swap, uint256_t(0), uint256_t(400), swapRecipient);
+      CHECK(sdk.callViewFunction(token1, &ERC20::balanceOf, swapRecipient) == uint256_t(400));
+      checkCheckedSettlementReserves(sdk, pair, uint256_t(2000), uint256_t(600));
+
+      Address skimRecipient = Address(bytes::hex("0x00000000000000000000000000000000000000cc"));
+      sdk.callFunction(token0, &ERC20::transfer, pair, uint256_t(50));
+      sdk.callFunction(pair, &DEXV2Pair::skim, skimRecipient);
+      CHECK(sdk.callViewFunction(token0, &ERC20::balanceOf, skimRecipient) == uint256_t(50));
+      checkCheckedSettlementReserves(sdk, pair, uint256_t(2000), uint256_t(600));
+    }
+
+    SECTION("router addLiquidity, removeLiquidity and swap deliver exact amounts") {
+      SDKTestSuite sdk = SDKTestSuite::createNewEnvironment(
+        "testCheckedSettlementRouterPositive"
+      );
+      Address tokenA = sdk.deployContract<ERC20>(
+        std::string("RouterPosA"), std::string("RPA"), uint8_t(18), uint256_t("1000000")
+      );
+      Address tokenB = sdk.deployContract<ERC20>(
+        std::string("RouterPosB"), std::string("RPB"), uint8_t(18), uint256_t("1000000")
+      );
+      Address factory = sdk.deployContract<DEXV2Factory>(Address());
+      Address router = sdk.deployContract<DEXV2Router02>(factory, Address());
+      Address owner = sdk.getChainOwnerAccount().address;
+      uint256_t deadline = checkedSettlementDeadline();
+      sdk.callFunction(tokenA, &ERC20::approve, router, uint256_t("1000000"));
+      sdk.callFunction(tokenB, &ERC20::approve, router, uint256_t("1000000"));
+
+      sdk.callFunction(
+        router, &DEXV2Router02::addLiquidity,
+        tokenA, tokenB, uint256_t(10000), uint256_t(10000),
+        uint256_t(0), uint256_t(0), owner, deadline
+      );
+      Address pair = sdk.callViewFunction(factory, &DEXV2Factory::getPair, tokenA, tokenB);
+      checkCheckedSettlementReserves(sdk, pair, uint256_t(10000), uint256_t(10000));
+      CHECK(sdk.callViewFunction(tokenA, &ERC20::balanceOf, owner) == uint256_t(990000));
+      CHECK(sdk.callViewFunction(tokenB, &ERC20::balanceOf, owner) == uint256_t(990000));
+      CHECK(sdk.callViewFunction(pair, &ERC20::balanceOf, owner) == uint256_t(9000));
+
+      uint256_t lp = sdk.callViewFunction(pair, &ERC20::balanceOf, owner);
+      sdk.callFunction(pair, &ERC20::approve, router, lp);
+      sdk.callFunction(
+        router, &DEXV2Router02::removeLiquidity,
+        tokenA, tokenB, lp, uint256_t(0), uint256_t(0), owner, deadline
+      );
+      CHECK(sdk.callViewFunction(tokenA, &ERC20::balanceOf, owner) == uint256_t(999000));
+      CHECK(sdk.callViewFunction(tokenB, &ERC20::balanceOf, owner) == uint256_t(999000));
+      CHECK(sdk.callViewFunction(pair, &ERC20::balanceOf, owner) == uint256_t(0));
+      checkCheckedSettlementReserves(sdk, pair, uint256_t(1000), uint256_t(1000));
+
+      // Re-seed to 10000/10000 and swap an exact input for an exact output.
+      sdk.callFunction(tokenA, &ERC20::transfer, pair, uint256_t(9000));
+      sdk.callFunction(tokenB, &ERC20::transfer, pair, uint256_t(9000));
+      sdk.callFunction(pair, &DEXV2Pair::sync);
+      checkCheckedSettlementReserves(sdk, pair, uint256_t(10000), uint256_t(10000));
+      Address token0 = sdk.callViewFunction(pair, &DEXV2Pair::token0);
+      Address token1 = sdk.callViewFunction(pair, &DEXV2Pair::token1);
+      Address swapRecipient = Address(bytes::hex("0x00000000000000000000000000000000000000dd"));
+      std::vector<Address> path = {token0, token1};
+      sdk.callFunction(token0, &ERC20::approve, router, uint256_t(1000));
+      uint256_t recipientBefore = sdk.callViewFunction(token1, &ERC20::balanceOf, swapRecipient);
+      uint256_t inputBefore = sdk.callViewFunction(token0, &ERC20::balanceOf, owner);
+      sdk.callFunction(
+        router, &DEXV2Router02::swapExactTokensForTokens,
+        uint256_t(1000), uint256_t(0), path, swapRecipient, deadline
+      );
+      const uint256_t delivered = sdk.callViewFunction(
+        token1, &ERC20::balanceOf, swapRecipient
+      ) - recipientBefore;
+      CHECK(delivered > uint256_t(0));
+      CHECK(sdk.callViewFunction(token0, &ERC20::balanceOf, owner) == inputBefore - uint256_t(1000));
+      checkCheckedSettlementReserves(
+        sdk, pair, uint256_t(11000), uint256_t(10000) - delivered
+      );
+    }
+  }
+
+  TEST_CASE(
+    "DEXV2 checked settlement native-family positive controls",
+    "[dexv2-checked-settlement]"
+  ) {
+    SECTION("removeLiquidityNative pays the caller-supplied recipient both legs") {
+      SDKTestSuite sdk = SDKTestSuite::createNewEnvironment(
+        "testCheckedSettlementNativeRemovePositive"
+      );
+      CheckedSettlementNativeFixture fixture = deployCheckedSettlementNativeFixture(
+        sdk, "NativeRemove", uint256_t(10000)
+      );
+      checkCheckedSettlementReserves(
+        sdk, fixture.pair, uint256_t(10000), uint256_t(10000)
+      );
+      uint256_t lp = sdk.callViewFunction(fixture.pair, &ERC20::balanceOf, fixture.owner);
+      CHECK(lp == uint256_t(9000));
+      sdk.callFunction(fixture.pair, &ERC20::approve, fixture.router, lp);
+      Address recipient = checkedSettlementRecipient();
+      uint256_t tokenBefore = sdk.callViewFunction(fixture.token, &ERC20::balanceOf, recipient);
+      uint256_t nativeBefore = sdk.getNativeBalance(recipient);
+      sdk.callFunction(
+        fixture.router, &DEXV2Router02::removeLiquidityNative,
+        fixture.token, lp, uint256_t(0), uint256_t(0), recipient, fixture.deadline
+      );
+      // Both halves go to the caller-supplied `to`, not to the caller. Before
+      // the recipient fix the native half was paid to getCaller(), so the
+      // native delta assertion below is the regression check for that defect.
+      CHECK(sdk.callViewFunction(fixture.token, &ERC20::balanceOf, recipient)
+        == tokenBefore + uint256_t(9000));
+      CHECK(sdk.getNativeBalance(recipient) == nativeBefore + uint256_t(9000));
+      CHECK(sdk.callViewFunction(fixture.pair, &ERC20::balanceOf, fixture.owner)
+        == uint256_t(0));
+      checkCheckedSettlementReserves(
+        sdk, fixture.pair, uint256_t(1000), uint256_t(1000)
+      );
+    }
+
+    SECTION("swapExactNativeForTokens delivers the measured output to the recipient") {
+      SDKTestSuite sdk = SDKTestSuite::createNewEnvironment(
+        "testCheckedSettlementSwapExactNativePositive"
+      );
+      CheckedSettlementNativeFixture fixture = deployCheckedSettlementNativeFixture(
+        sdk, "SwapExactNative", uint256_t(10000)
+      );
+      Address recipient = checkedSettlementRecipient();
+      std::vector<Address> path = {fixture.wrapped, fixture.token};
+      uint256_t tokenBefore = sdk.callViewFunction(fixture.token, &ERC20::balanceOf, recipient);
+      uint256_t ownerTokenBefore = sdk.callViewFunction(
+        fixture.token, &ERC20::balanceOf, fixture.owner
+      );
+      sdk.callFunction(
+        fixture.router, uint256_t(1000), &DEXV2Router02::swapExactNativeForTokens,
+        uint256_t(0), path, recipient, fixture.deadline
+      );
+      uint256_t delivered = sdk.callViewFunction(
+        fixture.token, &ERC20::balanceOf, recipient
+      ) - tokenBefore;
+      CHECK(delivered > uint256_t(0));
+      // The output went to `to`, not to the caller.
+      CHECK(sdk.callViewFunction(fixture.token, &ERC20::balanceOf, fixture.owner)
+        == ownerTokenBefore);
+      CHECK(sdk.callViewFunction(fixture.wrapped, &ERC20::balanceOf, fixture.pair)
+        == uint256_t(11000));
+      CHECK(sdk.callViewFunction(fixture.token, &ERC20::balanceOf, fixture.pair)
+        == uint256_t(10000) - delivered);
+    }
+
+    SECTION("swapTokensForExactNative delivers exactly the requested native") {
+      SDKTestSuite sdk = SDKTestSuite::createNewEnvironment(
+        "testCheckedSettlementSwapTokensForExactNativePositive"
+      );
+      CheckedSettlementNativeFixture fixture = deployCheckedSettlementNativeFixture(
+        sdk, "SwapExactNativeOut", uint256_t(10000)
+      );
+      Address recipient = checkedSettlementRecipient();
+      std::vector<Address> path = {fixture.token, fixture.wrapped};
+      uint256_t nativeBefore = sdk.getNativeBalance(recipient);
+      uint256_t ownerTokenBefore = sdk.callViewFunction(
+        fixture.token, &ERC20::balanceOf, fixture.owner
+      );
+      sdk.callFunction(
+        fixture.router, &DEXV2Router02::swapTokensForExactNative,
+        uint256_t(1000), uint256_t(10000), path, recipient, fixture.deadline
+      );
+      CHECK(sdk.getNativeBalance(recipient) == nativeBefore + uint256_t(1000));
+      uint256_t spent = ownerTokenBefore - sdk.callViewFunction(
+        fixture.token, &ERC20::balanceOf, fixture.owner
+      );
+      CHECK(spent > uint256_t(0));
+      CHECK(spent <= uint256_t(10000));
+      CHECK(sdk.callViewFunction(fixture.wrapped, &ERC20::balanceOf, fixture.pair)
+        == uint256_t(9000));
+      CHECK(sdk.callViewFunction(fixture.token, &ERC20::balanceOf, fixture.pair)
+        == uint256_t(10000) + spent);
+    }
+
+    SECTION("swapExactTokensForNative delivers the measured native to the recipient") {
+      SDKTestSuite sdk = SDKTestSuite::createNewEnvironment(
+        "testCheckedSettlementSwapExactTokensForNativePositive"
+      );
+      CheckedSettlementNativeFixture fixture = deployCheckedSettlementNativeFixture(
+        sdk, "SwapExactNativeOut", uint256_t(10000)
+      );
+      Address recipient = checkedSettlementRecipient();
+      std::vector<Address> path = {fixture.token, fixture.wrapped};
+      uint256_t nativeBefore = sdk.getNativeBalance(recipient);
+      uint256_t ownerTokenBefore = sdk.callViewFunction(
+        fixture.token, &ERC20::balanceOf, fixture.owner
+      );
+      sdk.callFunction(
+        fixture.router, &DEXV2Router02::swapExactTokensForNative,
+        uint256_t(1000), uint256_t(0), path, recipient, fixture.deadline
+      );
+      uint256_t received = sdk.getNativeBalance(recipient) - nativeBefore;
+      CHECK(received > uint256_t(0));
+      CHECK(sdk.callViewFunction(fixture.token, &ERC20::balanceOf, fixture.owner)
+        == ownerTokenBefore - uint256_t(1000));
+      CHECK(sdk.callViewFunction(fixture.wrapped, &ERC20::balanceOf, fixture.pair)
+        == uint256_t(10000) - received);
+      CHECK(sdk.callViewFunction(fixture.token, &ERC20::balanceOf, fixture.pair)
+        == uint256_t(11000));
+    }
+
+    SECTION("swapNativeForExactTokens delivers exactly the requested tokens") {
+      SDKTestSuite sdk = SDKTestSuite::createNewEnvironment(
+        "testCheckedSettlementSwapNativeForExactPositive"
+      );
+      CheckedSettlementNativeFixture fixture = deployCheckedSettlementNativeFixture(
+        sdk, "SwapNativeExact", uint256_t(10000)
+      );
+      Address recipient = checkedSettlementRecipient();
+      std::vector<Address> path = {fixture.wrapped, fixture.token};
+      uint256_t tokenBefore = sdk.callViewFunction(fixture.token, &ERC20::balanceOf, recipient);
+      uint256_t ownerTokenBefore = sdk.callViewFunction(
+        fixture.token, &ERC20::balanceOf, fixture.owner
+      );
+      sdk.callFunction(
+        fixture.router, uint256_t(10000), &DEXV2Router02::swapNativeForExactTokens,
+        uint256_t(1000), uint256_t(10000), path, recipient, fixture.deadline
+      );
+      CHECK(sdk.callViewFunction(fixture.token, &ERC20::balanceOf, recipient)
+        == tokenBefore + uint256_t(1000));
+      // Native input, so the caller's token balance is untouched.
+      CHECK(sdk.callViewFunction(fixture.token, &ERC20::balanceOf, fixture.owner)
+        == ownerTokenBefore);
+      CHECK(sdk.callViewFunction(fixture.token, &ERC20::balanceOf, fixture.pair)
+        == uint256_t(9000));
+      CHECK(sdk.callViewFunction(fixture.wrapped, &ERC20::balanceOf, fixture.pair)
+        > uint256_t(10000));
+    }
+
+    SECTION("swapTokensForExactTokens delivers exactly the requested tokens") {
+      SDKTestSuite sdk = SDKTestSuite::createNewEnvironment(
+        "testCheckedSettlementSwapTokensForExactTokensPositive"
+      );
+      Address tokenA = sdk.deployContract<ERC20>(
+        std::string("ExactPosA"), std::string("EPA"), uint8_t(18), uint256_t("1000000")
+      );
+      Address tokenB = sdk.deployContract<ERC20>(
+        std::string("ExactPosB"), std::string("EPB"), uint8_t(18), uint256_t("1000000")
+      );
+      Address factory = sdk.deployContract<DEXV2Factory>(Address());
+      Address router = sdk.deployContract<DEXV2Router02>(factory, Address());
+      Address owner = sdk.getChainOwnerAccount().address;
+      uint256_t deadline = checkedSettlementDeadline();
+      sdk.callFunction(tokenA, &ERC20::approve, router, uint256_t("1000000"));
+      sdk.callFunction(tokenB, &ERC20::approve, router, uint256_t("1000000"));
+      sdk.callFunction(
+        router, &DEXV2Router02::addLiquidity,
+        tokenA, tokenB, uint256_t(10000), uint256_t(10000),
+        uint256_t(0), uint256_t(0), owner, deadline
+      );
+      Address pair = sdk.callViewFunction(factory, &DEXV2Factory::getPair, tokenA, tokenB);
+      Address recipient = checkedSettlementRecipient();
+      std::vector<Address> path = {tokenA, tokenB};
+      uint256_t recipientBefore = sdk.callViewFunction(tokenB, &ERC20::balanceOf, recipient);
+      uint256_t ownerABefore = sdk.callViewFunction(tokenA, &ERC20::balanceOf, owner);
+      sdk.callFunction(
+        router, &DEXV2Router02::swapTokensForExactTokens,
+        uint256_t(1000), uint256_t(10000), path, recipient, deadline
+      );
+      CHECK(sdk.callViewFunction(tokenB, &ERC20::balanceOf, recipient)
+        == recipientBefore + uint256_t(1000));
+      uint256_t spent = ownerABefore - sdk.callViewFunction(tokenA, &ERC20::balanceOf, owner);
+      CHECK(spent > uint256_t(0));
+      CHECK(sdk.callViewFunction(tokenB, &ERC20::balanceOf, pair) == uint256_t(9000));
+      CHECK(sdk.callViewFunction(tokenA, &ERC20::balanceOf, pair)
+        == uint256_t(10000) + spent);
+    }
+
+    SECTION("addLiquidityNative mints and delivers exact LP to the recipient") {
+      SDKTestSuite sdk = SDKTestSuite::createNewEnvironment(
+        "testCheckedSettlementAddLiquidityNativePositive"
+      );
+      CheckedSettlementNativeFixture fixture = deployCheckedSettlementNativeFixture(
+        sdk, "AddLiquidityNativePositive", uint256_t(10000)
+      );
+      Address recipient = checkedSettlementRecipient();
+      uint256_t ownerTokenBefore = sdk.callViewFunction(
+        fixture.token, &ERC20::balanceOf, fixture.owner
+      );
+      uint256_t ownerLpBefore = sdk.callViewFunction(
+        fixture.pair, &ERC20::balanceOf, fixture.owner
+      );
+      uint256_t recipientLpBefore = sdk.callViewFunction(
+        fixture.pair, &ERC20::balanceOf, recipient
+      );
+      uint256_t pairTokenBefore = sdk.callViewFunction(
+        fixture.token, &ERC20::balanceOf, fixture.pair
+      );
+      uint256_t pairWrappedBefore = sdk.callViewFunction(
+        fixture.wrapped, &ERC20::balanceOf, fixture.pair
+      );
+      uint256_t totalSupplyBefore = sdk.callViewFunction(
+        fixture.pair, &ERC20::totalSupply
+      );
+      sdk.callFunction(
+        fixture.router, uint256_t(5000), &DEXV2Router02::addLiquidityNative,
+        fixture.token, uint256_t(5000), uint256_t(0), uint256_t(0),
+        recipient, fixture.deadline
+      );
+      // The caller's token balance must be debited exactly the measured pull,
+      // and that measured pull must land in the pair. The wrapped-native leg
+      // must be the measured deposit, not a nominal amount.
+      uint256_t tokenPulled = ownerTokenBefore - sdk.callViewFunction(
+        fixture.token, &ERC20::balanceOf, fixture.owner
+      );
+      CHECK(tokenPulled == uint256_t(5000));
+      CHECK(sdk.callViewFunction(fixture.token, &ERC20::balanceOf, fixture.pair)
+        == pairTokenBefore + tokenPulled);
+      uint256_t nativeDeposited = sdk.callViewFunction(
+        fixture.wrapped, &ERC20::balanceOf, fixture.pair
+      ) - pairWrappedBefore;
+      CHECK(nativeDeposited == uint256_t(5000));
+      CHECK(sdk.callViewFunction(fixture.wrapped, &ERC20::balanceOf, fixture.router)
+        == uint256_t(0));
+      checkCheckedSettlementReserves(
+        sdk, fixture.pair, uint256_t(10000) + tokenPulled,
+        uint256_t(10000) + nativeDeposited
+      );
+      // LP must be minted from the measured deltas and delivered to the
+      // caller-supplied recipient, never to the caller.
+      uint256_t minted = sdk.callViewFunction(fixture.pair, &ERC20::totalSupply)
+        - totalSupplyBefore;
+      CHECK(minted == uint256_t(5000));
+      CHECK(sdk.callViewFunction(fixture.pair, &ERC20::balanceOf, recipient)
+        == recipientLpBefore + minted);
+      CHECK(sdk.callViewFunction(fixture.pair, &ERC20::balanceOf, fixture.owner)
+        == ownerLpBefore);
+    }
+
+    SECTION("addLiquidityNative refunds native dust while settling only the measured deposit") {
+      SDKTestSuite sdk = SDKTestSuite::createNewEnvironment(
+        "testCheckedSettlementAddLiquidityNativeDust"
+      );
+      CheckedSettlementNativeFixture fixture = deployCheckedSettlementNativeFixture(
+        sdk, "AddLiquidityNativeDust", uint256_t(10000)
+      );
+      Address recipient = checkedSettlementRecipient();
+      uint256_t ownerTokenBefore = sdk.callViewFunction(
+        fixture.token, &ERC20::balanceOf, fixture.owner
+      );
+      uint256_t pairTokenBefore = sdk.callViewFunction(
+        fixture.token, &ERC20::balanceOf, fixture.pair
+      );
+      uint256_t pairWrappedBefore = sdk.callViewFunction(
+        fixture.wrapped, &ERC20::balanceOf, fixture.pair
+      );
+      uint256_t recipientLpBefore = sdk.callViewFunction(
+        fixture.pair, &ERC20::balanceOf, recipient
+      );
+      uint256_t ownerNativeBefore = sdk.getNativeBalance(fixture.owner);
+      Hash addLiqTx = sdk.callFunction(
+        fixture.router, uint256_t(6000), &DEXV2Router02::addLiquidityNative,
+        fixture.token, uint256_t(5000), uint256_t(0), uint256_t(0),
+        recipient, fixture.deadline
+      );
+      auto addLiqTxInfo = sdk.getTx(addLiqTx);
+      auto addLiqTxObj = *addLiqTxInfo.txBlockPtr;
+      uint256_t gasUsed = sdk.getStorage().getTxAdditionalData(addLiqTx)->gasUsed
+        * addLiqTxObj.getMaxFeePerGas();
+      // Exactly the measured 5000 native was deposited; the 1000 excess was
+      // refunded, so the caller only loses the deposit plus gas.
+      CHECK(sdk.getNativeBalance(fixture.owner)
+        == ownerNativeBefore - gasUsed - uint256_t(5000));
+      CHECK(sdk.callViewFunction(fixture.wrapped, &ERC20::balanceOf, fixture.pair)
+        == pairWrappedBefore + uint256_t(5000));
+      CHECK(sdk.callViewFunction(fixture.wrapped, &ERC20::balanceOf, fixture.router)
+        == uint256_t(0));
+      uint256_t tokenPulled = ownerTokenBefore - sdk.callViewFunction(
+        fixture.token, &ERC20::balanceOf, fixture.owner
+      );
+      CHECK(tokenPulled == uint256_t(5000));
+      CHECK(sdk.callViewFunction(fixture.token, &ERC20::balanceOf, fixture.pair)
+        == pairTokenBefore + tokenPulled);
+      checkCheckedSettlementReserves(
+        sdk, fixture.pair, uint256_t(10000) + tokenPulled, uint256_t(15000)
+      );
+      CHECK(sdk.callViewFunction(fixture.pair, &ERC20::balanceOf, recipient)
+        == recipientLpBefore + uint256_t(5000));
+    }
+  }
 }
 

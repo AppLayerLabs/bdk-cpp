@@ -180,6 +180,89 @@ void DEXV2Router02::_swap(
   }
 }
 
+void DEXV2Router02::_safeTransferFromChecked(
+  const Address& token, const Address& from, const Address& to, const uint256_t& value
+) {
+  // Settlement invariant on both sides of the leg: `from` must actually be
+  // debited exactly `value` AND `to` must actually be credited exactly `value`.
+  // A token that reports success while moving less (or nothing), or that takes
+  // a sender-side fee, is rejected instead of being treated as paid.
+  const uint256_t fromBefore = this->callContractViewFunction(
+    token, &ERC20::balanceOf, from
+  );
+  const uint256_t toBefore = this->callContractViewFunction(
+    token, &ERC20::balanceOf, to
+  );
+  this->callContractFunctionChecked(token, &ERC20::transferFrom, from, to, value);
+  const uint256_t fromAfter = this->callContractViewFunction(
+    token, &ERC20::balanceOf, from
+  );
+  const uint256_t toAfter = this->callContractViewFunction(
+    token, &ERC20::balanceOf, to
+  );
+  if (fromAfter > fromBefore || fromBefore - fromAfter != value) {
+    throw DynamicException("DEXV2Router02: SHORT_TRANSFER");
+  }
+  if (toAfter < toBefore || toAfter - toBefore != value) {
+    throw DynamicException("DEXV2Router02: SHORT_TRANSFER");
+  }
+}
+
+void DEXV2Router02::_safeTransferChecked(
+  const Address& token, const Address& to, const uint256_t& value
+) {
+  // Settlement invariant on both sides of the leg: the router's own balance
+  // must decrease by exactly the requested amount AND the recipient must gain
+  // exactly that amount before the leg is accepted.
+  const uint256_t routerBefore = this->callContractViewFunction(
+    token, &ERC20::balanceOf, this->getContractAddress()
+  );
+  const uint256_t toBefore = this->callContractViewFunction(
+    token, &ERC20::balanceOf, to
+  );
+  this->callContractFunctionChecked(token, &ERC20::transfer, to, value);
+  const uint256_t routerAfter = this->callContractViewFunction(
+    token, &ERC20::balanceOf, this->getContractAddress()
+  );
+  const uint256_t toAfter = this->callContractViewFunction(
+    token, &ERC20::balanceOf, to
+  );
+  if (routerAfter > routerBefore || routerBefore - routerAfter != value) {
+    throw DynamicException("DEXV2Router02: SHORT_TRANSFER");
+  }
+  if (toAfter < toBefore || toAfter - toBefore != value) {
+    throw DynamicException("DEXV2Router02: SHORT_TRANSFER");
+  }
+}
+
+void DEXV2Router02::_depositNativeChecked(const uint256_t& amount) {
+  const Address wrapped = this->wrappedNative_.get();
+  const uint256_t balanceBefore = this->callContractViewFunction(
+    wrapped, &ERC20::balanceOf, this->getContractAddress()
+  );
+  this->callContractFunction(amount, wrapped, &NativeWrapper::deposit);
+  const uint256_t balanceAfter = this->callContractViewFunction(
+    wrapped, &ERC20::balanceOf, this->getContractAddress()
+  );
+  if (balanceAfter < balanceBefore || balanceAfter - balanceBefore != amount) {
+    throw DynamicException("DEXV2Router02: SHORT_TRANSFER");
+  }
+}
+
+void DEXV2Router02::_withdrawNativeChecked(const uint256_t& amount) {
+  const Address wrapped = this->wrappedNative_.get();
+  const uint256_t balanceBefore = this->callContractViewFunction(
+    wrapped, &ERC20::balanceOf, this->getContractAddress()
+  );
+  this->callContractFunction(wrapped, &NativeWrapper::withdraw, amount);
+  const uint256_t balanceAfter = this->callContractViewFunction(
+    wrapped, &ERC20::balanceOf, this->getContractAddress()
+  );
+  if (balanceAfter > balanceBefore || balanceBefore - balanceAfter != amount) {
+    throw DynamicException("DEXV2Router02: SHORT_TRANSFER");
+  }
+}
+
 bool DEXV2Router02::ensure(const uint256_t& deadline) const {
   if (deadline < ContractGlobals::getBlockTimestamp()) {
     throw DynamicException("DEXV2Router02::ensure: EXPIRED");
@@ -206,8 +289,8 @@ std::tuple<uint256_t, uint256_t, uint256_t> DEXV2Router02::addLiquidity(
     tokenA, tokenB, amountADesired, amountBDesired, amountAMin, amountBMin
   );
   auto pair = DEXV2Library::pairFor(this->host_, this->factory_.get(), tokenA, tokenB);
-  this->callContractFunctionChecked(tokenA, &ERC20::transferFrom, this->getCaller(), pair, amountA);
-  this->callContractFunctionChecked(tokenB, &ERC20::transferFrom, this->getCaller(), pair, amountB);
+  this->_safeTransferFromChecked(tokenA, this->getCaller(), pair, amountA);
+  this->_safeTransferFromChecked(tokenB, this->getCaller(), pair, amountB);
   auto liquidity = this->callContractFunction(pair, &DEXV2Pair::mint, to);
   return std::make_tuple(amountA, amountB, liquidity);
 }
@@ -226,9 +309,9 @@ std::tuple<uint256_t, uint256_t, uint256_t> DEXV2Router02::addLiquidityNative(
     this->getValue(), amountTokenMin, amountNativeMin
   );
   auto pair = DEXV2Library::pairFor(this->host_, this->factory_.get(), token, this->wrappedNative_.get());
-  this->callContractFunctionChecked(token, &ERC20::transferFrom, this->getCaller(), pair, amountToken);
-  this->callContractFunction(amountNative, this->wrappedNative_.get(), &NativeWrapper::deposit);
-  this->callContractFunctionChecked(this->wrappedNative_.get(), &ERC20::transfer, pair, amountNative);
+  this->_safeTransferFromChecked(token, this->getCaller(), pair, amountToken);
+  this->_depositNativeChecked(amountNative);
+  this->_safeTransferChecked(this->wrappedNative_.get(), pair, amountNative);
   auto liquidity = this->callContractFunction(pair, &DEXV2Pair::mint, to);
   // Refund dust Native, if any.
   if (this->getValue() > amountNative) this->sendTokens(
@@ -248,7 +331,7 @@ std::tuple<uint256_t, uint256_t> DEXV2Router02::removeLiquidity(
 ) {
   this->ensure(deadline);
   auto pair = DEXV2Library::pairFor(this->host_, this->factory_.get(), tokenA, tokenB);
-  this->callContractFunctionChecked(pair, &ERC20::transferFrom, this->getCaller(), pair, liquidity);
+  this->_safeTransferFromChecked(pair, this->getCaller(), pair, liquidity);
   const auto& [amount0, amount1] = this->callContractFunction(pair, &DEXV2Pair::burn, to);
   auto amountA = tokenA == DEXV2Library::sortTokens(tokenA, tokenB).first ? amount0 : amount1;
   auto amountB = tokenA == DEXV2Library::sortTokens(tokenA, tokenB).first ? amount1 : amount0;
@@ -270,9 +353,13 @@ std::tuple<uint256_t, uint256_t> DEXV2Router02::removeLiquidityNative(
     token, this->wrappedNative_.get(), liquidity, amountTokenMin,
     amountNativeMin, this->getContractAddress(), deadline
   );
-  this->callContractFunctionChecked(token, &ERC20::transfer, to, amountToken);
-  this->callContractFunction(this->wrappedNative_.get(), &NativeWrapper::withdraw, amountNative);
-  this->sendTokens(this->getCaller(), amountNative);
+  this->_safeTransferChecked(token, to, amountToken);
+  this->_withdrawNativeChecked(amountNative);
+  // The native leg must be delivered to the caller-supplied recipient, exactly
+  // like the token leg above. Paying the caller instead would misdeliver the
+  // native half whenever `to != caller` and would leave the actual recipient
+  // with only one side of the withdrawal.
+  this->sendTokens(to, amountNative);
   return std::make_tuple(amountToken, amountNative);
 }
 
@@ -289,7 +376,7 @@ std::vector<uint256_t> DEXV2Router02::swapExactTokensForTokens(
     "DEXV2Router02::swapExactTokensForTokens: INSUFFICIENT_OUTPUT_AMOUNT"
   );
   auto pair = DEXV2Library::pairFor(this->host_, this->factory_.get(), path[0], path[1]);
-  this->callContractFunctionChecked(path.front(), &ERC20::transferFrom, this->getCaller(), pair, amounts[0]);
+  this->_safeTransferFromChecked(path.front(), this->getCaller(), pair, amounts[0]);
   this->_swap(amounts, path, to);
   return amounts;
 }
@@ -308,7 +395,7 @@ std::vector<uint256_t> DEXV2Router02::swapTokensForExactTokens(
     "DEXV2Router02::swapTokensForExactTokens: EXCESSIVE_INPUT_AMOUNT"
   );
   auto pair = DEXV2Library::pairFor(this->host_, this->factory_.get(), path[0], path[1]);
-  this->callContractFunctionChecked(path.front(), &ERC20::transferFrom, this->getCaller(), pair, amountIn);
+  this->_safeTransferFromChecked(path.front(), this->getCaller(), pair, amountIn);
   this->_swap(amounts, path, to);
   return amounts;
 }
@@ -330,9 +417,9 @@ std::vector<uint256_t> DEXV2Router02::swapExactNativeForTokens(
   if (const auto& amountOut = amounts.back(); amountOut < amountOutMin) throw DynamicException(
     "DEXV2Router02::swapExactNativeForTokens: INSUFFICIENT_OUTPUT_AMOUNT"
   );
-  this->callContractFunction(amounts[0], this->wrappedNative_.get(), &NativeWrapper::deposit);
+  this->_depositNativeChecked(amounts[0]);
   auto pair = DEXV2Library::pairFor(this->host_, this->factory_.get(), path[0], path[1]);
-  this->callContractFunctionChecked(this->wrappedNative_.get(), &ERC20::transfer, pair, amounts[0]);
+  this->_safeTransferChecked(this->wrappedNative_.get(), pair, amounts[0]);
   this->_swap(amounts, path, to);
   return amounts;
 }
@@ -357,9 +444,9 @@ std::vector<uint256_t> DEXV2Router02::swapTokensForExactNative(
     "DEXV2Router02::swapTokensForExactNative: EXCESSIVE_INPUT_AMOUNT"
   );
   auto pair = DEXV2Library::pairFor(this->host_, this->factory_.get(), path[0], path[1]);
-  this->callContractFunctionChecked(path.front(), &ERC20::transferFrom, this->getCaller(), pair, amountIn);
+  this->_safeTransferFromChecked(path.front(), this->getCaller(), pair, amountIn);
   this->_swap(amounts, path, this->getContractAddress());
-  this->callContractFunction(this->wrappedNative_.get(), &NativeWrapper::withdraw, amountOut);
+  this->_withdrawNativeChecked(amountOut);
   this->sendTokens(to, amountOut);
   return amounts;
 }
@@ -384,9 +471,9 @@ std::vector<uint256_t> DEXV2Router02::swapExactTokensForNative(
     "DEXV2Router02::swapExactTokensForNative: INSUFFICIENT_OUTPUT_AMOUNT"
   );
   auto pair = DEXV2Library::pairFor(this->host_, this->factory_.get(), path[0], path[1]);
-  this->callContractFunctionChecked(path.front(), &ERC20::transferFrom, this->getCaller(), pair, amounts[0]);
+  this->_safeTransferFromChecked(path.front(), this->getCaller(), pair, amounts[0]);
   this->_swap(amounts, path, this->getContractAddress());
-  this->callContractFunction(this->wrappedNative_.get(), &NativeWrapper::withdraw, amountOut);
+  this->_withdrawNativeChecked(amountOut);
   this->sendTokens(to, amountOut);
   return amounts;
 }
@@ -409,9 +496,9 @@ std::vector<uint256_t> DEXV2Router02::swapNativeForExactTokens(
   if (const auto amountIn = amounts.front(); amountIn > amountInMax) throw DynamicException(
     "DEXV2Router02::swapNativeForExactTokens: EXCESSIVE_INPUT_AMOUNT"
   );
-  this->callContractFunction(amounts[0], this->wrappedNative_.get(), &NativeWrapper::deposit);
+  this->_depositNativeChecked(amounts[0]);
   auto pair = DEXV2Library::pairFor(this->host_, this->factory_.get(), path[0], path[1]);
-  this->callContractFunctionChecked(this->wrappedNative_.get(), &ERC20::transfer, pair, amounts[0]);
+  this->_safeTransferChecked(this->wrappedNative_.get(), pair, amounts[0]);
   this->_swap(amounts, path, to);
   return amounts;
 }

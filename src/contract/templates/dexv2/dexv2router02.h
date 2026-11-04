@@ -75,6 +75,32 @@ class DEXV2Router02 : public DynamicContract {
      */
     bool ensure(const uint256_t& deadline) const;
 
+    /**
+     * Move `value` of `token` from `from` to `to` and require that the
+     * recipient's measured balance increased by exactly `value`.
+     */
+    void _safeTransferFromChecked(
+      const Address& token, const Address& from, const Address& to, const uint256_t& value
+    );
+
+    /**
+     * Move `value` of `token` held by the router and require that the router's
+     * measured balance decreased by exactly `value`.
+     */
+    void _safeTransferChecked(const Address& token, const Address& to, const uint256_t& value);
+
+    /**
+     * Wrap native value into the wrapped-native token and require that the
+     * router's measured wrapped balance increased by exactly `amount`.
+     */
+    void _depositNativeChecked(const uint256_t& amount);
+
+    /**
+     * Unwrap `amount` wrapped native and require that the router's measured
+     * wrapped balance decreased by exactly `amount`.
+     */
+    void _withdrawNativeChecked(const uint256_t& amount);
+
   public:
     /// ConstructorArguments is a tuple of the contract constructor arguments in the order they appear in the constructor.
     using ConstructorArguments = std::tuple<Address, Address>;
