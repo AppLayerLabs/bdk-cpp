@@ -2109,21 +2109,65 @@ void CometImpl::workerLoopInner() {
       }
     }
 
-    // Overwrite updated config.toml
-    std::ofstream configTomlOutFile(cometConfigTomlPath);
-    if (!configTomlOutFile.is_open()) {
-      setErrorCode(CometError::FATAL);
-      throw DynamicException("Could not open file for writing: " + cometConfigTomlPath);
-    }
-    configTomlOutFile << configToml;
-    if (configTomlOutFile.fail()) {
-      setErrorCode(CometError::FATAL);
-      throw DynamicException("Could not write file: " + cometConfigTomlPath);
-    }
-    configTomlOutFile.close();
-    if (configTomlOutFile.fail()) {
-      setErrorCode(CometError::FATAL);
-      throw DynamicException("Failed to close file properly: " + cometConfigTomlPath);
+    // Atomically replace config.toml: stage the complete TOML document in a
+    // temporary file on the same filesystem, verify write/flush/close, then
+    // rename it over the destination. The rename is the single commit point, so
+    // a failure while staging leaves the prior complete config.toml byte-identical
+    // (the old truncating std::ofstream destroyed it before the write was known
+    // to have succeeded) and removes the temporary file. The prior file's mode
+    // is carried over to the replacement before the rename.
+    const std::string configTomlTempPath = cometConfigTomlPath + ".bdk-tmp";
+    std::error_code configTomlTempCleanupEc;
+    std::filesystem::remove(configTomlTempPath, configTomlTempCleanupEc);
+    std::error_code configTomlStatusEc;
+    const std::filesystem::file_status configTomlPriorStatus =
+      std::filesystem::status(cometConfigTomlPath, configTomlStatusEc);
+    try {
+      {
+        std::ofstream configTomlOutFile(
+          configTomlTempPath, std::ios::binary | std::ios::trunc
+        );
+        if (!configTomlOutFile.is_open()) {
+          setErrorCode(CometError::FATAL);
+          throw DynamicException("Could not open temporary file for writing: " + configTomlTempPath);
+        }
+        configTomlOutFile << configToml;
+        configTomlOutFile.flush();
+        if (configTomlOutFile.fail()) {
+          setErrorCode(CometError::FATAL);
+          throw DynamicException("Could not write temporary file: " + configTomlTempPath);
+        }
+        configTomlOutFile.close();
+        if (configTomlOutFile.fail()) {
+          setErrorCode(CometError::FATAL);
+          throw DynamicException("Failed to close temporary file properly: " + configTomlTempPath);
+        }
+      }
+      if (!configTomlStatusEc && configTomlPriorStatus.type() != std::filesystem::file_type::not_found) {
+        std::error_code configTomlPermEc;
+        std::filesystem::permissions(
+          configTomlTempPath, configTomlPriorStatus.permissions(),
+          std::filesystem::perm_options::replace, configTomlPermEc
+        );
+        if (configTomlPermEc) {
+          setErrorCode(CometError::FATAL);
+          throw DynamicException(
+            "Could not preserve config.toml permissions on temporary file: " + configTomlTempPath
+          );
+        }
+      }
+      std::error_code configTomlRenameEc;
+      std::filesystem::rename(configTomlTempPath, cometConfigTomlPath, configTomlRenameEc);
+      if (configTomlRenameEc) {
+        setErrorCode(CometError::FATAL);
+        throw DynamicException(
+          "Could not atomically replace config.toml: " + configTomlRenameEc.message()
+        );
+      }
+    } catch (...) {
+      std::error_code configTomlCleanupEc;
+      std::filesystem::remove(configTomlTempPath, configTomlCleanupEc);
+      throw;
     }
 
     setState(CometState::CONFIGURED);

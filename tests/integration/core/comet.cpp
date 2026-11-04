@@ -25,8 +25,9 @@ See the LICENSE.txt file in the project root for more information.
 
 #include "../../sdktestsuite.hpp"
 
-#include <sys/prctl.h> // For prctl and PR_SET_PDEATHSIG
-#include <sys/wait.h>  // For waitpid and WIFEXITED
+#include <sys/prctl.h>    // For prctl and PR_SET_PDEATHSIG
+#include <sys/resource.h> // For RLIMIT_FSIZE in the atomic config.toml regression
+#include <sys/wait.h>     // For waitpid and WIFEXITED
 #include <signal.h>    // For SIGTERM
 #include <fstream>     // For reading/writing config.toml in the forced-tables regression
 #include <sstream>     // For std::ostringstream in the forced-tables regression
@@ -3676,6 +3677,162 @@ TEST_CASE("Comet config rejection leaves preexisting files untouched", "[comet-c
   REQUIRE(hashFile(nodeKeyPath) == publishedNodeKeyHash);
   REQUIRE(hashFile(privValidatorKeyPath) == publishedPrivValidatorKeyHash);
   REQUIRE(hashFile(genesisPath) == publishedGenesisHash);
+}
+
+// ---------------------------------------------------------------------------
+// Atomic config.toml replacement under an injected bounded write failure.
+//
+// A seed run publishes a complete config.toml. A second run in a disposable
+// child process is bounded with RLIMIT_FSIZE so the config.toml write fails
+// after a fixed number of bytes. The unpatched baseline opens the destination
+// with truncation, so the prior complete document is destroyed and a partial
+// file remains. The fixed build stages the whole document in a same-directory
+// temporary file, so the bounded failure leaves config.toml byte-identical and
+// removes the temporary file. A final unbounded run proves the same home still
+// publishes a complete new config.toml for the pinned custom Comet.
+//
+// Socket-free: every run pauses at CONFIGURED and never starts CometBFT, RPC
+// or P2P listeners. This is a unit test and may run in parallel.
+// ---------------------------------------------------------------------------
+TEST_CASE(
+  "Comet config.toml replacement is atomic on write failure",
+  "[comet-config-atomic-replace]"
+) {
+  const std::string testDumpPath = SDKTestSuite::createTestDumpPath("CometConfigAtomicReplace");
+  const int p2pPort = SDKTestSuite::getTestPort();
+  const int rpcPort = SDKTestSuite::getTestPort();
+
+  // Fixed key sentinels keep every run byte-deterministic for the files this
+  // case does not focus on (node key, validator key, genesis).
+  const Options options = SDKTestSuite::getOptionsForTest(
+    testDumpPath, false, "", p2pPort, rpcPort, 0, 1, {}, 0, 1000, "1s", "0s", -1, {},
+    "BDK_ATOMIC_NODE_KEY", "BDK_ATOMIC_VALIDATOR_KEY"
+  );
+
+  const std::string configTomlPath = options.getRootPath() + "/comet/config/config.toml";
+  const std::string nodeKeyPath = options.getRootPath() + "/comet/config/node_key.json";
+  const std::string privValidatorKeyPath = options.getRootPath() + "/comet/config/priv_validator_key.json";
+  const std::string genesisPath = options.getRootPath() + "/comet/config/genesis.json";
+  const std::string tempPath = configTomlPath + ".bdk-tmp";
+
+  auto readFile = [](const std::string& path) {
+    std::ifstream in(path, std::ios::binary);
+    std::ostringstream out;
+    out << in.rdbuf();
+    return out.str();
+  };
+  auto fileSha256 = [&](const std::string& path) {
+    const std::string data = readFile(path);
+    return Utils::sha256(Bytes(data.begin(), data.end())).hex(false, false).get();
+  };
+  auto fileSize = [](const std::string& path) {
+    std::error_code ec;
+    const auto size = std::filesystem::file_size(path, ec);
+    REQUIRE(!ec);
+    return size;
+  };
+
+  // Seed the disposable home with a complete, valid config.toml.
+  {
+    CometListener listener;
+    Comet comet(&listener, "", options);
+    comet.setPauseState(CometState::CONFIGURED);
+    REQUIRE(comet.start());
+    REQUIRE(comet.waitPauseState(20000) == "");
+    REQUIRE(comet.getState() == CometState::CONFIGURED);
+    comet.stop();
+    REQUIRE(comet.getState() == CometState::STOPPED);
+  }
+  REQUIRE(std::filesystem::exists(configTomlPath));
+  const std::string oldConfigContent = readFile(configTomlPath);
+  REQUIRE(!oldConfigContent.empty());
+  const std::string oldConfigHash = fileSha256(configTomlPath);
+  const std::string oldNodeKeyHash = fileSha256(nodeKeyPath);
+  const std::string oldPrivValidatorKeyHash = fileSha256(privValidatorKeyPath);
+  const std::string oldGenesisHash = fileSha256(genesisPath);
+  const std::filesystem::perms priorPermissions =
+    std::filesystem::status(configTomlPath).permissions();
+
+  // The bounded limit must be larger than every other file the configuration
+  // phase rewrites (so only config.toml is the write that fails), leave some
+  // headroom for incidental files, and stay smaller than the intended new
+  // config.toml (the 4 MiB moniker below guarantees it).
+  const auto maxOtherSize = std::max({
+    fileSize(nodeKeyPath), fileSize(privValidatorKeyPath), fileSize(genesisPath)
+  });
+  const auto boundedLimit = maxOtherSize + (1u << 20);
+  const std::size_t monikerBytes = 4u * 1024u * 1024u;
+  REQUIRE(boundedLimit < monikerBytes);
+
+  // Bounded failure run in a disposable child process.
+  pid_t pid = fork();
+  REQUIRE(pid != -1);
+  if (pid == 0) {
+    // A write past RLIMIT_FSIZE must surface as a stream error, not as the
+    // default SIGXFSZ termination.
+    signal(SIGXFSZ, SIG_IGN);
+    struct rlimit limitSpec;
+    limitSpec.rlim_cur = static_cast<rlim_t>(boundedLimit);
+    limitSpec.rlim_max = static_cast<rlim_t>(boundedLimit);
+    if (setrlimit(RLIMIT_FSIZE, &limitSpec) != 0) _exit(4);
+    try {
+      json bigOverride = json::object();
+      bigOverride["moniker"] = std::string(monikerBytes, 'x');
+      CometListener listener;
+      Comet comet(&listener, "", options, bigOverride);
+      comet.setPauseState(CometState::CONFIGURED);
+      const bool started = comet.start();
+      // Reaching CONFIGURED would mean the bounded write unexpectedly
+      // succeeded; report that as a setup failure to the parent.
+      if (started && comet.getState() == CometState::CONFIGURED) _exit(3);
+      comet.stop();
+    } catch (const std::exception&) {
+      // The bounded write is expected to abort configuration. The parent
+      // inspects the files this run left behind either way.
+      _exit(0);
+    }
+    _exit(0);
+  }
+  int status = 0;
+  REQUIRE(waitpid(pid, &status, 0) == pid);
+  REQUIRE(WIFEXITED(status));
+  REQUIRE(WEXITSTATUS(status) == 0);
+
+  // The bounded failure must not have published a partial destination and must
+  // not leave the staging file behind. This is the oracle that fails on the
+  // truncating baseline, where config.toml is cut down to the byte limit.
+  REQUIRE(readFile(configTomlPath) == oldConfigContent);
+  REQUIRE(fileSha256(configTomlPath) == oldConfigHash);
+  REQUIRE(!std::filesystem::exists(tempPath));
+  REQUIRE(std::filesystem::status(configTomlPath).permissions() == priorPermissions);
+  REQUIRE(fileSha256(nodeKeyPath) == oldNodeKeyHash);
+  REQUIRE(fileSha256(privValidatorKeyPath) == oldPrivValidatorKeyHash);
+  REQUIRE(fileSha256(genesisPath) == oldGenesisHash);
+
+  // Positive phase: the same home and pinned custom Comet still publish a
+  // complete new config.toml, parsed back independently.
+  {
+    CometListener listener;
+    json successOverride = json::object();
+    successOverride["moniker"] = std::string("atomic-replace-ok");
+    Comet comet(&listener, "", options, successOverride);
+    comet.setPauseState(CometState::CONFIGURED);
+    REQUIRE(comet.start());
+    REQUIRE(comet.waitPauseState(20000) == "");
+    REQUIRE(comet.getState() == CometState::CONFIGURED);
+    comet.stop();
+    REQUIRE(comet.getState() == CometState::STOPPED);
+  }
+  REQUIRE(!std::filesystem::exists(tempPath));
+  REQUIRE(fileSha256(configTomlPath) != oldConfigHash);
+  const std::string newConfigContent = readFile(configTomlPath);
+  REQUIRE(newConfigContent.find("atomic-replace-ok") != std::string::npos);
+  toml::table reparsedConfig = toml::parse_file(configTomlPath);
+  REQUIRE(reparsedConfig.contains("moniker"));
+  REQUIRE(std::filesystem::status(configTomlPath).permissions() == priorPermissions);
+  REQUIRE(fileSha256(nodeKeyPath) == oldNodeKeyHash);
+  REQUIRE(fileSha256(privValidatorKeyPath) == oldPrivValidatorKeyHash);
+  REQUIRE(fileSha256(genesisPath) == oldGenesisHash);
 }
 
 // ---------------------------------------------------------------------------
