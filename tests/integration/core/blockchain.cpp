@@ -2610,7 +2610,10 @@ TEST_CASE("Type-2 access list survives admission and output pipelines [access-li
   using namespace AccessListAdmission;
   const std::string path = SDKTestSuite::createTestDumpPath("accessListPipeline");
   const Options options = SDKTestSuite::getOptionsForTest(path);
-  Blockchain blockchain(options, path);
+  // The probe subclass is the primary node so the RPC formatting oracle runs on
+  // the same open database instead of reopening the same RocksDB root (which
+  // fails with "No locks available" while the first instance is alive).
+  AccessListRpcProbe blockchain(options, path);
   State& state = blockchain.state();
   stmInitChain(blockchain, options, 5, 100);
 
@@ -2723,9 +2726,8 @@ TEST_CASE("Type-2 access list survives admission and output pipelines [access-li
   CHECK(fromRpc.getTxs().front()->hash() == Utils::sha3(raw));
 
   // RPC output: the parsed access list must be reported, not [].
-  AccessListRpcProbe probe(options, SDKTestSuite::createTestDumpPath("accessListPipelineRpc"));
   const TxBlock rpcTx(raw, options.getChainID());
-  const json rpcTxJson = probe.getEIP1559TransactionJson(rpcTx, nullptr, nullptr, nullptr);
+  const json rpcTxJson = blockchain.getEIP1559TransactionJson(rpcTx, nullptr, nullptr, nullptr);
   const json& rpcList = rpcTxJson["accessList"];
   REQUIRE(rpcList.is_array());
   REQUIRE(rpcList.size() == 1);
@@ -2743,7 +2745,13 @@ TEST_CASE("Type-2 access list survives admission and output pipelines [access-li
   // still admitted after replay.
   const std::string snapshotPath = SDKTestSuite::createTestDumpPath("accessListPipelineSnapshot");
   state.saveSnapshot(snapshotPath);
-  Blockchain replay(options, SDKTestSuite::createTestDumpPath("accessListPipelineReplay"));
+  // A replay node must own its own database root: the second Blockchain
+  // constructor argument is an instance id, and the data root always comes from
+  // Options, so reuse of `options` here would reopen the live database.
+  const std::string replayPath = SDKTestSuite::createTestDumpPath("accessListPipelineReplay");
+  const Options replayOptions = SDKTestSuite::getOptionsForTest(replayPath);
+  REQUIRE(replayOptions.getChainID() == options.getChainID());
+  Blockchain replay(replayOptions, replayPath);
   replay.state().loadSnapshot(snapshotPath, false);
   CHECK(replay.state().getHeight() == 5);
   CHECK(replay.state().getNativeBalance(sender.address) == fundedBalance);
