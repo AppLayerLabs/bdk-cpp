@@ -41,16 +41,10 @@ private:
     msg.gas().use(CPP_CONTRACT_CALL_COST);
     auto& contract = getContractAs<traits::MessageContract<decltype(msg)>>(msg.to());
 
-    transactional::Group guard = {
-      transactional::checkpoint(contract.caller_),
-      transactional::checkpoint(contract.value_)
-    };
-
     const Address caller(msg.from());
     const uint256_t value = messageValueOrZero(msg);
 
-    contract.caller_ = caller;
-    contract.value_ = value;
+    BaseContract::NativeExecutionFrame frame(contract, &host_, caller, value);
 
     return std::apply([&] (auto&&... args) {
       if constexpr (concepts::StaticCallMessage<decltype(msg)>) {
@@ -89,13 +83,7 @@ private:
 
     auto& contract = context_.getContract(msg.to());
 
-    transactional::Group guard = {
-      transactional::checkpoint(contract.caller_),
-      transactional::checkpoint(contract.value_)
-    };
-
-    contract.caller_ = caller;
-    contract.value_ = value;
+    BaseContract::NativeExecutionFrame frame(contract, &host_, caller, value);
     try {
       return contract.evmEthCall(evmcMsg, &host_);
     } catch (VMExecutionError &e) {
@@ -155,16 +143,10 @@ private:
 
     auto& contract = context_.getContract(to);
 
-    transactional::Group guard = {
-      transactional::checkpoint(contract.caller_),
-      transactional::checkpoint(contract.value_)
-    };
+    const Address caller(msg.from());
+    const uint256_t value = 0;
 
-    Address caller(msg.from());
-    uint256_t value = 0;
-
-    contract.caller_ = caller;
-    contract.value_ = value;
+    BaseContract::NativeExecutionFrame frame(contract, &host_, caller, value);
 
     auto account = context_.getAccount(msg.from());
     const Address contractAddress = generateContractAddress(account.getNonce(), msg.from());

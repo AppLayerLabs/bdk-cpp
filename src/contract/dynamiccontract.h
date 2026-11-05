@@ -13,6 +13,7 @@ See the LICENSE.txt file in the project root for more information.
 #include "contracthost.h" // contractmanager.h -> contract.h, ...utils/utils.h,safehash.h
 #include "variables/safebase.h" // SafeBase::getActiveHost (defined at the end of this header)
 #include <boost/unordered/unordered_flat_set.hpp>
+#include <memory>
 
 
 /// Template for a smart contract. All contracts must inherit this class.
@@ -124,8 +125,14 @@ class DynamicContract : public BaseContract {
     ContractHost* getHost() const { return this->host_; }
 
     template<typename F> decltype(auto) withHost(ContractHost* host, F&& call) const {
+      // Only own the binding when this frame introduces it. An enclosing native
+      // execution frame may already have bound this exact contract; arming the
+      // nullifier in that case would null the parent host on unwind.
+      if (this->host_ != nullptr) {
+        return std::forward<F>(call)();
+      }
       PointerNullifier nullifier(this->host_, this->nullifiable_);
-      if (this->host_ == nullptr) this->host_ = host;
+      this->host_ = host;
       return std::forward<F>(call)();
     }
 
@@ -333,8 +340,15 @@ class DynamicContract : public BaseContract {
 
     Bytes evmEthCall(const evmc_message& callInfo, ContractHost* host) final {
       // TODO: properly review the evmc_message to call the appropriate functions (fallback, receive, payable, nonpayable and finally view)
-      this->host_ = host;
-      PointerNullifier nullifier(this->host_, this->nullifiable_);
+      // Bind only when this entry point owns the host. An enclosing native
+      // execution frame may already have bound the same host for the parent
+      // frame, and nulling it on unwind would corrupt that parent.
+      std::unique_ptr<PointerNullifier<ContractHost>> hostNullifier;
+      if (this->host_ == nullptr) {
+        this->host_ = host;
+        hostNullifier = std::make_unique<PointerNullifier<ContractHost>>(
+          this->host_, this->nullifiable_);
+      }
       Functor funcName = EVMCConv::getFunctor(callInfo);
       // Check if functor exists
       auto funcIt = this->evmFunctions_.find(funcName);
@@ -549,13 +563,14 @@ class DynamicContract : public BaseContract {
     template <typename R, typename C, typename... Args> R callContractFunction(
       ContractHost* contractHost, R (C::*func)(const Args&...), const Args&... args
     ) {
-      // We don't want to ever overwrite the host_ pointer if it's already set (nested calls)
-      PointerNullifier nullifier(this->host_, this->nullifiable_);
-
-      if (this->host_ == nullptr) {
-        this->host_ = contractHost;
+      // We don't want to ever overwrite the host_ pointer if it's already set
+      // (nested calls), and arming the nullifier while a parent frame owns the
+      // binding would null that parent host on unwind.
+      if (this->host_ != nullptr) {
+        return (dynamic_cast<C*>(this)->*func)(args...);
       }
-
+      PointerNullifier nullifier(this->host_, this->nullifiable_);
+      this->host_ = contractHost;
       return (dynamic_cast<C*>(this)->*func)(args...);
     }
 

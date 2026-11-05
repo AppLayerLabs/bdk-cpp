@@ -117,6 +117,45 @@ class BaseContract : public ContractLocals {
 
   public:
     /**
+     * Scoped native execution frame. Binds the active host, the immediate
+     * caller and the exact value for the duration of one native dispatch and
+     * restores the exact parent frame tuple on every exit path, including
+     * exceptional exits. Nested frames therefore cannot leave a null or stale
+     * host pointer behind for the parent frame.
+     */
+    class NativeExecutionFrame {
+      public:
+        NativeExecutionFrame(
+          BaseContract& contract, ContractHost* host,
+          const Address& caller, const uint256_t& value
+        ) : contract_(contract),
+            previousHost_(contract.host_),
+            previousCaller_(contract.caller_),
+            previousValue_(contract.value_) {
+          contract_.host_ = host;
+          contract_.caller_ = caller;
+          contract_.value_ = value;
+        }
+
+        ~NativeExecutionFrame() {
+          contract_.host_ = previousHost_;
+          contract_.caller_ = previousCaller_;
+          contract_.value_ = previousValue_;
+        }
+
+        NativeExecutionFrame(const NativeExecutionFrame&) = delete;
+        NativeExecutionFrame& operator=(const NativeExecutionFrame&) = delete;
+        NativeExecutionFrame(NativeExecutionFrame&&) = delete;
+        NativeExecutionFrame& operator=(NativeExecutionFrame&&) = delete;
+
+      private:
+        BaseContract& contract_;
+        ContractHost* previousHost_;
+        Address previousCaller_;
+        uint256_t previousValue_;
+    };
+
+    /**
      * Constructor from scratch.
      * @param contractName The name of the contract.
      * @param address The address where the contract will be deployed.
