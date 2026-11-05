@@ -43,6 +43,18 @@ public:
 
   void setMessageHandler(AnyEncodedMessageHandler messageHandler) { messageHandler_ = messageHandler; }
 
+  // Native participation is counted per executing EvmContractExecutor, which is
+  // unique to one ContractHost (one transaction body). The counter is monotonic
+  // and is only advanced after a native call actually returned successfully, so
+  // a static-capability rejection that never ran native code stays distinct.
+  void noteNativeParticipation() noexcept { ++nativeParticipation_; }
+
+  uint64_t nativeParticipationCount() const noexcept { return nativeParticipation_; }
+
+  void latchBodyAbort() noexcept { bodyAbort_ = true; }
+
+  bool hasBodyAbort() const noexcept { return bodyAbort_; }
+
   Bytes execute(EncodedCallMessage& msg);
 
   Bytes execute(EncodedStaticCallMessage& msg);
@@ -133,6 +145,28 @@ private:
     if (staticViolation_ != nullptr) *staticViolation_ = true;
   }
 
+  // Every active EVM scope (CALL, STATICCALL, DELEGATECALL, CREATE, CREATE2)
+  // snapshots the monotonic native-participation counter. If the scope fails
+  // after native code actually ran inside it, the failure is not an ordinary
+  // EVM revert that an enclosing frame may catch and ignore: latch a monotonic
+  // transaction-body abort before the converted EVMC status is observed.
+  // Successful scopes commit the frame and never latch.
+  struct MixedScopeFrame {
+    EvmContractExecutor& executor;
+    uint64_t participation;
+    bool committed = false;
+    explicit MixedScopeFrame(EvmContractExecutor& executor) noexcept
+      : executor(executor), participation(executor.nativeParticipationCount()) {}
+    MixedScopeFrame(const MixedScopeFrame&) = delete;
+    MixedScopeFrame& operator=(const MixedScopeFrame&) = delete;
+    ~MixedScopeFrame() {
+      if (!committed && executor.nativeParticipationCount() > participation) {
+        executor.latchBodyAbort();
+      }
+    }
+    void commit() noexcept { committed = true; }
+  };
+
   AccountCodeIdentity codeIdentity(const evmc::address& addr) const;
   AnyEncodedMessageHandler messageHandler_;
   ExecutionContext& context_;
@@ -141,6 +175,8 @@ private:
   uint64_t depth_;
   std::unique_ptr<VMExecutionError> deepestError_;
   bool* staticViolation_ = nullptr;
+  uint64_t nativeParticipation_ = 0;
+  bool bodyAbort_ = false;
   Bytes executeEvmcMessage(evmc_vm* vm, const evmc_host_interface* host, evmc_host_context* context, const evmc_message& msg, Gas& gas, View<Bytes> code);
   void createContractImpl(auto& msg, ExecutionContext& context, View<Address> contractAddress, evmc_vm *vm, evmc::Host& host, uint64_t depth);
 };

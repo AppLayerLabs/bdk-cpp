@@ -145,6 +145,7 @@ constexpr evmc_message makeEvmcMessage(const M& msg, uint64_t depth, View<Addres
 
 Bytes EvmContractExecutor::executeEvmcMessage(evmc_vm* vm, const evmc_host_interface* host, evmc_host_context* context, const evmc_message& msg, Gas& gas, View<Bytes> code) {
   StaticViolationFrame violation(*this);
+  MixedScopeFrame mixedScope(*this);
 
   // evmone applies host.set_storage before it charges the SSTORE gas, so a
   // frame that runs out of gas (or otherwise fails natively) can leave a
@@ -181,6 +182,7 @@ Bytes EvmContractExecutor::executeEvmcMessage(evmc_vm* vm, const evmc_host_inter
   }
 
   if (result.status_code == EVMC_SUCCESS) {
+    mixedScope.commit();
     checkpoint.commit();
     return Bytes(result.output_data, result.output_data + result.output_size);
   } else if (result.status_code == EVMC_OUT_OF_GAS) {
@@ -498,6 +500,7 @@ void EvmContractExecutor::set_transient_storage(const evmc::address &addr, const
 
 evmc::Result EvmContractExecutor::call(const evmc_message& msg) noexcept {
   try {
+  MixedScopeFrame mixedScope(*this);
   ExecutionContext::ReadOnlyFrame readOnlyFrame(context_, (msg.flags & EVMC_STATIC) != 0);
   // Reject kinds without a supported message mapping before constructing a
   // message or invoking the handler. EVMC_FAILURE consumes the supplied gas.
@@ -524,10 +527,24 @@ evmc::Result EvmContractExecutor::call(const evmc_message& msg) noexcept {
   // dispatcher (direct executor use), while production frames get the same
   // ordering through the nested dispatcher checkpoint.
   auto checkpoint = context_.checkpoint();
+  // The account whose code this EVMC frame dispatches to. CALL/STATICCALL run
+  // the recipient's code; DELEGATECALL/CALLCODE run codeAddress(). CREATE and
+  // CREATE2 do not dispatch to an existing account, so they never count here.
+  const bool nativeCandidate =
+    msg.kind == EVMC_CALL || msg.kind == EVMC_DELEGATECALL || msg.kind == EVMC_CALLCODE;
+  const Address codeTarget = (msg.kind == EVMC_DELEGATECALL || msg.kind == EVMC_CALLCODE)
+    ? Address(msg.code_address) : Address(msg.recipient);
   evmc::Result result = [&] () -> evmc::Result {
     const auto process = [&] (auto& msg) -> evmc::Result {
       try {
         const auto output = messageHandler_.onMessage(msg);
+
+        // Advance the monotonic native-participation counter only after native
+        // code actually returned successfully. Precompiles and pure EVM targets
+        // never match, so their ordinary reverts stay catchable by the caller.
+        if (nativeCandidate && context_.getAccount(codeTarget).getContractType() == ContractType::CPP) {
+          noteNativeParticipation();
+        }
 
         if constexpr (concepts::CreateMessage<decltype(msg)>) {
           return evmc::Result(EVMC_SUCCESS, int64_t(gas), 0, bytes::cast<evmc_address>(output));
@@ -576,6 +593,7 @@ evmc::Result EvmContractExecutor::call(const evmc_message& msg) noexcept {
   }();
 
   if (result.status_code == EVMC_SUCCESS) {
+    mixedScope.commit();
     checkpoint.commit();
   } else {
     checkpoint.revert();

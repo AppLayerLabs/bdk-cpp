@@ -77,7 +77,16 @@ class ContractHost {
       try {
         mustRevert_ = false;
         msg.gas().use(CONTRACT_EXECUTION_COST);
-        return dispatchMessage(std::forward<decltype(msg)>(msg));
+        using Result = traits::MessageResult<std::remove_reference_t<decltype(msg)>>;
+        if constexpr (std::same_as<Result, void>) {
+          dispatchMessage(std::forward<decltype(msg)>(msg));
+          rejectLatchedBodyAbort();
+          return;
+        } else {
+          decltype(auto) result = dispatchMessage(std::forward<decltype(msg)>(msg));
+          rejectLatchedBodyAbort();
+          return result;
+        }
       } catch (VMExecutionError& e){
         mustRevert_ = true;
         throw;
@@ -255,6 +264,20 @@ class ContractHost {
     uint256_t getRandomValue();
 
 private:
+  // A failed EVM scope that involved native execution latches a monotonic
+  // transaction-body abort. An enclosing EVM frame may catch the converted
+  // EVMC status and keep running, so an apparent root success must be rejected
+  // here instead of being published; the destructor then finalizes enrolled
+  // natives and reverts the whole context before owner destruction.
+  void rejectLatchedBodyAbort() {
+    if (messageHandler_.handler().evmExecutor().hasBodyAbort()) {
+      throw VMExecutionError(
+        -32000,
+        "Mixed EVM/native scope failed after native participation",
+        Bytes());
+    }
+  }
+
   decltype(auto) dispatchMessage(auto&& msg) {
     return messageHandler_.onMessage(std::forward<decltype(msg)>(msg));
   }
