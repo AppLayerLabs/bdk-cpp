@@ -13,6 +13,7 @@ See the LICENSE.txt file in the project root for more information.
 #include "../utils/strconv.h"
 #include "../utils/utils.h" // FunctionTypes, libs/json.hpp -> string
 #include <limits>
+#include <stdexcept>
 
 /// Namespace for Solidity ABI-related operations.
 namespace ABI {
@@ -460,6 +461,22 @@ namespace ABI {
     }
   }; // namespace FunctorEncoder
 
+  /**
+   * Number of data bytes a dynamic Bytes/string payload occupies in ABI wire
+   * form. An empty payload contributes no data word; a non-empty payload is
+   * rounded up to whole 32-byte words. The result is checked against the width
+   * accepted by StrConv::padRightBytes so no size_t value is silently truncated.
+   * @param size The payload length in bytes.
+   * @return The zero-padded data width.
+   */
+  constexpr unsigned int paddedDynamicBytes(size_t size) {
+    if (size == 0) return 0;
+    if (size > static_cast<size_t>(std::numeric_limits<unsigned int>::max()) - 31) {
+      throw std::length_error("ABI dynamic payload too large to pad");
+    }
+    return static_cast<unsigned int>(((size + 31) / 32) * 32);
+  }
+
   /// Namespace for ABI-encoding functions.
   namespace Encoder {
     /**
@@ -492,8 +509,7 @@ namespace ABI {
     template <> struct TypeEncoder<Hash> { static Bytes encode(const Hash& hash) { return hash.asBytes(); }; };
     template <> struct TypeEncoder<Bytes> {
       static Bytes encode(const Bytes& bytes) {
-        int pad = 0;
-        do { pad += 32; } while (pad < bytes.size());
+        unsigned int pad = paddedDynamicBytes(bytes.size());
         Bytes len = StrConv::padLeftBytes(Utils::uintToBytes(bytes.size()), 32);
         Bytes data = StrConv::padRightBytes(bytes, pad);
         len.reserve(len.size() + data.size());
@@ -515,8 +531,7 @@ namespace ABI {
     template <> struct TypeEncoder<std::string> {
       static Bytes encode(const std::string& str) {
         View<Bytes> bytes = Utils::create_view_span(str);
-        int pad = 0;
-        do { pad += 32; } while (pad < bytes.size());
+        unsigned int pad = paddedDynamicBytes(bytes.size());
         Bytes len = StrConv::padLeftBytes(Utils::uintToBytes(bytes.size()), 32);
         Bytes data = StrConv::padRightBytes(bytes, pad);
         len.reserve(len.size() + data.size());
@@ -528,8 +543,7 @@ namespace ABI {
     template <> struct TypeEncoder<std::string_view> {
       static Bytes encode(std::string_view str) {
         View<Bytes> bytes = Utils::create_view_span(str);
-        int pad = 0;
-        do { pad += 32; } while (pad < bytes.size());
+        unsigned int pad = paddedDynamicBytes(bytes.size());
         Bytes len = StrConv::padLeftBytes(Utils::uintToBytes(bytes.size()), 32);
         Bytes data = StrConv::padRightBytes(bytes, pad);
         len.reserve(len.size() + data.size());
@@ -759,8 +773,7 @@ namespace ABI {
     template <> struct TypeEncoder<Bytes> {
       static Bytes encode(const Bytes& bytes) {
         // Almost the same as ABI::Encoder::encode, but without the padding.
-        int pad = 0;
-        do { pad += 32; } while (pad < bytes.size());
+        unsigned int pad = paddedDynamicBytes(bytes.size());
         return StrConv::padRightBytes(bytes, pad);
       }
     };
@@ -768,8 +781,7 @@ namespace ABI {
     template <> struct TypeEncoder<std::string> {
       static Bytes encode(const std::string& str) {
         View<Bytes> bytes = Utils::create_view_span(str);
-        int pad = 0;
-        do { pad += 32; } while (pad < bytes.size());
+        unsigned int pad = paddedDynamicBytes(bytes.size());
         return StrConv::padRightBytes(bytes, pad);
       }
     };

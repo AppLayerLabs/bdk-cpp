@@ -467,6 +467,194 @@ namespace TSimpleContract {
     CHECK(chain.storage().events().getEvents({}, 100).size() == 1);
   }
 
+  class EmptyTailEventProbe final : public DynamicContract {
+  public:
+    EmptyTailEventProbe(const Address& address, const Address& creator)
+      : DynamicContract("EmptyTailEventProbe", address, creator, uint64_t(8080)) {
+      registerContractFunctions();
+    }
+    void fire() {
+      this->emitEvent("fired", std::make_tuple(EventParam<Bytes, false>(Bytes{})));
+    }
+  private:
+    void registerContractFunctions() override {
+      registerMemberFunctions(
+        std::make_tuple("fire", &EmptyTailEventProbe::fire, FunctionTypes::NonPayable, this));
+    }
+  };
+
+  // Normal (non-static, no CometBFT/RPC) contract path plus on-disk event
+  // readback. Literal words and literal Keccak preimages are the oracle; the
+  // only encoder calls here are the production calls under test. The persisted
+  // legacy fixture pins compatibility with already-stored overlong tails.
+  TEST_CASE("Empty dynamic tails survive the native contract path and event persistence",
+            "[abi-empty-dynamic-padding]") {
+    struct OfflineChain final : Blockchain {
+      using Blockchain::Blockchain;
+      Storage& storage() { return storage_; }
+    };
+    const std::string root = Utils::getTestDumpPath() + "/emptyDynamicTailOffline";
+    std::filesystem::remove_all(root);
+
+    const Address owner = SDKTestSuite::chainOwnerAccount().address;
+    const Address simple = Address(Hex::toBytes("0x00000000000000000000000000000000000001a1"));
+    const Address probeAddress = Address(Hex::toBytes("0x00000000000000000000000000000000000001a2"));
+    const Address legacyAddress = Address(Hex::toBytes("0x00000000000000000000000000000000000001a3"));
+    const std::string tupleSignature("tupleChanged((string,uint256))");
+    const std::string firedSignature("fired(bytes)");
+    SimpleContract::registerContract();
+
+    const auto word = [](uint64_t value) {
+      Bytes out(32, 0);
+      for (size_t i = 0; i < 8; ++i) out[31 - i] = static_cast<uint8_t>(value >> (8 * i));
+      return out;
+    };
+    const auto concat = [](std::initializer_list<Bytes> parts) {
+      Bytes out;
+      for (const Bytes& part : parts) Utils::appendBytes(out, part);
+      return out;
+    };
+    const auto calldata = [](const auto& selector, const Bytes& args) {
+      Bytes input;
+      Utils::appendBytes(input, UintConv::uint32ToBytes(selector.value));
+      input.insert(input.end(), args.begin(), args.end());
+      return input;
+    };
+
+    const Options options = SDKTestSuite::getOptionsForTest(root);
+    const Bytes minimalEmptyTail = concat({word(0x20), word(0)});
+    const Bytes overlongEmptyTail = concat({word(0x20), word(0), word(0)});
+    const Hash tupleTopic0 = Utils::sha3(Utils::create_view_span(tupleSignature));
+    const Hash firedTopic0 = Utils::sha3(Utils::create_view_span(firedSignature));
+    const Hash minimalTupleTopic1 = Utils::sha3(word(7));
+    const Hash overlongTupleTopic1 = Utils::sha3(concat({word(0), word(7)}));
+
+    {
+      OfflineChain chain(options, "empty-dynamic-tail-offline");
+      std::unique_ptr<evmc_vm, void(*)(evmc_vm*)> vm(evmc_create_evmone(), evmc_destroy);
+      REQUIRE(vm != nullptr);
+
+      ExecutionContext::Storage slots;
+      ExecutionContext::Accounts accounts;
+      ExecutionContext::Contracts contracts;
+      ExecutionContext::EVMContracts evmContracts;
+      accounts.emplace(owner, NonNullUniquePtr<Account>(uint256_t(1000000), uint64_t(0)));
+      accounts.emplace(simple, NonNullUniquePtr<Account>(uint256_t(0), uint64_t(1)));
+      accounts.emplace(probeAddress, NonNullUniquePtr<Account>(uint256_t(0), uint64_t(1)));
+      accounts.at(simple)->contractType = ContractType::CPP;
+      accounts.at(probeAddress)->contractType = ContractType::CPP;
+      contracts.emplace(simple, std::make_unique<SimpleContract>(
+        std::string(""), uint256_t(0), std::make_tuple(std::string(""), uint256_t(0)),
+        simple, owner, uint64_t(8080)));
+      contracts.emplace(probeAddress,
+        std::make_unique<EmptyTailEventProbe>(probeAddress, owner));
+
+      const auto execute = [&](const Address& target, const Bytes& input) {
+        ExecutionContext context = ExecutionContext::Builder()
+          .storage(slots).accounts(accounts).contracts(contracts).evmContracts(evmContracts)
+          .blockGasLimit(1'000'000).blockNumber(1).blockTimestamp(1).txIndex(0)
+          .blockCoinbase(Address{}).txOrigin(owner).blockHash(Hash{}).txHash(Hash{})
+          .chainId(uint256_t(8080)).txGasPrice(uint256_t(0)).build();
+        Gas gas(1'000'000);
+        Bytes result;
+        bool succeeded = false;
+        {
+          ContractHost host(vm.get(), chain.storage(), Hash{}, context);
+          try {
+            EncodedCallMessage msg(owner, target, gas, uint256_t(0), View<Bytes>(input));
+            result = host.execute(msg);
+            succeeded = true;
+          } catch (const std::exception&) {
+            // Failed decode marks this frame for rollback before the member runs.
+          }
+        }
+        return std::make_pair(succeeded, result);
+      };
+
+      // Empty native string return: the getter path must emit offset plus the
+      // single zero length word, not the former extra zero data word.
+      const Bytes getNameInput = calldata(
+        ABI::FunctorEncoder::encode<>(
+          ContractReflectionInterface::getFunctionName(&SimpleContract::getName)),
+        Bytes{});
+      const auto [viewOk, viewRet] = execute(simple, getNameInput);
+      REQUIRE(viewOk);
+      REQUIRE(viewRet == minimalEmptyTail);
+
+      // setTuple with an empty string member: the indexed composite topic must
+      // hash only the remaining uint word.
+      const auto setTupleSelector = ABI::FunctorEncoder::encode<
+        std::tuple<std::string, uint256_t>>("setTuple");
+      REQUIRE(execute(simple, calldata(setTupleSelector,
+        ABI::Encoder::encodeData(std::make_tuple(std::string(""), uint256_t(7))))).first);
+      {
+        EventsDB::Filters filter;
+        filter.address = simple;
+        const auto events = chain.storage().events().getEvents(filter, 100);
+        REQUIRE(events.size() == 1);
+        const Event& changed = events.front();
+        REQUIRE(changed.getData().empty());
+        REQUIRE(changed.getTopics().size() == 2);
+        REQUIRE(changed.getTopics()[0] == tupleTopic0);
+        REQUIRE(changed.getTopics()[1] == minimalTupleTopic1);
+      }
+
+      // Nonindexed empty Bytes event: offset plus one zero length word.
+      REQUIRE(execute(probeAddress, calldata(ABI::FunctorEncoder::encode<>("fire"), Bytes{})).first);
+      {
+        EventsDB::Filters filter;
+        filter.address = probeAddress;
+        const auto events = chain.storage().events().getEvents(filter, 100);
+        REQUIRE(events.size() == 1);
+        REQUIRE(events.front().getData() == minimalEmptyTail);
+        REQUIRE(events.front().getTopics().size() == 1);
+        REQUIRE(events.front().getTopics()[0] == firedTopic0);
+      }
+
+      // Historical fixture: an event persisted by the former encoder keeps
+      // its overlong body and old composite topic on disk.
+      chain.storage().events().putEvent(Event(
+        0, Hash{}, 0, Hash{}, 2, legacyAddress, overlongEmptyTail,
+        std::vector<Hash>{tupleTopic0, overlongTupleTopic1}, false));
+    }
+
+    // Reopen the same store: committed events survive byte-for-byte and the
+    // tolerant decoder still reads the historical overlong body as empty.
+    OfflineChain reopened(options, "empty-dynamic-tail-offline");
+    {
+      EventsDB::Filters filter;
+      filter.address = simple;
+      const auto events = reopened.storage().events().getEvents(filter, 100);
+      REQUIRE(events.size() == 1);
+      REQUIRE(events.front().getData().empty());
+      REQUIRE(events.front().getTopics().size() == 2);
+      REQUIRE(events.front().getTopics()[0] == tupleTopic0);
+      REQUIRE(events.front().getTopics()[1] == minimalTupleTopic1);
+    }
+    {
+      EventsDB::Filters filter;
+      filter.address = probeAddress;
+      const auto events = reopened.storage().events().getEvents(filter, 100);
+      REQUIRE(events.size() == 1);
+      REQUIRE(events.front().getData() == minimalEmptyTail);
+    }
+    {
+      EventsDB::Filters filter;
+      filter.address = legacyAddress;
+      const auto events = reopened.storage().events().getEvents(filter, 100);
+      REQUIRE(events.size() == 1);
+      const Event& legacy = events.front();
+      REQUIRE(legacy.getData() == overlongEmptyTail);
+      REQUIRE(legacy.getTopics().size() == 2);
+      REQUIRE(legacy.getTopics()[0] == tupleTopic0);
+      REQUIRE(legacy.getTopics()[1] == overlongTupleTopic1);
+      REQUIRE(std::get<0>(ABI::Decoder::decodeData<std::string>(legacy.getData())).empty());
+      // Rewriting the same value now produces the minimal tail, so a migration
+      // can replace the legacy record without changing its decoded meaning.
+      REQUIRE(ABI::Encoder::encodeData(std::string()) == minimalEmptyTail);
+    }
+  }
+
   TEST_CASE("SimpleContract class", "[integration][contract][simplecontract]") {
     SECTION("SimpleContract creation and dump") {
       Address simpleContract;

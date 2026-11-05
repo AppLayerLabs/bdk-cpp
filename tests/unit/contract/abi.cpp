@@ -3700,4 +3700,151 @@ TEST_CASE("ABI SnailTracer Triangle tuple rejects undeclared Material",
 }
 #endif
 
+// Independent literal-wire oracle for empty dynamic ABI tails. Expected bytes
+// are assembled here, not produced by the encoder or validated by a decoder
+// round trip; the single historical-decode section intentionally pins the
+// unchanged decoder's compatibility with already persisted overlong tails.
+TEST_CASE("ABI empty dynamic payloads emit minimal tails and event preimages",
+          "[abi-empty-dynamic-padding][abi-empty-dynamic-padding-unit]") {
+  const auto word = [](uint64_t value) {
+    Bytes out(32);
+    for (size_t i = 0; i < 8; ++i) out[31 - i] = static_cast<uint8_t>(value >> (8 * i));
+    return out;
+  };
+  const auto rightPad = [](const Bytes& value) {
+    Bytes out = value;
+    while (out.size() % 32 != 0) out.push_back(0);
+    return out;
+  };
+  const auto concat = [](std::initializer_list<Bytes> parts) {
+    Bytes out;
+    for (const Bytes& part : parts) out.insert(out.end(), part.begin(), part.end());
+    return out;
+  };
+
+  SECTION("empty ordinary payloads have no data word") {
+    REQUIRE(ABI::Encoder::TypeEncoder<Bytes>::encode(Bytes{}) == word(0));
+    REQUIRE(ABI::Encoder::TypeEncoder<std::string>::encode(std::string()) == word(0));
+    REQUIRE(ABI::Encoder::TypeEncoder<std::string_view>::encode(std::string_view()) == word(0));
+    REQUIRE(ABI::Encoder::encodeData(Bytes{}) == concat({word(0x20), word(0)}));
+    REQUIRE(ABI::Encoder::encodeData(std::string()) == concat({word(0x20), word(0)}));
+    REQUIRE(ABI::Encoder::encodeData(std::string_view()) == concat({word(0x20), word(0)}));
+  }
+
+  SECTION("non-empty payloads keep canonical word padding") {
+    const size_t lens[] = {1, 31, 32, 33};
+    for (size_t n : lens) {
+      const Bytes payload(n, 0x61);
+      const Bytes expected = concat({word(n), rightPad(payload)});
+      REQUIRE(ABI::Encoder::TypeEncoder<Bytes>::encode(payload) == expected);
+      const std::string text(n, 'a');
+      REQUIRE(ABI::Encoder::TypeEncoder<std::string>::encode(text) == expected);
+      const std::string_view view(text);
+      REQUIRE(ABI::Encoder::TypeEncoder<std::string_view>::encode(view) == expected);
+    }
+  }
+
+  SECTION("a following dynamic offset skips only the empty length word") {
+    using Pair = std::tuple<Bytes, std::string>;
+    REQUIRE(ABI::Encoder::encodeData(Pair{Bytes{}, std::string("A")}) ==
+      concat({word(0x20), word(0x40), word(0x60), word(0), word(1),
+        rightPad(Bytes{0x41})}));
+  }
+
+  SECTION("empty event members contribute no preimage bytes") {
+    REQUIRE(ABI::EventEncoder::TypeEncoder<Bytes>::encode(Bytes{}) == Bytes{});
+    REQUIRE(ABI::EventEncoder::TypeEncoder<std::string>::encode(std::string()) == Bytes{});
+  }
+
+  SECTION("indexed composite empty member hashes only the remaining word") {
+    using Indexed = std::tuple<std::string, uint256_t>;
+    const Indexed emptyMember{std::string(), uint256_t(7)};
+    REQUIRE(ABI::EventEncoder::TypeEncoder<Indexed>::encode(emptyMember) == word(7));
+    REQUIRE(ABI::EventEncoder::encodeTopicSignature(emptyMember) == Utils::sha3(word(7)));
+    const Indexed oneMember{std::string("A"), uint256_t(7)};
+    REQUIRE(ABI::EventEncoder::TypeEncoder<Indexed>::encode(oneMember) ==
+      concat({rightPad(Bytes{0x41}), word(7)}));
+  }
+
+  SECTION("top-level indexed empty values hash raw empty content") {
+    const std::string emptyString;
+    const Bytes emptyBytes;
+    REQUIRE(ABI::EventEncoder::encodeTopicSignature(emptyString) ==
+      Utils::sha3(Utils::create_view_span(emptyString)));
+    REQUIRE(ABI::EventEncoder::encodeTopicSignature(emptyBytes) == Utils::sha3(emptyBytes));
+  }
+
+  SECTION("nonindexed empty dynamic event data is offset plus one length word") {
+    const std::string empty;
+    const EventParam<std::string, false> param(empty);
+    const std::tuple<EventParam<std::string, false>> params{param};
+    REQUIRE(ABI::EventEncoder::encodeEventData(params) == concat({word(0x20), word(0)}));
+  }
+
+  SECTION("indexed composite Bytes member hashes only the remaining word") {
+    using IndexedBytes = std::tuple<Bytes, uint256_t>;
+    const IndexedBytes emptyMember{Bytes{}, uint256_t(7)};
+    REQUIRE(ABI::EventEncoder::TypeEncoder<IndexedBytes>::encode(emptyMember) == word(7));
+    REQUIRE(ABI::EventEncoder::encodeTopicSignature(emptyMember) == Utils::sha3(word(7)));
+    const IndexedBytes oneByteMember{Bytes{0x41}, uint256_t(7)};
+    REQUIRE(ABI::EventEncoder::TypeEncoder<IndexedBytes>::encode(oneByteMember) ==
+      concat({rightPad(Bytes{0x41}), word(7)}));
+    REQUIRE(ABI::EventEncoder::encodeTopicSignature(oneByteMember) ==
+      Utils::sha3(concat({rightPad(Bytes{0x41}), word(7)})));
+  }
+
+  SECTION("indexed members do not widen the nonindexed dynamic head") {
+    // Only the nonindexed Bytes contributes a head slot,
+    // so the tail offset stays 0x20 instead of counting the indexed uint.
+    using Mixed = std::tuple<EventParam<uint256_t, true>, EventParam<Bytes, false>>;
+    // EventParam stores a const reference, so the referenced values must
+    // outlive the wrapper instead of binding to temporaries.
+    const uint256_t mixedIndexedValue(9);
+    const Bytes mixedEmptyValue;
+    const Mixed mixed{EventParam<uint256_t, true>(mixedIndexedValue),
+      EventParam<Bytes, false>(mixedEmptyValue)};
+    REQUIRE(ABI::EventEncoder::encodeEventData(mixed) == concat({word(0x20), word(0)}));
+    const Bytes onlyEmptyValue;
+    const std::tuple<EventParam<Bytes, false>> onlyBytes{
+      EventParam<Bytes, false>(onlyEmptyValue)};
+    REQUIRE(ABI::EventEncoder::encodeEventData(onlyBytes) ==
+      concat({word(0x20), word(0)}));
+  }
+
+  SECTION("non-empty event payload controls keep their data word") {
+    // Control: the rule for empty tails must not drop
+    // the length word or padding of a non-empty dynamic payload.
+    const std::string oneText("A");
+    const std::tuple<EventParam<std::string, false>> one{
+      EventParam<std::string, false>(oneText)};
+    REQUIRE(ABI::EventEncoder::encodeEventData(one) ==
+      concat({word(0x20), word(1), rightPad(Bytes{0x41})}));
+    const Bytes oneByteValue{0x41};
+    const std::tuple<EventParam<Bytes, false>> oneByte{
+      EventParam<Bytes, false>(oneByteValue)};
+    REQUIRE(ABI::EventEncoder::encodeEventData(oneByte) ==
+      concat({word(0x20), word(1), rightPad(Bytes{0x41})}));
+    const uint256_t fixedValue(7);
+    const std::tuple<EventParam<uint256_t, false>> fixed{
+      EventParam<uint256_t, false>(fixedValue)};
+    REQUIRE(ABI::EventEncoder::encodeEventData(fixed) == word(7));
+  }
+
+  SECTION("empty-tail decode still rejects offsets past the frame") {
+    // Negative control: tolerating legacy trailing padding must not
+    // turn into accepting a tail whose declared offset lies outside the frame.
+    REQUIRE_THROWS_AS(ABI::Decoder::decodeData<std::string>(word(0x20)),
+      std::length_error);
+    REQUIRE_THROWS_AS(ABI::Decoder::decodeData<Bytes>(word(0x40)),
+      std::length_error);
+    REQUIRE_THROWS_AS(ABI::Decoder::decodeData<std::string>(Bytes{}),
+      std::length_error);
+  }
+
+  SECTION("historical overlong empty tail still decodes") {
+    const Bytes wire = concat({word(0x20), word(0), word(0)});
+    REQUIRE(std::get<0>(ABI::Decoder::decodeData<std::string>(wire)).empty());
+  }
+}
+
 } // namespace TABI
