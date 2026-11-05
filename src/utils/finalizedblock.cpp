@@ -142,8 +142,9 @@ FinalizedBlock FinalizedBlock::fromRPC(const json& ret) {
     }
     randomness = Hash(randomHashBytes);
 
-    // NOTE: skip last tx (-1) since that is not a real tx but the block randomness hash
-    for (uint64_t i = 1; i < dataTxsSize-1; ++i) {
+    // NOTE: skip last tx (-1) since that is not a real tx but the block randomness hash.
+    // The first real transaction is at index 0; only the trailing randomness entry is excluded.
+    for (uint64_t i = 0; i < dataTxsSize-1; ++i) {
       const auto& tx = dataTxs[i];
       if (tx.is_string()) {
         // Compute tx Bytes from the base64-encoded tx data string
