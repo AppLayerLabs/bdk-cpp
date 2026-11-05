@@ -2624,8 +2624,12 @@ TEST_CASE("Type-2 access list survives admission and output pipelines [access-li
   state.setBalance(sender.address, fundedBalance);
   REQUIRE(state.getNativeBalance(sender.address) == fundedBalance);
 
-  const Bytes key1 = Bytes(32, 0x11);
-  const Bytes key2 = Bytes(32, 0x22);
+  // Leading zero bytes make the storage-key width observable: RPC output must
+  // stay 32-byte DATA (0x00..0011), not a trimmed quantity (0x11).
+  Bytes key1(32, 0x00);
+  key1[31] = 0x11;
+  Bytes key2(32, 0x00);
+  key2[31] = 0x22;
   const Bytes list = alAccessList({alEntry(alAddressBytes(recipient), {key1, key2})});
   const Bytes raw = alSigned(options.getChainID(), 30'000,
                              alToItem(alAddressBytes(recipient)), list, sender.privKey);

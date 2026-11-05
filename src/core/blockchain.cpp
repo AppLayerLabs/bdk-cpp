@@ -1167,7 +1167,9 @@ json Blockchain::getEIP1559TransactionJson(const TxBlock& transaction, const Has
     entryJson["address"] = entry.address.hex(true);
     json keysJson = json::array();
     for (const auto& key : entry.storageKeys) {
-      keysJson.push_back(Hex::fromBytes(key, true).forRPC());
+      // Storage keys are 32-byte DATA, not quantities: emit the full canonical
+      // width instead of the leading-zero trimming performed by forRPC().
+      keysJson.push_back(Hex::fromBytes(key, true).get());
     }
     entryJson["storageKeys"] = keysJson;
     accessListJson.push_back(entryJson);
