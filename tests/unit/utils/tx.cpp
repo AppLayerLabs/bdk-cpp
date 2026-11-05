@@ -1658,7 +1658,7 @@ inline Bytes alSigned(
 
 const PrivKey& fixtureKey() {
   static const PrivKey key(Hex::toBytes(
-    "ce974dad85cf9593db9d5c3e89ca8c67ca0f841dc97c2c58c6ea2038e4fa6d8d"));
+    "ce974dad85cf9593db9d5c3e89ca8c67ca0f841dc97f2c58c6ea2038e4fa6d8d"));
   return key;
 }
 
