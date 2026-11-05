@@ -2767,3 +2767,291 @@ TEST_CASE("Type-2 access list survives admission and output pipelines [access-li
   CHECK(replayModel.count(sender.address) == 1);
 }
 
+// ---------------------------------------------------------------------------
+// Negative envelope oracle: malformed access-list shapes and legacy/type-1/
+// type-3/type-4 envelopes must be rejected at CheckTx, PrepareProposal and
+// ProcessProposal before any height, balance, nonce or mempool effect. The
+// canonical nonempty vector at the end is the positive
+// control, since the old code rejects every nonempty list.
+// ---------------------------------------------------------------------------
+TEST_CASE("Malformed and unsupported envelopes are rejected at every admission path [access-list-envelopes]",
+          "[integration][core][access-list-envelopes]") {
+  using namespace AccessListAdmission;
+  const std::string path = SDKTestSuite::createTestDumpPath("accessListEnvelopes");
+  const Options options = SDKTestSuite::getOptionsForTest(path);
+  Blockchain blockchain(options, path);
+  State& state = blockchain.state();
+  stmInitChain(blockchain, options, 5, 100);
+
+  const TestAccount sender(PrivKey(Hex::toBytes(
+    "ce974dad85cf9593db9d5c3e89ca8c67ca0f841dc97f2c58c6ea2038e4fa6d8d")));
+  const Address recipient(Hex::toBytes("13b5c424686de186bc5268d5cfe6aa4200ca9aee"));
+  state.setBalance(sender.address, uint256_t(1'000'000));
+  const Bytes address = alAddressBytes(recipient);
+  const Bytes key1(32, 0x11);
+  const Bytes canonicalList = alAccessList({alEntry(address, {key1})});
+  const Bytes canonicalSigned = alSigned(options.getChainID(), 30'000,
+                                         alToItem(address), canonicalList, sender.privKey);
+
+  std::vector<Bytes> badLists;
+  badLists.push_back(alBytes(address)); // access-list field is not a list
+  badLists.push_back(alAccessList({alBytes(address)})); // entry is not a list
+  badLists.push_back(alAccessList({alList({alBytes(Bytes(19, 0x00)), alList({})})})); // short address
+  badLists.push_back(alAccessList({alList({alBytes(Bytes(21, 0x00)), alList({})})})); // long address
+  badLists.push_back(alAccessList({alList({alBytes(address), alList({alBytes(Bytes(31, 0x00))})})})); // short key
+  badLists.push_back(alAccessList({alList({alBytes(address), alList({alBytes(Bytes(33, 0x00))})})})); // long key
+  badLists.push_back(alAccessList({alList({alBytes(address)})})); // missing storage-key list
+  badLists.push_back(alAccessList({alList({alBytes(address), alList({}), alBytes(Bytes{})})})); // extra field
+
+  std::vector<Bytes> envelopes;
+  for (const Bytes& list : badLists) {
+    envelopes.push_back(alSigned(options.getChainID(), 30'000, alToItem(address), list, sender.privKey));
+  }
+  for (const uint8_t type : {uint8_t(0x01), uint8_t(0x03), uint8_t(0x04)}) {
+    Bytes tagged = canonicalSigned;
+    tagged[0] = type;
+    envelopes.push_back(tagged);
+  }
+  envelopes.push_back(Bytes{0xc0}); // legacy RLP-list envelope
+
+  const uint64_t heightBefore = state.getHeight();
+  const uint256_t balanceBefore = state.getNativeBalance(sender.address);
+  const uint64_t nonceBefore = state.getNativeNonce(sender.address);
+
+  for (const Bytes& envelope : envelopes) {
+    INFO("envelope size=" << envelope.size() << " first="
+                          << static_cast<unsigned>(envelope.empty() ? 0 : envelope.front()));
+    int64_t gasWanted = 0;
+    bool accepted = true;
+    REQUIRE_NOTHROW(blockchain.checkTx(envelope, false, gasWanted, accepted));
+    CHECK_FALSE(accepted);
+    CHECK(blockchain.getUnconfirmedTx(Utils::sha3(envelope)) == nullptr);
+
+    CometBlock proposal;
+    proposal.height = heightBefore + 1;
+    proposal.timeNanos = 1'700'000'000'000'000'000ULL;
+    proposal.proposerAddr = Bytes(20, 0x33);
+    proposal.txs = {envelope};
+    proposal.hash = Bytes(32, 0x44);
+    proposal.prevHash = Bytes(32, 0x55);
+    bool noChange = true;
+    std::vector<size_t> txIds;
+    std::vector<Bytes> injectTxs;
+    REQUIRE_NOTHROW(blockchain.buildBlockProposal(1'000'000, proposal, noChange, txIds, injectTxs));
+    CHECK_FALSE(noChange);
+    CHECK(txIds.empty());
+    REQUIRE(injectTxs.size() == 1);
+    CHECK(injectTxs.front().size() == 32);
+
+    const Bytes randomness(32, 0x42);
+    CometBlock decision;
+    decision.height = proposal.height;
+    decision.timeNanos = proposal.timeNanos;
+    decision.proposerAddr = proposal.proposerAddr;
+    decision.txs = {envelope, randomness};
+    decision.hash = proposal.hash;
+    decision.prevHash = proposal.prevHash;
+    bool proposalAccepted = true;
+    REQUIRE_NOTHROW(blockchain.validateBlockProposal(decision, proposalAccepted));
+    CHECK_FALSE(proposalAccepted);
+
+    CHECK(state.getHeight() == heightBefore);
+    CHECK(state.getNativeBalance(sender.address) == balanceBefore);
+    CHECK(state.getNativeNonce(sender.address) == nonceBefore);
+  }
+
+  // Positive control: the canonical nonempty envelope is admitted by every
+  // path. In the old code this check fails because the list is rejected.
+  int64_t gasWanted = 0;
+  bool accepted = false;
+  REQUIRE_NOTHROW(blockchain.checkTx(canonicalSigned, false, gasWanted, accepted));
+  CHECK(accepted);
+  REQUIRE(blockchain.getUnconfirmedTx(Utils::sha3(canonicalSigned)) != nullptr);
+
+  CometBlock proposal;
+  proposal.height = heightBefore + 1;
+  proposal.timeNanos = 1'700'000'000'000'000'000ULL;
+  proposal.proposerAddr = Bytes(20, 0x33);
+  proposal.txs = {canonicalSigned};
+  proposal.hash = Bytes(32, 0x44);
+  proposal.prevHash = Bytes(32, 0x55);
+  bool noChange = true;
+  std::vector<size_t> txIds;
+  std::vector<Bytes> injectTxs;
+  REQUIRE_NOTHROW(blockchain.buildBlockProposal(1'000'000, proposal, noChange, txIds, injectTxs));
+  CHECK_FALSE(noChange);
+  REQUIRE(txIds.size() == 1);
+  CHECK(txIds.front() == 0);
+
+  const Bytes randomness(32, 0x42);
+  CometBlock decision;
+  decision.height = proposal.height;
+  decision.timeNanos = proposal.timeNanos;
+  decision.proposerAddr = proposal.proposerAddr;
+  decision.txs = {canonicalSigned, randomness};
+  decision.hash = proposal.hash;
+  decision.prevHash = proposal.prevHash;
+  bool proposalAccepted = false;
+  REQUIRE_NOTHROW(blockchain.validateBlockProposal(decision, proposalAccepted));
+  CHECK(proposalAccepted);
+}
+
+// ---------------------------------------------------------------------------
+// Access-list intrinsic cost oracle: duplicate and multi-address entries are each
+// charged exactly once (2400 per address + 1900 per key), so the accept/reject
+// boundary sits exactly at the computed intrinsic. The accepted rows fail on
+// the old code, which rejects every nonempty list.
+// ---------------------------------------------------------------------------
+TEST_CASE("Type-2 access list charges duplicate and multi-address entries exactly once [access-list-gas]",
+          "[integration][core][access-list-gas]") {
+  using namespace AccessListAdmission;
+  const std::string path = SDKTestSuite::createTestDumpPath("accessListGas");
+  const Options options = SDKTestSuite::getOptionsForTest(path);
+  Blockchain blockchain(options, path);
+  State& state = blockchain.state();
+
+  const TestAccount sender(PrivKey(Hex::toBytes(
+    "ce974dad85cf9593db9d5c3e89ca8c67ca0f841dc97f2c58c6ea2038e4fa6d8d")));
+  const Address recipient(Hex::toBytes("13b5c424686de186bc5268d5cfe6aa4200ca9aee"));
+  const Address other(Hex::toBytes("00000000000000000000000000000000000000aa"));
+  state.setBalance(sender.address, uint256_t(1'000'000));
+
+  const Bytes key1(32, 0x11);
+  const Bytes key2(32, 0x22);
+
+  // Duplicate address and duplicate key: two entries, three keys total.
+  // 21000 + 2 * 2400 + 3 * 1900 = 31500.
+  const Bytes duplicateList = alAccessList({
+    alEntry(alAddressBytes(recipient), {key1, key2}),
+    alEntry(alAddressBytes(recipient), {key1})
+  });
+  // Two distinct addresses, one key each: 21000 + 2 * 2400 + 2 * 1900 = 29600.
+  const Bytes multiList = alAccessList({
+    alEntry(alAddressBytes(recipient), {key1}),
+    alEntry(alAddressBytes(other), {key2})
+  });
+  // Single-entry control: 21000 + 2400 + 1900 = 25300.
+  const Bytes singleList = alAccessList({alEntry(alAddressBytes(recipient), {key1})});
+
+  struct GasCase {
+    const char* label;
+    const Bytes* list;
+    uint64_t gasLimit;
+    uint64_t intrinsic;
+    bool admitted;
+  };
+  const std::array<GasCase, 6> cases{{
+    {"duplicate/multi-key at intrinsic", &duplicateList, 31'500, 31'500, true},
+    {"duplicate/multi-key one below intrinsic", &duplicateList, 31'499, 31'500, false},
+    {"multi-address at intrinsic", &multiList, 29'600, 29'600, true},
+    {"multi-address one below intrinsic", &multiList, 29'599, 29'600, false},
+    {"single entry at intrinsic", &singleList, 25'300, 25'300, true},
+    {"single entry one below intrinsic", &singleList, 25'299, 25'300, false},
+  }};
+
+  for (const GasCase& testCase : cases) {
+    INFO(testCase.label << " gas=" << testCase.gasLimit);
+    const Bytes raw = alSigned(options.getChainID(), testCase.gasLimit,
+                               alToItem(alAddressBytes(recipient)), *testCase.list, sender.privKey);
+    const TxBlock parsed(raw, options.getChainID());
+    REQUIRE(parsed.rlpSerialize() == raw);
+    REQUIRE(parsed.hash() == Utils::sha3(raw));
+    REQUIRE(parsed.getFrom() == sender.address);
+    REQUIRE(parsed.getGasLimit() == uint256_t(testCase.gasLimit));
+
+    MempoolModel model;
+    const uint256_t balanceBefore = state.getNativeBalance(sender.address);
+    const uint64_t nonceBefore = state.getNativeNonce(sender.address);
+    bool admitted = false;
+    REQUIRE_NOTHROW(admitted = state.validateTransaction(parsed, true, &model));
+    CHECK(admitted == testCase.admitted);
+    if (testCase.admitted) {
+      CHECK(model.count(sender.address) == 1);
+    } else {
+      CHECK(model.empty());
+    }
+    CHECK(state.getNativeBalance(sender.address) == balanceBefore);
+    CHECK(state.getNativeNonce(sender.address) == nonceBefore);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Access-list provenance/replay oracle. BDK defines no
+// access-list activation height, so admission is deterministic from genesis and
+// must not rewrite historical empty-list hashes. The same signed vectors are
+// re-admitted after snapshot replay and at a much later initialized height.
+// The nonempty acceptance rows fail in the old code.
+// ---------------------------------------------------------------------------
+TEST_CASE("Type-2 access list admission is deterministic across heights and replay [access-list-replay]",
+          "[integration][core][access-list-replay]") {
+  using namespace AccessListAdmission;
+  const std::string path = SDKTestSuite::createTestDumpPath("accessListReplay");
+  const Options options = SDKTestSuite::getOptionsForTest(path);
+  Blockchain blockchain(options, path);
+  State& state = blockchain.state();
+  stmInitChain(blockchain, options, 5, 100);
+
+  const TestAccount sender(PrivKey(Hex::toBytes(
+    "ce974dad85cf9593db9d5c3e89ca8c67ca0f841dc97f2c58c6ea2038e4fa6d8d")));
+  const Address recipient(Hex::toBytes("13b5c424686de186bc5268d5cfe6aa4200ca9aee"));
+  state.setBalance(sender.address, uint256_t(1'000'000));
+
+  const Bytes key1(32, 0x11);
+  const Bytes key2(32, 0x22);
+  const Bytes emptyRaw = alSigned(options.getChainID(), 21'000,
+                                  alToItem(alAddressBytes(recipient)),
+                                  alAccessList({}), sender.privKey);
+  const Bytes nonemptyRaw = alSigned(options.getChainID(), 27'200,
+                                     alToItem(alAddressBytes(recipient)),
+                                     alAccessList({alEntry(alAddressBytes(recipient), {key1, key2})}),
+                                     sender.privKey);
+
+  // The historical empty-list envelope keeps its exact bytes and hash.
+  const TxBlock emptyTx(emptyRaw, options.getChainID());
+  const auto emptyHash = Utils::sha3(emptyRaw);
+  CHECK(emptyTx.rlpSerialize() == emptyRaw);
+  CHECK(emptyTx.hash() == emptyHash);
+  MempoolModel emptyModel;
+  CHECK(state.validateTransaction(emptyTx, true, &emptyModel));
+
+  // Admission at the initialized height.
+  const TxBlock nonemptyTx(nonemptyRaw, options.getChainID());
+  MempoolModel modelAtHeight;
+  CHECK(state.validateTransaction(nonemptyTx, true, &modelAtHeight));
+  CHECK(modelAtHeight.count(sender.address) == 1);
+
+  const std::string snapshotPath = SDKTestSuite::createTestDumpPath("accessListReplaySnapshot");
+  state.saveSnapshot(snapshotPath);
+  const std::string replayPath = SDKTestSuite::createTestDumpPath("accessListReplayNode");
+  const Options replayOptions = SDKTestSuite::getOptionsForTest(replayPath);
+  Blockchain replay(replayOptions, replayPath);
+  replay.state().loadSnapshot(snapshotPath, false);
+  CHECK(replay.state().getHeight() == 5);
+  CHECK(replay.state().getNativeBalance(sender.address) == uint256_t(1'000'000));
+
+  const TxBlock reparsed(nonemptyRaw, options.getChainID());
+  CHECK(reparsed.rlpSerialize() == nonemptyRaw);
+  CHECK(reparsed.hash() == Utils::sha3(nonemptyRaw));
+  MempoolModel replayModel;
+  CHECK(replay.state().validateTransaction(reparsed, true, &replayModel));
+  CHECK(replayModel.count(sender.address) == 1);
+
+  const TxBlock emptyReparsed(emptyRaw, options.getChainID());
+  CHECK(emptyReparsed.rlpSerialize() == emptyRaw);
+  CHECK(emptyReparsed.hash() == emptyHash);
+  MempoolModel replayEmptyModel;
+  CHECK(replay.state().validateTransaction(emptyReparsed, true, &replayEmptyModel));
+
+  // A node initialized at a much later height admits the same vector, showing
+  // admission is not accidentally height-dependent.
+  const std::string laterPath = SDKTestSuite::createTestDumpPath("accessListReplayLater");
+  const Options laterOptions = SDKTestSuite::getOptionsForTest(laterPath);
+  Blockchain later(laterOptions, laterPath);
+  stmInitChain(later, laterOptions, 100, 1'000);
+  later.state().setBalance(sender.address, uint256_t(1'000'000));
+  const TxBlock laterTx(nonemptyRaw, options.getChainID());
+  MempoolModel laterModel;
+  CHECK(later.state().validateTransaction(laterTx, true, &laterModel));
+  CHECK(laterModel.count(sender.address) == 1);
+}
+

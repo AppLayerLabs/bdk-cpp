@@ -1807,3 +1807,47 @@ TEST_CASE("Type-2 access list finite caps are enforced [access-list-caps]", "[ac
     DynamicException);
 }
 
+TEST_CASE("Type-2 non-canonical nested access-list RLP lengths are rejected [access-list-noncanonical]", "[access-list-noncanonical]") {
+  using namespace TTXAccessList;
+  const PrivKey& key = fixtureKey();
+  const Address& recipient = fixtureRecipient();
+  const Bytes address = alAddressBytes(recipient);
+
+  const auto listPayload = [](const std::vector<Bytes>& items) {
+    Bytes payload;
+    for (const Bytes& item : items) payload.insert(payload.end(), item.begin(), item.end());
+    return payload;
+  };
+  // Long-form headers for payloads shorter than 56 bytes are non-canonical.
+  const auto longList = [&](const std::vector<Bytes>& items) {
+    const Bytes payload = listPayload(items);
+    Bytes ret{0xf8, static_cast<uint8_t>(payload.size())};
+    ret.insert(ret.end(), payload.begin(), payload.end());
+    return ret;
+  };
+  const auto longBytes = [](const Bytes& value) {
+    Bytes ret{0xb8, static_cast<uint8_t>(value.size())};
+    ret.insert(ret.end(), value.begin(), value.end());
+    return ret;
+  };
+
+  // Positive control: the same logical list encoded canonically is accepted.
+  // In the old code every nonempty list is rejected, so this fails there.
+  const Bytes canonicalEntry = alEntry(address, {});
+  const Bytes canonicalOuter = alAccessList({canonicalEntry});
+  REQUIRE_NOTHROW(TxBlock(
+    alSigned(1, 30000, alToItem(address), canonicalOuter, key), 1));
+
+  const auto rejects = [&](const Bytes& list) {
+    const Bytes raw = alSigned(1, 30000, alToItem(address), list, key);
+    REQUIRE_THROWS_AS(TxBlock(raw, 1), DynamicException);
+  };
+
+  rejects(longList({canonicalEntry})); // outer list long-form for a 23-byte payload
+  rejects(alAccessList({longList({alBytes(address), alList({})})})); // entry list long-form
+  rejects(alAccessList({alList({longBytes(address), alList({})})})); // 20-byte address long-string
+  rejects(alAccessList({alList({alBytes(address), alList({longBytes(Bytes(32, 0x11))})})})); // 32-byte key long-string
+  rejects(alAccessList({alList({alBytes(address), longList({alBytes(Bytes(32, 0x11))})})})); // key list long-form
+  rejects(Bytes{0xf8, 0x00}); // long-form zero-length list
+}
+
