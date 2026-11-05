@@ -3764,14 +3764,41 @@ TEST_CASE("ABI empty dynamic payloads emit minimal tails and event preimages",
     const Indexed oneMember{std::string("A"), uint256_t(7)};
     REQUIRE(ABI::EventEncoder::TypeEncoder<Indexed>::encode(oneMember) ==
       concat({rightPad(Bytes{0x41}), word(7)}));
+    // The non-empty composite member must hash the padded member bytes
+    // plus the remaining word, never the empty-member preimage.
+    REQUIRE(ABI::EventEncoder::encodeTopicSignature(oneMember) ==
+      Utils::sha3(concat({rightPad(Bytes{0x41}), word(7)})));
+    REQUIRE(ABI::EventEncoder::encodeTopicSignature(oneMember) !=
+      ABI::EventEncoder::encodeTopicSignature(emptyMember));
   }
 
-  SECTION("top-level indexed empty values hash raw empty content") {
+  SECTION("top-level indexed empty values hash the frozen empty-content digest") {
+    // Frozen Keccak-256 of zero bytes: c5d2460186f7233c927e7db2dcc703c0e5
+    // 00b653ca82273b7bfad8045d85a470. The literal digest, not the encoder
+    // input, is the oracle.
+    const Hash emptyContentTopic(Hex::toBytes(
+      "0xc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470"));
     const std::string emptyString;
     const Bytes emptyBytes;
-    REQUIRE(ABI::EventEncoder::encodeTopicSignature(emptyString) ==
-      Utils::sha3(Utils::create_view_span(emptyString)));
-    REQUIRE(ABI::EventEncoder::encodeTopicSignature(emptyBytes) == Utils::sha3(emptyBytes));
+    REQUIRE(ABI::EventEncoder::encodeTopicSignature(emptyString) == emptyContentTopic);
+    REQUIRE(ABI::EventEncoder::encodeTopicSignature(emptyBytes) == emptyContentTopic);
+  }
+
+  SECTION("top-level indexed non-empty values hash raw content, not padded words") {
+    // Frozen Keccak-256 of the two raw bytes "p1" is 260e065801cb
+    // a6ca065f28640c3d94ef235f67db5431448aae1a51af7214efaf. An implementation
+    // that hashed the padded 32-byte ABI word would produce a different topic.
+    const Hash p1Topic(Hex::toBytes(
+      "0x260e065801cba6ca065f28640c3d94ef235f67db5431448aae1a51af7214efaf"));
+    const std::string text("p1");
+    const Bytes bytes{0x70, 0x31};
+    REQUIRE(ABI::EventEncoder::encodeTopicSignature(text) == p1Topic);
+    REQUIRE(ABI::EventEncoder::encodeTopicSignature(bytes) == p1Topic);
+    // Padded-preimage negative control: the 32-byte right-padded word and the
+    // length-prefixed word are both wrong preimages for top-level indexed data.
+    REQUIRE(ABI::EventEncoder::encodeTopicSignature(bytes) != Utils::sha3(rightPad(bytes)));
+    REQUIRE(ABI::EventEncoder::encodeTopicSignature(bytes) !=
+      Utils::sha3(concat({word(2), rightPad(bytes)})));
   }
 
   SECTION("nonindexed empty dynamic event data is offset plus one length word") {
