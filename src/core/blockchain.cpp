@@ -1159,7 +1159,20 @@ json Blockchain::getEIP1559TransactionJson(const TxBlock& transaction, const Has
   ret["maxPriorityFeePerGas"] = Hex::fromBytes(Utils::uintToBytes(transaction.getMaxPriorityFeePerGas()), true).forRPC();
   ret["maxFeePerGas"] = Hex::fromBytes(Utils::uintToBytes(transaction.getMaxFeePerGas()), true).forRPC();
   ret["gasPrice"] = Hex::fromBytes(Utils::uintToBytes(transaction.getMaxFeePerGas()), true).forRPC(); // Technically deprecated but still used. bdk only cares for maxFeePerGas
-  ret["accessList"] = json::array(); // Access lists are not supported in BDK.
+  // Emit the canonical access list that was parsed from the signed payload.
+  // Entries are reported in payload order; storage keys are 32-byte values.
+  json accessListJson = json::array();
+  for (const auto& entry : transaction.getAccessList()) {
+    json entryJson = json::object();
+    entryJson["address"] = entry.address.hex(true);
+    json keysJson = json::array();
+    for (const auto& key : entry.storageKeys) {
+      keysJson.push_back(Hex::fromBytes(key, true).forRPC());
+    }
+    entryJson["storageKeys"] = keysJson;
+    accessListJson.push_back(entryJson);
+  }
+  ret["accessList"] = accessListJson;
   ret["chainId"] = Hex::fromBytes(Utils::uintToBytes(transaction.getChainId()), true).forRPC();
   ret["yParity"] = Hex::fromBytes(Utils::uintToBytes(transaction.getV()), true).forRPC();
   ret["v"] = Hex::fromBytes(Utils::uintToBytes(transaction.getV()), true).forRPC(); // Technically deprecated but still used.

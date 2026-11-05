@@ -984,6 +984,30 @@ bool State::validateTransactionInternal(const TxBlock& tx, bool affectsMempool, 
     return false;
   }
 
+  // Intrinsic access-list resource rule. Charge the canonical list exactly
+  // once, before nonce, balance, mempool or durable state effects. An empty
+  // list is charged nothing, so historical empty-list admission is unchanged.
+  {
+    const auto& accessList = tx.getAccessList();
+    if (!accessList.empty()) {
+      uint256_t listGas = 0;
+      for (const auto& entry : accessList) {
+        listGas += 2400; // per listed address
+        listGas += uint256_t(entry.storageKeys.size()) * 1900; // per listed key
+      }
+      if (tx.getGasLimit() < uint256_t(21000) + listGas) {
+        if (alreadyInMempool) {
+          if (affectsMempool) {
+            removeTxFromMempoolModel(tx, stateFromIt, stateNonceIt, stateHashIt);
+          } else {
+            *txEjectFlagPtr = true;
+          }
+        }
+        return false;
+      }
+    }
+  }
+
   // The transaction is invalid if the originator account simply doesn't exist.
   auto accountIt = this->accounts_.find(tx.getFrom());
   if (accountIt == this->accounts_.end()) {

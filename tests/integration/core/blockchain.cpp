@@ -377,6 +377,195 @@ TEST_CASE("State admits only signed-representable type-2 gas [gas-width-edge]", 
   }
 }
 
+// Independent literal-vector oracle for type-2 access-list admission. The RLP
+// encoder is authored from the specification instead of from TxBlock so the
+// signed envelope is an independent input, and nothing here calls the new
+// access-list API, keeping this source compilable against the unpatched tree
+// where a nonempty list must be rejected before any state or mempool effect.
+namespace AccessListAdmission {
+
+inline Bytes alLengthHeader(const size_t length, const uint8_t offset) {
+  if (length <= 55) return Bytes{static_cast<uint8_t>(offset + length)};
+  Bytes lenBytes;
+  size_t remaining = length;
+  while (remaining > 0) {
+    lenBytes.insert(lenBytes.begin(), static_cast<uint8_t>(remaining & 0xff));
+    remaining >>= 8;
+  }
+  Bytes ret{static_cast<uint8_t>(offset + 55 + lenBytes.size())};
+  ret.insert(ret.end(), lenBytes.begin(), lenBytes.end());
+  return ret;
+}
+
+inline Bytes alBytes(const Bytes& value) {
+  if (value.size() == 1 && value[0] < 0x80) return value;
+  Bytes ret = alLengthHeader(value.size(), 0x80);
+  ret.insert(ret.end(), value.begin(), value.end());
+  return ret;
+}
+
+inline Bytes alList(const std::vector<Bytes>& items) {
+  Bytes payload;
+  for (const Bytes& item : items) payload.insert(payload.end(), item.begin(), item.end());
+  Bytes ret = alLengthHeader(payload.size(), 0xc0);
+  ret.insert(ret.end(), payload.begin(), payload.end());
+  return ret;
+}
+
+inline Bytes alUintBytes(uint64_t value) {
+  Bytes out;
+  while (value > 0) {
+    out.insert(out.begin(), static_cast<uint8_t>(value & 0xff));
+    value >>= 8;
+  }
+  return out;
+}
+
+inline Bytes alScalar(uint64_t value) { return alBytes(alUintBytes(value)); }
+
+inline Bytes alStripLeadingZeros(const Bytes& value) {
+  size_t start = 0;
+  while (start < value.size() && value[start] == 0x00) ++start;
+  return Bytes(value.begin() + static_cast<std::ptrdiff_t>(start), value.end());
+}
+
+// Address is not implicitly convertible to Bytes, so make the byte range explicit.
+inline Bytes alAddressBytes(const Address& address) {
+  return Bytes(address.data(), address.data() + address.size());
+}
+
+inline Bytes alEntry(const Bytes& address, const std::vector<Bytes>& storageKeys) {
+  std::vector<Bytes> keyItems;
+  for (const Bytes& key : storageKeys) keyItems.push_back(alBytes(key));
+  return alList({alBytes(address), alList(keyItems)});
+}
+
+inline Bytes alAccessList(const std::vector<Bytes>& entries) { return alList(entries); }
+
+inline Bytes alToItem(const Bytes& to) { return alBytes(to); }
+
+inline std::vector<Bytes> alBaseFields(
+  const uint64_t chainId, const uint64_t gasLimit,
+  const Bytes& toItem, const Bytes& accessList
+) {
+  return {
+    alScalar(chainId),
+    alBytes(Bytes{}),
+    alBytes(Bytes{}),
+    alBytes(Bytes{}),
+    alScalar(gasLimit),
+    toItem,
+    alBytes(Bytes{}),
+    alBytes(Bytes{}),
+    accessList
+  };
+}
+
+inline Bytes alUnsigned(
+  const uint64_t chainId, const uint64_t gasLimit,
+  const Bytes& toItem, const Bytes& accessList
+) {
+  const Bytes list = alList(alBaseFields(chainId, gasLimit, toItem, accessList));
+  Bytes ret{0x02};
+  ret.insert(ret.end(), list.begin(), list.end());
+  return ret;
+}
+
+inline Bytes alSigned(
+  const uint64_t chainId, const uint64_t gasLimit,
+  const Bytes& toItem, const Bytes& accessList, const PrivKey& key
+) {
+  std::vector<Bytes> fields = alBaseFields(chainId, gasLimit, toItem, accessList);
+  const Bytes preimage = alUnsigned(chainId, gasLimit, toItem, accessList);
+  const Signature signature = Secp256k1::sign(Utils::sha3(preimage), key);
+  const auto rView = signature.view(0, 32);
+  const auto sView = signature.view(32, 32);
+  fields.push_back(alScalar(signature[64]));
+  fields.push_back(alBytes(alStripLeadingZeros(Bytes(rView.begin(), rView.end()))));
+  fields.push_back(alBytes(alStripLeadingZeros(Bytes(sView.begin(), sView.end()))));
+  const Bytes list = alList(fields);
+  Bytes ret{0x02};
+  ret.insert(ret.end(), list.begin(), list.end());
+  return ret;
+}
+
+} // namespace AccessListAdmission
+
+TEST_CASE("State admits type-2 nonempty access lists at the intrinsic boundary [access-list-admission]",
+          "[integration][core][access-list-admission]") {
+  using namespace AccessListAdmission;
+  // Drive the local State admission path without starting Comet, RPC or P2P.
+  const std::string path = SDKTestSuite::createTestDumpPath("accessListAdmission");
+  const Options options = SDKTestSuite::getOptionsForTest(path);
+  Blockchain blockchain(options, path);
+  State& state = blockchain.state();
+
+  const TestAccount sender(PrivKey(Hex::toBytes(
+    "ce974dad85cf9593db9d5c3e89ca8c67ca0f841dc97c2c58c6ea2038e4fa6d8d")));
+  const Address recipient(Hex::toBytes("13b5c424686de186bc5268d5cfe6aa4200ca9aee"));
+  const uint256_t fundedBalance(1'000'000);
+  state.setBalance(sender.address, fundedBalance);
+  REQUIRE(state.getNativeBalance(sender.address) == fundedBalance);
+  REQUIRE(state.getNativeNonce(sender.address) == 0);
+
+  // One address with two storage keys: 21000 + 2400 + 2 * 1900 = 27200.
+  const Bytes key1 = Bytes(32, 0x11);
+  const Bytes key2 = Bytes(32, 0x22);
+  const Bytes nonemptyList = alAccessList({alEntry(alAddressBytes(recipient), {key1, key2})});
+  const Bytes emptyList = alAccessList({});
+
+  struct AdmissionCase {
+    const char* label;
+    const Bytes* accessList;
+    uint64_t gasLimit;
+    bool admitted;
+  };
+  const std::array<AdmissionCase, 4> cases{{
+    {"nonempty list, gas above intrinsic", &nonemptyList, 30'000, true},
+    {"nonempty list, one gas below intrinsic", &nonemptyList, 27'199, false},
+    {"nonempty list, gas exactly at intrinsic", &nonemptyList, 27'200, true},
+    {"empty list, base intrinsic", &emptyList, 21'000, true},
+  }};
+
+  for (const AdmissionCase& testCase : cases) {
+    INFO(testCase.label << " declared gas=" << testCase.gasLimit);
+    const Bytes raw = alSigned(options.getChainID(), testCase.gasLimit,
+                               alToItem(alAddressBytes(recipient)), *testCase.accessList, sender.privKey);
+    REQUIRE(raw.front() == 0x02);
+    // Exact signed bytes, hash and sender must survive parsing and re-encoding.
+    const TxBlock parsed(raw, options.getChainID());
+    REQUIRE(parsed.rlpSerialize() == raw);
+    REQUIRE(parsed.hash() == Utils::sha3(raw));
+    REQUIRE(parsed.getFrom() == sender.address);
+    REQUIRE(parsed.getGasLimit() == uint256_t(testCase.gasLimit));
+    REQUIRE(parsed.getTo() == recipient);
+
+    MempoolModel model;
+    const uint256_t senderBalanceBefore = state.getNativeBalance(sender.address);
+    const uint64_t senderNonceBefore = state.getNativeNonce(sender.address);
+    const uint256_t recipientBalanceBefore = state.getNativeBalance(recipient);
+    const uint64_t recipientNonceBefore = state.getNativeNonce(recipient);
+    bool admitted = false;
+    REQUIRE_NOTHROW(admitted = state.validateTransaction(parsed, true, &model));
+    CHECK(admitted == testCase.admitted);
+    if (testCase.admitted) {
+      CHECK(model.count(sender.address) == 1);
+      if (model.count(sender.address) == 1) {
+        const auto nonceIt = model.at(sender.address).find(senderNonceBefore);
+        REQUIRE(nonceIt != model.at(sender.address).end());
+        CHECK(nonceIt->second.count(parsed.hash()) == 1);
+      }
+    } else {
+      CHECK(model.empty());
+    }
+    // Rejection and admission both leave account state untouched here.
+    CHECK(state.getNativeBalance(sender.address) == senderBalanceBefore);
+    CHECK(state.getNativeNonce(sender.address) == senderNonceBefore);
+    CHECK(state.getNativeBalance(recipient) == recipientBalanceBefore);
+    CHECK(state.getNativeNonce(recipient) == recipientNonceBefore);
+  }
+}
+
 /**
  * Create a test transaction that calls a CPP contract with some arguments.
  */

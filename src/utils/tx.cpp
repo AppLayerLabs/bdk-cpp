@@ -94,6 +94,87 @@ size_t scalarRlpSize(const uint256_t& value) {
   return value < 0x80 ? 1 : 1 + Utils::bytesRequired(value);
 }
 
+// Finite resource limits for the canonical EIP-2930 access list.
+constexpr size_t kMaxAccessListEntries = 1024;
+constexpr size_t kMaxStorageKeysPerEntry = 4096;
+
+std::vector<AccessListEntry> parseAccessList(View<Bytes> payload) {
+  std::vector<AccessListEntry> entries;
+  RlpCursor list(payload);
+  while (!list.atEnd()) {
+    if (entries.size() >= kMaxAccessListEntries) {
+      throw DynamicException("Access list has too many entries");
+    }
+    const RlpItem entry = list.read();
+    if (!entry.isList) throw DynamicException("Access list entry is not a list");
+    RlpCursor entryFields(entry.payload);
+    const RlpItem address = entryFields.read();
+    if (address.isList) throw DynamicException("Access list address is not a string");
+    if (address.payload.size() != 20) throw DynamicException("Access list address is not 20 bytes");
+    const RlpItem keys = entryFields.read();
+    if (!keys.isList) throw DynamicException("Access list storage keys is not a list");
+    if (!entryFields.atEnd()) throw DynamicException("Access list entry has extra fields");
+    AccessListEntry out;
+    out.address = Address(address.payload);
+    RlpCursor keyCursor(keys.payload);
+    while (!keyCursor.atEnd()) {
+      if (out.storageKeys.size() >= kMaxStorageKeysPerEntry) {
+        throw DynamicException("Access list entry has too many storage keys");
+      }
+      const RlpItem key = keyCursor.read();
+      if (key.isList) throw DynamicException("Access list storage key is not a string");
+      if (key.payload.size() != 32) throw DynamicException("Access list storage key is not 32 bytes");
+      out.storageKeys.emplace_back(key.payload.begin(), key.payload.end());
+    }
+    entries.push_back(std::move(out));
+  }
+  return entries;
+}
+
+size_t rlpListSize(size_t payloadSize) {
+  return payloadSize <= 55 ? 1 + payloadSize
+                           : 1 + Utils::bytesRequired(payloadSize) + payloadSize;
+}
+
+size_t accessListPayloadSize(const std::vector<AccessListEntry>& entries) {
+  size_t total = 0;
+  for (const AccessListEntry& entry : entries) {
+    const size_t keysPayload = entry.storageKeys.size() * 33;
+    const size_t entryPayload = 21 + rlpListSize(keysPayload);
+    total += rlpListSize(entryPayload);
+  }
+  return total;
+}
+
+size_t accessListRlpSize(const std::vector<AccessListEntry>& entries) {
+  return rlpListSize(accessListPayloadSize(entries));
+}
+
+void appendListHeader(Bytes& ret, size_t payloadSize) {
+  if (payloadSize <= 55) {
+    ret.insert(ret.end(), char(0xc0 + payloadSize));
+  } else {
+    const Bytes lengthBytes = Utils::uintToBytes(payloadSize);
+    ret.insert(ret.end(), char(0xf7 + lengthBytes.size()));
+    Utils::appendBytes(ret, lengthBytes);
+  }
+}
+
+void appendAccessList(Bytes& ret, const std::vector<AccessListEntry>& entries) {
+  appendListHeader(ret, accessListPayloadSize(entries));
+  for (const AccessListEntry& entry : entries) {
+    const size_t keysPayload = entry.storageKeys.size() * 33;
+    appendListHeader(ret, 21 + rlpListSize(keysPayload));
+    ret.insert(ret.end(), 0x94);
+    Utils::appendBytes(ret, entry.address);
+    appendListHeader(ret, keysPayload);
+    for (const Bytes& key : entry.storageKeys) {
+      ret.insert(ret.end(), 0xa0);
+      Utils::appendBytes(ret, key);
+    }
+  }
+}
+
 } // namespace
 
 TxBlock::TxBlock(const View<Bytes> bytes, const uint64_t& requiredChainId, bool verifySig) {
@@ -126,9 +207,8 @@ TxBlock::TxBlock(const View<Bytes> bytes, const uint64_t& requiredChainId, bool 
   const View<Bytes> data = stringField(fields);
   this->data_.assign(data.begin(), data.end());
   const RlpItem accessList = fields.read();
-  if (!accessList.isList || !accessList.payload.empty()) {
-    throw DynamicException("Access list is not empty");
-  }
+  if (!accessList.isList) throw DynamicException("Access list is not a list");
+  this->accessList_ = parseAccessList(accessList.payload);
   this->v_ = integerField<uint8_t>(fields, 1);
   if (this->v_ > 1) throw DynamicException("V is not 0 or 1");
   this->r_ = integerField<uint256_t>(fields, 32);
@@ -165,10 +245,12 @@ TxBlock::TxBlock(
 TxBlock::TxBlock(
   const std::optional<Address>& to, const Address& from, const Bytes& data,
   const uint64_t& chainId, const uint256_t& nonce, const uint256_t& value,
-  const uint256_t& maxPriorityFeePerGas, const uint256_t& maxFeePerGas, const uint256_t& gasLimit, const PrivKey& privKey
+  const uint256_t& maxPriorityFeePerGas, const uint256_t& maxFeePerGas, const uint256_t& gasLimit, const PrivKey& privKey,
+  const std::vector<AccessListEntry>& accessList
 ) : to_(to.value_or(Address())), toPresent_(to.has_value()), from_(from), data_(data),
   chainId_(chainId), nonce_(nonce),
-  value_(value), maxPriorityFeePerGas_(maxPriorityFeePerGas), maxFeePerGas_(maxFeePerGas), gasLimit_(gasLimit)
+  value_(value), maxPriorityFeePerGas_(maxPriorityFeePerGas), maxFeePerGas_(maxFeePerGas), gasLimit_(gasLimit),
+  accessList_(accessList)
 {
   UPubKey pubKey = Secp256k1::toUPub(privKey);
   if (Address add = Secp256k1::toAddress(pubKey); add != this->from_) {
@@ -208,7 +290,7 @@ uint64_t TxBlock::rlpSize() const {
   total_size += (this->gasLimit_ < 0x80) ? 1 : 1 + reqBytesGasLimit;
   total_size += this->toPresent_ ? 1 + 20 : 1;
   total_size += (this->value_ < 0x80) ? 1 : 1 + reqBytesValue;
-  total_size += 1; // Access List
+  total_size += accessListRlpSize(this->accessList_);
 
   if (this->data_.empty() || (this->data_.size() == 1 && this->data_[0] < 0x80)) {
     total_size += 1;
@@ -245,7 +327,7 @@ Bytes TxBlock::rlpSerializeInternal(bool includeSig) const {
   total_size += (this->gasLimit_ < 0x80) ? 1 : 1 + reqBytesGasLimit;
   total_size += this->toPresent_ ? 1 + 20 : 1;
   total_size += (this->value_ < 0x80) ? 1 : 1 + reqBytesValue;
-  total_size += 1; // Access List
+  total_size += accessListRlpSize(this->accessList_);
 
   if (this->data_.empty() || (this->data_.size() == 1 && this->data_[0] < 0x80)) {
     total_size += 1;
@@ -281,7 +363,7 @@ Bytes TxBlock::rlpSerializeInternal(bool includeSig) const {
   this->serializeTo(ret);
   this->serializeValue(ret, reqBytesValue);
   this->serializeData(ret, reqBytesData);
-  ret.insert(ret.end(), 0xc0); // Access List
+  appendAccessList(ret, this->accessList_);
   if (includeSig) this->serializeVRS(ret, reqBytesR, reqBytesS);
 
   return ret;

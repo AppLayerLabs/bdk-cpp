@@ -12,6 +12,13 @@ See the LICENSE.txt file in the project root for more information.
 #include "uintconv.h"
 #include "contract/encodedmessages.h"
 #include <optional>
+#include <vector>
+
+/// One canonical EIP-2930 access-list entry (address plus storage keys).
+struct AccessListEntry {
+  Address address;                 ///< Account address (exactly 20 bytes).
+  std::vector<Bytes> storageKeys;  ///< Storage keys (each exactly 32 bytes).
+};
 
 /**
  * Abstraction of a block transaction.
@@ -35,7 +42,7 @@ class TxBlock {
     uint256_t r_;                     ///< ECDSA first half.
     uint256_t s_;                     ///< ECDSA second half.
     Hash hash_;                       ///< Transaction hash. (with signature!)
-    //void* accessList_ = nullptr;      ///< Access list (not implemented).
+    std::vector<AccessListEntry> accessList_; ///< Canonical EIP-2930 access list.
 
     ///@{
     /**
@@ -127,7 +134,8 @@ class TxBlock {
       const std::optional<Address>& to, const Address& from, const Bytes& data,
       const uint64_t& chainId, const uint256_t& nonce, const uint256_t& value,
       const uint256_t& maxPriorityFeePerGas, const uint256_t& maxFeePerGas,
-      const uint256_t& gasLimit, const PrivKey& privKey
+      const uint256_t& gasLimit, const PrivKey& privKey,
+      const std::vector<AccessListEntry>& accessList = {}
     );
 
     /// Copy constructor.
@@ -136,7 +144,8 @@ class TxBlock {
     chainId_(other.chainId_), nonce_(other.nonce_), value_(other.value_),
     maxPriorityFeePerGas_(other.maxPriorityFeePerGas_),
     maxFeePerGas_(other.maxFeePerGas_), gasLimit_(other.gasLimit_),
-    v_(other.v_), r_(other.r_), s_(other.s_), hash_(other.hash_) {}
+    v_(other.v_), r_(other.r_), s_(other.s_), hash_(other.hash_),
+    accessList_(other.accessList_) {}
 
     /// Move constructor.
     TxBlock(TxBlock&& other) noexcept
@@ -146,7 +155,8 @@ class TxBlock {
     maxPriorityFeePerGas_(std::move(other.maxPriorityFeePerGas_)),
     maxFeePerGas_(std::move(other.maxFeePerGas_)),
     gasLimit_(std::move(other.gasLimit_)), v_(std::move(other.v_)),
-    r_(std::move(other.r_)), s_(std::move(other.s_)), hash_(std::move(other.hash_)) {}
+    r_(std::move(other.r_)), s_(std::move(other.s_)), hash_(std::move(other.hash_)),
+    accessList_(std::move(other.accessList_)) {}
 
     ///@{
     /** Getter. */
@@ -165,6 +175,7 @@ class TxBlock {
     inline const uint256_t& getR() const { return this->r_; }
     inline const uint256_t& getS() const { return this->s_; }
     inline const Hash& hash() const { return this->hash_; }
+    inline const std::vector<AccessListEntry>& getAccessList() const { return this->accessList_; }
     ///@}
 
     /// Getter for the recovery ID, but calculates the real ID value based on chainId.
@@ -214,6 +225,7 @@ class TxBlock {
       this->r_ = other.r_;
       this->s_ = other.s_;
       this->hash_ = other.hash_;
+      this->accessList_ = other.accessList_;
       return *this;
     }
 
@@ -233,6 +245,7 @@ class TxBlock {
       this->r_ = std::move(other.r_);
       this->s_ = std::move(other.s_);
       this->hash_ = std::move(other.hash_);
+      this->accessList_ = std::move(other.accessList_);
       return *this;
     }
 

@@ -1543,3 +1543,267 @@ TEST_CASE("Type-2 destination presence rejects malformed destinations [target-pr
 
 } // namespace TTXTargetPresence
 
+// Independent literal-vector oracle for the EIP-2930-shaped access list. The
+// encoder below is authored from the RLP specification rather than from
+// TxBlock, so a serializer defect cannot hide behind the oracle. Nothing here
+// calls the new access-list API, which keeps this same source compilable
+// against the unpatched tree, where it must fail behaviorally on a nonempty
+// list.
+namespace TTXAccessList {
+
+inline Bytes alLengthHeader(const size_t length, const uint8_t offset) {
+  if (length <= 55) return Bytes{static_cast<uint8_t>(offset + length)};
+  Bytes lenBytes;
+  size_t remaining = length;
+  while (remaining > 0) {
+    lenBytes.insert(lenBytes.begin(), static_cast<uint8_t>(remaining & 0xff));
+    remaining >>= 8;
+  }
+  Bytes ret{static_cast<uint8_t>(offset + 55 + lenBytes.size())};
+  ret.insert(ret.end(), lenBytes.begin(), lenBytes.end());
+  return ret;
+}
+
+inline Bytes alBytes(const Bytes& value) {
+  if (value.size() == 1 && value[0] < 0x80) return value;
+  Bytes ret = alLengthHeader(value.size(), 0x80);
+  ret.insert(ret.end(), value.begin(), value.end());
+  return ret;
+}
+
+inline Bytes alList(const std::vector<Bytes>& items) {
+  Bytes payload;
+  for (const Bytes& item : items) payload.insert(payload.end(), item.begin(), item.end());
+  Bytes ret = alLengthHeader(payload.size(), 0xc0);
+  ret.insert(ret.end(), payload.begin(), payload.end());
+  return ret;
+}
+
+inline Bytes alUintBytes(uint64_t value) {
+  Bytes out;
+  while (value > 0) {
+    out.insert(out.begin(), static_cast<uint8_t>(value & 0xff));
+    value >>= 8;
+  }
+  return out;
+}
+
+inline Bytes alScalar(uint64_t value) { return alBytes(alUintBytes(value)); }
+
+inline Bytes alStripLeadingZeros(const Bytes& value) {
+  size_t start = 0;
+  while (start < value.size() && value[start] == 0x00) ++start;
+  return Bytes(value.begin() + static_cast<std::ptrdiff_t>(start), value.end());
+}
+
+// Address is not implicitly convertible to Bytes, so make the byte range explicit.
+inline Bytes alAddressBytes(const Address& address) {
+  return Bytes(address.data(), address.data() + address.size());
+}
+
+inline Bytes alEntry(const Bytes& address, const std::vector<Bytes>& storageKeys) {
+  std::vector<Bytes> keyItems;
+  for (const Bytes& key : storageKeys) keyItems.push_back(alBytes(key));
+  return alList({alBytes(address), alList(keyItems)});
+}
+
+inline Bytes alAccessList(const std::vector<Bytes>& entries) { return alList(entries); }
+
+inline Bytes alToItem(const Bytes& to) { return alBytes(to); }
+
+inline std::vector<Bytes> alBaseFields(
+  const uint64_t chainId, const uint64_t gasLimit,
+  const Bytes& toItem, const Bytes& accessList
+) {
+  return {
+    alScalar(chainId),
+    alBytes(Bytes{}),
+    alBytes(Bytes{}),
+    alBytes(Bytes{}),
+    alScalar(gasLimit),
+    toItem,
+    alBytes(Bytes{}),
+    alBytes(Bytes{}),
+    accessList
+  };
+}
+
+inline Bytes alUnsigned(
+  const uint64_t chainId, const uint64_t gasLimit,
+  const Bytes& toItem, const Bytes& accessList
+) {
+  const Bytes list = alList(alBaseFields(chainId, gasLimit, toItem, accessList));
+  Bytes ret{0x02};
+  ret.insert(ret.end(), list.begin(), list.end());
+  return ret;
+}
+
+inline Bytes alSigned(
+  const uint64_t chainId, const uint64_t gasLimit,
+  const Bytes& toItem, const Bytes& accessList, const PrivKey& key
+) {
+  std::vector<Bytes> fields = alBaseFields(chainId, gasLimit, toItem, accessList);
+  const Bytes preimage = alUnsigned(chainId, gasLimit, toItem, accessList);
+  const Signature signature = Secp256k1::sign(Utils::sha3(preimage), key);
+  const auto rView = signature.view(0, 32);
+  const auto sView = signature.view(32, 32);
+  fields.push_back(alScalar(signature[64]));
+  fields.push_back(alBytes(alStripLeadingZeros(Bytes(rView.begin(), rView.end()))));
+  fields.push_back(alBytes(alStripLeadingZeros(Bytes(sView.begin(), sView.end()))));
+  const Bytes list = alList(fields);
+  Bytes ret{0x02};
+  ret.insert(ret.end(), list.begin(), list.end());
+  return ret;
+}
+
+const PrivKey& fixtureKey() {
+  static const PrivKey key(Hex::toBytes(
+    "ce974dad85cf9593db9d5c3e89ca8c67ca0f841dc97c2c58c6ea2038e4fa6d8d"));
+  return key;
+}
+
+const Address& fixtureSender() {
+  static const Address sender(Hex::toBytes("0x31Af43C5E5924610a9c02B669c7980D9eBdB9719"));
+  return sender;
+}
+
+const Address& fixtureRecipient() {
+  static const Address recipient(Hex::toBytes("13b5c424686de186bc5268d5cfe6aa4200ca9aee"));
+  return recipient;
+}
+
+} // namespace TTXAccessList
+
+TEST_CASE("Type-2 nonempty access list round-trips exact signed bytes [access-list-roundtrip]", "[access-list-roundtrip]") {
+  using namespace TTXAccessList;
+  const PrivKey& key = fixtureKey();
+  const Address& sender = fixtureSender();
+  const Address& recipient = fixtureRecipient();
+  const Bytes key1 = Bytes(32, 0x11);
+  const Bytes key2 = Bytes(32, 0x22);
+  // Duplicate addresses and duplicate keys are canonical and must be preserved.
+  const Bytes list = alAccessList({
+    alEntry(alAddressBytes(recipient), {key1, key2}),
+    alEntry(alAddressBytes(recipient), {key1})
+  });
+  const Bytes raw = alSigned(1, 30000, alToItem(alAddressBytes(recipient)), list, key);
+
+  const TxBlock tx(raw, 1);
+  REQUIRE(tx.rlpSerialize() == raw);
+  REQUIRE(tx.rlpSerializeUnsigned() == alUnsigned(1, 30000, alToItem(alAddressBytes(recipient)), list));
+  REQUIRE(tx.hash() == Utils::sha3(raw));
+  REQUIRE(tx.getFrom() == sender);
+  REQUIRE(tx.getGasLimit() == uint256_t(30000));
+  REQUIRE(tx.getTo() == recipient);
+
+  // Copy, move, copy-assignment and move-assignment must all retain the exact
+  // signed payload and therefore the same hash and sender.
+  const TxBlock copied(tx);
+  REQUIRE(copied.rlpSerialize() == raw);
+  REQUIRE(copied.hash() == tx.hash());
+  TxBlock moved(std::move(copied));
+  REQUIRE(moved.rlpSerialize() == raw);
+  REQUIRE(moved.hash() == tx.hash());
+  TxBlock assigned(raw, 1);
+  assigned = tx;
+  REQUIRE(assigned.rlpSerialize() == raw);
+  TxBlock movedAssigned(raw, 1);
+  movedAssigned = std::move(assigned);
+  REQUIRE(movedAssigned.rlpSerialize() == raw);
+
+  const TxBlock reparsed(tx.rlpSerialize(), 1);
+  REQUIRE(reparsed.rlpSerialize() == raw);
+  REQUIRE(reparsed.hash() == tx.hash());
+  REQUIRE(reparsed.getFrom() == sender);
+}
+
+TEST_CASE("Type-2 empty access list remains byte-identical [access-list-empty-control]", "[access-list-empty-control]") {
+  using namespace TTXAccessList;
+  const PrivKey& key = fixtureKey();
+  const Address& sender = fixtureSender();
+  const Address& recipient = fixtureRecipient();
+  const Bytes list = alAccessList({});
+  const Bytes raw = alSigned(1, 21000, alToItem(alAddressBytes(recipient)), list, key);
+
+  const TxBlock tx(raw, 1);
+  REQUIRE(tx.rlpSerialize() == raw);
+  REQUIRE(tx.rlpSerializeUnsigned() == alUnsigned(1, 21000, alToItem(alAddressBytes(recipient)), list));
+  REQUIRE(tx.hash() == Utils::sha3(raw));
+  REQUIRE(tx.getFrom() == sender);
+  // The legacy empty access list is still the single canonical 0xc0 item.
+  REQUIRE(list == Bytes{0xc0});
+}
+
+TEST_CASE("Type-2 malformed access list shapes are rejected [access-list-malformed]", "[access-list-malformed]") {
+  using namespace TTXAccessList;
+  const PrivKey& key = fixtureKey();
+  const Address& recipient = fixtureRecipient();
+  const Bytes address = alAddressBytes(recipient);
+
+  const auto rejects = [&](const Bytes& list) {
+    const Bytes raw = alSigned(1, 30000, alToItem(alAddressBytes(recipient)), list, key);
+    REQUIRE_THROWS_AS(TxBlock(raw, 1), DynamicException);
+  };
+
+  rejects(alBytes(address)); // access list field is not a list
+  rejects(alAccessList({alBytes(address)})); // entry is not a list
+  rejects(alAccessList({alList({alBytes(Bytes(19, 0x00)), alList({})})})); // short address
+  rejects(alAccessList({alList({alBytes(Bytes(21, 0x00)), alList({})})})); // long address
+  rejects(alAccessList({alList({alBytes(address), alList({alBytes(Bytes(31, 0x00))})})})); // short key
+  rejects(alAccessList({alList({alBytes(address), alList({alBytes(Bytes(33, 0x00))})})})); // long key
+  rejects(alAccessList({alList({alBytes(address), alList({alList({})})})})); // key is a list
+  rejects(alAccessList({alList({alBytes(address)})})); // missing storage-key list
+  rejects(alAccessList({alList({alBytes(address), alList({}), alBytes(Bytes{})})})); // extra field
+
+  // Legacy and typed envelopes other than type 2 are rejected at the parser
+  // boundary before any access-list or signature handling.
+  const Bytes signedType2 = alSigned(1, 30000, alToItem(alAddressBytes(recipient)), alAccessList({}), key);
+  Bytes type1 = signedType2;
+  type1[0] = 0x01;
+  REQUIRE_THROWS_AS(TxBlock(type1, 1), DynamicException);
+  Bytes type3 = signedType2;
+  type3[0] = 0x03;
+  REQUIRE_THROWS_AS(TxBlock(type3, 1), DynamicException);
+  Bytes type4 = signedType2;
+  type4[0] = 0x04;
+  REQUIRE_THROWS_AS(TxBlock(type4, 1), DynamicException);
+  REQUIRE_THROWS_AS(TxBlock(Bytes{0xc0}, 1), DynamicException); // legacy RLP-list envelope
+}
+
+TEST_CASE("Type-2 access list finite caps are enforced [access-list-caps]", "[access-list-caps]") {
+  using namespace TTXAccessList;
+  const PrivKey& key = fixtureKey();
+  const Address& recipient = fixtureRecipient();
+
+  std::vector<Bytes> maxEntries;
+  maxEntries.reserve(1024);
+  for (size_t i = 0; i < 1024; ++i) {
+    maxEntries.push_back(alEntry(Bytes(20, static_cast<uint8_t>(i & 0xff)), {}));
+  }
+  const Bytes accepted = alAccessList(maxEntries);
+  REQUIRE_NOTHROW(TxBlock(alSigned(1, 5000000, alToItem(alAddressBytes(recipient)), accepted, key), 1));
+
+  std::vector<Bytes> tooMany = maxEntries;
+  tooMany.push_back(alEntry(Bytes(20, 0xff), {}));
+  REQUIRE_THROWS_AS(
+    TxBlock(alSigned(1, 5000000, alToItem(alAddressBytes(recipient)), alAccessList(tooMany), key), 1),
+    DynamicException);
+
+  std::vector<Bytes> maxKeys;
+  maxKeys.reserve(4096);
+  for (size_t i = 0; i < 4096; ++i) {
+    Bytes storageKey(32, 0x00);
+    storageKey[30] = static_cast<uint8_t>((i >> 8) & 0xff);
+    storageKey[31] = static_cast<uint8_t>(i & 0xff);
+    maxKeys.push_back(storageKey);
+  }
+  const Bytes keyList = alAccessList({alEntry(alAddressBytes(recipient), maxKeys)});
+  REQUIRE_NOTHROW(TxBlock(alSigned(1, 5000000, alToItem(alAddressBytes(recipient)), keyList, key), 1));
+
+  maxKeys.push_back(Bytes(32, 0x00));
+  REQUIRE_THROWS_AS(
+    TxBlock(alSigned(1, 5000000, alToItem(alAddressBytes(recipient)),
+                     alAccessList({alEntry(alAddressBytes(recipient), maxKeys)}), key), 1),
+    DynamicException);
+}
+
