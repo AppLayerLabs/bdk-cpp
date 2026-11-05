@@ -2589,3 +2589,169 @@ TEST_CASE("Cumulative SystemContract claims stay within uint64 bounds [system-cu
   }
 }
 
+// ---------------------------------------------------------------------------
+// End-to-end type-2 access-list pipeline oracle: CheckTx, PrepareProposal,
+// ProcessProposal, finalized decode (Comet block and /block RPC), RPC
+// accessList emission, and snapshot replay. Every transaction here is the
+// independent literal signed vector built above, so this source compiles and
+// fails in the old code, where a nonempty list is rejected before any
+// state or mempool effect.
+// ---------------------------------------------------------------------------
+namespace {
+  class AccessListRpcProbe : public Blockchain {
+   public:
+    using Blockchain::Blockchain;
+    using Blockchain::getEIP1559TransactionJson;
+  };
+}
+
+TEST_CASE("Type-2 access list survives admission and output pipelines [access-list-pipeline]",
+          "[integration][core][access-list-pipeline]") {
+  using namespace AccessListAdmission;
+  const std::string path = SDKTestSuite::createTestDumpPath("accessListPipeline");
+  const Options options = SDKTestSuite::getOptionsForTest(path);
+  Blockchain blockchain(options, path);
+  State& state = blockchain.state();
+  stmInitChain(blockchain, options, 5, 100);
+
+  const TestAccount sender(PrivKey(Hex::toBytes(
+    "ce974dad85cf9593db9d5c3e89ca8c67ca0f841dc97c2c58c6ea2038e4fa6d8d")));
+  const Address recipient(Hex::toBytes("13b5c424686de186bc5268d5cfe6aa4200ca9aee"));
+  const uint256_t fundedBalance(1'000'000);
+  state.setBalance(sender.address, fundedBalance);
+  REQUIRE(state.getNativeBalance(sender.address) == fundedBalance);
+
+  const Bytes key1 = Bytes(32, 0x11);
+  const Bytes key2 = Bytes(32, 0x22);
+  const Bytes list = alAccessList({alEntry(alAddressBytes(recipient), {key1, key2})});
+  const Bytes raw = alSigned(options.getChainID(), 30'000,
+                             alToItem(alAddressBytes(recipient)), list, sender.privKey);
+  REQUIRE(raw.front() == 0x02);
+
+  // CheckTx: the nonempty list is admitted and no durable or mempool side
+  // effect is applied before the transaction is actually included.
+  int64_t gasWanted = 0;
+  bool accepted = false;
+  REQUIRE_NOTHROW(blockchain.checkTx(raw, false, gasWanted, accepted));
+  REQUIRE(accepted);
+  CHECK(state.getHeight() == 5);
+  CHECK(state.getNativeBalance(sender.address) == fundedBalance);
+  CHECK(state.getNativeNonce(sender.address) == 0);
+  const std::shared_ptr<TxBlock> mempoolTx = blockchain.getUnconfirmedTx(Utils::sha3(raw));
+  REQUIRE(mempoolTx != nullptr);
+  CHECK(mempoolTx->rlpSerialize() == raw);
+  CHECK(mempoolTx->getFrom() == sender.address);
+
+  // Negative admission control: a legacy (non-type-2) envelope is rejected at
+  // CheckTx and leaves no height, balance, nonce or mempool effect. Both trees
+  // reject it, so this is a control; the nonempty-list acceptance above is the
+  // regression signal.
+  const Bytes legacyEnvelope = Bytes{0xc0};
+  int64_t legacyGasWanted = 0;
+  bool legacyAccepted = true;
+  try {
+    blockchain.checkTx(legacyEnvelope, false, legacyGasWanted, legacyAccepted);
+  } catch (...) {
+    legacyAccepted = false;
+  }
+  CHECK_FALSE(legacyAccepted);
+  CHECK(state.getHeight() == 5);
+  CHECK(state.getNativeBalance(sender.address) == fundedBalance);
+  CHECK(state.getNativeNonce(sender.address) == 0);
+  CHECK(blockchain.getUnconfirmedTx(Utils::sha3(legacyEnvelope)) == nullptr);
+
+  // PrepareProposal: the transaction is selected and a 32-byte randomness
+  // transaction is injected as the last element.
+  CometBlock proposal;
+  proposal.height = 6;
+  proposal.timeNanos = 1'700'000'000'000'000'000ULL;
+  proposal.proposerAddr = Bytes(20, 0x33);
+  proposal.txs = {raw};
+  proposal.hash = Bytes(32, 0x44);
+  proposal.prevHash = Bytes(32, 0x55);
+  bool noChange = true;
+  std::vector<size_t> txIds;
+  std::vector<Bytes> injectTxs;
+  REQUIRE_NOTHROW(blockchain.buildBlockProposal(100'000'000, proposal, noChange, txIds, injectTxs));
+  CHECK_FALSE(noChange);
+  REQUIRE(txIds.size() == 1);
+  CHECK(txIds.front() == 0);
+  REQUIRE(injectTxs.size() == 1);
+  CHECK(injectTxs.front().size() == 32);
+
+  // ProcessProposal: the same signed bytes validate when the injected
+  // randomness is the last transaction.
+  const Bytes randomness(32, 0x42);
+  CometBlock decision;
+  decision.height = 6;
+  decision.timeNanos = proposal.timeNanos;
+  decision.proposerAddr = proposal.proposerAddr;
+  decision.txs = {raw, randomness};
+  decision.hash = proposal.hash;
+  decision.prevHash = proposal.prevHash;
+  bool proposalAccepted = false;
+  REQUIRE_NOTHROW(blockchain.validateBlockProposal(decision, proposalAccepted));
+  REQUIRE(proposalAccepted);
+
+  // Finalized decode from a Comet block keeps the exact signed bytes, hash
+  // and recovered sender.
+  CometBlock finalizedComet;
+  finalizedComet.height = 6;
+  finalizedComet.timeNanos = proposal.timeNanos;
+  finalizedComet.proposerAddr = proposal.proposerAddr;
+  finalizedComet.txs = {raw, randomness};
+  finalizedComet.hash = proposal.hash;
+  finalizedComet.prevHash = proposal.prevHash;
+  const FinalizedBlock fromComet = FinalizedBlock::fromCometBlock(finalizedComet);
+  CHECK(fromComet.getNHeight() == 6);
+  REQUIRE(fromComet.getTxs().size() == 1);
+  CHECK(fromComet.getTxs().front()->rlpSerialize() == raw);
+  CHECK(fromComet.getTxs().front()->hash() == Utils::sha3(raw));
+  CHECK(fromComet.getTxs().front()->getFrom() == sender.address);
+
+  // Finalized decode from a CometBFT /block RPC response keeps the same
+  // bytes and hash.
+  json rpcBlock = makeCometRpcBlock(6, "2025-01-15T16:46:34Z");
+  json rpcTxs = json::array();
+  rpcTxs.push_back(base64::encode_into<std::string>(raw.begin(), raw.end()));
+  rpcTxs.push_back(base64::encode_into<std::string>(randomness.begin(), randomness.end()));
+  rpcBlock["result"]["block"]["data"]["txs"] = rpcTxs;
+  const FinalizedBlock fromRpc = FinalizedBlock::fromRPC(rpcBlock);
+  CHECK(fromRpc.getNHeight() == 6);
+  REQUIRE(fromRpc.getTxs().size() == 1);
+  CHECK(fromRpc.getTxs().front()->rlpSerialize() == raw);
+  CHECK(fromRpc.getTxs().front()->hash() == Utils::sha3(raw));
+
+  // RPC output: the parsed access list must be reported, not [].
+  AccessListRpcProbe probe(options, SDKTestSuite::createTestDumpPath("accessListPipelineRpc"));
+  const TxBlock rpcTx(raw, options.getChainID());
+  const json rpcTxJson = probe.getEIP1559TransactionJson(rpcTx, nullptr, nullptr, nullptr);
+  const json& rpcList = rpcTxJson["accessList"];
+  REQUIRE(rpcList.is_array());
+  REQUIRE(rpcList.size() == 1);
+  CHECK(rpcList.at(0).at("address").get<std::string>()
+        == std::string("0x13b5c424686de186bc5268d5cfe6aa4200ca9aee"));
+  const json& rpcKeys = rpcList.at(0).at("storageKeys");
+  REQUIRE(rpcKeys.is_array());
+  REQUIRE(rpcKeys.size() == 2);
+  CHECK(rpcKeys.at(0).get<std::string>()
+        == std::string("0x") + std::string(62, '0') + std::string("11"));
+  CHECK(rpcKeys.at(1).get<std::string>()
+        == std::string("0x") + std::string(62, '0') + std::string("22"));
+
+  // Snapshot save/load preserves the account state and the signed vector is
+  // still admitted after replay.
+  const std::string snapshotPath = SDKTestSuite::createTestDumpPath("accessListPipelineSnapshot");
+  state.saveSnapshot(snapshotPath);
+  Blockchain replay(options, SDKTestSuite::createTestDumpPath("accessListPipelineReplay"));
+  replay.state().loadSnapshot(snapshotPath, false);
+  CHECK(replay.state().getHeight() == 5);
+  CHECK(replay.state().getNativeBalance(sender.address) == fundedBalance);
+  CHECK(replay.state().getNativeNonce(sender.address) == 0);
+  const TxBlock reparsed(raw, options.getChainID());
+  CHECK(reparsed.rlpSerialize() == raw);
+  MempoolModel replayModel;
+  CHECK(replay.state().validateTransaction(reparsed, true, &replayModel));
+  CHECK(replayModel.count(sender.address) == 1);
+}
+
