@@ -147,12 +147,13 @@ class URIStorageProbe : public ERC721URIStorage {
     // virtual DynamicContract base itself; the ERC721URIStorage constructors'
     // own DynamicContract initializer is ignored for a virtual base.
     URIStorageProbe(const Address& address, const DB& db)
-      : DynamicContract(address, db), ERC721URIStorage(address, db) {}
+      : DynamicContract(address, db), ERC721(address, db), ERC721URIStorage(address, db) {}
 
     URIStorageProbe(
       const std::string& erc721name, const std::string& erc721symbol,
       const Address& address, const Address& creator, const uint64_t& chainId
     ) : DynamicContract("ERC721URIStorage", address, creator, chainId),
+        ERC721("ERC721URIStorage", erc721name, erc721symbol, address, creator, chainId),
         ERC721URIStorage(erc721name, erc721symbol, address, creator, chainId) {}
 
     Bytes operatorPrefix() const { return this->getNewPrefix(OPERATOR_PREFIX); }
