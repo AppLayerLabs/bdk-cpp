@@ -115,7 +115,17 @@ struct HostHarness {
 /// production API.
 class ERC721Probe : public ERC721Test {
   public:
-    using ERC721Test::ERC721Test;
+    // ERC721Probe is the most-derived class, so it must initialize the virtual
+    // DynamicContract base itself; inherited constructors are implicitly
+    // deleted because that base has no default constructor.
+    ERC721Probe(const Address& address, const DB& db)
+      : DynamicContract(address, db), ERC721Test(address, db) {}
+
+    ERC721Probe(
+      const std::string& erc721name, const std::string& erc721symbol, const uint64_t& maxTokens,
+      const Address& address, const Address& creator, const uint64_t& chainId
+    ) : DynamicContract("ERC721Test", address, creator, chainId),
+        ERC721Test(erc721name, erc721symbol, maxTokens, address, creator, chainId) {}
 
     void setCaller(const Address& caller) { this->caller_ = caller; }
 
