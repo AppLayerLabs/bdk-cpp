@@ -449,18 +449,6 @@ TEST_CASE("ERC721 rejects malformed operator approval rows", "[erc721-operator-a
     REQUIRE(db.getBatch(prefix).size() == 2);
   }
 
-  // A pre-fix generation (zero operator-approval rows) must load successfully
-  // and expose no fabricated approvals. Compatibility requires
-  // rebuild/replay for missing historical rows, never invented relations.
-  {
-    ScopedDbDir dir("empty-generation");
-    DB db{dir.path()};
-    REQUIRE(db.putBatch(seed.dump()));
-    ERC721Probe emptyLoaded(address, db);
-    REQUIRE(relativeRows(emptyLoaded.dump(), prefix).empty());
-    REQUIRE_FALSE(emptyLoaded.isApprovedForAll(owner, operatorAddress));
-  }
-
   // A repaired generation (only the valid row) loads and exposes the approval.
   ScopedDbDir repairedDir("repaired");
   DB repairedDb{repairedDir.path()};
@@ -559,4 +547,117 @@ TEST_CASE("ERC721 snapshot plus replay equals uninterrupted execution", "[erc721
     REQUIRE(live.tokenIdCounter() == 2);
     REQUIRE(live.totalSupply() == 2);
   });
+}
+
+// An old snapshot that predates the operator-approval
+// persistence fix contains no operatorAddressApprovals_ rows. Such a generation
+// is ambiguous - it cannot be distinguished from one that never held any
+// approval - so the code change must never claim to reconstruct the missing
+// rows. Recovery is by replaying the authoritative approval operations; the
+// ambiguous snapshot itself must load without inventing any operator relation.
+TEST_CASE("ERC721 pre-activation snapshots recover only by replay, never invented rows", "[erc721-operator-approval-persistence]") {
+  ERC721Test::registerContract();
+
+  const Address address = makeAddress(0x71);
+  const Address creator = makeAddress(0x72);
+  const Address ownerA = makeAddress(0x73);
+  const Address ownerB = makeAddress(0x74);
+  const Address operatorX = makeAddress(0x75);
+  const Address operatorY = makeAddress(0x76);
+  const Address unrelated = makeAddress(0x77);
+
+  struct ApprovalOp {
+    Address owner;
+    Address operatorAddress;
+    bool approved;
+  };
+
+  // Authoritative operation log for the same logical history. A pre-fix
+  // generation executed these approvals but failed to persist them.
+  const std::vector<ApprovalOp> authoritativeLog{
+    {ownerA, operatorX, true},
+    {ownerA, operatorY, false},
+    {ownerB, operatorX, true}
+  };
+
+  ScopedDbDir dir("pre-activation");
+  DB db{dir.path()};
+
+  ERC721Probe live("PreActivationNFT", "PANFT", 50, address, creator, 8080);
+  HostHarness liveHost("pre-activation-live");
+  DBBatch liveDump;
+  live.withHost(&liveHost.host, [&]() {
+    live.mint(ownerA);
+    live.mint(ownerB);
+    for (const auto& op : authoritativeLog) {
+      live.setCaller(op.owner);
+      live.setApprovalForAll(op.operatorAddress, op.approved);
+    }
+    liveDump = live.dump();
+  });
+
+  const Bytes prefix = live.operatorPrefix();
+  const std::vector<std::pair<Bytes, Bytes>> expected =
+    expectedOperatorRows(ownerA, ownerB, operatorX, operatorY, 1, 0, 1);
+
+  // The fixed dump must represent the full operator-approval history; this
+  // row persistence is exactly what the pre-fix code lacked.
+  REQUIRE(relativeRows(liveDump, prefix) == expected);
+
+  // Simulate an old snapshot of the same logical history: it contains no
+  // operator-approval rows because the pre-fix code never wrote them.
+  DBBatch preActivation;
+  for (const auto& entry : liveDump.getPuts()) {
+    const bool isOperatorRow =
+      entry.key.size() >= prefix.size() &&
+      std::equal(prefix.begin(), prefix.end(), entry.key.begin());
+    if (isOperatorRow) continue;
+    preActivation.push_back(entry);
+  }
+  REQUIRE(relativeRows(preActivation, prefix).empty());
+  REQUIRE(db.putBatch(preActivation));
+
+  // Loading the ambiguous generation must invent nothing: the operator
+  // relations are absent rather than fabricated.
+  ERC721Probe loadedOnly(address, db);
+  REQUIRE(relativeRows(loadedOnly.dump(), prefix).empty());
+  REQUIRE_FALSE(loadedOnly.isApprovedForAll(ownerA, operatorX));
+  REQUIRE_FALSE(loadedOnly.isApprovedForAll(ownerA, operatorY));
+  REQUIRE_FALSE(loadedOnly.isApprovedForAll(ownerB, operatorX));
+  REQUIRE_FALSE(loadedOnly.authorized(ownerA, operatorX, 0));
+  REQUIRE_FALSE(loadedOnly.authorized(ownerB, operatorX, 1));
+
+  // Rebuild/replay: re-execute the authoritative approval log through the
+  // production setApprovalForAll path. The recovered contract must match
+  // uninterrupted execution in complete logical state.
+  ERC721Probe rebuilt(address, db);
+  HostHarness rebuiltHost("pre-activation-rebuilt");
+  DBBatch rebuiltDump;
+  rebuilt.withHost(&rebuiltHost.host, [&]() {
+    for (const auto& op : authoritativeLog) {
+      rebuilt.setCaller(op.owner);
+      rebuilt.setApprovalForAll(op.operatorAddress, op.approved);
+    }
+    rebuiltDump = rebuilt.dump();
+  });
+
+  REQUIRE(canonical(rebuiltDump) == canonical(liveDump));
+  REQUIRE(relativeRows(rebuiltDump, prefix) == expected);
+
+  REQUIRE(rebuilt.isApprovedForAll(ownerA, operatorX));
+  REQUIRE_FALSE(rebuilt.isApprovedForAll(ownerA, operatorY));
+  REQUIRE(rebuilt.isApprovedForAll(ownerB, operatorX));
+  REQUIRE_FALSE(rebuilt.isApprovedForAll(ownerA, unrelated));
+
+  REQUIRE(rebuilt.authorized(ownerA, operatorX, 0));
+  REQUIRE_FALSE(rebuilt.authorized(ownerA, operatorY, 0));
+  REQUIRE_FALSE(rebuilt.authorized(ownerA, unrelated, 0));
+  REQUIRE(rebuilt.authorized(ownerB, operatorX, 1));
+
+  REQUIRE(rebuilt.ownerOf(0) == ownerA);
+  REQUIRE(rebuilt.ownerOf(1) == ownerB);
+  REQUIRE(rebuilt.balanceOf(ownerA) == 1);
+  REQUIRE(rebuilt.balanceOf(ownerB) == 1);
+  REQUIRE(rebuilt.tokenIdCounter() == 2);
+  REQUIRE(rebuilt.totalSupply() == 2);
 }
