@@ -287,6 +287,7 @@ void State::resetState(uint64_t height, uint64_t timeMicros) {
 
   // Ensure all machine state is wiped out
   this->contracts_.clear();
+  this->evmContracts_.clear();
   this->vmStorage_.clear();
   this->accounts_.clear();
 
@@ -548,21 +549,21 @@ void State::loadSnapshot(
     snapshotTimeMicros = fallbackTimeMicros;
   }
 
-  // Wipe the state (keeps ContractManager only)
-  // NOTE: already locks stateMutex_ internally
-  resetState();
-
-  std::unique_lock<std::shared_mutex> lock(stateMutex_);
-  height_ = snapshotHeight;
-  timeMicros_ = snapshotTimeMicros;
-  LOGXTRACE("Snapshot height: " + std::to_string(height_));
-  LOGXTRACE("Snapshot timeMicros: " + std::to_string(timeMicros_));
+  // Decode the entire snapshot into candidate containers first. Nothing below this
+  // point mutates live State members: a malformed or truncated snapshot throws with
+  // the live state (accounts, code, storage, contracts, validator schedule, height,
+  // time and block globals) fully intact.
+  std::deque<ValidatorSet> stagedValidatorSets;
+  int stagedCurrentValidatorSet = -1;
 
   // Load the validator set schedule
   uint64_t vsetCount = 0;
   auto vsetsFromDB = in.getBatch(DBPrefix::validatorSets);
-  currentValidatorSet_ = vsetsFromDB.size();
+  stagedCurrentValidatorSet = static_cast<int>(vsetsFromDB.size());
   for (const auto& dbEntry : vsetsFromDB) {
+    if (dbEntry.key.size() != sizeof(uint64_t)) {
+      throw DynamicException("Read corrupt snapshot; a validator set height has the wrong width.");
+    }
     uint64_t height = UintConv::bytesToUint64(dbEntry.key);
     const Bytes& validatorSetBytes = dbEntry.value;
     // A serialized Secp256k1 PubKey is 33 bytes + 8 bytes int64_t voting power = 41
@@ -583,39 +584,45 @@ void State::loadSnapshot(
         }
       );
     }
-    validatorSets_.push_front(ValidatorSet(height, validators)); // DB is a sorted container, so push oldest height first
-    if (height <= height_) {
+    stagedValidatorSets.push_front(ValidatorSet(height, validators)); // DB is a sorted container, so push oldest height first
+    if (height <= snapshotHeight) {
       // This validator set is not yet one that is in the future, so it is the next candidate.
-      --currentValidatorSet_;
+      --stagedCurrentValidatorSet;
     }
     ++vsetCount;
   }
-  if (currentValidatorSet_ == vsetsFromDB.size()) {
+  if (stagedCurrentValidatorSet == static_cast<int>(vsetsFromDB.size())) {
     throw DynamicException("Read corrupt snapshot: no validator set is current");
   }
   LOGXTRACE("Validator sets size: " + std::to_string(vsetCount));
 
   // Load accounts_
+  decltype(this->accounts_) stagedAccounts;
   uint64_t accCount = 0;
   auto accountsFromDB = in.getBatch(DBPrefix::nativeAccounts);
   for (const auto& dbEntry : accountsFromDB) {
-     this->accounts_.emplace(Address(dbEntry.key), dbEntry.value);
-     ++accCount;
+    if (dbEntry.key.size() != ADDRESS_SIZE) {
+      throw DynamicException("Read corrupt snapshot; an account key has the wrong width.");
+    }
+    stagedAccounts.emplace(Address(dbEntry.key), dbEntry.value);
+    ++accCount;
   }
   LOGXTRACE("Snapshot accounts size: " + std::to_string(accCount));
 
-  // Load all EVM contracts from the DB
+  // Load all EVM contracts from the DB into a fresh candidate map (replace, not accumulate).
+  decltype(this->evmContracts_) stagedEvmContracts;
   for (const auto& dbEntry : in.getBatch(DBPrefix::evmContracts)) {
+    if (dbEntry.key.size() != 32) {
+      throw DynamicException("Read corrupt snapshot; an EVM code hash has the wrong width.");
+    }
     Hash codeHash(dbEntry.key);
-    this->evmContracts_[codeHash] = std::make_shared<Bytes>(dbEntry.value);
+    stagedEvmContracts[codeHash] = std::make_shared<Bytes>(dbEntry.value);
   }
 
-  uint64_t evmContractAccounts = 0;
-  for (auto& [address, account] : this->accounts_) {
+  for (auto& [address, account] : stagedAccounts) {
     if (account->contractType == ContractType::EVM) {
-      ++evmContractAccounts;
-      auto it = this->evmContracts_.find(account->codeHash);
-      if (it != this->evmContracts_.end()) {
+      auto it = stagedEvmContracts.find(account->codeHash);
+      if (it != stagedEvmContracts.end()) {
         account->code = it->second;
       } else {
         LOGERROR("Account " + address.hex().get() + " is marked as EVM contract but code hash " + account->codeHash.hex().get() + " not found in DB");
@@ -625,39 +632,71 @@ void State::loadSnapshot(
   }
 
   // Load vmStorage_
+  decltype(this->vmStorage_) stagedVmStorage;
   uint64_t vmCount = 0;
   for (const auto& dbEntry : in.getBatch(DBPrefix::vmStorage)) {
+    if (dbEntry.key.size() != ADDRESS_SIZE + 32) {
+      throw DynamicException("Read corrupt snapshot; a storage key has the wrong width.");
+    }
     Address addr(dbEntry.key | std::views::take(ADDRESS_SIZE));
     Hash hash(dbEntry.key | std::views::drop(ADDRESS_SIZE));
-    this->vmStorage_.emplace(StorageKeyView(addr, hash), dbEntry.value);
+    stagedVmStorage.emplace(StorageKeyView(addr, hash), dbEntry.value);
     ++vmCount;
   }
   LOGXTRACE("Snapshot vmStorage size: " + std::to_string(vmCount));
 
-  // Load contracts_
-  auto& baseContractPtr = this->contracts_[ProtocolContractAddresses.at("ContractManager")];
-  ContractManager* cmPtr = dynamic_cast<ContractManager*>(baseContractPtr.get());
+  // Load contracts_ into candidate containers through a candidate ContractManager.
+  // The candidate manager references only the local containers below; the live
+  // ContractManager instance is never replaced or reconstructed.
+  ContractsContainerType stagedContracts;
+  CreateContractFuncsType stagedCreateFuncs;
+  ContractManager stagingContractManager(stagedContracts, stagedCreateFuncs, blockchain_.opt());
   uint64_t ctCount = 0;
   for (const DBEntry& contract : in.getBatch(DBPrefix::contractManager)) {
+    if (contract.key.size() != ADDRESS_SIZE) {
+      throw DynamicException("Read corrupt snapshot; a contract address has the wrong width.");
+    }
     Address address(contract.key);
-    if (!cmPtr->loadFromDB<PersistedContractTypes>(contract, address, in)) {
+    if (!stagingContractManager.loadFromDB<PersistedContractTypes>(contract, address, in)) {
       throw DynamicException("Read corrupt snapshot; unknown contract: " + StrConv::bytesToString(contract.value));
     }
     ++ctCount;
   }
   LOGXTRACE("Snapshot contracts size: " + std::to_string(ctCount));
 
-  // State sanity check
+  const Address& contractManagerAddress = ProtocolContractAddresses.at("ContractManager");
+
+  // State sanity check on the candidate containers
   // Check if all found contracts in the accounts_ map really have code or are C++ contracts
-  for (const auto& [addr, acc] : this->accounts_) {
-    contractSanityCheck(addr, *acc);
+  for (const auto& [addr, acc] : stagedAccounts) {
+    if (addr == contractManagerAddress) continue; // installed by the ownership transition below
+    switch (acc->contractType) {
+      case ContractType::CPP:
+        if (stagedContracts.find(addr) == stagedContracts.end()) {
+          LOGFATAL_THROW("Contract " + addr.hex().get() + " is marked as C++ contract but doesn't have code");
+        }
+        break;
+      case ContractType::EVM:
+        if (acc->code == nullptr || acc->code->empty()) {
+          LOGFATAL_THROW("Contract " + addr.hex().get() + " is marked as EVM contract but doesn't have code");
+        }
+        break;
+      case ContractType::NOT_A_CONTRACT:
+        if (acc->code != nullptr) {
+          LOGFATAL_THROW("Contract " + addr.hex().get() + " is marked as not a contract but has code");
+        }
+        break;
+      default:
+        LOGFATAL_THROW("Invalid contract type");
+        break;
+    }
   }
 
   // SystemContract must be present in non-genesis snapshots.
   // SystemContract must not be present in genesis snapshots.
   bool hasSystemContract = (
-    this->contracts_.find(ProtocolContractAddresses.at("SystemContract")) != this->contracts_.end()
-    && this->accounts_.find(ProtocolContractAddresses.at("SystemContract")) != this->accounts_.end()
+    stagedContracts.find(ProtocolContractAddresses.at("SystemContract")) != stagedContracts.end()
+    && stagedAccounts.find(ProtocolContractAddresses.at("SystemContract")) != stagedAccounts.end()
   );
   if (genesisSnapshot && hasSystemContract) {
     // REVIEW: We could also just explicitly ignore (skip) the SystemContract when loading a genesis snapshot,
@@ -669,10 +708,74 @@ void State::loadSnapshot(
       throw DynamicException("Invalid snapshot (missing SystemContract).");
     }
     // Make sure it actually loaded
-    if (this->contracts_[ProtocolContractAddresses.at("SystemContract")].get() == nullptr) {
+    if (stagedContracts[ProtocolContractAddresses.at("SystemContract")].get() == nullptr) {
       throw DynamicException("Invalid snapshot (missing SystemContract: nullptr).");
     }
   }
+
+  // Older snapshots may not persist the ContractManager native account. Materialize
+  // it in the *candidate* container so the publish transition performs no allocation.
+  if (stagedAccounts.find(contractManagerAddress) == stagedAccounts.end()) {
+    // accounts_ stores NonNullUniquePtr<Account>; construct the account in place
+    // through the wrapper's forwarding constructor (a shared_ptr is not convertible).
+    auto [cmAccountIt, inserted] = stagedAccounts.emplace(
+      contractManagerAddress, NonNullUniquePtr<Account>()
+    );
+    cmAccountIt->second->nonce = 1;
+    cmAccountIt->second->contractType = ContractType::CPP;
+  }
+
+  // Everything decoded and validated: perform a single no-fail ownership transition
+  // under the state lock. The live ContractManager instance is preserved so all
+  // references into contracts_/createContractFuncs_ remain valid.
+  //
+  // The candidate map is pre-sized for the preserved ContractManager so that no
+  // allocation can occur after the live containers start changing. The transition is
+  // a sequence of container swaps plus one unique_ptr swap: no element is constructed
+  // or destroyed while the live container is observable in a partial state, and a
+  // rejected candidate cannot reach this point at all.
+  stagedContracts.reserve(stagedContracts.size() + 1);
+  stagedContracts.erase(contractManagerAddress);
+
+  std::unique_lock<std::shared_mutex> lock(stateMutex_);
+
+  auto liveCmIt = this->contracts_.find(contractManagerAddress);
+  if (liveCmIt != this->contracts_.end() && liveCmIt->second != nullptr) {
+    // Reserve a null slot; the live ContractManager ownership is moved into it by the
+    // noexcept pointer swap that follows the container swap.
+    stagedContracts.emplace(contractManagerAddress, std::unique_ptr<BaseContract>());
+  } else {
+    stagedContracts.emplace(
+      contractManagerAddress,
+      std::make_unique<ContractManager>(
+        this->contracts_, this->createContractFuncs_, blockchain_.opt()
+      )
+    );
+  }
+
+  this->contracts_.swap(stagedContracts);
+  auto oldCmIt = stagedContracts.find(contractManagerAddress);
+  if (oldCmIt != stagedContracts.end() && oldCmIt->second != nullptr) {
+    this->contracts_.find(contractManagerAddress)->second.swap(oldCmIt->second);
+  }
+
+  this->accounts_.swap(stagedAccounts);
+  this->evmContracts_.swap(stagedEvmContracts);
+  this->vmStorage_.swap(stagedVmStorage);
+  this->validatorSets_.swap(stagedValidatorSets);
+  this->currentValidatorSet_ = stagedCurrentValidatorSet;
+  this->height_ = snapshotHeight;
+  this->timeMicros_ = snapshotTimeMicros;
+
+  // The block context globals are part of the same metadata pair. Restoring them
+  // here keeps EVM replay on the loaded height/timestamp instead of the reset zeros.
+  ContractGlobals::coinbase_ = Address();
+  ContractGlobals::blockHash_ = Hash();
+  ContractGlobals::blockHeight_ = snapshotHeight;
+  ContractGlobals::blockTimestamp_ = snapshotTimeMicros;
+
+  LOGXTRACE("Snapshot height: " + std::to_string(this->height_));
+  LOGXTRACE("Snapshot timeMicros: " + std::to_string(this->timeMicros_));
 }
 
 void State::setBalance(const Address& addr, const uint256_t& balance) {

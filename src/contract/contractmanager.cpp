@@ -38,6 +38,57 @@ namespace {
   // The public ABI of getDeployedContractsForCreator(address) is exactly one
   // left-padded address word after the selector.
   constexpr size_t getDeployedContractsForCreatorInputSize = 4 + 32;
+
+  /// Validate every row of one persisted nested relation before native
+  /// construction. Both key and value widths are part of the on-disk layout;
+  /// a wrong width must be rejected here, because the native reader would
+  /// otherwise throw std::invalid_argument or silently alias a row.
+  void requireNestedRowWidths(
+    const DB& db, const Bytes& prefix, const std::string& relation,
+    const std::size_t keyWidth, const std::size_t valueWidth
+  ) {
+    for (const auto& dbEntry : db.getBatch(prefix)) {
+      if (dbEntry.key.size() != keyWidth || dbEntry.value.size() != valueWidth) {
+        throw DynamicException(
+          "Read corrupt snapshot; malformed " + relation + " row"
+        );
+      }
+    }
+  }
+}
+
+void ContractManager::validatePersistedNestedRows(
+  const std::string& realTypeName, const Address& contractAddress, const DB& db
+) {
+  // ERC721 and its persisted derivatives share the same four native-relation
+  // maps. Only those layouts are versioned here; an unsupported nested layout
+  // is never reinterpreted through a different width.
+  if (realTypeName != "ERC721" && realTypeName != "ERC721Test" &&
+      realTypeName != "ERC721URIStorage") {
+    return;
+  }
+
+  Bytes prefix = DBPrefix::contracts;
+  prefix.reserve(prefix.size() + contractAddress.size());
+  prefix.insert(prefix.end(), contractAddress.cbegin(), contractAddress.cend());
+
+  auto relationPrefix = [&prefix](const std::string& name) {
+    Bytes p = prefix;
+    p.insert(p.end(), name.cbegin(), name.cend());
+    return p;
+  };
+
+  // owners_: uint64_t token id => 20-byte owner address.
+  requireNestedRowWidths(db, relationPrefix("owners_"), "ERC721 owners_", 8, 20);
+  // balances_: 20-byte owner address => uint64_t balance.
+  requireNestedRowWidths(db, relationPrefix("balances_"), "ERC721 balances_", 20, 8);
+  // tokenApprovals_: uint64_t token id => 20-byte approved address.
+  requireNestedRowWidths(db, relationPrefix("tokenApprovals_"), "ERC721 tokenApprovals_", 8, 20);
+  // operatorAddressApprovals_: 20-byte owner + 20-byte operator => one bool byte.
+  requireNestedRowWidths(
+    db, relationPrefix("operatorAddressApprovals_"),
+    "ERC721 operatorAddressApprovals_", 40, 1
+  );
 }
 
 ContractManager::ContractManager(

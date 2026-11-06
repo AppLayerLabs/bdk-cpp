@@ -13,6 +13,7 @@ See the LICENSE.txt file in the project root for more information.
 #include "utils/strconv.h"
 #include "utils/uintconv.h"
 #include "contract/templates/systemcontract.h"
+#include "contract/contract.h"
 
 #include "../../sdktestsuite.hpp"
 
@@ -2280,6 +2281,763 @@ TEST_CASE("State advances and restores the block height/time metadata pair",
       CHECK_FALSE(resaved.getBatch(DBPrefix::contractManager).empty());
     }
   }
+}
+
+// ---------------------------------------------------------------------------
+// Regression oracle for the transactional snapshot load.
+//
+// Drives State::loadSnapshot() directly on hand-built snapshot DBs. No
+// CometBFT/RPC/P2P endpoint starts. In the old code the loader calls
+// resetState() and then mutates the live containers while it decodes, so a
+// rejected candidate leaves the live accounts/metadata wiped; a later
+// successful load also accumulates evmContracts_ instead of replacing them.
+// ---------------------------------------------------------------------------
+namespace {
+  void stlWriteMetadata(DB& db, bool withHeightTime, uint64_t height, uint64_t timeMicros) {
+    DBBatch meta;
+    meta.push_back(StrConv::stringToBytes("__END__"), Bytes(), DBPrefix::snapshotMetadata);
+    if (withHeightTime) {
+      meta.push_back(
+        StrConv::stringToBytes("height_"), UintConv::uint64ToBytes(height),
+        DBPrefix::snapshotMetadata
+      );
+      meta.push_back(
+        StrConv::stringToBytes("timeMicros_"), UintConv::uint64ToBytes(timeMicros),
+        DBPrefix::snapshotMetadata
+      );
+    }
+    db.putBatch(meta);
+  }
+
+  void stlWriteValidatorSet(DB& db, const Bytes& serialized) {
+    DBBatch vsets;
+    vsets.push_back(UintConv::uint64ToBytes(0), serialized, DBPrefix::validatorSets);
+    db.putBatch(vsets);
+  }
+
+  void stlWriteEvmCode(DB& db, const Bytes& codeHash, const Bytes& code) {
+    DBBatch codes;
+    codes.push_back(codeHash, code, DBPrefix::evmContracts);
+    db.putBatch(codes);
+  }
+
+  void stlWriteGenesisSnapshot(
+    const std::string& path, const Bytes& codeHash, const Bytes& code,
+    uint64_t height, uint64_t timeMicros
+  ) {
+    DB db(path);
+    stlWriteMetadata(db, true, height, timeMicros);
+    stlWriteValidatorSet(db, stmSerializedValidatorSet(10));
+    stlWriteEvmCode(db, codeHash, code);
+  }
+
+  // Persist one ERC721Test contract candidate. The operator row is written only
+  // when requested, so a candidate with zero operator approvals exercises the
+  // "never synthesize missing approvals" invariant.
+  void stlWriteErc721Candidate(
+    const std::string& path, const Address& contractAddress,
+    const Bytes& operatorKey, const Bytes& operatorValue, bool writeOperatorRow,
+    uint64_t height, uint64_t timeMicros
+  ) {
+    DB db(path);
+    stlWriteMetadata(db, true, height, timeMicros);
+    stlWriteValidatorSet(db, stmSerializedValidatorSet(10));
+
+    DBBatch managerRows;
+    managerRows.push_back(
+      Bytes(contractAddress.asBytes()), StrConv::stringToBytes("ERC721Test"),
+      DBPrefix::contractManager
+    );
+    db.putBatch(managerRows);
+
+    Bytes contractPrefix = DBPrefix::contracts;
+    Utils::appendBytes(contractPrefix, contractAddress.asBytes());
+    DBBatch contractRows;
+    contractRows.push_back(
+      StrConv::stringToBytes("contractName_"), StrConv::stringToBytes("ERC721Test"),
+      contractPrefix
+    );
+    contractRows.push_back(
+      StrConv::stringToBytes("contractCreator_"), Bytes(20, 0x01), contractPrefix
+    );
+    contractRows.push_back(
+      StrConv::stringToBytes("contractChainId_"), UintConv::uint64ToBytes(1), contractPrefix
+    );
+    contractRows.push_back(
+      StrConv::stringToBytes("name_"), StrConv::stringToBytes("TestNFT"), contractPrefix
+    );
+    contractRows.push_back(
+      StrConv::stringToBytes("symbol_"), StrConv::stringToBytes("TNFT"), contractPrefix
+    );
+    contractRows.push_back(
+      StrConv::stringToBytes("tokenIdCounter_"), UintConv::uint64ToBytes(0), contractPrefix
+    );
+    contractRows.push_back(
+      StrConv::stringToBytes("maxTokens_"), UintConv::uint64ToBytes(10), contractPrefix
+    );
+    contractRows.push_back(
+      StrConv::stringToBytes("totalSupply_"), UintConv::uint64ToBytes(0), contractPrefix
+    );
+    db.putBatch(contractRows);
+
+    if (writeOperatorRow) {
+      Bytes operatorPrefix = contractPrefix;
+      Utils::appendBytes(operatorPrefix, StrConv::stringToBytes("operatorAddressApprovals_"));
+      DBBatch operatorRows;
+      operatorRows.push_back(operatorKey, operatorValue, operatorPrefix);
+      db.putBatch(operatorRows);
+    }
+  }
+
+  // The baseline Blockchain has no selection accessor. These helpers keep the
+  // same test source compilable against both trees: on the current code they
+  // read the explicit selection identity, on the baseline they report "absent"
+  // (-1 / 0) so the identity assertions fail behaviorally instead of compiling
+  // against a nonexistent API.
+  template <typename T>
+  concept StlHasSnapshotSelection = requires(const T& t) { t.getSnapshotSelection(); };
+
+  template <typename T>
+  int stlSnapshotSelectionSource(const T& t) {
+    if constexpr (StlHasSnapshotSelection<T>) {
+      auto selection = t.getSnapshotSelection();
+      return static_cast<int>(selection.source);
+    } else {
+      return -1;
+    }
+  }
+
+  template <typename T>
+  uint64_t stlSnapshotSelectionHeight(const T& t) {
+    if constexpr (StlHasSnapshotSelection<T>) {
+      return t.getSnapshotSelection().height;
+    } else {
+      return 0;
+    }
+  }
+}
+
+TEST_CASE("Rejected snapshot candidates leave the live State untouched [snapshot-txload-atomic]",
+          "[snapshot-txload-atomic]") {
+  SECTION("a truncated validator schedule cannot wipe live accounts or the metadata pair") {
+    const std::string path = SDKTestSuite::createTestDumpPath("snapshotTxLoadRejected");
+    const Options options = SDKTestSuite::getOptionsForTest(path);
+    Blockchain blockchain(options, path);
+    State& state = blockchain.state();
+    stmInitChain(blockchain, options, 9, 999);
+    stmProcessEmptyBlock(state, 10, 1'000'000'000ULL);
+    const Address marker = bytes::hex("0x42000000000000000000000000000000000000cc");
+    state.setBalance(marker, uint256_t(777));
+    REQUIRE(state.getHeight() == 10);
+    REQUIRE(state.getTimeMicros() == 1'000'000'000ULL);
+    REQUIRE(ContractGlobals::getBlockHeight() == 10);
+    REQUIRE(ContractGlobals::getBlockTimestamp() == 1'000'000'000ULL);
+
+    const std::string snapshotPath = path + "/truncated-validator-set";
+    {
+      DB db(snapshotPath);
+      stlWriteMetadata(db, false, 0, 0);
+      // 40 bytes is not a whole number of 41-byte serialized validators.
+      stlWriteValidatorSet(db, Bytes(40, 0x7f));
+    }
+    REQUIRE_THROWS_AS(
+      state.loadSnapshot(snapshotPath, true, 3, 3'000'000ULL), DynamicException
+    );
+
+    CHECK(state.getNativeBalance(marker) == uint256_t(777));
+    CHECK(state.getHeight() == 10);
+    CHECK(state.getTimeMicros() == 1'000'000'000ULL);
+    CHECK(ContractGlobals::getBlockHeight() == 10);
+    CHECK(ContractGlobals::getBlockTimestamp() == 1'000'000'000ULL);
+  }
+
+  SECTION("successful loads replace evmContracts_ and restore the block globals") {
+    const std::string path = SDKTestSuite::createTestDumpPath("snapshotTxLoadReplace");
+    const Options options = SDKTestSuite::getOptionsForTest(path);
+    Blockchain blockchain(options, path);
+    State& state = blockchain.state();
+    stmInitChain(blockchain, options, 1, 1);
+
+    const Bytes codeHashA(32, 0x11);
+    const Bytes codeHashB(32, 0x22);
+    const std::string snapshotA = path + "/candidate-a";
+    const std::string snapshotB = path + "/candidate-b";
+    stlWriteGenesisSnapshot(snapshotA, codeHashA, Bytes{0x60, 0x00, 0x00}, 5, 5'000'000ULL);
+    stlWriteGenesisSnapshot(snapshotB, codeHashB, Bytes{0x60, 0x01, 0x00}, 7, 7'000'000ULL);
+
+    state.loadSnapshot(snapshotA, true, 0, 0);
+    REQUIRE(state.getHeight() == 5);
+    REQUIRE(state.getTimeMicros() == 5'000'000ULL);
+    CHECK(ContractGlobals::getBlockHeight() == 5);
+    CHECK(ContractGlobals::getBlockTimestamp() == 5'000'000ULL);
+
+    state.loadSnapshot(snapshotB, true, 0, 0);
+    CHECK(state.getHeight() == 7);
+    CHECK(state.getTimeMicros() == 7'000'000ULL);
+    CHECK(ContractGlobals::getBlockHeight() == 7);
+    CHECK(ContractGlobals::getBlockTimestamp() == 7'000'000ULL);
+
+    const std::string resavedPath = path + "/resaved-after-b";
+    state.saveSnapshot(resavedPath);
+    std::vector<Bytes> resavedHashes;
+    {
+      DB resaved(resavedPath);
+      for (const DBEntry& entry : resaved.getBatch(DBPrefix::evmContracts)) {
+        resavedHashes.push_back(entry.key);
+      }
+    }
+    REQUIRE(resavedHashes.size() == 1);
+    CHECK(resavedHashes[0] == codeHashB);
+    CHECK(resavedHashes[0] != codeHashA);
+  }
+
+  SECTION("a malformed ERC721 operator row cannot wipe live accounts or the metadata pair") {
+    const std::string path = SDKTestSuite::createTestDumpPath("snapshotTxLoadErc721Operator");
+    const Options options = SDKTestSuite::getOptionsForTest(path);
+    Blockchain blockchain(options, path);
+    State& state = blockchain.state();
+    stmInitChain(blockchain, options, 6, 666);
+    stmProcessEmptyBlock(state, 7, 2'000'000'000ULL);
+    const Address marker = bytes::hex("0x42000000000000000000000000000000000000dd");
+    state.setBalance(marker, uint256_t(888));
+    REQUIRE(state.getHeight() == 7);
+    REQUIRE(state.getTimeMicros() == 2'000'000'000ULL);
+    REQUIRE(ContractGlobals::getBlockHeight() == 7);
+    REQUIRE(ContractGlobals::getBlockTimestamp() == 2'000'000'000ULL);
+
+    // Candidate snapshot with a real ERC721Test contract row whose persisted
+    // operatorAddressApprovals_ key is truncated inside the owner||operator
+    // payload (39 bytes instead of 40). The ERC721 loader decodes the operator
+    // half with Address(view.subspan(20)), so the fixed-width Address ctor
+    // rejects the row while the candidate is still being staged.
+    const Address contractAddress = bytes::hex("0x42000000000000000000000000000000000000ee");
+    const std::string snapshotPath = path + "/malformed-erc721-operator";
+    {
+      DB db(snapshotPath);
+      stlWriteMetadata(db, true, 6, 666'000'000ULL);
+      stlWriteValidatorSet(db, stmSerializedValidatorSet(10));
+
+      DBBatch managerRows;
+      managerRows.push_back(
+        Bytes(contractAddress.asBytes()), StrConv::stringToBytes("ERC721Test"),
+        DBPrefix::contractManager
+      );
+      db.putBatch(managerRows);
+
+      Bytes contractPrefix = DBPrefix::contracts;
+      Utils::appendBytes(contractPrefix, contractAddress.asBytes());
+      DBBatch contractRows;
+      contractRows.push_back(
+        StrConv::stringToBytes("contractName_"), StrConv::stringToBytes("ERC721Test"),
+        contractPrefix
+      );
+      contractRows.push_back(
+        StrConv::stringToBytes("contractCreator_"), Bytes(20, 0x01), contractPrefix
+      );
+      contractRows.push_back(
+        StrConv::stringToBytes("contractChainId_"), UintConv::uint64ToBytes(1), contractPrefix
+      );
+      contractRows.push_back(
+        StrConv::stringToBytes("name_"), StrConv::stringToBytes("TestNFT"), contractPrefix
+      );
+      contractRows.push_back(
+        StrConv::stringToBytes("symbol_"), StrConv::stringToBytes("TNFT"), contractPrefix
+      );
+      contractRows.push_back(
+        StrConv::stringToBytes("tokenIdCounter_"), UintConv::uint64ToBytes(0), contractPrefix
+      );
+      contractRows.push_back(
+        StrConv::stringToBytes("maxTokens_"), UintConv::uint64ToBytes(10), contractPrefix
+      );
+      contractRows.push_back(
+        StrConv::stringToBytes("totalSupply_"), UintConv::uint64ToBytes(0), contractPrefix
+      );
+      db.putBatch(contractRows);
+
+      Bytes operatorPrefix = contractPrefix;
+      Utils::appendBytes(operatorPrefix, StrConv::stringToBytes("operatorAddressApprovals_"));
+      Bytes malformedOperatorKey;
+      Utils::appendBytes(malformedOperatorKey, Bytes(20, 0x02)); // owner (full width)
+      Utils::appendBytes(malformedOperatorKey, Bytes(19, 0x03)); // operator (truncated)
+      DBBatch operatorRows;
+      operatorRows.push_back(malformedOperatorKey, Bytes(1, 0x01), operatorPrefix);
+      db.putBatch(operatorRows);
+    }
+    REQUIRE_THROWS_AS(state.loadSnapshot(snapshotPath, true, 0, 0), DynamicException);
+
+    CHECK(state.getNativeBalance(marker) == uint256_t(888));
+    CHECK(state.getHeight() == 7);
+    CHECK(state.getTimeMicros() == 2'000'000'000ULL);
+    CHECK(ContractGlobals::getBlockHeight() == 7);
+    CHECK(ContractGlobals::getBlockTimestamp() == 2'000'000'000ULL);
+
+    // Product-level residue check: persist the surviving live state and prove
+    // that neither the malformed candidate's contract row nor any operator
+    // approval row reached the published ContractManager container. A fixed
+    // loader decodes the ERC721 row inside the candidate and never publishes
+    // it; a loader that mutated live State first would leak the row here.
+    const std::string resavedPath = path + "/malformed-erc721-resaved";
+    state.saveSnapshot(resavedPath);
+    bool rejectedContractPresent = false;
+    {
+      DB resaved(resavedPath);
+      for (const DBEntry& entry : resaved.getBatch(DBPrefix::contractManager)) {
+        if (entry.key == contractAddress.asBytes()) rejectedContractPresent = true;
+      }
+    }
+    CHECK_FALSE(rejectedContractPresent);
+  }
+
+  SECTION("a rejected candidate does not discard a previously loaded candidate") {
+    const std::string path = SDKTestSuite::createTestDumpPath("snapshotTxLoadCrossCandidate");
+    const Options options = SDKTestSuite::getOptionsForTest(path);
+    Blockchain blockchain(options, path);
+    State& state = blockchain.state();
+    stmInitChain(blockchain, options, 1, 1);
+
+    const Bytes acceptedHash(32, 0x33);
+    const std::string acceptedPath = path + "/accepted-candidate";
+    stlWriteGenesisSnapshot(acceptedPath, acceptedHash, Bytes{0x60, 0x04, 0x00}, 5, 5'000'000ULL);
+    state.loadSnapshot(acceptedPath, true, 0, 0);
+    REQUIRE(state.getHeight() == 5);
+    REQUIRE(state.getTimeMicros() == 5'000'000ULL);
+
+    const Address marker = bytes::hex("0x42000000000000000000000000000000000000ef");
+    state.setBalance(marker, uint256_t(999));
+
+    // The next candidate fails while decoding its validator schedule. Its EVM
+    // code row must never reach the containers that the accepted candidate
+    // already published.
+    const std::string rejectedPath = path + "/rejected-after-accepted";
+    {
+      DB db(rejectedPath);
+      stlWriteMetadata(db, false, 0, 0);
+      stlWriteValidatorSet(db, Bytes(40, 0x7f));
+    }
+    REQUIRE_THROWS_AS(
+      state.loadSnapshot(rejectedPath, true, 9, 9'000'000ULL), DynamicException
+    );
+
+    CHECK(state.getNativeBalance(marker) == uint256_t(999));
+    CHECK(state.getHeight() == 5);
+    CHECK(state.getTimeMicros() == 5'000'000ULL);
+    CHECK(ContractGlobals::getBlockHeight() == 5);
+    CHECK(ContractGlobals::getBlockTimestamp() == 5'000'000ULL);
+
+    // Cross-candidate isolation, observed through the persisted product: the
+    // resaved snapshot must contain exactly the accepted candidate's code.
+    const std::string resavedPath = path + "/resaved-after-rejection";
+    state.saveSnapshot(resavedPath);
+    std::vector<Bytes> resavedHashes;
+    {
+      DB resaved(resavedPath);
+      for (const DBEntry& entry : resaved.getBatch(DBPrefix::evmContracts)) {
+        resavedHashes.push_back(entry.key);
+      }
+    }
+    REQUIRE(resavedHashes.size() == 1);
+    CHECK(resavedHashes[0] == acceptedHash);
+  }
+
+  SECTION("a legacy genesis snapshot restores the caller pair and replays identically") {
+    const std::string path = SDKTestSuite::createTestDumpPath("snapshotTxLoadGenesisReplay");
+    const Options options = SDKTestSuite::getOptionsForTest(path);
+    Blockchain blockchain(options, path);
+    State& state = blockchain.state();
+    stmInitChain(blockchain, options, 1, 1);
+
+    const Bytes codeHash(32, 0x55);
+    const std::string genesisPath = path + "/legacy-genesis";
+    {
+      DB db(genesisPath);
+      // Legacy genesis snapshots may omit height_/timeMicros_ entirely.
+      stlWriteMetadata(db, false, 0, 0);
+      stlWriteValidatorSet(db, stmSerializedValidatorSet(10));
+      stlWriteEvmCode(db, codeHash, Bytes{0x60, 0x05, 0x00});
+    }
+    state.loadSnapshot(genesisPath, true, 3, 3'000'000ULL);
+    CHECK(state.getHeight() == 3);
+    CHECK(state.getTimeMicros() == 3'000'000ULL);
+    CHECK(ContractGlobals::getBlockHeight() == 3);
+    CHECK(ContractGlobals::getBlockTimestamp() == 3'000'000ULL);
+
+    // An uninterrupted save followed by a replay of the saved snapshot must
+    // reproduce the same selection identity (height/time/block globals).
+    const std::string resavedPath = path + "/legacy-genesis-resaved";
+    state.saveSnapshot(resavedPath);
+    state.loadSnapshot(resavedPath, true, 0, 0);
+    CHECK(state.getHeight() == 3);
+    CHECK(state.getTimeMicros() == 3'000'000ULL);
+    CHECK(ContractGlobals::getBlockHeight() == 3);
+    CHECK(ContractGlobals::getBlockTimestamp() == 3'000'000ULL);
+  }
+
+  SECTION("every malformed ERC721 operator key/value width is rejected without residue") {
+    const Address contractAddress = bytes::hex("0x42000000000000000000000000000000000000ff");
+    auto checkRejected = [&](const std::string& name, const Bytes& key, const Bytes& value) {
+      const std::string path = SDKTestSuite::createTestDumpPath(name);
+      const Options options = SDKTestSuite::getOptionsForTest(path);
+      Blockchain blockchain(options, path);
+      State& state = blockchain.state();
+      stmInitChain(blockchain, options, 6, 666);
+      stmProcessEmptyBlock(state, 7, 2'000'000'000ULL);
+      const Address marker = bytes::hex("0x42000000000000000000000000000000000000ab");
+      state.setBalance(marker, uint256_t(1234));
+      REQUIRE(state.getHeight() == 7);
+      REQUIRE(state.getTimeMicros() == 2'000'000'000ULL);
+      REQUIRE(ContractGlobals::getBlockHeight() == 7);
+      REQUIRE(ContractGlobals::getBlockTimestamp() == 2'000'000'000ULL);
+
+      const std::string snapshotPath = path + "/malformed";
+      stlWriteErc721Candidate(snapshotPath, contractAddress, key, value, true, 6, 666'000'000ULL);
+
+      bool rejected = false;
+      try {
+        state.loadSnapshot(snapshotPath, true, 0, 0);
+      } catch (const DynamicException& ex) {
+        rejected = true;
+        CHECK(std::string(ex.what()).find("operatorAddressApprovals_") != std::string::npos);
+      }
+      CHECK(rejected);
+      CHECK(state.getNativeBalance(marker) == uint256_t(1234));
+      CHECK(state.getHeight() == 7);
+      CHECK(state.getTimeMicros() == 2'000'000'000ULL);
+      CHECK(ContractGlobals::getBlockHeight() == 7);
+      CHECK(ContractGlobals::getBlockTimestamp() == 2'000'000'000ULL);
+
+      const std::string resavedPath = path + "/resaved";
+      state.saveSnapshot(resavedPath);
+      bool contractPresent = false;
+      bool approvalPresent = false;
+      {
+        const DB resaved(resavedPath);
+        for (const DBEntry& entry : resaved.getBatch(DBPrefix::contractManager)) {
+          if (entry.key == contractAddress.asBytes()) contractPresent = true;
+        }
+        // No rejected candidate row may survive as a persisted approval either.
+        Bytes approvalPrefix = DBPrefix::contracts;
+        Utils::appendBytes(approvalPrefix, contractAddress.asBytes());
+        Utils::appendBytes(
+          approvalPrefix, StrConv::stringToBytes("operatorAddressApprovals_")
+        );
+        for (const DBEntry& entry : resaved.getBatch(approvalPrefix)) {
+          if (entry.key == key) approvalPresent = true;
+        }
+      }
+      CHECK_FALSE(contractPresent);
+      CHECK_FALSE(approvalPresent);
+    };
+
+    // Truncated operator half: owner(20) + operator(19) with a one-byte bool.
+    checkRejected("snapshotTxLoadErc721ShortOperator", Bytes(39, 0x03), Bytes(1, 0x01));
+    // Key too short and no value byte at all.
+    checkRejected("snapshotTxLoadErc721ShortKeyEmptyValue", Bytes(20, 0x02), Bytes{});
+    // Full key but a two-byte value where exactly one bool byte is expected.
+    checkRejected("snapshotTxLoadErc721WideValue", Bytes(40, 0x04), Bytes(2, 0x01));
+    // Full key but the required bool byte is missing.
+    checkRejected("snapshotTxLoadErc721EmptyValue", Bytes(40, 0x05), Bytes{});
+  }
+
+  SECTION("valid ERC721 operator approvals are observable through the product call path") {
+    const std::string path = SDKTestSuite::createTestDumpPath("snapshotTxLoadErc721Valid");
+    const Options options = SDKTestSuite::getOptionsForTest(path);
+    Blockchain blockchain(options, path);
+    State& state = blockchain.state();
+    stmInitChain(blockchain, options, 6, 666);
+
+    const Address contractAddress = bytes::hex("0x42000000000000000000000000000000000000f1");
+    const Address owner = bytes::hex("0x0202020202020202020202020202020202020202");
+    const Address operatorAddress = bytes::hex("0x0303030303030303030303030303030303030303");
+    Bytes operatorKey;
+    Utils::appendBytes(operatorKey, owner.asBytes());
+    Utils::appendBytes(operatorKey, operatorAddress.asBytes());
+    const Bytes operatorValue(1, 0x01);
+
+    // The generic transactional loader only decodes and publishes persisted
+    // rows. A valid candidate therefore needs the native account rows that make
+    // the persisted C++ contract reachable through the normal State call path.
+    auto writeNativeAccounts = [&](const std::string& snapshotPath) {
+      DB db(snapshotPath);
+      Account contractAccount;
+      contractAccount.nonce = 1;
+      contractAccount.contractType = ContractType::CPP;
+      Account ownerAccount;
+      DBBatch accountRows;
+      accountRows.push_back(
+        Bytes(contractAddress.asBytes()), contractAccount.serialize(), DBPrefix::nativeAccounts
+      );
+      accountRows.push_back(
+        Bytes(owner.asBytes()), ownerAccount.serialize(), DBPrefix::nativeAccounts
+      );
+      db.putBatch(accountRows);
+    };
+
+    auto ethCallIsApprovedForAll = [&](const Address& approvedOwner, const Address& approvedOperator) {
+      Bytes callData;
+      Utils::appendBytes(
+        callData,
+        UintConv::uint32ToBytes(
+          ABI::FunctorEncoder::encode<Address, Address>("isApprovedForAll").value
+        )
+      );
+      Utils::appendBytes(
+        callData,
+        ABI::Encoder::encodeData<Address, Address>(approvedOwner, approvedOperator)
+      );
+      Gas gas(10'000'000);
+      EncodedStaticCallMessage msg(owner, contractAddress, gas, callData);
+      return state.ethCall(msg);
+    };
+
+    const std::string snapshotPath = path + "/valid-erc721-operator";
+    stlWriteErc721Candidate(
+      snapshotPath, contractAddress, operatorKey, operatorValue, true, 6, 666'000'000ULL
+    );
+    writeNativeAccounts(snapshotPath);
+
+    // This fixture intentionally omits the SystemContract rows, so it is a
+    // genesis-style candidate. What this case proves is that a well-formed
+    // ERC721 operator row is decoded and published: the product read path
+    // observes the approval without any re-persistence or synthesis step.
+    state.loadSnapshot(snapshotPath, true, 0, 0);
+    CHECK(state.getHeight() == 6);
+    CHECK(state.getTimeMicros() == 666'000'000ULL);
+
+    const Bytes approvedResult = ethCallIsApprovedForAll(owner, operatorAddress);
+    REQUIRE_FALSE(approvedResult.empty());
+    CHECK(std::get<0>(ABI::Decoder::decodeData<bool>(approvedResult)));
+
+    // A candidate with the same contract but no operator rows must not gain a
+    // synthesized approval during generic transactional load.
+    const std::string noRowsPath = path + "/valid-erc721-no-operator";
+    stlWriteErc721Candidate(noRowsPath, contractAddress, Bytes{}, Bytes{}, false, 6, 666'000'000ULL);
+    writeNativeAccounts(noRowsPath);
+    state.loadSnapshot(noRowsPath, true, 0, 0);
+    const Bytes noRowsResult = ethCallIsApprovedForAll(owner, operatorAddress);
+    REQUIRE_FALSE(noRowsResult.empty());
+    CHECK_FALSE(std::get<0>(ABI::Decoder::decodeData<bool>(noRowsResult)));
+  }
+
+  SECTION("recovery selection identity is bound for embedded, canonical and replay baselines") {
+    // EMBEDDED: /snapshots/0 is handed to State::initChain() as the genesis
+    // snapshot, so the successful embedded selection is bound by Blockchain.
+    const std::string embeddedPath = SDKTestSuite::createTestDumpPath("snapshotTxLoadSelectionEmbedded");
+    std::filesystem::create_directories(std::filesystem::path(embeddedPath) / "snapshots" / "0");
+    {
+      DB db(embeddedPath + "/snapshots/0");
+      stlWriteMetadata(db, true, 0, 0);
+      stlWriteValidatorSet(db, stmSerializedValidatorSet(10));
+    }
+    const Options embeddedOptions = SDKTestSuite::getOptionsForTest(embeddedPath);
+    Blockchain embeddedChain(embeddedOptions, embeddedPath);
+    Bytes embeddedAppHash;
+    embeddedChain.initChain(
+      0, std::to_string(embeddedOptions.getChainID()), {}, 1,
+      {{stmValidatorPubKey(), 10}}, embeddedAppHash
+    );
+    CHECK(stlSnapshotSelectionSource(embeddedChain) == 1); // EMBEDDED
+    CHECK(stlSnapshotSelectionHeight(embeddedChain) == 0);
+
+    // CANONICAL: a canonical decimal generation directory below the requested
+    // CometBFT height is selected. State height 0 keeps block lookup network-free.
+    const std::string canonicalPath = SDKTestSuite::createTestDumpPath("snapshotTxLoadSelectionCanonical");
+    const Options canonicalOptions = SDKTestSuite::getOptionsForTest(canonicalPath);
+    Blockchain canonicalChain(canonicalOptions, canonicalPath);
+    canonicalChain.state().initChain(0, 0, {{stmValidatorPubKey(), 10}});
+    std::filesystem::create_directories(std::filesystem::path(canonicalPath) / "snapshots");
+    canonicalChain.state().saveSnapshot(canonicalPath + "/snapshots/0");
+    canonicalChain.currentCometBFTHeight(1, json::object());
+    CHECK(stlSnapshotSelectionSource(canonicalChain) == 3); // CANONICAL
+    CHECK(stlSnapshotSelectionHeight(canonicalChain) == 0);
+
+    // REPLAY_BASELINE: every candidate fails, but the State is at the verified
+    // genesis height, so the explicit baseline is bound instead of publishing an
+    // unselected or nonzero height.
+    const std::string replayPath = SDKTestSuite::createTestDumpPath("snapshotTxLoadSelectionReplay");
+    const Options replayOptions = SDKTestSuite::getOptionsForTest(replayPath);
+    Blockchain replayChain(replayOptions, replayPath);
+    replayChain.state().initChain(0, 0, {{stmValidatorPubKey(), 10}});
+    std::filesystem::create_directories(std::filesystem::path(replayPath) / "snapshots" / "5");
+    {
+      DB db(replayPath + "/snapshots/5");
+      stlWriteMetadata(db, false, 0, 0);
+      stlWriteValidatorSet(db, Bytes(40, 0x7f));
+    }
+    replayChain.currentCometBFTHeight(6, json::object());
+    CHECK(stlSnapshotSelectionSource(replayChain) == 4); // REPLAY_BASELINE
+    CHECK(stlSnapshotSelectionHeight(replayChain) == 0);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Transactional snapshot load: regression oracle for the EMBEDDED recovery
+// identity across the one-time CometBFT height callback.
+//
+// Blockchain::initChain() binds an EMBEDDED selection when /snapshots/0 is
+// supplied as the genesis snapshot. The following currentCometBFTHeight()
+// discovery pass must preserve that verified identity (and its bound height)
+// instead of relabelling the very same directory as CANONICAL/DIRECTORY or
+// replacing it with the REPLAY_BASELINE fallback. In the old code no
+// explicit selection identity exists at all, so the same assertions fail
+// behaviorally. No CometBFT/RPC/P2P endpoint starts: when the embedded height
+// is nonzero the requested height equals the State height, so the supplied
+// lastBlock is served from the finalized-block cache.
+// ---------------------------------------------------------------------------
+TEST_CASE("Embedded snapshot selection survives the CometBFT height callback [snapshot-txload-embedded-selection]",
+          "[snapshot-txload-embedded-selection]") {
+  SECTION("the genesis /snapshots/0 selection is not relabelled canonical or replay") {
+    const std::string path = SDKTestSuite::createTestDumpPath("snapshotTxLoadEmbeddedSelectionGenesis");
+    std::filesystem::create_directories(std::filesystem::path(path) / "snapshots" / "0");
+    {
+      DB db(path + "/snapshots/0");
+      stlWriteMetadata(db, true, 0, 0);
+      stlWriteValidatorSet(db, stmSerializedValidatorSet(10));
+    }
+    const Options options = SDKTestSuite::getOptionsForTest(path);
+    Blockchain blockchain(options, path);
+    Bytes appHash;
+    blockchain.initChain(
+      0, std::to_string(options.getChainID()), {}, 1,
+      {{stmValidatorPubKey(), 10}}, appHash
+    );
+    CHECK(stlSnapshotSelectionSource(blockchain) == 1); // EMBEDDED
+    CHECK(stlSnapshotSelectionHeight(blockchain) == 0);
+    REQUIRE(blockchain.state().getHeight() == 0);
+
+    // height 0 cannot select the "0" generation (0 < 0 is false), so a fix
+    // that resets the selection would fall back to REPLAY_BASELINE (4) or, on
+    // the pre-fix candidate, reload "0" as CANONICAL (3). The embedded identity
+    // must survive the callback unchanged.
+    blockchain.currentCometBFTHeight(1, json::object());
+    CHECK(stlSnapshotSelectionSource(blockchain) == 1); // still EMBEDDED
+    CHECK(stlSnapshotSelectionHeight(blockchain) == 0);
+    CHECK(blockchain.state().getHeight() == 0);
+  }
+
+  SECTION("a nonzero embedded height is preserved, not reinterpreted as canonical") {
+    const std::string path = SDKTestSuite::createTestDumpPath("snapshotTxLoadEmbeddedSelectionHeight");
+    std::filesystem::create_directories(std::filesystem::path(path) / "snapshots" / "0");
+    {
+      DB db(path + "/snapshots/0");
+      stlWriteMetadata(db, true, 7, 7'000'000ULL);
+      stlWriteValidatorSet(db, stmSerializedValidatorSet(10));
+    }
+    const Options options = SDKTestSuite::getOptionsForTest(path);
+    Blockchain blockchain(options, path);
+    Bytes appHash;
+    blockchain.initChain(
+      0, std::to_string(options.getChainID()), {}, 8,
+      {{stmValidatorPubKey(), 10}}, appHash
+    );
+    REQUIRE(blockchain.state().getHeight() == 7);
+    CHECK(stlSnapshotSelectionSource(blockchain) == 1); // EMBEDDED
+    CHECK(stlSnapshotSelectionHeight(blockchain) == 7);
+
+    // Discovery reloads /snapshots/0 (directory height 0 < 7). Its metadata
+    // height 7 is a nonzero embedded recovery height; the selection must stay
+    // EMBEDDED 7 rather than become CANONICAL 7 or REPLAY_BASELINE 0.
+    const json lastBlock = makeCometRpcBlock(7, "2025-01-15T16:46:34Z");
+    blockchain.currentCometBFTHeight(7, lastBlock);
+    CHECK(stlSnapshotSelectionSource(blockchain) == 1); // still EMBEDDED
+    CHECK(stlSnapshotSelectionHeight(blockchain) == 7);
+    CHECK(blockchain.state().getHeight() == 7);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Transactional snapshot load: negative oracle for the all-candidates-failed
+// branch. Every canonical candidate is rejected, the State is at a nonzero
+// height, and no verified genesis/replay baseline exists. The current code
+// must throw before block lookup/caching/ABCI/RPC publication; the unguarded
+// baseline instead proceeds to block lookup. No CometBFT/RPC/P2P endpoint
+// starts on either tree: the supplied lastBlock would be served from the
+// finalized-block cache and its height matches the State height.
+// ---------------------------------------------------------------------------
+namespace {
+  template <typename T>
+  bool stlSnapshotSelectionSelected(const T& t) {
+    if constexpr (StlHasSnapshotSelection<T>) {
+      return t.getSnapshotSelection().selected;
+    } else {
+      return false;
+    }
+  }
+}
+
+TEST_CASE("All rejected snapshot candidates fail before block lookup [snapshot-txload-noselection-throw]",
+          "[snapshot-txload-noselection-throw]") {
+  const std::string path = SDKTestSuite::createTestDumpPath("snapshotTxLoadNoSelection");
+  const Options options = SDKTestSuite::getOptionsForTest(path);
+  FinalizedBlockCacheProbe blockchain(options, path);
+  State& state = blockchain.state();
+  stmInitChain(blockchain, options, 9, 999);
+  stmProcessEmptyBlock(state, 10, 1'000'000'000ULL);
+
+  // Publish a real live candidate first: a well-formed genesis snapshot installs
+  // an EVM code entry and restores the block globals. That published state is
+  // what every subsequent rejected candidate must leave untouched.
+  const Bytes liveCodeHash(32, 0x66);
+  const Bytes liveCode{0x60, 0x06, 0x00};
+  const std::string livePath = path + "/live-candidate";
+  stlWriteGenesisSnapshot(livePath, liveCodeHash, liveCode, 10, 1'000'000'000ULL);
+  state.loadSnapshot(livePath, true, 0, 0);
+  REQUIRE(state.getHeight() == 10);
+  REQUIRE(state.getTimeMicros() == 1'000'000'000ULL);
+  REQUIRE(ContractGlobals::getBlockHeight() == 10);
+  REQUIRE(ContractGlobals::getBlockTimestamp() == 1'000'000'000ULL);
+
+  const Address marker = bytes::hex("0x42000000000000000000000000000000000000a1");
+  state.setBalance(marker, uint256_t(4242));
+
+  // The only candidate below the requested CometBFT height has a 40-byte
+  // validator schedule, which is not a whole number of 41-byte entries, so
+  // State::loadSnapshot() rejects it and Blockchain records no selection.
+  std::filesystem::create_directories(std::filesystem::path(path) / "snapshots" / "5");
+  {
+    DB db(path + "/snapshots/5");
+    stlWriteMetadata(db, false, 0, 0);
+    stlWriteValidatorSet(db, Bytes(40, 0x7f));
+  }
+
+  // height == state height and a well-formed lastBlock: the unguarded baseline
+  // reaches cacheBlock()/getBlock() and returns silently (no RPC), publishing an
+  // unselected state. The current code must throw before that lookup.
+  const json lastBlock = makeCometRpcBlock(10, "2025-01-15T16:46:34Z");
+  bool threw = false;
+  std::string message;
+  try {
+    blockchain.currentCometBFTHeight(10, lastBlock);
+  } catch (const DynamicException& ex) {
+    threw = true;
+    message = ex.what();
+  }
+  CHECK(threw);
+  CHECK(message == "No snapshot candidate was selected and the State is not at a verified genesis baseline");
+
+  // The throw precedes block lookup: the supplied lastBlock never reached the
+  // finalized-block cache, and no recovery source was bound.
+  CHECK(blockchain.cachedAt(10) == nullptr);
+  CHECK_FALSE(stlSnapshotSelectionSelected(blockchain));
+
+  // The rejected candidate contributed no residue: the live metadata pair,
+  // block globals, native account and published EVM code all survive.
+  CHECK(state.getHeight() == 10);
+  CHECK(state.getTimeMicros() == 1'000'000'000ULL);
+  CHECK(ContractGlobals::getBlockHeight() == 10);
+  CHECK(ContractGlobals::getBlockTimestamp() == 1'000'000'000ULL);
+  CHECK(state.getNativeBalance(marker) == uint256_t(4242));
+
+  const std::string resavedPath = path + "/noselection-resaved";
+  state.saveSnapshot(resavedPath);
+  std::vector<Bytes> resavedHashes;
+  {
+    DB resaved(resavedPath);
+    for (const DBEntry& entry : resaved.getBatch(DBPrefix::evmContracts)) {
+      resavedHashes.push_back(entry.key);
+    }
+  }
+  REQUIRE(resavedHashes.size() == 1);
+  CHECK(resavedHashes[0] == liveCodeHash);
 }
 
 // ---------------------------------------------------------------------------

@@ -70,6 +70,27 @@ class Blockchain : public CometListener, public NodeRPCInterface, public Log::Lo
     /// Atomic because eth_getLogs is served concurrently by the HTTP io threads.
     /// Incremented only after the range is admitted, so rejected ranges must not change it.
     std::atomic<uint64_t> eventsQueryCount_{0};
+
+    /**
+     * Explicit identity of the recovery source selected before CometBFT block
+     * lookup, ABCI Info and RPC publication. `selected` is false only while
+     * discovery has not run; a directory, embedded genesis or canonical
+     * recovery, or the verified genesis/replay baseline after all candidates
+     * fail, always produces a non-NONE source.
+     */
+    struct SnapshotSelection {
+      enum class Source {
+        NONE,           ///< Discovery has not produced a selection.
+        EMBEDDED,       ///< Embedded genesis snapshot supplied by initChain.
+        DIRECTORY,      ///< Snapshot directory selected from the snapshots root.
+        CANONICAL,      ///< Canonical-height directory selected from the snapshots root.
+        REPLAY_BASELINE ///< Verified genesis/replay baseline after all candidates failed.
+      };
+      Source source = Source::NONE; ///< Recovery source.
+      uint64_t height = 0;          ///< State height bound to the selection.
+      bool selected = false;        ///< True once a verified selection is bound.
+    };
+
     State state_;     ///< Blockchain state.
     Comet comet_;     ///< CometBFT consensus engine driver.
     HTTPServer http_; ///< HTTP server.
@@ -86,6 +107,8 @@ class Blockchain : public CometListener, public NodeRPCInterface, public Log::Lo
     std::shared_mutex mempoolMutex_; ///< Mutex protecting mempool_.
 
     uint64_t persistStateSkipCount_ = 0; ///< Count of non-syncing_ Blockchain::persistState() calls that skipped saveSnapshot().
+
+    SnapshotSelection snapshotSelection_; ///< Explicit identity of the selected recovery source.
 
     std::atomic<bool> started_ = false; ///< Flag to protect the start()/stop() cycle.
 
@@ -153,6 +176,9 @@ class Blockchain : public CometListener, public NodeRPCInterface, public Log::Lo
       uint64_t blockIndex; ///< Index inside the block this transaction is included in.
       uint64_t blockHeight; ///< Height of the block this transaction is included in.
     };
+
+    /// Identity of the recovery source selected before block lookup/ABCI/RPC.
+    const SnapshotSelection& getSnapshotSelection() const { return this->snapshotSelection_; }
 
     // ------------------------------------------------------------------
     // CometListener

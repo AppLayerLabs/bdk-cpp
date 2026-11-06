@@ -594,6 +594,15 @@ void Blockchain::initChain(
     LOGINFO("Found genesis snapshot: " + genesisSnapshot);
   }
   state_.initChain(initialHeight - 1, genesisTime, initialValidators, genesisSnapshot);
+
+  // Bind the embedded/baseline recovery identity. An embedded /snapshots/0
+  // genesis snapshot and the empty-genesis replay path are both verified
+  // selections, so no later fallback can reinterpret them.
+  snapshotSelection_.source = genesisSnapshot.empty()
+    ? SnapshotSelection::Source::REPLAY_BASELINE
+    : SnapshotSelection::Source::EMBEDDED;
+  snapshotSelection_.height = state_.getHeight();
+  snapshotSelection_.selected = true;
 }
 
 void Blockchain::checkTx(const Bytes& tx, const bool recheck, int64_t& gasWanted, bool& accept) {
@@ -980,6 +989,21 @@ void Blockchain::currentCometBFTHeight(const uint64_t height, const json& lastBl
   // Here, we must ensure that our state_.height_ CANNOT be greater than the given height param,
   //   which is the block height of the last block in cometbft's block store.
   // state_.height_ must either be exactly height, or if < height, cometbft will replay blocks.
+  //
+  // A fresh discovery pass starts with no selection; every successful branch
+  // below binds an explicit recovery identity before block lookup/ABCI/RPC.
+  //
+  // An EMBEDDED selection bound by initChain() from /snapshots/0 is already a
+  // verified recovery identity. Capture it so this pass cannot relabel the same
+  // "0" directory as CANONICAL, replace it with the REPLAY_BASELINE fallback or
+  // reinterpret it through the old-chain migration path.
+  const SnapshotSelection embeddedSelection = snapshotSelection_;
+  const bool hasEmbeddedSelection = (
+    snapshotSelection_.selected
+    && snapshotSelection_.source == SnapshotSelection::Source::EMBEDDED
+  );
+
+  snapshotSelection_ = SnapshotSelection{};
   try {
     std::filesystem::path snapshotsRoot = options_.getRootPath() + std::string("/snapshots/");
     if (std::filesystem::exists(snapshotsRoot) && std::filesystem::is_directory(snapshotsRoot)) {
@@ -1013,6 +1037,18 @@ void Blockchain::currentCometBFTHeight(const uint64_t height, const json& lastBl
           try {
             LOGINFO("Loading snapshot for height " + std::to_string(snapshotHeight));
             state_.loadSnapshot(snapshotDir);
+            if (hasEmbeddedSelection && snapshotHeight == 0) {
+              // /snapshots/0 is the embedded genesis snapshot already bound by
+              // initChain(). Reloading the same directory must not relabel its
+              // verified EMBEDDED identity as a canonical generation.
+              snapshotSelection_ = embeddedSelection;
+            } else {
+              // Bind the canonical-height directory selection explicitly. This is
+              // the identity reported to callers before block lookup/ABCI/RPC.
+              snapshotSelection_.source = SnapshotSelection::Source::CANONICAL;
+              snapshotSelection_.height = state_.getHeight();
+              snapshotSelection_.selected = true;
+            }
             LOGINFO("Successfully loaded snapshot for height " + std::to_string(snapshotHeight));
             break;
           } catch (const std::exception& ex) {
@@ -1030,6 +1066,30 @@ void Blockchain::currentCometBFTHeight(const uint64_t height, const json& lastBl
     }
   } catch (const std::exception& ex) {
     LOGERROR("Error searching & loading an initial snapshot: " + std::string(ex.what()));
+  }
+
+  // Discovery that selected nothing must not discard the verified EMBEDDED
+  // selection bound by initChain(): the /snapshots/0 genesis snapshot is still
+  // loaded in the State, so the REPLAY_BASELINE fallback below must not replace
+  // it and the old-chain migration path must not reinterpret it.
+  if (!snapshotSelection_.selected && hasEmbeddedSelection) {
+    snapshotSelection_ = embeddedSelection;
+  }
+
+  // Bind the explicit recovery identity before any block lookup, ABCI Info or
+  // RPC publication. A directory/genesis candidate already recorded its
+  // selection above. If every candidate failed, only the deterministic genesis
+  // height is a verified replay baseline; any nonzero unselected height is not
+  // verifiable and must fail here instead of being published.
+  if (!snapshotSelection_.selected) {
+    if (state_.getHeight() != 0) {
+      throw DynamicException(
+        "No snapshot candidate was selected and the State is not at a verified genesis baseline"
+      );
+    }
+    snapshotSelection_.source = SnapshotSelection::Source::REPLAY_BASELINE;
+    snapshotSelection_.height = 0;
+    snapshotSelection_.selected = true;
   }
 
   // Initialize Blockchain::latest_ with the full block data of to the last processed block
@@ -1052,7 +1112,9 @@ void Blockchain::currentCometBFTHeight(const uint64_t height, const json& lastBl
         throw DynamicException("ERROR: cometbft RPC block call failed: " + blockRes.dump());
       }
     }
-  } else {
+  } else if (!hasEmbeddedSelection) {
+    // An EMBEDDED genesis selection is already a verified recovery identity;
+    // the old-chain migration path must not relabel it as DIRECTORY.
     LOGTRACE("State height is 0 (genesis), no latest block to load. Looking for old snapshots if possible.");
     LOGTRACE("Real State Height: " + std::to_string(state_.getHeight()));
     std::filesystem::path oldChainSnapshot = options_.getRootPath() + std::string("/old_chain_snapshot/");
@@ -1060,6 +1122,11 @@ void Blockchain::currentCometBFTHeight(const uint64_t height, const json& lastBl
       try {
         LOGINFO("Loading old chain snapshot from: " + oldChainSnapshot.string());
         state_.loadOldSnapshot(oldChainSnapshot);
+        // The old-chain migration source is a directory, not a canonical
+        // CometBFT generation directory. Record it explicitly.
+        snapshotSelection_.source = SnapshotSelection::Source::DIRECTORY;
+        snapshotSelection_.height = state_.getHeight();
+        snapshotSelection_.selected = true;
         LOGINFO("Successfully loaded old chain snapshot.");
       } catch (const std::exception& ex) {
         LOGERROR("Failed to load old chain snapshot: " + std::string(ex.what()));

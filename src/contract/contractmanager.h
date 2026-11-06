@@ -72,6 +72,11 @@ class ContractManager : public BaseContract {
       // Here we disable this template when T is a tuple
       static_assert(!Utils::is_tuple<T>::value, "Must not be a tuple");
       if (StrConv::bytesToString(contract.value) == Utils::getRealTypeName<T>()) {
+        // Decode and validate every versioned native-relation row into the
+        // candidate scope before any native object is constructed. A malformed
+        // or unsupported nested layout is rejected here, so no live State,
+        // contract, approval or height can observe a partially decoded row.
+        validatePersistedNestedRows(Utils::getRealTypeName<T>(), contractAddress, db);
         this->contracts_.insert(std::make_pair(
           contractAddress, std::make_unique<T>(contractAddress, db)
         ));
@@ -79,6 +84,19 @@ class ContractManager : public BaseContract {
       }
       return false;
     }
+
+    /**
+     * Validate the versioned native-relation (nested map) rows of a persisted
+     * contract before native construction. Rejects mixed, malformed or
+     * unsupported nested layouts without mutating any live State container.
+     * @param realTypeName The persisted contract class name.
+     * @param contractAddress The persisted contract address.
+     * @param db Reference to the snapshot database.
+     * @throw DynamicException if a nested row has an unsupported layout.
+     */
+    static void validatePersistedNestedRows(
+      const std::string& realTypeName, const Address& contractAddress, const DB& db
+    );
 
     /**
      * Load all contracts from the database using the helper function.
