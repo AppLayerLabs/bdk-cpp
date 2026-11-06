@@ -10,6 +10,7 @@ See the LICENSE.txt file in the project root for more information.
 #include "contract/contracthost.h"
 #include "contract/templates/erc721test.h"
 #include "contract/templates/standards/erc721.h"
+#include "contract/templates/standards/erc721uristorage.h"
 #include "core/blockchain.h"
 #include "evmone/evmone.h"
 #include "utils/db.h"
@@ -130,6 +131,43 @@ class ERC721Probe : public ERC721Test {
     void setCaller(const Address& caller) { this->caller_ = caller; }
 
     Bytes operatorPrefix() const { return this->getNewPrefix(OPERATOR_PREFIX); }
+
+    bool authorized(const Address& owner, const Address& spender, const uint256_t& tokenId) const {
+      return this->isAuthorized_(owner, spender, tokenId);
+    }
+};
+
+/// Test-only probe over the production ERC721URIStorage load/dump path. This is
+/// the other supported production ERC721-derived inheritance path: its dump()
+/// override delegates to ERC721::dump(), so the persisted operator-approval rows
+/// must also survive an ERC721URIStorage dump/reload cycle.
+class URIStorageProbe : public ERC721URIStorage {
+  public:
+    // URIStorageProbe is the most-derived class, so it must initialize the
+    // virtual DynamicContract base itself; the ERC721URIStorage constructors'
+    // own DynamicContract initializer is ignored for a virtual base.
+    URIStorageProbe(const Address& address, const DB& db)
+      : DynamicContract(address, db), ERC721URIStorage(address, db) {}
+
+    URIStorageProbe(
+      const std::string& erc721name, const std::string& erc721symbol,
+      const Address& address, const Address& creator, const uint64_t& chainId
+    ) : DynamicContract("ERC721URIStorage", address, creator, chainId),
+        ERC721URIStorage(erc721name, erc721symbol, address, creator, chainId) {}
+
+    Bytes operatorPrefix() const { return this->getNewPrefix(OPERATOR_PREFIX); }
+
+    Bytes tokenURIPrefix() const { return this->getNewPrefix("tokenURIs_"); }
+
+    // Exercise the same protected production setter that setApprovalForAll()
+    // calls, without requiring a bound caller for every seeded owner.
+    void seedOperator(const Address& owner, const Address& operatorAddress, bool approved) {
+      this->setApprovalForAll_(owner, operatorAddress, approved);
+    }
+
+    void seedTokenURI(const uint256_t& tokenId, const std::string& uri) {
+      this->_tokenURIs[tokenId] = uri;
+    }
 
     bool authorized(const Address& owner, const Address& spender, const uint256_t& tokenId) const {
       return this->isAuthorized_(owner, spender, tokenId);
@@ -280,6 +318,69 @@ TEST_CASE("ERC721 dump persists every operator approval row", "[erc721-operator-
   REQUIRE(restored.getApproved(1) == Address{});
 }
 
+TEST_CASE("ERC721URIStorage dump persists operator approvals and token URIs", "[erc721-operator-approval-persistence]") {
+  ERC721URIStorage::registerContract();
+
+  const Address address = makeAddress(0x61);
+  const Address creator = makeAddress(0x62);
+  const Address ownerA = makeAddress(0x63);
+  const Address ownerB = makeAddress(0x64);
+  const Address operatorX = makeAddress(0x65);
+  const Address operatorY = makeAddress(0x66);
+  const Address unrelated = makeAddress(0x67);
+
+  ScopedDbDir dir("uristorage");
+  DB db{dir.path()};
+
+  URIStorageProbe live("URIStorageNFT", "USNFT", address, creator, 8080);
+  const Bytes prefix = live.operatorPrefix();
+
+  // ERC721URIStorage::dump() delegates to ERC721::dump(); both the inherited
+  // operator-approval rows and the URIStorage-specific tokenURIs_ rows must be
+  // represented by the derived dump.
+  HostHarness harness("uristorage-host");
+  DBBatch snapshot;
+  live.withHost(&harness.host, [&]() {
+    live.seedOperator(ownerA, operatorX, true);
+    live.seedOperator(ownerA, operatorY, false); // explicit false must be retained
+    live.seedOperator(ownerB, operatorX, true);
+    live.seedTokenURI(uint256_t(0), "ipfs://token-0");
+    snapshot = live.dump();
+  });
+
+  const std::vector<std::pair<Bytes, Bytes>> expected =
+    expectedOperatorRows(ownerA, ownerB, operatorX, operatorY, 1, 0, 1);
+
+  const std::vector<std::pair<Bytes, Bytes>> dumped = relativeRows(snapshot, prefix);
+  REQUIRE(dumped.size() == 3);
+  for (const auto& row : dumped) {
+    REQUIRE(row.first.size() == 40);
+    REQUIRE(row.second.size() == 1);
+    REQUIRE(row.second[0] <= 1);
+  }
+  REQUIRE(dumped == expected);
+  REQUIRE(relativeRows(snapshot, live.tokenURIPrefix()).size() == 1);
+
+  REQUIRE(db.putBatch(snapshot));
+
+  // Reloading through the production ERC721URIStorage(address, DB) constructor
+  // must validate and republish the same inherited operator rows and the
+  // URIStorage-specific state.
+  URIStorageProbe restored(address, db);
+  REQUIRE(relativeRows(restored.dump(), prefix) == expected);
+  REQUIRE(canonical(restored.dump()) == canonical(snapshot));
+
+  REQUIRE(restored.isApprovedForAll(ownerA, operatorX));
+  REQUIRE_FALSE(restored.isApprovedForAll(ownerA, operatorY));
+  REQUIRE(restored.isApprovedForAll(ownerB, operatorX));
+  REQUIRE_FALSE(restored.isApprovedForAll(ownerA, unrelated));
+
+  REQUIRE(restored.authorized(ownerA, operatorX, 0));
+  REQUIRE_FALSE(restored.authorized(ownerA, operatorY, 0));
+  REQUIRE_FALSE(restored.authorized(ownerA, unrelated, 0));
+  REQUIRE(restored.authorized(ownerB, operatorX, 1));
+}
+
 TEST_CASE("ERC721 rejects malformed operator approval rows", "[erc721-operator-approval-persistence]") {
   ERC721Test::registerContract();
 
@@ -325,6 +426,38 @@ TEST_CASE("ERC721 rejects malformed operator approval rows", "[erc721-operator-a
     // published and the persisted rows were left untouched.
     REQUIRE_THROWS_WITH(load(), cases[i].message);
     REQUIRE(db.getBatch(prefix).size() == 1);
+  }
+
+  // A valid row followed by an invalid row must also be rejected
+  // deterministically: the throwing constructor publishes no contract state
+  // and leaves the persisted generation untouched.
+  {
+    ScopedDbDir dir("mixed-valid-invalid");
+    DB db{dir.path()};
+    REQUIRE(db.putBatch(seed.dump()));
+    DBBatch mixed;
+    mixed.push_back(validKey, Bytes{1}, prefix);
+    mixed.push_back(Bytes(39, 0x02), Bytes{0}, prefix);
+    REQUIRE(db.putBatch(mixed));
+
+    auto loadMixed = [&]() {
+      ERC721Probe loaded(address, db);
+      (void)loaded;
+    };
+    REQUIRE_THROWS_WITH(loadMixed(), "ERC721: invalid operator approval key length");
+    REQUIRE(db.getBatch(prefix).size() == 2);
+  }
+
+  // A pre-fix generation (zero operator-approval rows) must load successfully
+  // and expose no fabricated approvals. Compatibility requires
+  // rebuild/replay for missing historical rows, never invented relations.
+  {
+    ScopedDbDir dir("empty-generation");
+    DB db{dir.path()};
+    REQUIRE(db.putBatch(seed.dump()));
+    ERC721Probe emptyLoaded(address, db);
+    REQUIRE(relativeRows(emptyLoaded.dump(), prefix).empty());
+    REQUIRE_FALSE(emptyLoaded.isApprovedForAll(owner, operatorAddress));
   }
 
   // A repaired generation (only the valid row) loads and exposes the approval.
