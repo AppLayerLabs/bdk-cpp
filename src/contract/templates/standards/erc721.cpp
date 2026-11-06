@@ -43,10 +43,23 @@ ERC721::ERC721(const Address& address, const DB& db
     this->tokenApprovals_[Utils::fromBigEndian<uint64_t>(dbEntry.key)] = Address(dbEntry.value);
   }
   for (const auto& dbEntry : db.getBatch(this->getNewPrefix("operatorAddressApprovals_"))) {
+    // key: address + address (40 bytes) -> value: bool (exactly one byte, 0 or 1).
+    // Validate every row before publishing canonical state so malformed persisted
+    // rows fail deterministically instead of aliasing or truncating silently.
+    if (dbEntry.key.size() != 40) {
+      throw DynamicException("ERC721: invalid operator approval key length");
+    }
+    if (dbEntry.value.size() != 1) {
+      throw DynamicException("ERC721: invalid operator approval value length");
+    }
+    const uint8_t approved = dbEntry.value[0];
+    if (approved > 1) {
+      throw DynamicException("ERC721: invalid operator approval boolean value");
+    }
     View<Bytes> keyView(dbEntry.key);
     Address owner(keyView.subspan(0, 20));
     Address operatorAddress(keyView.subspan(20));
-    this->operatorAddressApprovals_[owner][operatorAddress] = dbEntry.value[0];
+    this->operatorAddressApprovals_[owner][operatorAddress] = approved;
   }
 
   this->name_.commit();
@@ -350,6 +363,7 @@ DBBatch ERC721::dump() const {
       Bytes key = i->first.asBytes();
       Utils::appendBytes(key, j->first.asBytes());
       Bytes value = {uint8_t(j->second)};
+      dbBatch.push_back(key, value, this->getNewPrefix("operatorAddressApprovals_"));
     }
   }
   return dbBatch;
