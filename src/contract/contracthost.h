@@ -285,6 +285,56 @@ private:
   Gas& getCurrentGas() {
     return messageHandler_.handler().cppExecutor().currentGas();
   }
+
+public:
+  /**
+   * Pay `value` from `caller` to `target` with target-aware dispatch.
+   *
+   * This is the single native payout boundary. It classifies the recipient
+   * without inserting an account:
+   *  - EVM contracts receive exactly one empty-calldata value call, so their
+   *    receive/fallback code runs and the value is transferred by the
+   *    dispatcher immediately before that frame executes.
+   *  - Precompile addresses are dispatched the same way (empty-calldata value
+   *    call); all callers rely on this one behavior.
+   *  - CPP contracts keep ledger-only semantics.
+   *  - EOAs and absent addresses receive a plain ledger transfer.
+   *
+   * The recipient is never credited directly before an EVM dispatch, so the
+   * balance increases exactly once and a revert/OOG propagates to the caller.
+   * A zero-value payout never materializes an absent account.
+   *
+   * @param caller The contract that pays.
+   * @param target The recipient address.
+   * @param value The native value to pay.
+   */
+  void payTo(BaseContract* caller, const Address& target, const uint256_t& value) {
+    if (caller == nullptr) {
+      throw DynamicException("Contracts going haywire! trying to pay without a caller!");
+    }
+    const Address from = caller->getContractAddress();
+
+    const bool evmRecipient =
+      messageHandler_.handler().precompiledExecutor().isPrecompiled(target) ||
+      (context_.accountExists(target) &&
+       context_.getAccount(target).getContractType() == ContractType::EVM);
+
+    if (evmRecipient) {
+      EncodedCallMessage msg(
+        from,
+        target,
+        this->getCurrentGas(),
+        value,
+        View<Bytes>(ExecutionContext::emptyBytes));
+      this->dispatchMessage(std::move(msg));
+      return;
+    }
+
+    // CPP contracts stay ledger-only. EOAs and absent addresses are a
+    // plain ledger transfer; transferBalance is a no-op for zero value, so
+    // no absent account is materialized.
+    context_.transferBalance(from, target, value);
+  }
 };
 
 #endif // CONTRACT_HOST_H

@@ -623,15 +623,32 @@ class DynamicContract : public BaseContract {
     }
 
     /**
+     * Pay an amount of native value from the contract to another address.
+     *
+     * The host classifies the recipient so EVM contracts (and precompiles)
+     * receive an empty-calldata value call instead of a direct ledger credit.
+     * CPP contracts keep ledger-only semantics and EOAs receive a plain
+     * ledger transfer.
+     *
+     * @param to The address to pay.
+     * @param amount The amount of native value to pay.
+     */
+    void payTo(const Address& to, const uint256_t& amount) {
+      if (this->host_ == nullptr) {
+        throw DynamicException("Contracts going haywire! trying to send tokens without a host!");
+      }
+      host_->payTo(this, to, amount);
+    }
+
+    /**
      * Send an amount of tokens from the contract to another address.
+     * Retained for source compatibility; delegates to the target-aware
+     * payTo boundary so existing callers get EVM receive/fallback dispatch.
      * @param to The address to send the tokens to.
      * @param amount The amount of tokens to send.
      */
     void sendTokens(const Address& to, const uint256_t& amount) {
-      if (this->host_ == nullptr) {
-        throw DynamicException("Contracts going haywire! trying to send tokens without a host!");
-      }
-      host_->context().transferBalance(this->getContractAddress(), to, amount);
+      this->payTo(to, amount);
     }
 
     /**
