@@ -638,6 +638,20 @@ void Blockchain::checkTx(const Bytes& tx, const bool recheck, int64_t& gasWanted
     // Validate the TxBlock
     accept = state_.validateTransaction(*parsedTx, true);
 
+    // Populate gas_wanted for every accepted transaction with a checked signed conversion.
+    // State::validateTransaction() already enforces the EVMC int64 gas domain (Admission::
+    // representable) and the intrinsic floor, so an accepted transaction always has a positive
+    // gas limit that fits int64. Re-check defensively so CheckTx can never advertise zero,
+    // negative or truncated gas_wanted.
+    if (accept) {
+      const uint256_t& gasLimit = parsedTx->getGasLimit();
+      if (gasLimit == 0 || gasLimit > uint256_t(TxGas::maxRepresentableGasLimit)) {
+        accept = false;
+      } else {
+        gasWanted = static_cast<int64_t>(gasLimit);
+      }
+    }
+
     // Do mirror mempool maintenance
     if (accept) {
        if (!recheck) {
@@ -692,6 +706,7 @@ void Blockchain::incomingBlock(
     // malformed, fromCometBlock() below performs its own canonical validation
     // and throws before it touches the mempool.
     if (!block->txs.empty() && block->txs.back().size() == 32) {
+      uint64_t totalBlockGas = 0;
       for (size_t i = 0; i + 1 < block->txs.size(); ++i) {
         const TxBlock preflightTx(block->txs[i], 0, false);
         const TxGas::Admission admission = TxGas::checkAdmission(
@@ -700,6 +715,13 @@ void Blockchain::incomingBlock(
         );
         if (!admission.representable || admission.initcodeTooLarge || !admission.sufficient) {
           throw DynamicException("Incoming block transaction fails gas-domain/intrinsic preflight");
+        }
+        // Independently recompute the cumulative admitted gas of the decided body and reject
+        // an impossible over-budget block before any mutation/publication below.
+        if (!blockGasWithinBudget(
+          COMETBFT_BLOCK_PARAM_MAX_GAS, totalBlockGas, preflightTx.getGasLimit()
+        )) {
+          throw DynamicException("Incoming block exceeds activation-bound block gas budget");
         }
       }
     }
@@ -739,7 +761,8 @@ void Blockchain::incomingBlock(
       CometExecTxResult txRes;
       txRes.code = succeeded[i] ? 0 : 1;
       txRes.gasUsed = gasUsed[i];
-      txRes.gasWanted = static_cast<uint64_t>(txBlock.getGasLimit());
+      // The body preflight above guarantees the declared limit fits int64 and is positive.
+      txRes.gasWanted = static_cast<int64_t>(txBlock.getGasLimit());
       txResults.emplace_back(txRes);
 
       // Add a txhash->(blockheight,blockindex) entry to the txCache_ so
@@ -828,6 +851,7 @@ void Blockchain::buildBlockProposal(
   MempoolModel mm; // Blank mempool model (see comment in Blockchain::validateBlockProposal() below)
   txIds.clear();
   size_t totalBytes = 0;
+  uint64_t totalGas = 0;
   for (const auto& [account, nonceMap] : accountToNonces) {
     // Iterate over all nonces mentioned in txs with same from account, in ascending order.
     for (const auto& [nonce, txVec] : nonceMap) {
@@ -879,6 +903,12 @@ void Blockchain::buildBlockProposal(
         // Whenever we consider a single transaction that exceeds the block limit, we just stop.
         return;
       }
+      // Check the cumulative activation-bound block gas budget. Counting admitted gas here
+      // (PrepareProposal) is independent of ProcessProposal, which recomputes it from scratch.
+      if (!blockGasWithinBudget(COMETBFT_BLOCK_PARAM_MAX_GAS, totalGas, parsedTx.getGasLimit())) {
+        // A transaction that would push the block over its gas budget stops the proposal.
+        return;
+      }
       // Include this transaction
       txIds.push_back(bestTxIndex);
       totalBytes += thisTxSize;
@@ -910,10 +940,19 @@ void Blockchain::validateBlockProposal(const CometBlock& block, bool& accept) {
   //  the State::mempoolModel_ (the 'real' model) and not mm, since mm is a temporary
   //  model and doing maintenance on it would make no sense.
   MempoolModel mm;
+  uint64_t totalGas = 0;
   for (int i = 0; i < block.txs.size()-1; ++i) { // last block.txs is not a real tx, so skip it (size()-1)
     const Bytes& tx = block.txs[i];
     try {
       TxBlock parsedTx(tx, options_.getChainID(), false); // verifySig=false
+      // Independently recompute the cumulative gas budget from the decided body instead of
+      // trusting the proposer's order or any prior CheckTx state. A body whose admitted gas
+      // exceeds the activation-bound budget is rejected as a whole.
+      if (!blockGasWithinBudget(COMETBFT_BLOCK_PARAM_MAX_GAS, totalGas, parsedTx.getGasLimit())) {
+        LOGDEBUG("ERROR: Blockchain::validateBlockProposal(): block exceeds activation-bound block gas budget.");
+        accept = false;
+        return;
+      }
       if (!state_.validateTransaction(parsedTx, false, &mm)) {
         accept = false;
         return;

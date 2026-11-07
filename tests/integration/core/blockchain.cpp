@@ -3813,3 +3813,426 @@ TEST_CASE("Type-2 access list admission is deterministic across heights and repl
   CHECK(laterModel.count(sender.address) == 1);
 }
 
+// ---------------------------------------------------------------------------
+// Regression oracle for the block resource budget.
+//
+// The activation-bound block gas budget is independently pinned to the literal
+// 30'000'000 below; byte limits are tracked separately by the product code and
+// are never conflated with gas. These tests drive the real CheckTx,
+// PrepareProposal, ProcessProposal, incoming FinalizeBlock and
+// State::processBlock/replay paths without starting CometBFT, RPC or P2P.
+// In the old code CheckTx never populates gas_wanted and no product
+// path enforces the cumulative gas budget, so the regression rows are
+// behavioural rather than textual.
+// ---------------------------------------------------------------------------
+namespace {
+  constexpr uint64_t brbBudget = 30'000'000;
+
+  TestAccount brbSenderA() {
+    return TestAccount(PrivKey(Hex::toBytes(
+      "ce974dad85cf9593db9d5c3e89ca8c67ca0f841dc97f2c58c6ea2038e4fa6d8d")));
+  }
+
+  TestAccount brbSenderB() {
+    return TestAccount(PrivKey(Hex::toBytes(
+      "1111111111111111111111111111111111111111111111111111111111111111")));
+  }
+
+  Address brbRecipient() {
+    return Address(Hex::toBytes("13b5c424686de186bc5268d5cfe6aa4200ca9aee"));
+  }
+
+  Bytes brbRaw(
+    const TestAccount& sender, const Options& options, const uint64_t nonce,
+    const uint64_t gasLimit, const uint64_t maxFeePerGas
+  ) {
+    return TxBlock(
+      brbRecipient(), sender.address, Bytes{}, options.getChainID(),
+      uint256_t(nonce), uint256_t(0), uint256_t(maxFeePerGas),
+      uint256_t(maxFeePerGas), uint256_t(gasLimit), sender.privKey
+    ).rlpSerialize();
+  }
+
+  std::shared_ptr<TxBlock> brbParsed(
+    const TestAccount& sender, const Options& options, const uint64_t nonce,
+    const uint64_t gasLimit, const uint64_t maxFeePerGas
+  ) {
+    const Bytes raw = brbRaw(sender, options, nonce, gasLimit, maxFeePerGas);
+    return std::make_shared<TxBlock>(raw, options.getChainID());
+  }
+
+  void brbFund(State& state) {
+    const uint256_t balance(1'000'000'000'000'000'000ULL);
+    state.setBalance(brbSenderA().address, balance);
+    state.setBalance(brbSenderB().address, balance);
+  }
+
+  void brbCometBlock(CometBlock& block, const std::vector<Bytes>& txs, const uint64_t height) {
+    block.height = height;
+    block.timeNanos = 1'700'000'000'000'000'000ULL;
+    block.proposerAddr = stmProposerAddress();
+    block.txs = txs;
+    block.hash = Bytes(32, 0x44);
+    block.prevHash = Bytes(32, 0x55);
+  }
+
+  FinalizedBlock brbFinalized(
+    const std::vector<std::shared_ptr<TxBlock>>& txs, const uint64_t height
+  ) {
+    return FinalizedBlock(
+      Address(stmProposerAddress()), Hash(), Hash(), 1'700'000'000'000'000ULL,
+      height, txs, Hash(), Hash()
+    );
+  }
+
+  struct BrbTxSpec {
+    const TestAccount* sender;
+    uint64_t nonce;
+    uint64_t gasLimit;
+    uint64_t maxFeePerGas;
+  };
+
+  struct BrbProposal {
+    uint64_t chainId = 0;
+    std::vector<Bytes> txs;
+    std::vector<size_t> txIds;
+    bool noChange = true;
+    std::vector<Bytes> injectTxs;
+  };
+
+  BrbProposal brbBuildProposal(const std::string& name, const std::vector<BrbTxSpec>& specs) {
+    const std::string path = SDKTestSuite::createTestDumpPath("brbProposal" + name);
+    const Options options = SDKTestSuite::getOptionsForTest(path);
+    Blockchain blockchain(options, path);
+    stmInitChain(blockchain, options, 10, 1'000);
+    brbFund(blockchain.state());
+
+    BrbProposal result;
+    result.chainId = options.getChainID();
+    for (const BrbTxSpec& spec : specs) {
+      result.txs.push_back(
+        brbRaw(*spec.sender, options, spec.nonce, spec.gasLimit, spec.maxFeePerGas)
+      );
+    }
+    CometBlock block;
+    brbCometBlock(block, result.txs, 11);
+    blockchain.buildBlockProposal(
+      100'000'000, block, result.noChange, result.txIds, result.injectTxs
+    );
+    return result;
+  }
+
+  bool brbValidateProposal(
+    const std::string& name, const std::vector<BrbTxSpec>& specs, const size_t randomnessSize
+  ) {
+    const std::string path = SDKTestSuite::createTestDumpPath("brbValidate" + name);
+    const Options options = SDKTestSuite::getOptionsForTest(path);
+    Blockchain blockchain(options, path);
+    stmInitChain(blockchain, options, 10, 1'000);
+    brbFund(blockchain.state());
+
+    std::vector<Bytes> txs;
+    for (const BrbTxSpec& spec : specs) {
+      txs.push_back(brbRaw(*spec.sender, options, spec.nonce, spec.gasLimit, spec.maxFeePerGas));
+    }
+    txs.push_back(Bytes(randomnessSize, 0x42));
+    CometBlock block;
+    brbCometBlock(block, txs, 11);
+    bool accept = false;
+    blockchain.validateBlockProposal(block, accept);
+    return accept;
+  }
+}
+
+TEST_CASE("CheckTx populates gas_wanted for every accepted transaction [block-resource-budget]",
+          "[integration][core][block-resource-budget]") {
+  const TestAccount sender = brbSenderA();
+  const std::array<uint64_t, 3> gasLimits{{21'000, 25'000, 29'999'999}};
+  for (const uint64_t gasLimit : gasLimits) {
+    INFO("gasLimit=" << gasLimit);
+    const std::string path = SDKTestSuite::createTestDumpPath(
+      "brbCheckTx" + std::to_string(gasLimit));
+    const Options options = SDKTestSuite::getOptionsForTest(path);
+    Blockchain blockchain(options, path);
+    stmInitChain(blockchain, options, 10, 1'000);
+    brbFund(blockchain.state());
+    const Bytes raw = brbRaw(sender, options, 0, gasLimit, 1);
+    int64_t gasWanted = -1;
+    bool accepted = false;
+    REQUIRE_NOTHROW(blockchain.checkTx(raw, false, gasWanted, accepted));
+    REQUIRE(accepted);
+    CHECK(gasWanted == static_cast<int64_t>(gasLimit));
+    CHECK(gasWanted > 0);
+    CHECK(blockchain.getUnconfirmedTx(Utils::sha3(raw)) != nullptr);
+  }
+
+  // A rejected transaction must not advertise positive gas_wanted.
+  const std::string path = SDKTestSuite::createTestDumpPath("brbCheckTxRejected");
+  const Options options = SDKTestSuite::getOptionsForTest(path);
+  Blockchain blockchain(options, path);
+  stmInitChain(blockchain, options, 10, 1'000);
+  brbFund(blockchain.state());
+  const Bytes raw = brbRaw(sender, options, 0, 20'999, 1);
+  int64_t gasWanted = -1;
+  bool accepted = true;
+  REQUIRE_NOTHROW(blockchain.checkTx(raw, false, gasWanted, accepted));
+  CHECK_FALSE(accepted);
+  CHECK_FALSE(gasWanted > 0);
+}
+
+TEST_CASE("PrepareProposal enforces the cumulative block gas budget [block-resource-budget]",
+          "[integration][core][block-resource-budget]") {
+  const TestAccount a = brbSenderA();
+  const TestAccount b = brbSenderB();
+
+  const auto checkIncludedGas = [](const BrbProposal& result) {
+    uint256_t includedGas = 0;
+    for (const size_t idx : result.txIds) {
+      REQUIRE(idx < result.txs.size());
+      const TxBlock parsed(result.txs[idx], result.chainId);
+      includedGas += parsed.getGasLimit();
+    }
+    CHECK(includedGas <= uint256_t(brbBudget));
+  };
+
+  SECTION("exactly at budget") {
+    const BrbProposal result = brbBuildProposal("exact", {
+      {&a, 0, 15'000'000, 1}, {&a, 1, 15'000'000, 1}
+    });
+    CHECK(result.txIds.size() == 2);
+    CHECK_FALSE(result.noChange);
+    REQUIRE(result.injectTxs.size() == 1);
+    CHECK(result.injectTxs.front().size() == 32);
+    checkIncludedGas(result);
+  }
+
+  SECTION("one below budget") {
+    const BrbProposal result = brbBuildProposal("below", {
+      {&a, 0, 15'000'000, 1}, {&a, 1, 14'999'999, 1}
+    });
+    CHECK(result.txIds.size() == 2);
+    checkIncludedGas(result);
+  }
+
+  SECTION("one above budget") {
+    const BrbProposal result = brbBuildProposal("above", {
+      {&a, 0, 15'000'000, 1}, {&a, 1, 15'000'001, 1}
+    });
+    CHECK(result.txIds.size() == 1);
+    checkIncludedGas(result);
+  }
+
+  SECTION("third transaction over budget") {
+    const BrbProposal result = brbBuildProposal("third", {
+      {&a, 0, 11'000'000, 1}, {&a, 1, 11'000'000, 1}, {&a, 2, 11'000'000, 1}
+    });
+    CHECK(result.txIds.size() == 2);
+    checkIncludedGas(result);
+  }
+
+  SECTION("across accounts exactly at budget") {
+    const BrbProposal result = brbBuildProposal("accountsExact", {
+      {&a, 0, 15'000'000, 1}, {&b, 0, 15'000'000, 1}
+    });
+    CHECK(result.txIds.size() == 2);
+    checkIncludedGas(result);
+  }
+
+  SECTION("across accounts one above budget") {
+    const BrbProposal result = brbBuildProposal("accountsAbove", {
+      {&a, 0, 15'000'000, 1}, {&b, 0, 15'000'001, 1}
+    });
+    CHECK(result.txIds.size() == 1);
+    checkIncludedGas(result);
+  }
+
+  SECTION("same-nonce replacement picks the higher fee") {
+    const BrbProposal result = brbBuildProposal("replacement", {
+      {&a, 0, 10'000'000, 1}, {&a, 0, 12'000'000, 2}, {&a, 1, 10'000'000, 1}
+    });
+    REQUIRE(result.txIds.size() == 2);
+    CHECK(result.txIds[0] == 1);
+    CHECK(result.txIds[1] == 2);
+    checkIncludedGas(result);
+  }
+
+  SECTION("proposer input order does not change nonce ordering") {
+    const BrbProposal result = brbBuildProposal("nonceOrder", {
+      {&a, 1, 10'000'000, 1}, {&a, 0, 10'000'000, 1}
+    });
+    REQUIRE(result.txIds.size() == 2);
+    CHECK(result.txIds[0] == 1);
+    CHECK(result.txIds[1] == 0);
+    checkIncludedGas(result);
+  }
+}
+
+TEST_CASE("ProcessProposal independently recomputes the block gas budget [block-resource-budget]",
+          "[integration][core][block-resource-budget]") {
+  const TestAccount a = brbSenderA();
+  const TestAccount b = brbSenderB();
+
+  SECTION("exactly at budget with randomness is accepted") {
+    CHECK(brbValidateProposal("exact", {
+      {&a, 0, 15'000'000, 1}, {&a, 1, 15'000'000, 1}
+    }, 32));
+  }
+
+  SECTION("one below budget is accepted") {
+    CHECK(brbValidateProposal("below", {
+      {&a, 0, 15'000'000, 1}, {&a, 1, 14'999'999, 1}
+    }, 32));
+  }
+
+  SECTION("one above budget is rejected") {
+    CHECK_FALSE(brbValidateProposal("above", {
+      {&a, 0, 15'000'000, 1}, {&a, 1, 15'000'001, 1}
+    }, 32));
+  }
+
+  SECTION("cumulative over-budget across transactions is rejected") {
+    CHECK_FALSE(brbValidateProposal("cumulative", {
+      {&a, 0, 11'000'000, 1}, {&a, 1, 11'000'000, 1}, {&a, 2, 11'000'000, 1}
+    }, 32));
+  }
+
+  SECTION("over-budget across accounts is rejected") {
+    CHECK_FALSE(brbValidateProposal("accounts", {
+      {&a, 0, 15'000'000, 1}, {&b, 0, 15'000'001, 1}
+    }, 32));
+  }
+
+  SECTION("nonce order is not trusted") {
+    CHECK_FALSE(brbValidateProposal("nonceOrder", {
+      {&a, 1, 10'000'000, 1}, {&a, 0, 10'000'000, 1}
+    }, 32));
+  }
+
+  SECTION("randomness must be a 32-byte payload") {
+    CHECK_FALSE(brbValidateProposal("randomness", {
+      {&a, 0, 15'000'000, 1}
+    }, 31));
+  }
+}
+
+TEST_CASE("FinalizeBlock and replay reject over-budget bodies before mutation [block-resource-budget]",
+          "[integration][core][block-resource-budget]") {
+  const TestAccount a = brbSenderA();
+
+  SECTION("over-budget decided body is rejected without partial state") {
+    const std::string path = SDKTestSuite::createTestDumpPath("brbProcessOver");
+    const Options options = SDKTestSuite::getOptionsForTest(path);
+    Blockchain blockchain(options, path);
+    stmInitChain(blockchain, options, 10, 1'000);
+    brbFund(blockchain.state());
+    const uint256_t balanceBefore = blockchain.state().getNativeBalance(a.address);
+    const uint64_t nonceBefore = blockchain.state().getNativeNonce(a.address);
+    std::vector<std::shared_ptr<TxBlock>> txs{
+      brbParsed(a, options, 0, 11'000'000, 1),
+      brbParsed(a, options, 1, 11'000'000, 1),
+      brbParsed(a, options, 2, 11'000'000, 1),
+    };
+    std::vector<bool> succeeded;
+    std::vector<uint64_t> gasUsed;
+    std::vector<CometValidatorUpdate> validatorUpdates;
+    CHECK_THROWS_AS(
+      blockchain.state().processBlock(brbFinalized(txs, 11), succeeded, gasUsed, validatorUpdates),
+      DynamicException
+    );
+    CHECK(blockchain.state().getHeight() == 10);
+    CHECK(blockchain.state().getNativeBalance(a.address) == balanceBefore);
+    CHECK(blockchain.state().getNativeNonce(a.address) == nonceBefore);
+    CHECK(succeeded.empty());
+    CHECK(gasUsed.empty());
+    CHECK(validatorUpdates.empty());
+
+    // Restart/replay observes the same unmutated state.
+    const std::string snapshotPath = SDKTestSuite::createTestDumpPath("brbProcessOverSnapshot");
+    blockchain.state().saveSnapshot(snapshotPath);
+    const std::string replayPath = SDKTestSuite::createTestDumpPath("brbProcessOverReplay");
+    const Options replayOptions = SDKTestSuite::getOptionsForTest(replayPath);
+    Blockchain replay(replayOptions, replayPath);
+    replay.state().loadSnapshot(snapshotPath, false);
+    CHECK(replay.state().getHeight() == 10);
+    CHECK(replay.state().getNativeBalance(a.address) == balanceBefore);
+    CHECK(replay.state().getNativeNonce(a.address) == nonceBefore);
+  }
+
+  SECTION("exactly-at-budget body is accepted and deterministic across nodes") {
+    const std::string path = SDKTestSuite::createTestDumpPath("brbProcessExact");
+    const Options options = SDKTestSuite::getOptionsForTest(path);
+    Blockchain blockchain(options, path);
+    stmInitChain(blockchain, options, 10, 1'000);
+    brbFund(blockchain.state());
+    std::vector<std::shared_ptr<TxBlock>> txs{
+      brbParsed(a, options, 0, 15'000'000, 1),
+      brbParsed(a, options, 1, 15'000'000, 1),
+    };
+    std::vector<bool> succeeded;
+    std::vector<uint64_t> gasUsed;
+    std::vector<CometValidatorUpdate> validatorUpdates;
+    REQUIRE_NOTHROW(
+      blockchain.state().processBlock(brbFinalized(txs, 11), succeeded, gasUsed, validatorUpdates)
+    );
+    CHECK(blockchain.state().getHeight() == 11);
+    REQUIRE(succeeded.size() == 2);
+    CHECK(succeeded[0] == true);
+    CHECK(succeeded[1] == true);
+    CHECK(gasUsed.size() == 2);
+
+    const std::string twinPath = SDKTestSuite::createTestDumpPath("brbProcessExactTwin");
+    const Options twinOptions = SDKTestSuite::getOptionsForTest(twinPath);
+    Blockchain twin(twinOptions, twinPath);
+    stmInitChain(twin, twinOptions, 10, 1'000);
+    brbFund(twin.state());
+    std::vector<std::shared_ptr<TxBlock>> twinTxs{
+      brbParsed(a, twinOptions, 0, 15'000'000, 1),
+      brbParsed(a, twinOptions, 1, 15'000'000, 1),
+    };
+    std::vector<bool> twinSucceeded;
+    std::vector<uint64_t> twinGasUsed;
+    std::vector<CometValidatorUpdate> twinValidatorUpdates;
+    REQUIRE_NOTHROW(
+      twin.state().processBlock(
+        brbFinalized(twinTxs, 11), twinSucceeded, twinGasUsed, twinValidatorUpdates
+      )
+    );
+    CHECK(twin.state().getHeight() == blockchain.state().getHeight());
+    CHECK(twin.state().getNativeBalance(a.address) == blockchain.state().getNativeBalance(a.address));
+    CHECK(twin.state().getNativeNonce(a.address) == blockchain.state().getNativeNonce(a.address));
+  }
+}
+
+TEST_CASE("Incoming finalized block rejects over-budget bodies before publication [block-resource-budget]",
+          "[integration][core][block-resource-budget]") {
+  const TestAccount a = brbSenderA();
+  const std::string path = SDKTestSuite::createTestDumpPath("brbIncomingOver");
+  const Options options = SDKTestSuite::getOptionsForTest(path);
+  Blockchain blockchain(options, path);
+  stmInitChain(blockchain, options, 10, 1'000);
+  brbFund(blockchain.state());
+  const uint256_t balanceBefore = blockchain.state().getNativeBalance(a.address);
+  const uint64_t nonceBefore = blockchain.state().getNativeNonce(a.address);
+
+  std::vector<Bytes> rawTxs{
+    brbRaw(a, options, 0, 11'000'000, 1),
+    brbRaw(a, options, 1, 11'000'000, 1),
+    brbRaw(a, options, 2, 11'000'000, 1),
+    Bytes(32, 0x42), // block randomness, not a transaction
+  };
+  std::unique_ptr<CometBlock> block = std::make_unique<CometBlock>();
+  brbCometBlock(*block, rawTxs, 11);
+  Bytes appHash;
+  std::vector<CometExecTxResult> txResults;
+  std::vector<CometValidatorUpdate> validatorUpdates;
+  CHECK_THROWS_AS(
+    blockchain.incomingBlock(std::move(block), appHash, txResults, validatorUpdates),
+    DynamicException
+  );
+  CHECK(blockchain.state().getHeight() == 10);
+  CHECK(blockchain.state().getNativeBalance(a.address) == balanceBefore);
+  CHECK(blockchain.state().getNativeNonce(a.address) == nonceBefore);
+  CHECK(txResults.empty());
+  CHECK(validatorUpdates.empty());
+}
+

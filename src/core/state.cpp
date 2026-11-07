@@ -852,7 +852,7 @@ Bytes State::ethCall(EncodedStaticCallMessage& msg) {
       .txIndex(0)
       .blockNumber(ContractGlobals::getBlockHeight())
       .blockTimestamp(ContractGlobals::getBlockTimestamp())
-      .blockGasLimit(10'000'000)
+      .blockGasLimit(COMETBFT_BLOCK_PARAM_MAX_GAS)
       .txGasPrice(0)
       .chainId(blockchain_.opt().getChainID())
       .build();
@@ -896,7 +896,7 @@ int64_t State::estimateGas(EncodedMessageVariant msg) {
         .txIndex(0)
         .blockNumber((latestBlock != nullptr) ? latestBlock->getNHeight() : 0)
         .blockTimestamp((latestBlock != nullptr) ? latestBlock->getTimestamp() : 0)
-        .blockGasLimit(10'000'000)
+        .blockGasLimit(COMETBFT_BLOCK_PARAM_MAX_GAS)
         .txGasPrice(0)
         .chainId(blockchain_.opt().getChainID())
         .buildPtr();
@@ -917,7 +917,7 @@ int64_t State::estimateGas(EncodedMessageVariant msg) {
         .txIndex(0)
         .blockNumber((latestBlock != nullptr) ? latestBlock->getNHeight() : 0)
         .blockTimestamp((latestBlock != nullptr) ? latestBlock->getTimestamp() : 0)
-        .blockGasLimit(10'000'000)
+        .blockGasLimit(COMETBFT_BLOCK_PARAM_MAX_GAS)
         .txGasPrice(0)
         .chainId(blockchain_.opt().getChainID())
         .buildPtr();
@@ -1371,6 +1371,7 @@ void State::processBlock(
   // Running the whole-body preflight up front makes rejection deterministic
   // (a plain exception, never a fatal abort) and guarantees that a poisoned
   // body leaves the state completely unmutated instead of failing midway.
+  uint64_t totalBlockGas = 0;
   for (const auto& txPtr : block.getTxs()) {
     const TxGas::Admission admission = TxGas::checkAdmission(
       txPtr->getGasLimit(), txPtr->getData(), !txPtr->hasTo(), txPtr->getAccessList(),
@@ -1378,6 +1379,13 @@ void State::processBlock(
     );
     if (!admission.representable || admission.initcodeTooLarge || !admission.sufficient) {
       throw DynamicException("Block transaction fails gas-domain/intrinsic preflight");
+    }
+    // Independently recompute the cumulative admitted gas of the decided body against the
+    // activation-bound block budget. This covers both FinalizeBlock and replay, and runs before
+    // any contract global, account, event, trace, cache or durable mutation (and before the
+    // height advance below).
+    if (!blockGasWithinBudget(COMETBFT_BLOCK_PARAM_MAX_GAS, totalBlockGas, txPtr->getGasLimit())) {
+      throw DynamicException("Block exceeds activation-bound block gas budget");
     }
   }
 
@@ -1526,7 +1534,7 @@ void State::processTransaction(
       .txIndex(txIndex)
       .blockNumber(ContractGlobals::getBlockHeight())
       .blockTimestamp(ContractGlobals::getBlockTimestamp())
-      .blockGasLimit(10'000'000)
+      .blockGasLimit(COMETBFT_BLOCK_PARAM_MAX_GAS)
       .txGasPrice(tx.getMaxFeePerGas())
       .chainId(blockchain_.opt().getChainID())
       .build();
@@ -1599,7 +1607,7 @@ void State::benchCall(const TxBlock& tx) {
     .txIndex(0)
     .blockNumber(ContractGlobals::getBlockHeight())
     .blockTimestamp(ContractGlobals::getBlockTimestamp())
-    .blockGasLimit(10'000'000)
+    .blockGasLimit(COMETBFT_BLOCK_PARAM_MAX_GAS)
     .txGasPrice(tx.getMaxFeePerGas())
     .chainId(blockchain_.opt().getChainID())
     .build();

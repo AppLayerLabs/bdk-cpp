@@ -12,6 +12,7 @@ See the LICENSE.txt file in the project root for more information.
 
 #include "../utils/options.h"
 #include "../utils/logger.h"
+#include "typedefs.h"
 
 /// Comet driver states
 enum class CometState {
@@ -550,14 +551,33 @@ inline const std::string COMET_OPTION_CONFIG_TOML = "config.toml";
 /// Five seconds is plenty for the propagation of a timestamp worldwide.
 #define COMETBFT_PBTS_SYNCHRONY_PARAM_MESSAGE_DELAY_SECONDS 5
 
-// Use/keep the genesis file parameters instead.
-//
-// Consensus parameter: Maximum block size in bytes.
-// The hard-coded maximum block size in cometbft is 100MB.
-//#define COMETBFT_BLOCK_PARAM_MAX_BYTES 104857600
-//
-// Consensus parameter: Maximum gas in a block. -1 means we give no gas limit for cometbft to
-// work with and so we have to deal with gas limits ourselves when generating valid block proposals.
-//#define COMETBFT_BLOCK_PARAM_MAX_GAS -1
+/// Consensus parameter: Maximum block size in bytes (activation-bound block byte budget).
+/// The hard-coded maximum block size in cometbft is 100MB. This is kept strictly separate from
+/// the gas budget below: the byte budget bounds wire/serialization size, the gas budget bounds
+/// execution work.
+#define COMETBFT_BLOCK_PARAM_MAX_BYTES 104857600
+
+/// Consensus parameter: Maximum gas in a block (activation-bound block gas budget).
+/// This single value is shared by BDK CheckTx admission, PrepareProposal/ProcessProposal,
+/// FinalizeBlock/replay preflight, the EVMC block gas limit and the RPC/gas-estimation context.
+/// A value of -1 would hand all gas limiting to cometbft with no application-side bound.
+#define COMETBFT_BLOCK_PARAM_MAX_GAS 30000000
+
+/**
+ * Checked accumulation of one transaction's declared gas limit against the activation-bound
+ * block gas budget. Rejects an unrepresentable (larger than `uint64_t`) or overflowing limit,
+ * and rejects the transaction when the running total would exceed `budget`.
+ * @param budget The activation-bound block gas budget (`COMETBFT_BLOCK_PARAM_MAX_GAS`).
+ * @param total In/out running total of already-admitted gas; never exceeds `budget` on `true`.
+ * @param txGas The candidate transaction's declared gas limit.
+ * @return `true` when `txGas` was added to `total` without overflow or exceeding `budget`.
+ */
+inline bool blockGasWithinBudget(const uint64_t budget, uint64_t& total, const uint256_t& txGas) {
+  if (total > budget || txGas > uint256_t(budget) || txGas > uint256_t(budget - total)) {
+    return false;
+  }
+  total += static_cast<uint64_t>(txGas);
+  return true;
+}
 
 #endif

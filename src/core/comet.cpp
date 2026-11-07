@@ -2857,14 +2857,16 @@ void CometImpl::init_chain(const tendermint::abci::RequestInitChain& req, tender
 
   auto* consensus_params = res->mutable_consensus_params();
 
-  // NOTE: initial_height, block params, validator params, evidence params, validator pub key types, etc.
+  // NOTE: initial_height, validator params, evidence params, validator pub key types, etc.
   // all that should be is in the genesis file so we assume we don't have to update or confirm these here.
 
-  // If we'd want to override what the genesis file is requesting w.r.t block limits, this is how we'd do it.
-  //
-  //auto* block_params = consensus_params->mutable_block();
-  //block_params->set_max_bytes(COMETBFT_BLOCK_PARAM_MAX_BYTES);
-  //block_params->set_max_gas(COMETBFT_BLOCK_PARAM_MAX_GAS);
+  // Bind the exact custom CometBFT block limits to the same activation-bound values used by
+  // BDK admission, proposal/finalize preflight, EVMC and RPC. The byte limit and the gas budget
+  // are deliberately independent: max_bytes bounds serialized block size while max_gas bounds
+  // execution work (and lets cometbft enforce the gasWanted reported by CheckTx).
+  auto* block_params = consensus_params->mutable_block();
+  block_params->set_max_bytes(COMETBFT_BLOCK_PARAM_MAX_BYTES);
+  block_params->set_max_gas(COMETBFT_BLOCK_PARAM_MAX_GAS);
 
   // NOTE: From the cometbft docs:
   //  If InitChainResponse.Validators is empty, the initial validator set will be the InitChainRequest.Validators
