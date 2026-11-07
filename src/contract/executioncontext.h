@@ -12,6 +12,12 @@
 #include "contract/contract.h"
 #include "contract/event.h"
 
+// Feature marker for the transaction-scoped destruction journal. A shared
+// regression source can keep its new-feature oracles compiled only on trees
+// that provide the primitive, while the same bytes still build against the
+// unpatched baseline that predates it.
+#define BDK_EXECUTIONCONTEXT_DESTRUCTION_JOURNAL 1
+
 class ExecutionContext {
 public:
   using Storage = boost::unordered_flat_map<StorageKey, Hash, SafeHash, SafeCompare>;
@@ -25,6 +31,12 @@ public:
   // classification and never escape into State, snapshots or Storage.
   using OriginalStorage = boost::unordered_flat_map<StorageKey, Hash, SafeHash, SafeCompare>;
   using Accounts = boost::unordered_flat_map<Address, NonNullUniquePtr<Account>, SafeHash, SafeCompare>;
+  // Transaction-scoped destruction registrations. A registration is reversible
+  // under the enclosing frame journal and is deliberately distinct from the
+  // native contracts_ membership: destroying an EVM identity must not depend on
+  // a C++ object being present. The token makes a later registration of the
+  // same address survive rollback of an earlier registration.
+  using DestructedAccounts = boost::unordered_flat_map<Address, uint64_t, SafeHash, SafeCompare>;
 
   // Numeric values match evmc_storage_status exactly; the executor maps them
   // one-to-one and asserts the correspondence at compile time.
@@ -128,6 +140,13 @@ public:
   AccountView getAccount(View<Address> accountAddress) const;
 
   AccountPointer createAccount(View<Address> accountAddress);
+
+  // Reversible destruction registration distinct from native membership. The
+  // record belongs to the current frame journal and is removed again by frame
+  // rollback, while root finalization clears the transaction-scoped registry.
+  void registerDestruction(View<Address> accountAddress);
+
+  bool isDestructed(View<Address> accountAddress) const;
 
   BaseContract& getContract(View<Address> contractAddress);
 
@@ -247,6 +266,8 @@ private:
   size_t eventIndex_ = 0;
   std::vector<Event> events_;
   TransientStorage transientStorage_;
+  DestructedAccounts destructedAccounts_;
+  uint64_t destructionToken_ = 0;
   mutable std::atomic<bool> transientFault_{false};
   mutable std::atomic<int> transientFaultPoint_{0};
   OriginalStorage originalStorage_;

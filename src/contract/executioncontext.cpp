@@ -26,17 +26,27 @@ ExecutionContext::AccountPointer ExecutionContext::createAccount(View<Address> a
   const Address address(accountAddress);
   const auto [it, inserted] = accounts_.try_emplace(address);
   if (inserted) {
+    // Typed account-insertion journal: remember the exact account object this
+    // operation installed. Rollback must remove that object only, never a
+    // later occupant of the same address.
+    Account* const insertedAccount = &*it->second;
     try {
       // Field undo records are pushed afterwards, so rollback restores fields
       // before removing a newly created account.
-      auto undo = transactional::BasicTransactional(accounts_, [address](auto& accounts) {
-        accounts.erase(address);
+      auto undo = transactional::BasicTransactional(accounts_, [address, insertedAccount](auto& accounts) {
+        const auto current = accounts.find(address);
+        if (current != accounts.end() && &*current->second == insertedAccount) {
+          accounts.erase(current);
+        }
       });
       transactions_.push(transactional::AnyTransactional(std::move(undo)));
     } catch (...) {
       // Constructing or pushing the undo record can allocate. Its temporary
-      // may already have erased the entry; erase is safe in either case.
-      accounts_.erase(address);
+      // may already have erased the entry; erase only this insertion.
+      const auto current = accounts_.find(address);
+      if (current != accounts_.end() && &*current->second == insertedAccount) {
+        accounts_.erase(current);
+      }
       throw;
     }
   }
@@ -78,10 +88,16 @@ std::shared_ptr<Bytes> ExecutionContext::checkEVMContract(const Hash& codeHash, 
   const auto itContract = evmContracts_.find(codeHash);
   if (itContract == evmContracts_.end()) {
     auto itInsert = this->evmContracts_.emplace(codeHash, std::make_shared<Bytes>(code));
+    // Typed code-cache insertion journal: remember the exact cached object so
+    // rollback cannot erase a later entry installed for the same hash.
+    Bytes* const insertedCode = itInsert.first->second.get();
     // As it is the first contract with this code hash, we need
     // to add a transaction to delete it from the map in case of revert
-    transactions_.push(transactional::AnyTransactional(transactional::BasicTransactional(evmContracts_, [codeHash] (auto& evmContracts) {
-      evmContracts.erase(codeHash);
+    transactions_.push(transactional::AnyTransactional(transactional::BasicTransactional(evmContracts_, [codeHash, insertedCode] (auto& evmContracts) {
+      const auto current = evmContracts.find(codeHash);
+      if (current != evmContracts.end() && current->second.get() == insertedCode) {
+        evmContracts.erase(current);
+      }
     })));
     return itInsert.first->second;
   }
@@ -90,6 +106,43 @@ std::shared_ptr<Bytes> ExecutionContext::checkEVMContract(const Hash& codeHash, 
 
 bool ExecutionContext::accountExists(View<Address> accountAddress) const {
   return accounts_.contains(accountAddress);
+}
+
+void ExecutionContext::registerDestruction(View<Address> accountAddress) {
+  requireMutable();
+  const Address address(accountAddress);
+  const auto iterator = destructedAccounts_.find(address);
+  const bool existed = iterator != destructedAccounts_.end();
+  const uint64_t previous = existed ? iterator->second : 0;
+  const uint64_t token = ++destructionToken_;
+
+  // Install the identity-scoped undo record before mutating. A later
+  // registration of the same address carries a different token, so rolling
+  // back this earlier registration leaves that later registration in place.
+  auto undo = transactional::BasicTransactional(destructedAccounts_,
+    [address, existed, previous, token](DestructedAccounts& destructed) noexcept {
+      const auto current = destructed.find(address);
+      if (current == destructed.end() || current->second != token) return;
+      if (existed) {
+        destructed.insert_or_assign(address, previous);
+      } else {
+        destructed.erase(current);
+      }
+    });
+  transactions_.push(transactional::AnyTransactional(std::move(undo)));
+
+  try {
+    destructedAccounts_.insert_or_assign(address, token);
+  } catch (...) {
+    // The registration did not land; discard the now-unused record so a later
+    // checkpoint cannot revert an unrelated registration.
+    transactions_.pop();
+    throw;
+  }
+}
+
+bool ExecutionContext::isDestructed(View<Address> accountAddress) const {
+  return destructedAccounts_.contains(accountAddress);
 }
 
 void ExecutionContext::addContract(View<Address> address, std::unique_ptr<BaseContract> contract) {
@@ -105,16 +158,20 @@ void ExecutionContext::addContract(View<Address> address, std::unique_ptr<BaseCo
     throw DynamicException("contract already exists");
   }
 
+  // Typed native-object insertion journal: remember the exact object this
+  // publication installed so no fallback path can erase a later occupant.
+  BaseContract* const insertedContract = iterator->second.get();
+
   // Queue the self-cleaning erase record immediately after publication, before
   // capability binding, account lookup or any field-journal allocation. The
   // record is identity-scoped, so it never destroys a later occupant.
   try {
-    notifyNewContract(iterator->first, iterator->second.get());
+    notifyNewContract(iterator->first, insertedContract);
   } catch (...) {
     // The record is either fully queued or already rolled itself back; this
     // fallback covers an installation failure before any record is live.
     const auto it = contracts_.find(address);
-    if (it != contracts_.end()) {
+    if (it != contracts_.end() && it->second.get() == insertedContract) {
       contracts_.erase(it);
     }
     throw;
@@ -324,6 +381,11 @@ void ExecutionContext::commit() {
   originalStorage_.clear();
   storageFault_.store(false, std::memory_order_relaxed);
   clearStorageFaultInjection();
+  // Destructions are transaction-scoped: root finalization drops both the
+  // registry and its token sequence so nothing survives into a later
+  // transaction or a reused context.
+  destructedAccounts_.clear();
+  destructionToken_ = 0;
 }
 
 void ExecutionContext::revert() {
@@ -340,6 +402,9 @@ void ExecutionContext::revert() {
   originalStorage_.clear();
   storageFault_.store(false, std::memory_order_relaxed);
   clearStorageFaultInjection();
+  // A poisoned root abort must not leave a destruction registration behind.
+  destructedAccounts_.clear();
+  destructionToken_ = 0;
 }
 
 ExecutionContext::Checkpoint ExecutionContext::checkpoint() {
