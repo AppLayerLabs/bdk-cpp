@@ -4236,3 +4236,361 @@ TEST_CASE("Incoming finalized block rejects over-budget bodies before publicatio
   CHECK(validatorUpdates.empty());
 }
 
+// Additional block resource budget oracles: gas-domain boundaries,
+// failed-body gas accounting, EVMC/RPC propagation, independent byte-limit
+// enforcement and restart/replay identity. Every bound is a literal so this
+// same source compiles against the unpatched baseline.
+namespace {
+  Bytes brbRawGas256(
+    const TestAccount& sender, const Options& options, const uint64_t nonce,
+    const uint256_t& gasLimit, const uint256_t& maxFeePerGas
+  ) {
+    return TxBlock(
+      brbRecipient(), sender.address, Bytes{}, options.getChainID(),
+      uint256_t(nonce), uint256_t(0), maxFeePerGas, maxFeePerGas,
+      gasLimit, sender.privKey
+    ).rlpSerialize();
+  }
+
+  Bytes brbCreateRaw(
+    const TestAccount& sender, const Options& options, const uint64_t nonce,
+    const uint64_t gasLimit, const Bytes& initcode
+  ) {
+    return TxBlock(
+      std::optional<Address>(), sender.address, initcode, options.getChainID(),
+      uint256_t(nonce), uint256_t(0), uint256_t(1), uint256_t(1),
+      uint256_t(gasLimit), sender.privKey
+    ).rlpSerialize();
+  }
+}
+
+TEST_CASE("CheckTx gas_wanted domain is checked and never zero or negative [block-resource-budget]",
+          "[integration][core][block-resource-budget]") {
+  const TestAccount a = brbSenderA();
+  const std::string path = SDKTestSuite::createTestDumpPath("brbCheckTxDomain");
+  const Options options = SDKTestSuite::getOptionsForTest(path);
+  Blockchain blockchain(options, path);
+  stmInitChain(blockchain, options, 10, 1'000);
+  // 2^100 is comfortably above maxRepresentableGasLimit * maxFeePerGas.
+  blockchain.state().setBalance(a.address, uint256_t("1267650600228229401496703205376"));
+
+  const auto submit = [&](const uint256_t& gasLimit, bool& accepted, int64_t& gasWanted) {
+    const Bytes raw = brbRawGas256(a, options, 0, gasLimit, uint256_t(1));
+    accepted = false;
+    gasWanted = -1;
+    blockchain.checkTx(raw, false, gasWanted, accepted);
+  };
+
+  SECTION("zero gas is rejected") {
+    bool accepted = true;
+    int64_t gasWanted = -1;
+    submit(uint256_t(0), accepted, gasWanted);
+    CHECK_FALSE(accepted);
+    CHECK_FALSE(gasWanted > 0);
+  }
+
+  SECTION("negative (high-bit) gas is rejected") {
+    bool accepted = true;
+    int64_t gasWanted = -1;
+    submit(uint256_t("57896044618658097711785492504343953926634992332820282019728792003956564819968"),
+           accepted, gasWanted);
+    CHECK_FALSE(accepted);
+    CHECK_FALSE(gasWanted > 0);
+  }
+
+  SECTION("maxRepresentableGasLimit + 1 is rejected") {
+    bool accepted = true;
+    int64_t gasWanted = -1;
+    submit(uint256_t(uint64_t(1) << 63), accepted, gasWanted);
+    CHECK_FALSE(accepted);
+    CHECK_FALSE(gasWanted > 0);
+  }
+
+  SECTION("maxRepresentableGasLimit is accepted with exact signed gas_wanted") {
+    bool accepted = false;
+    int64_t gasWanted = -1;
+    submit(uint256_t("9223372036854775807"), accepted, gasWanted);
+    REQUIRE(accepted);
+    CHECK(gasWanted == int64_t(9223372036854775807LL));
+    CHECK(gasWanted > 0);
+  }
+}
+
+TEST_CASE("Failed transaction bodies still count toward the block gas budget [block-resource-budget]",
+          "[integration][core][block-resource-budget]") {
+  const TestAccount a = brbSenderA();
+  const Bytes revertingCreate = Hex::toBytes("60006000fd");
+
+  SECTION("PrepareProposal counts a failed CREATE declared gas") {
+    const std::string path = SDKTestSuite::createTestDumpPath("brbFailedPrepare");
+    const Options options = SDKTestSuite::getOptionsForTest(path);
+    Blockchain blockchain(options, path);
+    stmInitChain(blockchain, options, 10, 1'000);
+    brbFund(blockchain.state());
+    std::vector<Bytes> txs{
+      brbCreateRaw(a, options, 0, 20'000'000, revertingCreate),
+      brbRaw(a, options, 1, 10'000'001, 1),
+    };
+    CometBlock block;
+    brbCometBlock(block, txs, 11);
+    bool noChange = true;
+    std::vector<size_t> txIds;
+    std::vector<Bytes> injectTxs;
+    blockchain.buildBlockProposal(100'000'000, block, noChange, txIds, injectTxs);
+    // The reverting CREATE never succeeds, but its declared gas is still charged.
+    // If failed-body gas were ignored the following CALL would fit; it must not.
+    REQUIRE(txIds.size() == 1);
+    CHECK(txIds[0] == 0);
+    CHECK_FALSE(noChange);
+    REQUIRE(injectTxs.size() == 1);
+    CHECK(injectTxs.front().size() == 32);
+  }
+
+  SECTION("PrepareProposal includes both when the failed body fits exactly") {
+    const std::string path = SDKTestSuite::createTestDumpPath("brbFailedPrepareFit");
+    const Options options = SDKTestSuite::getOptionsForTest(path);
+    Blockchain blockchain(options, path);
+    stmInitChain(blockchain, options, 10, 1'000);
+    brbFund(blockchain.state());
+    std::vector<Bytes> txs{
+      brbCreateRaw(a, options, 0, 20'000'000, revertingCreate),
+      brbRaw(a, options, 1, 10'000'000, 1),
+    };
+    CometBlock block;
+    brbCometBlock(block, txs, 11);
+    bool noChange = true;
+    std::vector<size_t> txIds;
+    std::vector<Bytes> injectTxs;
+    blockchain.buildBlockProposal(100'000'000, block, noChange, txIds, injectTxs);
+    CHECK(txIds.size() == 2);
+  }
+
+  SECTION("ProcessProposal rejects a failed-body body over budget") {
+    const std::string path = SDKTestSuite::createTestDumpPath("brbFailedProcess");
+    const Options options = SDKTestSuite::getOptionsForTest(path);
+    Blockchain blockchain(options, path);
+    stmInitChain(blockchain, options, 10, 1'000);
+    brbFund(blockchain.state());
+    std::vector<Bytes> txs{
+      brbCreateRaw(a, options, 0, 20'000'000, revertingCreate),
+      brbRaw(a, options, 1, 10'000'001, 1),
+      Bytes(32, 0x42),
+    };
+    CometBlock block;
+    brbCometBlock(block, txs, 11);
+    bool accept = true;
+    blockchain.validateBlockProposal(block, accept);
+    CHECK_FALSE(accept);
+  }
+
+  SECTION("processBlock charges gas for a failed body without aborting the block") {
+    const std::string path = SDKTestSuite::createTestDumpPath("brbFailedExecute");
+    const Options options = SDKTestSuite::getOptionsForTest(path);
+    Blockchain blockchain(options, path);
+    stmInitChain(blockchain, options, 10, 1'000);
+    brbFund(blockchain.state());
+    std::vector<std::shared_ptr<TxBlock>> txs{
+      std::make_shared<TxBlock>(
+        brbCreateRaw(a, options, 0, 20'000'000, revertingCreate), options.getChainID()
+      ),
+    };
+    std::vector<bool> succeeded;
+    std::vector<uint64_t> gasUsed;
+    std::vector<CometValidatorUpdate> validatorUpdates;
+    REQUIRE_NOTHROW(
+      blockchain.state().processBlock(brbFinalized(txs, 11), succeeded, gasUsed, validatorUpdates)
+    );
+    CHECK(blockchain.state().getHeight() == 11);
+    REQUIRE(succeeded.size() == 1);
+    REQUIRE(gasUsed.size() == 1);
+    CHECK(succeeded[0] == false);
+    CHECK(gasUsed[0] > 0);
+  }
+}
+
+TEST_CASE("EVMC context exposes the activation-bound block gas limit [block-resource-budget]",
+          "[integration][core][block-resource-budget]") {
+  const TestAccount a = brbSenderA();
+  // Initcode: succeed only when GASLIMIT == 30000000, otherwise revert.
+  // PUSH4 0x01c9c380; GASLIMIT; EQ; PUSH1 15; JUMPI; PUSH1 0; PUSH1 0; REVERT;
+  // JUMPDEST; PUSH1 0; PUSH1 0; RETURN
+  const Bytes gasLimitCheck = Hex::toBytes("6301c9c3804514600f5760006000fd5b60006000f3");
+  const std::string path = SDKTestSuite::createTestDumpPath("brbEvmcGasLimit");
+  const Options options = SDKTestSuite::getOptionsForTest(path);
+  Blockchain blockchain(options, path);
+  stmInitChain(blockchain, options, 10, 1'000);
+  brbFund(blockchain.state());
+  std::vector<std::shared_ptr<TxBlock>> txs{
+    std::make_shared<TxBlock>(
+      brbCreateRaw(a, options, 0, 1'000'000, gasLimitCheck), options.getChainID()
+    ),
+  };
+  std::vector<bool> succeeded;
+  std::vector<uint64_t> gasUsed;
+  std::vector<CometValidatorUpdate> validatorUpdates;
+  REQUIRE_NOTHROW(
+    blockchain.state().processBlock(brbFinalized(txs, 11), succeeded, gasUsed, validatorUpdates)
+  );
+  REQUIRE(succeeded.size() == 1);
+  CHECK(succeeded[0] == true);
+}
+
+TEST_CASE("ProcessProposal over-budget rejection leaves state untouched [block-resource-budget]",
+          "[integration][core][block-resource-budget]") {
+  const TestAccount a = brbSenderA();
+  const std::string path = SDKTestSuite::createTestDumpPath("brbProcessProposalState");
+  const Options options = SDKTestSuite::getOptionsForTest(path);
+  Blockchain blockchain(options, path);
+  stmInitChain(blockchain, options, 10, 1'000);
+  brbFund(blockchain.state());
+  const uint256_t balanceBefore = blockchain.state().getNativeBalance(a.address);
+  const uint64_t nonceBefore = blockchain.state().getNativeNonce(a.address);
+  std::vector<Bytes> txs{
+    brbRaw(a, options, 0, 15'000'000, 1),
+    brbRaw(a, options, 1, 15'000'001, 1),
+    Bytes(32, 0x42),
+  };
+  CometBlock block;
+  brbCometBlock(block, txs, 11);
+  bool accept = true;
+  blockchain.validateBlockProposal(block, accept);
+  CHECK_FALSE(accept);
+  CHECK(blockchain.state().getHeight() == 10);
+  CHECK(blockchain.state().getNativeBalance(a.address) == balanceBefore);
+  CHECK(blockchain.state().getNativeNonce(a.address) == nonceBefore);
+}
+
+TEST_CASE("Restart and replay reproduce an accepted block identically [block-resource-budget]",
+          "[integration][core][block-resource-budget]") {
+  const TestAccount a = brbSenderA();
+  const std::string path = SDKTestSuite::createTestDumpPath("brbRestartPrimary");
+  const Options options = SDKTestSuite::getOptionsForTest(path);
+  Blockchain node(options, path);
+  stmInitChain(node, options, 10, 1'000);
+  brbFund(node.state());
+  const std::string snapshotPath = SDKTestSuite::createTestDumpPath("brbRestartSnapshot");
+  node.state().saveSnapshot(snapshotPath);
+
+  std::vector<std::shared_ptr<TxBlock>> txs{
+    brbParsed(a, options, 0, 15'000'000, 1),
+    brbParsed(a, options, 1, 15'000'000, 1),
+  };
+  std::vector<bool> succeeded;
+  std::vector<uint64_t> gasUsed;
+  std::vector<CometValidatorUpdate> validatorUpdates;
+  REQUIRE_NOTHROW(
+    node.state().processBlock(brbFinalized(txs, 11), succeeded, gasUsed, validatorUpdates)
+  );
+  REQUIRE(node.state().getHeight() == 11);
+
+  const std::string replayPath = SDKTestSuite::createTestDumpPath("brbRestartReplay");
+  const Options replayOptions = SDKTestSuite::getOptionsForTest(replayPath);
+  Blockchain replay(replayOptions, replayPath);
+  replay.state().loadSnapshot(snapshotPath, false);
+  REQUIRE(replay.state().getHeight() == 10);
+  std::vector<std::shared_ptr<TxBlock>> replayTxs{
+    brbParsed(a, replayOptions, 0, 15'000'000, 1),
+    brbParsed(a, replayOptions, 1, 15'000'000, 1),
+  };
+  std::vector<bool> replaySucceeded;
+  std::vector<uint64_t> replayGasUsed;
+  std::vector<CometValidatorUpdate> replayValidatorUpdates;
+  REQUIRE_NOTHROW(
+    replay.state().processBlock(
+      brbFinalized(replayTxs, 11), replaySucceeded, replayGasUsed, replayValidatorUpdates
+    )
+  );
+  CHECK(replay.state().getHeight() == node.state().getHeight());
+  CHECK(replay.state().getNativeBalance(a.address) == node.state().getNativeBalance(a.address));
+  CHECK(replay.state().getNativeNonce(a.address) == node.state().getNativeNonce(a.address));
+  CHECK(replaySucceeded == succeeded);
+  CHECK(replayGasUsed == gasUsed);
+}
+
+TEST_CASE("Block byte limit and gas budget are enforced independently [block-resource-budget]",
+          "[integration][core][block-resource-budget]") {
+  const TestAccount a = brbSenderA();
+
+  SECTION("gas-over but byte-under is excluded") {
+    const std::string path = SDKTestSuite::createTestDumpPath("brbLimitsGasOver");
+    const Options options = SDKTestSuite::getOptionsForTest(path);
+    Blockchain blockchain(options, path);
+    stmInitChain(blockchain, options, 10, 1'000);
+    brbFund(blockchain.state());
+    std::vector<Bytes> txs{brbRaw(a, options, 0, 30'000'001, 1)};
+    CometBlock block;
+    brbCometBlock(block, txs, 11);
+    bool noChange = true;
+    std::vector<size_t> txIds;
+    std::vector<Bytes> injectTxs;
+    blockchain.buildBlockProposal(100'000'000, block, noChange, txIds, injectTxs);
+    CHECK(txIds.empty());
+  }
+
+  SECTION("byte-over but gas-under is excluded") {
+    const std::string path = SDKTestSuite::createTestDumpPath("brbLimitsByteOver");
+    const Options options = SDKTestSuite::getOptionsForTest(path);
+    Blockchain blockchain(options, path);
+    stmInitChain(blockchain, options, 10, 1'000);
+    brbFund(blockchain.state());
+    const Bytes raw = brbRaw(a, options, 0, 30'000'000, 1);
+    std::vector<Bytes> txs{raw};
+    CometBlock block;
+    brbCometBlock(block, txs, 11);
+    bool noChange = true;
+    std::vector<size_t> txIds;
+    std::vector<Bytes> injectTxs;
+    // 32 bytes are reserved for the randomness payload, so this leaves one byte
+    // less than the transaction needs while the gas budget is untouched.
+    blockchain.buildBlockProposal(raw.size() + 31, block, noChange, txIds, injectTxs);
+    CHECK(txIds.empty());
+  }
+
+  SECTION("gas-under and byte-under is included") {
+    const std::string path = SDKTestSuite::createTestDumpPath("brbLimitsFit");
+    const Options options = SDKTestSuite::getOptionsForTest(path);
+    Blockchain blockchain(options, path);
+    stmInitChain(blockchain, options, 10, 1'000);
+    brbFund(blockchain.state());
+    std::vector<Bytes> txs{brbRaw(a, options, 0, 30'000'000, 1)};
+    CometBlock block;
+    brbCometBlock(block, txs, 11);
+    bool noChange = true;
+    std::vector<size_t> txIds;
+    std::vector<Bytes> injectTxs;
+    blockchain.buildBlockProposal(100'000'000, block, noChange, txIds, injectTxs);
+    CHECK(txIds.size() == 1);
+  }
+}
+
+TEST_CASE("RPC block JSON reports the activation-bound block gas limit [block-resource-budget]",
+          "[integration][core][block-resource-budget]") {
+  const TestAccount a = brbSenderA();
+  const std::string path = SDKTestSuite::createTestDumpPath("brbRpcGasLimit");
+  const Options options = SDKTestSuite::getOptionsForTest(path);
+  Blockchain blockchain(options, path);
+  stmInitChain(blockchain, options, 10, 1'000);
+  brbFund(blockchain.state());
+  std::vector<Bytes> rawTxs{
+    brbRaw(a, options, 0, 15'000'000, 1),
+    brbRaw(a, options, 1, 15'000'000, 1),
+    Bytes(32, 0x42),
+  };
+  std::unique_ptr<CometBlock> block = std::make_unique<CometBlock>();
+  brbCometBlock(*block, rawTxs, 11);
+  Bytes appHash;
+  std::vector<CometExecTxResult> txResults;
+  std::vector<CometValidatorUpdate> validatorUpdates;
+  REQUIRE_NOTHROW(
+    blockchain.incomingBlock(std::move(block), appHash, txResults, validatorUpdates)
+  );
+
+  const json blockJson = blockchain.eth_getBlockByNumber(json::array({"0xb", false}));
+  const std::string expected =
+    Hex::fromBytes(Utils::uintToBytes(uint64_t(30'000'000)), true).forRPC();
+  CHECK(blockJson["gasLimit"] == expected);
+  // The RPC value is the activation-bound budget, not the uint64 sentinel.
+  CHECK(blockJson["gasLimit"] !=
+        Hex::fromBytes(Utils::uintToBytes(uint64_t(18'446'744'073'709'551'615ULL)), true).forRPC());
+}
+

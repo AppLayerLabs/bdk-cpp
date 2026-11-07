@@ -1337,7 +1337,7 @@ json Blockchain::getBlockJson(const FinalizedBlock* block, bool includeTransacti
   ret["logsBloom"] = Hash().hex(true); // No logsBloom.
   ret["difficulty"] = "0x1";
   ret["number"] = Hex::fromBytes(Utils::uintToBytes(block->getNHeight()),true).forRPC();
-  ret["gasLimit"] = Hex::fromBytes(Utils::uintToBytes(std::numeric_limits<uint64_t>::max()),true).forRPC();
+  ret["gasLimit"] = Hex::fromBytes(Utils::uintToBytes(static_cast<uint64_t>(COMETBFT_BLOCK_PARAM_MAX_GAS)),true).forRPC();
   ret["gasUsed"] = Hex::fromBytes(Utils::uintToBytes(static_cast<uint64_t>(1000000000)),true).forRPC(); // Arbitrary number
   ret["timestamp"] = Hex::fromBytes(Utils::uintToBytes((block->getTimestamp()/1000000)),true).forRPC(); // Block tim
   ret["extraData"] = "0x0000000000000000000000000000000000000000000000000000000000000000";

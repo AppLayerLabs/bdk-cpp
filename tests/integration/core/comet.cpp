@@ -4362,4 +4362,56 @@ TEST_CASE("InitChain binds exact custom Comet block consensus parameters",
   CHECK(block.max_gas() != block.max_bytes());
 }
 
+// Genesis-supplied consensus parameters must never widen or narrow the
+// activation-bound block budget. The default test genesis advertises an
+// unlimited gas profile (max_gas=-1) and a separate byte limit; a finite
+// custom profile must be handled the same way. The real CometImpl InitChain
+// ABCI handler is invoked directly, so this is a behavioral oracle rather than
+// a textual check.
+TEST_CASE("InitChain overrides genesis-supplied unlimited and finite block params [block-resource-budget]",
+          "[block-resource-budget][consensus-params-budget]") {
+  struct GenesisParamsListener : CometListener {
+    void initChain(
+      const uint64_t, const std::string&, const Bytes&,
+      const uint64_t, const std::vector<CometValidatorUpdate>&, Bytes& appHash
+    ) override {
+      appHash.clear();
+    }
+  };
+
+  const auto initWith = [](const int64_t maxGas, const int64_t maxBytes) {
+    const std::string root = SDKTestSuite::createTestDumpPath(
+      "BlockResourceBudgetGenesisParams" + std::to_string(maxGas));
+    Options options = SDKTestSuite::getOptionsForTest(root);
+    GenesisParamsListener listener;
+    Comet comet(&listener, "", options);
+    ABCIHandler* handler = reinterpret_cast<ABCIHandler*>(comet.impl_.get());
+    if (handler == nullptr) {
+      throw std::runtime_error("ABCI handler unavailable");
+    }
+    tendermint::abci::RequestInitChain req;
+    req.set_chain_id("block-resource-budget-genesis-params");
+    req.set_initial_height(1);
+    req.mutable_time()->set_seconds(1700000000LL);
+    req.mutable_time()->set_nanos(0);
+    req.mutable_consensus_params()->mutable_block()->set_max_gas(maxGas);
+    req.mutable_consensus_params()->mutable_block()->set_max_bytes(maxBytes);
+    tendermint::abci::ResponseInitChain res;
+    handler->init_chain(req, &res);
+    return res;
+  };
+
+  SECTION("unlimited genesis max_gas=-1 still binds the activation budget") {
+    const auto res = initWith(-1, 22020096);
+    CHECK(res.consensus_params().block().max_gas() == 30000000);
+    CHECK(res.consensus_params().block().max_bytes() == 104857600);
+  }
+
+  SECTION("finite genesis custom params are replaced by the activation budget") {
+    const auto res = initWith(12345678, 7654321);
+    CHECK(res.consensus_params().block().max_gas() == 30000000);
+    CHECK(res.consensus_params().block().max_bytes() == 104857600);
+  }
+}
+
 
