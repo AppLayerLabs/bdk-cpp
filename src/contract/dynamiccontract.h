@@ -13,7 +13,13 @@ See the LICENSE.txt file in the project root for more information.
 #include "contracthost.h" // contractmanager.h -> contract.h, ...utils/utils.h,safehash.h
 #include "variables/safebase.h" // SafeBase::getActiveHost (defined at the end of this header)
 #include <boost/unordered/unordered_flat_set.hpp>
+#include <array>
+#include <cstring>
+#include <map>
 #include <memory>
+#include <optional>
+#include <string>
+#include <type_traits>
 
 
 /// Template for a smart contract. All contracts must inherit this class.
@@ -47,6 +53,19 @@ class DynamicContract : public BaseContract {
     boost::unordered_flat_set<
       Functor, SafeHash
     > viewFunctions_;
+
+    /**
+     * Per-instance admission record for packed native member invocations.
+     *
+     * The key is the type-erased representation of the member function pointer
+     * that was actually registered by this exact contract instance. It is only
+     * a lookup key into this instance's own registration authority, never an
+     * authority token on its own. A member function registered twice with
+     * conflicting mutability becomes ambiguous (std::nullopt) and is rejected.
+     */
+    std::map<
+      std::array<unsigned char, 64>, std::optional<FunctionTypes>
+    > packedMethodAdmissions_;
 
     /**
      * Map for all the functions, regardless of mutability
@@ -95,6 +114,37 @@ class DynamicContract : public BaseContract {
         this->payableFunctions_.insert(functor);
       } else {
         this->viewFunctions_.insert(functor);
+      }
+    }
+
+    /**
+     * Build a type-erased lookup key for a member function pointer.
+     * @param memFunc The member function pointer registered by this instance.
+     * @return The zero-padded object representation of the pointer.
+     */
+    template <typename M>
+    static std::array<unsigned char, 64> makePackedMethodKey(M memFunc) {
+      static_assert(std::is_member_function_pointer_v<M>,
+        "Packed call admission requires a member function pointer");
+      static_assert(sizeof(M) <= 64,
+        "Unsupported packed member function pointer representation");
+      std::array<unsigned char, 64> key{};
+      std::memcpy(key.data(), &memFunc, sizeof(M));
+      return key;
+    }
+
+    /**
+     * Record the registered mutability of a member function on this instance.
+     * A repeated registration with a conflicting mutability is ambiguous.
+     * @param memFunc The member function pointer registered by this instance.
+     * @param methodMutability The mutability declared at registration.
+     */
+    template <typename M>
+    void recordPackedMethodAdmission(M memFunc, const FunctionTypes& methodMutability) {
+      const auto key = makePackedMethodKey(memFunc);
+      auto [it, inserted] = this->packedMethodAdmissions_.emplace(key, methodMutability);
+      if (!inserted && it->second.has_value() && *it->second != methodMutability) {
+        it->second = std::nullopt;
       }
     }
 
@@ -161,6 +211,7 @@ class DynamicContract : public BaseContract {
         }
       };
       this->registerFunction(functor, registerFunction, methodMutability);
+      this->recordPackedMethodAdmission(memFunc, methodMutability);
       return functor;
     }
 
@@ -190,6 +241,7 @@ class DynamicContract : public BaseContract {
         throw DynamicException("View must be const because it does not modify the state.");
       }
       this->registerFunction(functor, registerFunction, methodMutability);
+      this->recordPackedMethodAdmission(memFunc, methodMutability);
       return functor;
     }
 
@@ -222,6 +274,7 @@ class DynamicContract : public BaseContract {
         throw DynamicException("View must be const because it does not modify the state.");
       }
       this->registerFunction(functor, registrationFunc, methodMutability);
+      this->recordPackedMethodAdmission(memFunc, methodMutability);
       return functor;
     }
 
@@ -260,6 +313,7 @@ class DynamicContract : public BaseContract {
         }
       };
       this->registerFunction(functor, registrationFunc, methodMutability);
+      this->recordPackedMethodAdmission(memFunc, methodMutability);
       return functor;
     }
 
@@ -377,6 +431,43 @@ class DynamicContract : public BaseContract {
           throw DynamicException("Non-payable function called with value");
         }
         return funcIt->second(callInfo);
+      }
+    }
+
+    /**
+     * Validate a packed native member invocation against this instance's own
+     * registered callable and mutability before any method body executes.
+     *
+     * The member pointer is only a lookup key into the registration authority
+     * recorded by this exact instance; it is never accepted as an authority
+     * token by itself. Unregistered and conflicting (ambiguous) registrations
+     * are rejected. A non-zero value requires Payable registration, while
+     * zero-value NonPayable and View calls remain permitted. A static or
+     * read-only context permits only View methods.
+     *
+     * @param memFunc The member function pointer carried by the packed message.
+     * @param value The native value carried by the packed message.
+     * @param readOnly Whether the current frame is static or read-only.
+     * @throw DynamicException if the invocation is not admitted.
+     */
+    template <typename M>
+    void requirePackedCallAdmission(M memFunc, const uint256_t& value, bool readOnly) const {
+      const auto it = this->packedMethodAdmissions_.find(makePackedMethodKey(memFunc));
+      if (it == this->packedMethodAdmissions_.end()) {
+        throw DynamicException("Packed call rejected: method is not registered on the target contract");
+      }
+      if (!it->second.has_value()) {
+        throw DynamicException("Packed call rejected: method registration is ambiguous on the target contract");
+      }
+      const FunctionTypes mutability = *it->second;
+      if (readOnly) {
+        if (mutability != FunctionTypes::View) {
+          throw DynamicException("Packed call rejected: only View methods may execute in a static or read-only context");
+        }
+        return;
+      }
+      if (value > 0 && mutability != FunctionTypes::Payable) {
+        throw DynamicException("Packed call rejected: non-zero value requires a Payable method");
       }
     }
 

@@ -43,16 +43,25 @@ private:
 
     const Address caller(msg.from());
     const uint256_t value = messageValueOrZero(msg);
+    const auto packedMethod = msg.method();
+
+    // Bind the packed member invocation to this exact target instance's own
+    // registration authority before any method body (or host-dependent
+    // operation) can run. Unregistered, ambiguous, value-incompatible and
+    // static/read-only-incompatible methods are rejected here.
+    contract.requirePackedCallAdmission(
+      packedMethod, value,
+      concepts::StaticCallMessage<decltype(msg)> || context_.isReadOnly());
 
     BaseContract::NativeExecutionFrame frame(contract, &host_, caller, value);
 
     return std::apply([&] (auto&&... args) {
       if constexpr (concepts::StaticCallMessage<decltype(msg)>) {
         return contract.withHost(&host_, [&]() -> decltype(auto) {
-          return std::invoke(msg.method(), contract, std::forward<decltype(args)>(args)...);
+          return std::invoke(packedMethod, contract, std::forward<decltype(args)>(args)...);
         });
       } else {
-        return contract.callContractFunction(&host_, msg.method(), std::forward<decltype(args)>(args)...);
+        return contract.callContractFunction(&host_, packedMethod, std::forward<decltype(args)>(args)...);
       }
     }, std::forward<decltype(msg)>(msg).args());
   }
