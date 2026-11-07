@@ -12,7 +12,6 @@ See the LICENSE.txt file in the project root for more information.
 
 #include "../utils/options.h"
 #include "../utils/logger.h"
-#include "typedefs.h"
 
 /// Comet driver states
 enum class CometState {
