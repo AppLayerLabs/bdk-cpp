@@ -1074,40 +1074,24 @@ bool State::validateTransactionInternal(const TxBlock& tx, bool affectsMempool, 
   //   its mempool on disk and the BDK node process didn't. But it doesn't, so
   //   if it isn't in mempoolModel_, then CometBFT must not have it in its mempool.
 
-  // Execution uses a uint64_t Gas budget and passes it to EVMC as int64_t.
-  // Compare the full parsed value before either conversion or pending insertion.
-  if (tx.getGasLimit() > uint256_t(std::numeric_limits<int64_t>::max())) {
-    if (alreadyInMempool) {
-      if (affectsMempool) {
-        removeTxFromMempoolModel(tx, stateFromIt, stateNonceIt, stateHashIt);
-      } else {
-        *txEjectFlagPtr = true;
-      }
-    }
-    return false;
-  }
-
-  // Intrinsic access-list resource rule. Charge the canonical list exactly
-  // once, before nonce, balance, mempool or durable state effects. An empty
-  // list is charged nothing, so historical empty-list admission is unchanged.
+  // Deterministic pre-admission gas preflight shared with every ingress path.
+  // It runs before nonce, balance, mempool, code-cache or durable mutation and
+  // combines the EVMC int64 gas domain with the type-2 intrinsic rules (base,
+  // calldata, access list, EIP-3860 initcode length and word cost).
   {
-    const auto& accessList = tx.getAccessList();
-    if (!accessList.empty()) {
-      uint256_t listGas = 0;
-      for (const auto& entry : accessList) {
-        listGas += 2400; // per listed address
-        listGas += uint256_t(entry.storageKeys.size()) * 1900; // per listed key
-      }
-      if (tx.getGasLimit() < uint256_t(21000) + listGas) {
-        if (alreadyInMempool) {
-          if (affectsMempool) {
-            removeTxFromMempoolModel(tx, stateFromIt, stateNonceIt, stateHashIt);
-          } else {
-            *txEjectFlagPtr = true;
-          }
+    const TxGas::Admission admission = TxGas::checkAdmission(
+      tx.getGasLimit(), tx.getData(), !tx.hasTo(), tx.getAccessList(),
+      TxGas::selectedRuleset
+    );
+    if (!admission.representable || admission.initcodeTooLarge || !admission.sufficient) {
+      if (alreadyInMempool) {
+        if (affectsMempool) {
+          removeTxFromMempoolModel(tx, stateFromIt, stateNonceIt, stateHashIt);
+        } else {
+          *txEjectFlagPtr = true;
         }
-        return false;
       }
+      return false;
     }
   }
 
@@ -1335,6 +1319,22 @@ void State::processBlock(
     );
   }
 
+  // Deterministic FinalizeBlock/replay preflight: every transaction in the
+  // finalized body must pass the same checked gas-domain/intrinsic gate before
+  // any contract global, account, event, trace, cache or durable mutation.
+  // Running the whole-body preflight up front makes rejection deterministic
+  // (a plain exception, never a fatal abort) and guarantees that a poisoned
+  // body leaves the state completely unmutated instead of failing midway.
+  for (const auto& txPtr : block.getTxs()) {
+    const TxGas::Admission admission = TxGas::checkAdmission(
+      txPtr->getGasLimit(), txPtr->getData(), !txPtr->hasTo(), txPtr->getAccessList(),
+      TxGas::selectedRuleset
+    );
+    if (!admission.representable || admission.initcodeTooLarge || !admission.sufficient) {
+      throw DynamicException("Block transaction fails gas-domain/intrinsic preflight");
+    }
+  }
+
   const Hash randomHash = block.getRandomness();
   const Hash blockHash = block.getHash();
   const uint64_t blockHeight = block.getNHeight();
@@ -1431,6 +1431,17 @@ void State::processTransaction(
   const TxBlock& tx, const uint64_t& txIndex, const Hash& blockHash, const Hash& randomnessHash,
   bool& succeeded, uint64_t& gasUsed
 ) {
+  // Defensive FinalizeBlock/replay preflight: the same checked domain and
+  // intrinsic rules must hold for a transaction taken from a finalized body
+  // before any nonce, balance, contract, event, cache or durable mutation.
+  const TxGas::Admission admission = TxGas::checkAdmission(
+    tx.getGasLimit(), tx.getData(), !tx.hasTo(), tx.getAccessList(),
+    TxGas::selectedRuleset
+  );
+  if (!admission.representable || admission.initcodeTooLarge || !admission.sufficient) {
+    throw DynamicException("Transaction fails gas-domain/intrinsic preflight");
+  }
+
   const auto accountIt = this->accounts_.find(tx.getFrom());
   if (accountIt == this->accounts_.end()) {
     throw DynamicException("Transaction sender account not found");

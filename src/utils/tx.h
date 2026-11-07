@@ -11,6 +11,8 @@ See the LICENSE.txt file in the project root for more information.
 #include "ecdsa.h" // utils.h -> strings.h, (bytes/join.h -> bytes/view.h)
 #include "uintconv.h"
 #include "contract/encodedmessages.h"
+#include <cstdint>
+#include <limits>
 #include <optional>
 #include <vector>
 
@@ -19,6 +21,86 @@ struct AccessListEntry {
   Address address;                 ///< Account address (exactly 20 bytes).
   std::vector<Bytes> storageKeys;  ///< Storage keys (each exactly 32 bytes).
 };
+
+/**
+ * Deterministic gas-domain and type-2 intrinsic-gas rules shared by every
+ * transaction ingress path (RPC submission, CheckTx/recheck, PrepareProposal,
+ * ProcessProposal and defensive FinalizeBlock/replay).
+ *
+ * The numeric limits here are not economic policy: the EVMC gas domain is
+ * fixed by `evmc_message::gas` being `int64_t`, and the intrinsic constants are
+ * the canonical type-2/EIP-2930/EIP-3860 rules. The executor already targets
+ * EVMC_PRAGUE, so the EIP-3860 top-level initcode rules are part of the same
+ * selected revision rather than a newly inferred fork activation.
+ */
+/// Feature marker: `TxGas::Ruleset` exists and every ingress threads it.
+#define BDK_TX_GAS_RULESET_GATE 1
+
+namespace TxGas {
+  /**
+   * Named transaction-ruleset activation gate.
+   *
+   * The EIP-3860 top-level initcode limit/word cost and the full type-2
+   * intrinsic floor are revision-scoped rules, not universal invariants. They
+   * are only enforced once the selected ruleset activates them, so bodies that
+   * were valid before activation are never retroactively rejected. There is no
+   * fork-height framework in this tree, so the gate is an explicit enum carried
+   * by every ingress path instead of a silently unconditional check.
+   */
+  enum class Ruleset {
+    PrePrague, ///< Before the selected EIP-3860/type-2 intrinsic activation.
+    Prague,    ///< EIP-3860 top-level initcode rules plus the type-2 intrinsic floor.
+  };
+
+  /// Ruleset selected for this build; matches the executor's EVMC_PRAGUE revision.
+  inline constexpr Ruleset selectedRuleset = Ruleset::Prague;
+
+  /// Largest gas limit representable by the EVMC `int64_t` gas field.
+  inline constexpr int64_t maxRepresentableGasLimit = std::numeric_limits<int64_t>::max();
+
+  /// EIP-3860 maximum top-level initcode size, in bytes.
+  inline constexpr uint64_t maxInitcodeSize = 49152;
+  /// EIP-3860 intrinsic cost per 32-byte initcode word.
+  inline constexpr uint64_t initcodeWordGas = 2;
+
+  /// EIP-2930 access-list intrinsic costs.
+  inline constexpr uint64_t accessListAddressGas = 2400;
+  inline constexpr uint64_t accessListStorageKeyGas = 1900;
+
+  /// Type-2 transaction intrinsic base cost.
+  inline constexpr uint64_t intrinsicBaseGas = 21000;
+  /// Calldata intrinsic costs.
+  inline constexpr uint64_t calldataZeroByteGas = 4;
+  inline constexpr uint64_t calldataNonZeroByteGas = 16;
+
+  /// Result of the checked gas-domain and intrinsic-gas preflight.
+  struct Admission {
+    bool representable;       ///< `gasLimit` fits the EVMC `int64_t` gas field.
+    bool initcodeTooLarge;    ///< CREATE initcode exceeds the EIP-3860 byte limit.
+    bool sufficient;          ///< `gasLimit` covers the computed intrinsic gas.
+    uint256_t intrinsicGas;   ///< Computed intrinsic gas (saturating-free arithmetic).
+  };
+
+  /**
+   * Compute the checked gas-domain/intrinsic preflight without mutating state.
+   * @param gasLimit The declared transaction gas limit.
+   * @param data The transaction calldata (initcode for CREATE).
+   * @param isCreate `true` when the transaction has no `to` (CREATE).
+   * @param accessList The canonical EIP-2930 access list.
+   * @param ruleset The selected ruleset activation gate (default: build selection).
+   * @return The preflight result; callers reject unless all booleans are valid.
+   *
+   * The EVMC `int64_t` representability invariant is always enforced. The
+   * EIP-3860 initcode limit and the intrinsic-gas sufficiency floor are only
+   * enforced for `Ruleset::Prague`; under `Ruleset::PrePrague` those two
+   * booleans are reported valid and `intrinsicGas` is zero.
+   */
+  Admission checkAdmission(
+    const uint256_t& gasLimit, const Bytes& data, bool isCreate,
+    const std::vector<AccessListEntry>& accessList,
+    Ruleset ruleset = selectedRuleset
+  );
+}
 
 /**
  * Abstraction of a block transaction.

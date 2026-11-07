@@ -475,6 +475,42 @@ void TxBlock::serializeVRS(Bytes& ret, const uint64_t& reqBytesR, const uint64_t
   }
 }
 
+TxGas::Admission TxGas::checkAdmission(
+  const uint256_t& gasLimit, const Bytes& data, bool isCreate,
+  const std::vector<AccessListEntry>& accessList, Ruleset ruleset
+) {
+  Admission result{};
+  // The EVMC host domain is a fixed ABI invariant, not a revision-scoped rule:
+  // an unrepresentable gasLimit must never reach the int64 conversion.
+  result.representable = gasLimit <= uint256_t(maxRepresentableGasLimit);
+  if (ruleset != Ruleset::Prague) {
+    // Before the selected activation the EIP-3860 initcode limit and the
+    // type-2 intrinsic floor are not enforced, so pre-activation bodies that
+    // were valid when included remain admissible.
+    result.initcodeTooLarge = false;
+    result.sufficient = true;
+    result.intrinsicGas = 0;
+    return result;
+  }
+  result.initcodeTooLarge = isCreate && uint256_t(data.size()) > uint256_t(maxInitcodeSize);
+
+  uint256_t intrinsic = uint256_t(intrinsicBaseGas);
+  for (const Byte byte : data) {
+    intrinsic += uint256_t((byte == 0) ? calldataZeroByteGas : calldataNonZeroByteGas);
+  }
+  if (isCreate) {
+    intrinsic += ((uint256_t(data.size()) + 31) / 32) * uint256_t(initcodeWordGas);
+  }
+  for (const auto& entry : accessList) {
+    intrinsic += uint256_t(accessListAddressGas);
+    intrinsic += uint256_t(entry.storageKeys.size()) * uint256_t(accessListStorageKeyGas);
+  }
+
+  result.intrinsicGas = intrinsic;
+  result.sufficient = gasLimit >= intrinsic;
+  return result;
+}
+
 evmc_message TxBlock::txToMessage() const {
   // evmc_message:
   // struct evmc_message
@@ -491,6 +527,11 @@ evmc_message TxBlock::txToMessage() const {
   //   evmc_bytes32 create2_salt;
   //   evmc_address code_address;
   // };
+  if (this->gasLimit_ > uint256_t(TxGas::maxRepresentableGasLimit)) {
+    throw DynamicException(
+      "TxBlock::txToMessage(): gasLimit does not fit the EVMC int64 gas field"
+    );
+  }
   evmc_message msg;
   msg.kind = this->toPresent_ ? EVMC_CALL : EVMC_CREATE;
   msg.flags = 0;

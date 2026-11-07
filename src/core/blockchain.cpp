@@ -679,6 +679,31 @@ void Blockchain::incomingBlock(
     //  instead of parsing bytes again and (ii) doing maintenace to mempool_ for us by removing
     //  the txs from mempool_ that are included in the block (since they are no longer unconfirmed,
     //  they *must* be removed from mempool_).
+    // Deterministic FinalizeBlock/replay preflight: reject a poisoned finalized
+    // body BEFORE FinalizedBlock::fromCometBlock() can move included transactions
+    // out of the mirror mempool. Parsing the raw body here is read-only, so a
+    // deterministic rejection leaves the mirror mempool and the State model
+    // untouched as well as latest_/fbCache_/state/event/trace/cache/durable
+    // storage. The same checked gate is used by RPC submission, CheckTx/recheck,
+    // PrepareProposal and ProcessProposal.
+    //
+    // The last raw tx is the block randomness (not an Ethereum transaction), so
+    // it is skipped. If the body is too short or the randomness marker is
+    // malformed, fromCometBlock() below performs its own canonical validation
+    // and throws before it touches the mempool.
+    if (!block->txs.empty() && block->txs.back().size() == 32) {
+      for (size_t i = 0; i + 1 < block->txs.size(); ++i) {
+        const TxBlock preflightTx(block->txs[i], 0, false);
+        const TxGas::Admission admission = TxGas::checkAdmission(
+          preflightTx.getGasLimit(), preflightTx.getData(), !preflightTx.hasTo(),
+          preflightTx.getAccessList(), TxGas::selectedRuleset
+        );
+        if (!admission.representable || admission.initcodeTooLarge || !admission.sufficient) {
+          throw DynamicException("Incoming block transaction fails gas-domain/intrinsic preflight");
+        }
+      }
+    }
+
     std::shared_ptr<const FinalizedBlock> fbPtr;
     {
       std::unique_lock<std::shared_mutex> lock(mempoolMutex_);
@@ -728,8 +753,16 @@ void Blockchain::incomingBlock(
     txResults.emplace_back(CometExecTxResult{}); // code==0, gasWanted==0, gasUsed==0
 
   } catch (const std::exception& ex) {
-    // We need to fail the blockchain node (fatal)
-    LOGFATALP_THROW("FATAL: Blockchain::incomingBlock(): " + std::string(ex.what()));
+    // Deterministic pre-admission rejection: report the invalid body and rethrow
+    // a normal exception instead of aborting the node. Because the preflight
+    // runs before FinalizedBlock::fromCometBlock() can evict included txs from
+    // mempool_, and before latest_/fbCache_ publication and State::processBlock(),
+    // no mirror-mempool, state, event, trace, cache or durable mutation has
+    // happened here.
+    LOGERROR("ERROR: Blockchain::incomingBlock(): " + std::string(ex.what()));
+    throw DynamicException(
+      "Blockchain::incomingBlock(): deterministic rejection: " + std::string(ex.what())
+    );
   }
 }
 
