@@ -3877,11 +3877,11 @@ namespace {
   }
 
   FinalizedBlock brbFinalized(
-    const std::vector<std::shared_ptr<TxBlock>>& txs, const uint64_t height
+    std::vector<std::shared_ptr<TxBlock>> txs, const uint64_t height
   ) {
     return FinalizedBlock(
       Address(stmProposerAddress()), Hash(), Hash(), 1'700'000'000'000'000ULL,
-      height, txs, Hash(), Hash()
+      height, std::move(txs), Hash(), Hash()
     );
   }
 

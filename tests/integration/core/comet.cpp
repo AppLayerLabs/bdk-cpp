@@ -19,7 +19,18 @@ See the LICENSE.txt file in the project root for more information.
 #include <thread>
 #include <vector>
 
+// Include the dependencies of core/comet.h first so that `private` is only
+// redefined for comet.h itself (mirrors the regression harness pattern). This
+// exposes Comet::impl_ so the consensus-parameter oracle below can invoke the
+// real InitChain ABCI handler directly, with no network or CometBFT process.
+#include <boost/process.hpp>
+#include "utils/options.h"
+#include "utils/logger.h"
+#define private public
 #include "core/comet.h"
+#undef private
+
+#include "net/abci/abcihandler.h"
 
 #include "utils/uintconv.h"
 
@@ -4307,6 +4318,48 @@ TEST_CASE(
   REQUIRE(hashFile(nodeKeyPath) == publishedNodeKeyHash);
   REQUIRE(hashFile(privValidatorKeyPath) == publishedPrivValidatorKeyHash);
   REQUIRE(hashFile(genesisPath) == publishedGenesisHash);
+}
+
+// Regression oracle for the activation-bound block resource budget
+// in InitChain. The real CometImpl InitChain ABCI
+// handler is invoked directly (no network, no CometBFT process). The response
+// must advertise the exact custom CometBFT consensus block parameters shared by
+// BDK admission, proposal/finalize preflight, EVMC and RPC: gas 30000000 and a
+// separate byte limit of 104857600. The values are literals so this same source
+// compiles against the unpatched baseline, where InitChain leaves the block
+// parameters at the proto defaults and this oracle fails behaviorally.
+TEST_CASE("InitChain binds exact custom Comet block consensus parameters",
+          "[block-resource-budget][consensus-params-budget]") {
+  struct ConsensusParamsListener : CometListener {
+    void initChain(
+      const uint64_t, const std::string&, const Bytes&,
+      const uint64_t, const std::vector<CometValidatorUpdate>&, Bytes& appHash
+    ) override {
+      appHash.clear();
+    }
+  };
+
+  const std::string root = SDKTestSuite::createTestDumpPath(
+    "BlockResourceBudgetConsensusParams");
+  Options options = SDKTestSuite::getOptionsForTest(root);
+  ConsensusParamsListener listener;
+  Comet comet(&listener, "", options);
+  ABCIHandler* handler = reinterpret_cast<ABCIHandler*>(comet.impl_.get());
+  REQUIRE(handler != nullptr);
+
+  tendermint::abci::RequestInitChain req;
+  req.set_chain_id("block-resource-budget-consensus-params");
+  req.set_initial_height(1);
+  req.mutable_time()->set_seconds(1700000000LL);
+  req.mutable_time()->set_nanos(0);
+  tendermint::abci::ResponseInitChain res;
+  handler->init_chain(req, &res);
+
+  const auto& block = res.consensus_params().block();
+  CHECK(block.max_gas() == 30000000);
+  CHECK(block.max_bytes() == 104857600);
+  // The byte limit and the gas budget stay independent, not aliased.
+  CHECK(block.max_gas() != block.max_bytes());
 }
 
 
