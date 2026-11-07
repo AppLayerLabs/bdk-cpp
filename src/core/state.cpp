@@ -30,12 +30,34 @@ See the LICENSE.txt file in the project root for more information.
 // defines bdk_static_capability_probe_install(). Production daemon binaries do
 // not define it, so the weak reference below stays null and this registry stays
 // empty: no production type, selector, wire or storage surface is acquired.
-// This baseline registers fixtures for live deployment only; snapshot loading
-// remains on the fixed PersistedContractTypes tuple.
+// Installed fixtures are reconstructed on snapshot load by matching their exact
+// persisted type name, alongside (not instead of) the fixed
+// PersistedContractTypes tuple.
 namespace {
 std::vector<NativeContractFixture>& nativeContractFixtures() {
   static std::vector<NativeContractFixture> fixtures;
   return fixtures;
+}
+
+// Test-target-only snapshot reconstruction for an installed fixture.
+//
+// Production contract types are reconstructed by ContractManager::loadFromDB
+// over the fixed PersistedContractTypes tuple. A fixture installed through
+// State::installNativeContractFixture is deliberately absent from that tuple,
+// so its persisted type name is matched against the fixture registry here.
+// Returns false when no installed fixture owns the persisted type name, which
+// leaves the caller's corrupt-snapshot rejection in force.
+bool loadInstalledNativeContractFixture(
+  const DBEntry& contract, const Address& address, const DB& db,
+  std::unique_ptr<BaseContract>& loaded
+) {
+  const std::string typeName = StrConv::bytesToString(contract.value);
+  for (const auto& fixture : nativeContractFixtures()) {
+    if (fixture.name != typeName || !fixture.load) continue;
+    loaded = fixture.load(address, db);
+    return loaded != nullptr;
+  }
+  return false;
 }
 }
 
@@ -493,7 +515,19 @@ void State::loadOldSnapshot(const std::string& where) {
     }
     Address address(contract.key);
     if (!cmPtr->loadFromDB<PersistedContractTypes>(contract, address, snapshotDb)) {
-      throw DynamicException("Read corrupt snapshot; unknown contract: " + StrConv::bytesToString(contract.value));
+      bool fixtureLoaded = false;
+#if defined(BUILD_TESTS)
+      std::unique_ptr<BaseContract> fixtureContract;
+      fixtureLoaded = loadInstalledNativeContractFixture(
+        contract, address, snapshotDb, fixtureContract
+      );
+      if (fixtureLoaded) {
+        this->contracts_.insert(std::make_pair(address, std::move(fixtureContract)));
+      }
+#endif
+      if (!fixtureLoaded) {
+        throw DynamicException("Read corrupt snapshot; unknown contract: " + StrConv::bytesToString(contract.value));
+      }
     }
     ++ctCount;
   }
@@ -658,7 +692,19 @@ void State::loadSnapshot(
     }
     Address address(contract.key);
     if (!stagingContractManager.loadFromDB<PersistedContractTypes>(contract, address, in)) {
-      throw DynamicException("Read corrupt snapshot; unknown contract: " + StrConv::bytesToString(contract.value));
+      bool fixtureLoaded = false;
+#if defined(BUILD_TESTS)
+      std::unique_ptr<BaseContract> fixtureContract;
+      fixtureLoaded = loadInstalledNativeContractFixture(
+        contract, address, in, fixtureContract
+      );
+      if (fixtureLoaded) {
+        stagedContracts.insert(std::make_pair(address, std::move(fixtureContract)));
+      }
+#endif
+      if (!fixtureLoaded) {
+        throw DynamicException("Read corrupt snapshot; unknown contract: " + StrConv::bytesToString(contract.value));
+      }
     }
     ++ctCount;
   }

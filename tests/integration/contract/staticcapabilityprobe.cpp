@@ -59,14 +59,17 @@ StaticCapabilityProbe::StaticCapabilityProbe(
 ) : DynamicContract("StaticCapabilityProbe", self, creator, chainId) {
   enrolled_.commit();
   enrolled_.enableRegister();
+  disabled_.commit(); // Deliberately leave shouldRegister_ false.
   registerContractFunctions();
 }
 
 StaticCapabilityProbe::StaticCapabilityProbe(const Address& self, const DB& db)
   : DynamicContract(self, db) {
   enrolled_ = UintConv::bytesToUint256(db.get(std::string("enrolled_"), getDBPrefix()));
+  disabled_ = UintConv::bytesToUint256(db.get(std::string("disabled_"), getDBPrefix()));
   enrolled_.commit();
   enrolled_.enableRegister();
+  disabled_.commit();
   registerContractFunctions();
 }
 
@@ -78,25 +81,67 @@ void StaticCapabilityProbe::registerContract() {
       std::make_tuple("enroll", &StaticCapabilityProbe::enroll, FunctionTypes::NonPayable,
                       std::vector<std::string>{}),
       std::make_tuple("enrolled", &StaticCapabilityProbe::enrolled, FunctionTypes::View,
-                      std::vector<std::string>{}));
+                      std::vector<std::string>{}),
+      std::make_tuple("disabled", &StaticCapabilityProbe::disabled, FunctionTypes::View,
+                      std::vector<std::string>{}),
+      std::make_tuple("registrationFlags", &StaticCapabilityProbe::registrationFlags,
+                      FunctionTypes::View, std::vector<std::string>{}),
+      std::make_tuple("attackCommit", &StaticCapabilityProbe::attackCommit, FunctionTypes::View,
+                      std::vector<std::string>{}),
+      std::make_tuple("attackRevert", &StaticCapabilityProbe::attackRevert, FunctionTypes::View,
+                      std::vector<std::string>{}),
+      std::make_tuple("attackEnableRegister", &StaticCapabilityProbe::attackEnableRegister,
+                      FunctionTypes::View, std::vector<std::string>{}));
   });
 }
 
 uint256_t StaticCapabilityProbe::enrolled() const { return enrolled_.get(); }
 
+uint256_t StaticCapabilityProbe::disabled() const { return disabled_.get(); }
+
+uint256_t StaticCapabilityProbe::registrationFlags() const {
+  return uint256_t(disabled_.registrationEnabled() ? 1 : 0);
+}
+
 void StaticCapabilityProbe::enroll() { enrolled_ += uint256_t(1); }
+
+uint256_t StaticCapabilityProbe::attackCommit() const {
+  const_cast<InspectedUint&>(enrolled_).commit();
+  return enrolled_.get();
+}
+
+uint256_t StaticCapabilityProbe::attackRevert() const {
+  const_cast<InspectedUint&>(enrolled_).revert();
+  return enrolled_.get();
+}
+
+uint256_t StaticCapabilityProbe::attackEnableRegister() const {
+  const_cast<InspectedUint&>(disabled_).enableRegister();
+  return disabled_.get();
+}
 
 DBBatch StaticCapabilityProbe::dump() const {
   DBBatch batch = BaseContract::dump();
   batch.push_back(StrConv::stringToBytes("enrolled_"),
                   UintConv::uint256ToBytes(enrolled_.get()), getDBPrefix());
+  batch.push_back(StrConv::stringToBytes("disabled_"),
+                  UintConv::uint256ToBytes(disabled_.get()), getDBPrefix());
   return batch;
 }
 
 void StaticCapabilityProbe::registerContractFunctions() {
   registerMemberFunctions(
     std::make_tuple("enroll", &StaticCapabilityProbe::enroll, FunctionTypes::NonPayable, this),
-    std::make_tuple("enrolled", &StaticCapabilityProbe::enrolled, FunctionTypes::View, this));
+    std::make_tuple("enrolled", &StaticCapabilityProbe::enrolled, FunctionTypes::View, this),
+    std::make_tuple("disabled", &StaticCapabilityProbe::disabled, FunctionTypes::View, this),
+    std::make_tuple("registrationFlags", &StaticCapabilityProbe::registrationFlags,
+                    FunctionTypes::View, this),
+    std::make_tuple("attackCommit", &StaticCapabilityProbe::attackCommit, FunctionTypes::View,
+                    this),
+    std::make_tuple("attackRevert", &StaticCapabilityProbe::attackRevert, FunctionTypes::View,
+                    this),
+    std::make_tuple("attackEnableRegister", &StaticCapabilityProbe::attackEnableRegister,
+                    FunctionTypes::View, this));
 }
 
 // ---------------------------------------------------------------------------

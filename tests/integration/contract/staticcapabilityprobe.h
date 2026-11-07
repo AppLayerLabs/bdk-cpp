@@ -20,13 +20,23 @@ See the LICENSE.txt file in the project root for more information.
  * Only test executables that link this file acquire the fixture; production
  * daemon binaries never define the hook and therefore never register it.
  *
- * The type intentionally exposes only one counter and one mutating entry point.
- * It is the deployment/call prerequisite for the static replay tests; it is
- * not the behavioral attack oracle.
+ * The type exposes one mutable counter, one registration-disabled counter and
+ * three View entry points that attempt public commit()/revert()/enableRegister()
+ * operations. Those View entry points let an EVM STATICCALL reach the native
+ * capability guard so the guard, not the ABI layer, is what rejects them.
  */
 class StaticCapabilityProbe : public DynamicContract {
   public:
     using ConstructorArguments = std::tuple<>; ///< No constructor arguments.
+
+    /// SafeUint wrapper that exposes the registration bookkeeping so the
+    /// nonresidue assertions can be observed without widening production.
+    struct InspectedUint : SafeUint256_t {
+      using SafeUint256_t::SafeUint256_t;
+      using SafeUint256_t::operator=;
+      bool registrationEnabled() const { return shouldRegister_; }
+      bool registered() const { return registered_; }
+    };
 
     /**
      * Deploying constructor.
@@ -49,9 +59,20 @@ class StaticCapabilityProbe : public DynamicContract {
     static void registerContract();
 
     uint256_t enrolled() const; ///< Value of the mutable counter.
+    uint256_t disabled() const; ///< Value of the registration-disabled counter.
+    uint256_t registrationFlags() const; ///< 1 when disabled_ registration is enabled.
 
     /// Mutating function used to prove the fixture is actually executable.
     void enroll();
+
+    /// View entry point that attempts commit() on the mutable counter.
+    uint256_t attackCommit() const;
+
+    /// View entry point that attempts revert() on the mutable counter.
+    uint256_t attackRevert() const;
+
+    /// View entry point that attempts enableRegister() on the disabled counter.
+    uint256_t attackEnableRegister() const;
 
     DBBatch dump() const override; ///< Dump method.
 
@@ -59,7 +80,8 @@ class StaticCapabilityProbe : public DynamicContract {
     void registerContractFunctions() override; ///< Register the contract functions.
 
   private:
-    SafeUint256_t enrolled_{this}; ///< Mutable counter.
+    InspectedUint enrolled_{this}; ///< Mutable counter.
+    InspectedUint disabled_{this}; ///< Counter deliberately left registration-disabled.
 };
 
 /**

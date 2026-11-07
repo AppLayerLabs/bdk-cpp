@@ -24,11 +24,12 @@ See the LICENSE.txt file in the project root for more information.
  * Test-target-only description of a native contract type that may be registered
  * through State.
  *
- * First version: a fixture can be installed and
- * deployed into a live State, but State::loadSnapshot() still reconstructs
- * contracts exclusively from the fixed PersistedContractTypes tuple. A native
- * fixture therefore survives a live block but is not reconstructible from a
- * snapshot.
+ * A fixture can be installed and deployed into a live State, and is also
+ * reconstructible from a State snapshot: snapshot loading falls back to this
+ * registry when the persisted type name is not part of the fixed
+ * PersistedContractTypes tuple. Production daemon binaries never define the
+ * install hook, so the registry stays empty and the production native surface
+ * is unchanged.
  */
 struct NativeContractFixture {
   std::string name; ///< Exact Utils::getRealTypeName<T>() value persisted in ContractManager.
