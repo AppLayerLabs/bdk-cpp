@@ -4585,7 +4585,9 @@ TEST_CASE("RPC block JSON reports the activation-bound block gas limit [block-re
     blockchain.incomingBlock(std::move(block), appHash, txResults, validatorUpdates)
   );
 
-  const json blockJson = blockchain.eth_getBlockByNumber(json::array({"0xb", false}));
+  const json blockJson = blockchain.eth_getBlockByNumber(
+    json{{"params", json::array({"0xb", false})}}
+  );
   const std::string expected =
     Hex::fromBytes(Utils::uintToBytes(uint64_t(30'000'000)), true).forRPC();
   CHECK(blockJson["gasLimit"] == expected);
