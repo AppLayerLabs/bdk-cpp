@@ -101,6 +101,14 @@ class DEXV2Router02 : public DynamicContract {
      */
     void _withdrawNativeChecked(const uint256_t& amount);
 
+    /**
+     * Deliver `value` native to `to` and require that the router's measured
+     * native balance decreased by exactly `value` while the recipient's
+     * measured native balance increased by exactly `value`. A recipient that
+     * forwards, burns or otherwise swallows the delivered value is rejected.
+     */
+    void _sendNativeChecked(const Address& to, const uint256_t& value);
+
   public:
     /// ConstructorArguments is a tuple of the contract constructor arguments in the order they appear in the constructor.
     using ConstructorArguments = std::tuple<Address, Address>;

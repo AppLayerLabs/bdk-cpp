@@ -2968,6 +2968,59 @@ namespace TDEXV2 {
       );
       return fixture;
     }
+
+    // Relay runtime that forwards its own calldata to a target address encoded
+    // as the first 20 bytes of calldata, then reports success or reverts. A
+    // single deployed relay can therefore act as the intermediary EVM caller
+    // for both the pair (approve) and the router (removeLiquidityNative), so
+    // msg.sender is a deployed contract address rather than a TestAccount.
+    //
+    //   CALLDATACOPY(0, 0, CALLDATASIZE)
+    //   CALL(GAS, CALLDATALOAD(0) / 2^96, 0, 20, CALLDATASIZE - 20, 0, 0)
+    //   ISZERO; JUMPI revert; STOP; JUMPDEST;
+    //   RETURNDATACOPY(0, 0, RETURNDATASIZE); REVERT(0, RETURNDATASIZE)
+    //
+    // The 13-byte PUSH13 operand is 2^96, so dividing the first calldata word
+    // (target << 96 | next 12 bytes) by it yields the 20-byte target exactly.
+    //
+    // A failed CALL bubbles up the callee's revert data instead of reverting
+    // with an empty reason. That keeps the router's checked-settlement reason
+    // observable through the intermediary caller, so the outer transaction is
+    // reported as an included failure rather than an unexplained native fault.
+    Bytes checkedSettlementRelayRuntime() {
+      return Bytes{
+        0x36, 0x60, 0x00, 0x60, 0x00, 0x37,
+        0x60, 0x00, 0x60, 0x00,
+        0x60, 0x14, 0x36, 0x03,
+        0x60, 0x14,
+        0x60, 0x00,
+        0x6c, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x60, 0x00, 0x35, 0x04,
+        0x5a, 0xf1,
+        0x15, 0x60, 0x2b, 0x57, 0x00,
+        0x5b,
+        0x3d, 0x60, 0x00, 0x60, 0x00, 0x3e,
+        0x3d, 0x60, 0x00, 0xfd
+      };
+    }
+
+    Bytes checkedSettlementRelayInput(const Address& target, const Bytes& callData) {
+      Bytes input(target.begin(), target.end());
+      input.insert(input.end(), callData.begin(), callData.end());
+      return input;
+    }
+
+    template <typename... Args>
+    Bytes checkedSettlementCalldata(const std::string& name, const Args&... args) {
+      const auto selector = UintConv::uint32ToBytes(
+        ABI::FunctorEncoder::encode<Args...>(name).value
+      );
+      Bytes data(selector.begin(), selector.end());
+      const Bytes encoded = ABI::Encoder::encodeData<Args...>(args...);
+      data.insert(data.end(), encoded.begin(), encoded.end());
+      return data;
+    }
   }
 
   TEST_CASE(
@@ -3623,9 +3676,11 @@ namespace TDEXV2 {
         fixture.router, &DEXV2Router02::removeLiquidityNative,
         fixture.token, lp, uint256_t(0), uint256_t(0), recipient, fixture.deadline
       );
-      // Both halves go to the caller-supplied `to`, not to the caller. Before
-      // the recipient fix the native half was paid to getCaller(), so the
-      // native delta assertion below is the regression check for that defect.
+      // Both halves go to the caller-supplied `to`, not to the caller. This
+      // pins the intended recipient routing for a plain-ledger recipient; the
+      // checked helper additionally rejects a recipient whose measured native
+      // balance does not grow by the withdrawn amount (the forwarding-recipient
+      // case is the regression check for that settlement invariant).
       CHECK(sdk.callViewFunction(fixture.token, &ERC20::balanceOf, recipient)
         == tokenBefore + uint256_t(9000));
       CHECK(sdk.getNativeBalance(recipient) == nativeBefore + uint256_t(9000));
@@ -3899,6 +3954,540 @@ namespace TDEXV2 {
       );
       CHECK(sdk.callViewFunction(fixture.pair, &ERC20::balanceOf, recipient)
         == recipientLpBefore + uint256_t(5000));
+    }
+  }
+
+  TEST_CASE(
+    "DEXV2 removeLiquidityNative settles the native leg to the exact recipient",
+    "[dexv2-remove-liquidity-native-recipient]"
+  ) {
+    // The native leg of removeLiquidityNative must reach the caller-supplied
+    // `to` and must actually settle there: the recipient's measured native
+    // balance has to grow by exactly the withdrawn amount. A recipient whose
+    // receive frame reports success but forwards or swallows the value leaves
+    // the recipient with nothing, so it must be rejected and the whole
+    // withdrawal rolled back (LP, token leg, native leg and reserves together).
+    //
+    // Sections below cover every recipient kind the dispatch can reach: an
+    // account without code (plain ledger credit), an EVM contract that retains
+    // the value (exactly one receive frame), and an EVM contract that forwards
+    // the value (the regression check: the baseline `sendTokens` accepts the
+    // frame's success and silently misdelivers, while the checked helper
+    // rejects it). The last section pins the token-leg rejection atomicity that
+    // must keep holding alongside the native-leg check.
+
+    SECTION("EOA recipient receives both legs exactly once") {
+      SDKTestSuite sdk = SDKTestSuite::createNewEnvironment(
+        "testRemoveLiquidityNativeRecipientEoa"
+      );
+      CheckedSettlementNativeFixture fixture = deployCheckedSettlementNativeFixture(
+        sdk, "RecipientEoa", uint256_t(10000)
+      );
+      Address recipient = checkedSettlementRecipient();
+      uint256_t lp = sdk.callViewFunction(fixture.pair, &ERC20::balanceOf, fixture.owner);
+      CHECK(lp == uint256_t(9000));
+      sdk.callFunction(fixture.pair, &ERC20::approve, fixture.router, lp);
+      uint256_t ownerTokenBefore = sdk.callViewFunction(
+        fixture.token, &ERC20::balanceOf, fixture.owner
+      );
+      uint256_t recipientTokenBefore = sdk.callViewFunction(
+        fixture.token, &ERC20::balanceOf, recipient
+      );
+      uint256_t recipientNativeBefore = sdk.getNativeBalance(recipient);
+      uint256_t routerNativeBefore = sdk.getNativeBalance(fixture.router);
+
+      sdk.callFunction(
+        fixture.router, &DEXV2Router02::removeLiquidityNative,
+        fixture.token, lp, uint256_t(0), uint256_t(0), recipient, fixture.deadline
+      );
+
+      // Both measured legs land on `to`, never on the caller.
+      CHECK(sdk.callViewFunction(fixture.token, &ERC20::balanceOf, recipient)
+        == recipientTokenBefore + uint256_t(9000));
+      CHECK(sdk.getNativeBalance(recipient) == recipientNativeBefore + uint256_t(9000));
+      CHECK(sdk.callViewFunction(fixture.token, &ERC20::balanceOf, fixture.owner)
+        == ownerTokenBefore);
+      // The router keeps nothing: the whole withdrawn native leg was delivered.
+      CHECK(sdk.getNativeBalance(fixture.router) == routerNativeBefore);
+      CHECK(sdk.callViewFunction(fixture.wrapped, &ERC20::balanceOf, fixture.router)
+        == uint256_t(0));
+      CHECK(sdk.callViewFunction(fixture.token, &ERC20::balanceOf, fixture.router)
+        == uint256_t(0));
+      CHECK(sdk.callViewFunction(fixture.pair, &ERC20::balanceOf, fixture.owner)
+        == uint256_t(0));
+      checkCheckedSettlementReserves(sdk, fixture.pair, uint256_t(1000), uint256_t(1000));
+    }
+
+    SECTION("EVM recipient that retains the value is paid exactly once") {
+      SDKTestSuite sdk = SDKTestSuite::createNewEnvironment(
+        "testRemoveLiquidityNativeRecipientEvmRetains"
+      );
+      CheckedSettlementNativeFixture fixture = deployCheckedSettlementNativeFixture(
+        sdk, "RecipientEvm", uint256_t(10000)
+      );
+      // The receive frame increments SLOAD(0) and reverts unless the
+      // incremented counter equals one, so it succeeds exactly once and any
+      // second dispatch of the same value reverts the whole withdrawal. The
+      // frame retains the transferred value, so the checked delta is exact.
+      Address recipient = sdk.deployBytecode(checkedSettlementInitCode(Hex::toBytes(
+        "0x6000546001018060005560011460155760006000fd5b00"
+      )));
+      uint256_t lp = sdk.callViewFunction(fixture.pair, &ERC20::balanceOf, fixture.owner);
+      CHECK(lp == uint256_t(9000));
+      sdk.callFunction(fixture.pair, &ERC20::approve, fixture.router, lp);
+
+      sdk.callFunction(
+        fixture.router, &DEXV2Router02::removeLiquidityNative,
+        fixture.token, lp, uint256_t(0), uint256_t(0), recipient, fixture.deadline
+      );
+
+      // Fresh contract account: the only native it can hold is the payout.
+      CHECK(sdk.getNativeBalance(recipient) == uint256_t(9000));
+      CHECK(sdk.callViewFunction(fixture.token, &ERC20::balanceOf, recipient)
+        == uint256_t(9000));
+      CHECK(sdk.getNativeBalance(fixture.router) == uint256_t(0));
+      CHECK(sdk.callViewFunction(fixture.pair, &ERC20::balanceOf, fixture.owner)
+        == uint256_t(0));
+      checkCheckedSettlementReserves(sdk, fixture.pair, uint256_t(1000), uint256_t(1000));
+    }
+
+    SECTION("EVM recipient that forwards the value is rejected atomically") {
+      SDKTestSuite sdk = SDKTestSuite::createNewEnvironment(
+        "testRemoveLiquidityNativeRecipientForwards"
+      );
+      CheckedSettlementNativeFixture fixture = deployCheckedSettlementNativeFixture(
+        sdk, "RecipientForward", uint256_t(10000)
+      );
+      // The receive frame forwards its entire call value to a fixed
+      // beneficiary and then stops. The intended recipient therefore keeps
+      // nothing even though the dispatched frame reports success.
+      // PUSH1 0 (x4), CALLVALUE, PUSH20 beneficiary, GAS, CALL, POP, STOP:
+      // forwards the whole received value and then reports success.
+      const Bytes forwardingRuntime{
+        0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00,
+        0x34,
+        0x73,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xbb,
+        0x5a, 0xf1, 0x50, 0x00
+      };
+      Address recipient = sdk.deployBytecode(checkedSettlementInitCode(forwardingRuntime));
+      Address beneficiary = Address(
+        bytes::hex("0x00000000000000000000000000000000000000bb")
+      );
+      uint256_t lp = sdk.callViewFunction(fixture.pair, &ERC20::balanceOf, fixture.owner);
+      CHECK(lp == uint256_t(9000));
+      sdk.callFunction(fixture.pair, &ERC20::approve, fixture.router, lp);
+      uint256_t ownerTokenBefore = sdk.callViewFunction(
+        fixture.token, &ERC20::balanceOf, fixture.owner
+      );
+      uint256_t recipientTokenBefore = sdk.callViewFunction(
+        fixture.token, &ERC20::balanceOf, recipient
+      );
+      uint256_t recipientNativeBefore = sdk.getNativeBalance(recipient);
+      uint256_t beneficiaryNativeBefore = sdk.getNativeBalance(beneficiary);
+      uint256_t routerNativeBefore = sdk.getNativeBalance(fixture.router);
+      uint256_t pairTokenBefore = sdk.callViewFunction(
+        fixture.token, &ERC20::balanceOf, fixture.pair
+      );
+      uint256_t pairWrappedBefore = sdk.callViewFunction(
+        fixture.wrapped, &ERC20::balanceOf, fixture.pair
+      );
+
+      requireCheckedSettlementRejection([&]() {
+        sdk.callFunction(
+          fixture.router, &DEXV2Router02::removeLiquidityNative,
+          fixture.token, lp, uint256_t(0), uint256_t(0), recipient, fixture.deadline
+        );
+      }, "SHORT_TRANSFER");
+
+      // Nothing settled: LP, both legs, the forwarded value and the stored
+      // reserves were rolled back together.
+      CHECK(sdk.callViewFunction(fixture.pair, &ERC20::balanceOf, fixture.owner) == lp);
+      CHECK(sdk.callViewFunction(fixture.token, &ERC20::balanceOf, fixture.owner)
+        == ownerTokenBefore);
+      CHECK(sdk.callViewFunction(fixture.token, &ERC20::balanceOf, recipient)
+        == recipientTokenBefore);
+      CHECK(sdk.getNativeBalance(recipient) == recipientNativeBefore);
+      CHECK(sdk.getNativeBalance(beneficiary) == beneficiaryNativeBefore);
+      CHECK(sdk.getNativeBalance(fixture.router) == routerNativeBefore);
+      CHECK(sdk.callViewFunction(fixture.token, &ERC20::balanceOf, fixture.pair)
+        == pairTokenBefore);
+      CHECK(sdk.callViewFunction(fixture.wrapped, &ERC20::balanceOf, fixture.pair)
+        == pairWrappedBefore);
+      checkCheckedSettlementReserves(
+        sdk, fixture.pair, uint256_t(10000), uint256_t(10000)
+      );
+    }
+
+    SECTION("token-leg short delivery is rejected atomically") {
+      SDKTestSuite sdk = SDKTestSuite::createNewEnvironment(
+        "testRemoveLiquidityNativeRecipientTokenLegAtomic"
+      );
+      Address mock = deployCheckedSettlementNoOpToken(sdk);
+      Address wrapped = sdk.deployContract<NativeWrapper>(
+        std::string("RecipientWrapped"), std::string("RWT"), uint8_t(18)
+      );
+      Address factory = sdk.deployContract<DEXV2Factory>(Address());
+      Address router = sdk.deployContract<DEXV2Router02>(factory, wrapped);
+      Address owner = sdk.getChainOwnerAccount().address;
+      uint256_t deadline = checkedSettlementDeadline();
+      sdk.callFunction(factory, &DEXV2Factory::createPair, mock, wrapped);
+      Address pair = sdk.callViewFunction(
+        factory, &DEXV2Factory::getPair, mock, wrapped
+      );
+      sdk.callFunction(wrapped, &NativeWrapper::deposit, uint256_t(2000));
+      sdk.callFunction(wrapped, &ERC20::transfer, pair, uint256_t(2000));
+      sdk.callFunction(pair, &DEXV2Pair::mint, owner);
+      uint256_t lp = sdk.callViewFunction(pair, &ERC20::balanceOf, owner);
+      CHECK(lp == uint256_t(1000));
+      sdk.callFunction(pair, &ERC20::approve, router, lp);
+      Address recipient = checkedSettlementRecipient();
+      uint256_t recipientNativeBefore = sdk.getNativeBalance(recipient);
+      uint256_t recipientTokenBefore = sdk.callViewFunction(
+        mock, &ERC20::balanceOf, recipient
+      );
+
+      // The no-op token reports canonical success while moving nothing, so the
+      // pair's measured transfer check rejects the underlying burn leg with
+      // SHORT_TRANSFER before the router can pay the native leg.
+      requireCheckedSettlementRejection([&]() {
+        sdk.callFunction(
+          router, &DEXV2Router02::removeLiquidityNative,
+          mock, lp, uint256_t(0), uint256_t(0), recipient, deadline
+        );
+      }, "SHORT_TRANSFER");
+
+      CHECK(sdk.callViewFunction(pair, &ERC20::balanceOf, owner) == lp);
+      CHECK(sdk.callViewFunction(mock, &ERC20::balanceOf, recipient)
+        == recipientTokenBefore);
+      CHECK(sdk.getNativeBalance(recipient) == recipientNativeBefore);
+      checkCheckedSettlementReserves(sdk, pair, uint256_t(2000), uint256_t(2000));
+    }
+  }
+
+  TEST_CASE(
+    "DEXV2 removeLiquidityNative honors an intermediary EVM caller",
+    "[dexv2-remove-liquidity-native-recipient]"
+    "[dexv2-remove-liquidity-native-recipient-intermediary]"
+  ) {
+    // The LP holder that approves the router and then withdraws
+    // must also be exercised as a deployed EVM contract, not only as the EOA
+    // that signs the outer transaction. A relay contract reads its call target
+    // from the first 20 bytes of its calldata and forwards the remainder, so a
+    // single relay instance can approve the router on the pair and then invoke
+    // removeLiquidityNative with msg.sender == relay. Each section uses a
+    // distinct `to` recipient so the payout routing is observed independently
+    // of who the caller is.
+    //
+    // The EOA and value-retaining EVM recipients are positive controls that
+    // hold in both the old and the current code. The forwarding EVM recipient is the
+    // regression check: the old unchecked sendTokens accepts the
+    // forwarding frame's success and commits a misdelivered withdrawal, while
+    // the checked payout rejects it and rolls the whole withdrawal back.
+
+    SECTION("intermediary EVM caller pays an EOA recipient") {
+      SDKTestSuite sdk = SDKTestSuite::createNewEnvironment(
+        "testRemoveLiquidityNativeIntermediaryEoa"
+      );
+      CheckedSettlementNativeFixture fixture = deployCheckedSettlementNativeFixture(
+        sdk, "IntermediaryEoa", uint256_t(10000)
+      );
+      TestAccount chainOwner = sdk.getChainOwnerAccount();
+      Address relay = sdk.deployBytecode(
+        checkedSettlementInitCode(checkedSettlementRelayRuntime())
+      );
+      uint256_t lp = sdk.callViewFunction(fixture.pair, &ERC20::balanceOf, fixture.owner);
+      CHECK(lp == uint256_t(9000));
+      // The relay becomes the LP holder and therefore the router's caller.
+      sdk.callFunction(fixture.pair, &ERC20::transfer, relay, lp);
+      CHECK(sdk.callViewFunction(fixture.pair, &ERC20::balanceOf, relay) == lp);
+      // The relay approves the router itself, so the allowance owner is the
+      // deployed contract rather than the EOA that signs the relay transaction.
+      sdk.advanceChain({sdk.createNewTx(
+        chainOwner, relay, uint256_t(0),
+        checkedSettlementRelayInput(
+          fixture.pair,
+          checkedSettlementCalldata<Address, uint256_t>("approve", fixture.router, lp)
+        )
+      )});
+      CHECK(sdk.callViewFunction(fixture.pair, &ERC20::allowance, relay, fixture.router)
+        == lp);
+
+      Address recipient = checkedSettlementRecipient();
+      uint256_t relayTokenBefore = sdk.callViewFunction(
+        fixture.token, &ERC20::balanceOf, relay
+      );
+      uint256_t relayNativeBefore = sdk.getNativeBalance(relay);
+      uint256_t ownerTokenBefore = sdk.callViewFunction(
+        fixture.token, &ERC20::balanceOf, fixture.owner
+      );
+      uint256_t ownerNativeBefore = sdk.getNativeBalance(fixture.owner);
+      uint256_t recipientTokenBefore = sdk.callViewFunction(
+        fixture.token, &ERC20::balanceOf, recipient
+      );
+      uint256_t recipientNativeBefore = sdk.getNativeBalance(recipient);
+      uint256_t routerTokenBefore = sdk.callViewFunction(
+        fixture.token, &ERC20::balanceOf, fixture.router
+      );
+      uint256_t routerWrappedBefore = sdk.callViewFunction(
+        fixture.wrapped, &ERC20::balanceOf, fixture.router
+      );
+      uint256_t routerNativeBefore = sdk.getNativeBalance(fixture.router);
+
+      const auto results = sdk.advanceChainWithStatus({sdk.createNewTx(
+        chainOwner, relay, uint256_t(0),
+        checkedSettlementRelayInput(
+          fixture.router,
+          checkedSettlementCalldata<
+            Address, uint256_t, uint256_t, uint256_t, Address, uint256_t
+          >(
+            "removeLiquidityNative", fixture.token, lp, uint256_t(0),
+            uint256_t(0), recipient, fixture.deadline
+          )
+        )
+      )});
+      REQUIRE(results.size() == 1);
+      CHECK(results.front().status
+        == SDKTestSuite::AdvanceChainTxStatus::IncludedSucceeded);
+
+      // Both measured legs land on the explicit `to`, exactly once.
+      CHECK(sdk.callViewFunction(fixture.token, &ERC20::balanceOf, recipient)
+        == recipientTokenBefore + uint256_t(9000));
+      CHECK(sdk.getNativeBalance(recipient)
+        == recipientNativeBefore + uint256_t(9000));
+      // The intermediary caller spent only its LP and receives neither leg.
+      CHECK(sdk.callViewFunction(fixture.pair, &ERC20::balanceOf, relay)
+        == uint256_t(0));
+      CHECK(sdk.callViewFunction(fixture.token, &ERC20::balanceOf, relay)
+        == relayTokenBefore);
+      CHECK(sdk.getNativeBalance(relay) == relayNativeBefore);
+      // The EOA that signed the relay transaction is not paid either leg.
+      CHECK(sdk.callViewFunction(fixture.token, &ERC20::balanceOf, fixture.owner)
+        == ownerTokenBefore);
+      CHECK(sdk.getNativeBalance(fixture.owner) <= ownerNativeBefore); // gas aside
+      // The router retains nothing of either leg.
+      CHECK(sdk.callViewFunction(fixture.token, &ERC20::balanceOf, fixture.router)
+        == routerTokenBefore);
+      CHECK(sdk.callViewFunction(fixture.wrapped, &ERC20::balanceOf, fixture.router)
+        == routerWrappedBefore);
+      CHECK(sdk.getNativeBalance(fixture.router) == routerNativeBefore);
+      // The pair keeps only the proportional remainder of both reserves.
+      CHECK(sdk.callViewFunction(fixture.token, &ERC20::balanceOf, fixture.pair)
+        == uint256_t(1000));
+      CHECK(sdk.callViewFunction(fixture.wrapped, &ERC20::balanceOf, fixture.pair)
+        == uint256_t(1000));
+      CHECK(sdk.getNativeBalance(fixture.pair) == uint256_t(0));
+      checkCheckedSettlementReserves(sdk, fixture.pair, uint256_t(1000), uint256_t(1000));
+    }
+
+    SECTION("intermediary EVM caller pays a retaining EVM recipient") {
+      SDKTestSuite sdk = SDKTestSuite::createNewEnvironment(
+        "testRemoveLiquidityNativeIntermediaryEvmRetains"
+      );
+      CheckedSettlementNativeFixture fixture = deployCheckedSettlementNativeFixture(
+        sdk, "IntermediaryEvm", uint256_t(10000)
+      );
+      TestAccount chainOwner = sdk.getChainOwnerAccount();
+      Address relay = sdk.deployBytecode(
+        checkedSettlementInitCode(checkedSettlementRelayRuntime())
+      );
+      // The receive frame increments SLOAD(0) and reverts unless the counter is
+      // one, so it succeeds exactly once and retains the transferred value.
+      Address recipient = sdk.deployBytecode(checkedSettlementInitCode(Hex::toBytes(
+        "0x6000546001018060005560011460155760006000fd5b00"
+      )));
+      uint256_t lp = sdk.callViewFunction(fixture.pair, &ERC20::balanceOf, fixture.owner);
+      CHECK(lp == uint256_t(9000));
+      sdk.callFunction(fixture.pair, &ERC20::transfer, relay, lp);
+      CHECK(sdk.callViewFunction(fixture.pair, &ERC20::balanceOf, relay) == lp);
+      sdk.advanceChain({sdk.createNewTx(
+        chainOwner, relay, uint256_t(0),
+        checkedSettlementRelayInput(
+          fixture.pair,
+          checkedSettlementCalldata<Address, uint256_t>("approve", fixture.router, lp)
+        )
+      )});
+      CHECK(sdk.callViewFunction(fixture.pair, &ERC20::allowance, relay, fixture.router)
+        == lp);
+
+      uint256_t relayTokenBefore = sdk.callViewFunction(
+        fixture.token, &ERC20::balanceOf, relay
+      );
+      uint256_t relayNativeBefore = sdk.getNativeBalance(relay);
+      uint256_t recipientTokenBefore = sdk.callViewFunction(
+        fixture.token, &ERC20::balanceOf, recipient
+      );
+      uint256_t recipientNativeBefore = sdk.getNativeBalance(recipient);
+      uint256_t routerTokenBefore = sdk.callViewFunction(
+        fixture.token, &ERC20::balanceOf, fixture.router
+      );
+      uint256_t routerWrappedBefore = sdk.callViewFunction(
+        fixture.wrapped, &ERC20::balanceOf, fixture.router
+      );
+      uint256_t routerNativeBefore = sdk.getNativeBalance(fixture.router);
+
+      const auto results = sdk.advanceChainWithStatus({sdk.createNewTx(
+        chainOwner, relay, uint256_t(0),
+        checkedSettlementRelayInput(
+          fixture.router,
+          checkedSettlementCalldata<
+            Address, uint256_t, uint256_t, uint256_t, Address, uint256_t
+          >(
+            "removeLiquidityNative", fixture.token, lp, uint256_t(0),
+            uint256_t(0), recipient, fixture.deadline
+          )
+        )
+      )});
+      REQUIRE(results.size() == 1);
+      CHECK(results.front().status
+        == SDKTestSuite::AdvanceChainTxStatus::IncludedSucceeded);
+
+      // The EVM recipient is paid both legs exactly once and retains them.
+      CHECK(sdk.callViewFunction(fixture.token, &ERC20::balanceOf, recipient)
+        == recipientTokenBefore + uint256_t(9000));
+      CHECK(sdk.getNativeBalance(recipient)
+        == recipientNativeBefore + uint256_t(9000));
+      CHECK(sdk.callViewFunction(fixture.pair, &ERC20::balanceOf, relay)
+        == uint256_t(0));
+      CHECK(sdk.callViewFunction(fixture.token, &ERC20::balanceOf, relay)
+        == relayTokenBefore);
+      CHECK(sdk.getNativeBalance(relay) == relayNativeBefore);
+      CHECK(sdk.callViewFunction(fixture.token, &ERC20::balanceOf, fixture.router)
+        == routerTokenBefore);
+      CHECK(sdk.callViewFunction(fixture.wrapped, &ERC20::balanceOf, fixture.router)
+        == routerWrappedBefore);
+      CHECK(sdk.getNativeBalance(fixture.router) == routerNativeBefore);
+      CHECK(sdk.callViewFunction(fixture.token, &ERC20::balanceOf, fixture.pair)
+        == uint256_t(1000));
+      CHECK(sdk.callViewFunction(fixture.wrapped, &ERC20::balanceOf, fixture.pair)
+        == uint256_t(1000));
+      checkCheckedSettlementReserves(sdk, fixture.pair, uint256_t(1000), uint256_t(1000));
+    }
+
+    SECTION("intermediary EVM caller forwarding recipient is rejected atomically") {
+      SDKTestSuite sdk = SDKTestSuite::createNewEnvironment(
+        "testRemoveLiquidityNativeIntermediaryForwards"
+      );
+      CheckedSettlementNativeFixture fixture = deployCheckedSettlementNativeFixture(
+        sdk, "IntermediaryForward", uint256_t(10000)
+      );
+      TestAccount chainOwner = sdk.getChainOwnerAccount();
+      Address relay = sdk.deployBytecode(
+        checkedSettlementInitCode(checkedSettlementRelayRuntime())
+      );
+      // The receive frame forwards its entire call value to a fixed beneficiary
+      // and then stops, so the intended recipient keeps nothing even though the
+      // dispatched frame reports success.
+      const Bytes forwardingRuntime{
+        0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00,
+        0x34,
+        0x73,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xbb,
+        0x5a, 0xf1, 0x50, 0x00
+      };
+      Address recipient = sdk.deployBytecode(checkedSettlementInitCode(forwardingRuntime));
+      Address beneficiary = Address(
+        bytes::hex("0x00000000000000000000000000000000000000bb")
+      );
+      uint256_t lp = sdk.callViewFunction(fixture.pair, &ERC20::balanceOf, fixture.owner);
+      CHECK(lp == uint256_t(9000));
+      sdk.callFunction(fixture.pair, &ERC20::transfer, relay, lp);
+      CHECK(sdk.callViewFunction(fixture.pair, &ERC20::balanceOf, relay) == lp);
+      sdk.advanceChain({sdk.createNewTx(
+        chainOwner, relay, uint256_t(0),
+        checkedSettlementRelayInput(
+          fixture.pair,
+          checkedSettlementCalldata<Address, uint256_t>("approve", fixture.router, lp)
+        )
+      )});
+      CHECK(sdk.callViewFunction(fixture.pair, &ERC20::allowance, relay, fixture.router)
+        == lp);
+
+      uint256_t relayTokenBefore = sdk.callViewFunction(
+        fixture.token, &ERC20::balanceOf, relay
+      );
+      uint256_t relayNativeBefore = sdk.getNativeBalance(relay);
+      uint256_t ownerTokenBefore = sdk.callViewFunction(
+        fixture.token, &ERC20::balanceOf, fixture.owner
+      );
+      uint256_t recipientTokenBefore = sdk.callViewFunction(
+        fixture.token, &ERC20::balanceOf, recipient
+      );
+      uint256_t recipientNativeBefore = sdk.getNativeBalance(recipient);
+      uint256_t beneficiaryNativeBefore = sdk.getNativeBalance(beneficiary);
+      uint256_t routerTokenBefore = sdk.callViewFunction(
+        fixture.token, &ERC20::balanceOf, fixture.router
+      );
+      uint256_t routerWrappedBefore = sdk.callViewFunction(
+        fixture.wrapped, &ERC20::balanceOf, fixture.router
+      );
+      uint256_t routerNativeBefore = sdk.getNativeBalance(fixture.router);
+      uint256_t pairTokenBefore = sdk.callViewFunction(
+        fixture.token, &ERC20::balanceOf, fixture.pair
+      );
+      uint256_t pairWrappedBefore = sdk.callViewFunction(
+        fixture.wrapped, &ERC20::balanceOf, fixture.pair
+      );
+
+      // Build the transaction directly instead of through createNewTx(): the
+      // gas estimator executes the call and would surface the router's
+      // rejection as a construction-time exception, before the block is
+      // included. This test is about an included transaction
+      // whose execution failed, so pin an explicit gas limit and let the block
+      // record the failure.
+      TxBlock relayTx(
+        relay, chainOwner.address,
+        checkedSettlementRelayInput(
+          fixture.router,
+          checkedSettlementCalldata<
+            Address, uint256_t, uint256_t, uint256_t, Address, uint256_t
+          >(
+            "removeLiquidityNative", fixture.token, lp, uint256_t(0),
+            uint256_t(0), recipient, fixture.deadline
+          )
+        ),
+        sdk.getOptions().getChainID(),
+        sdk.getState().getNativeNonce(chainOwner.address),
+        uint256_t(0),
+        uint256_t(1000000000),
+        uint256_t(1000000000),
+        uint256_t(9000000),
+        chainOwner.privKey
+      );
+      const auto results = sdk.advanceChainWithStatus({relayTx});
+      REQUIRE(results.size() == 1);
+      // The relay reports the router's rejection instead of committing the
+      // misdelivered withdrawal.
+      CHECK(results.front().status
+        == SDKTestSuite::AdvanceChainTxStatus::IncludedFailed);
+      CHECK(results.front().code != 0);
+
+      // Nothing settled: LP, both legs, the forwarded value and the stored
+      // reserves were rolled back together.
+      CHECK(sdk.callViewFunction(fixture.pair, &ERC20::balanceOf, relay) == lp);
+      CHECK(sdk.callViewFunction(fixture.token, &ERC20::balanceOf, relay)
+        == relayTokenBefore);
+      CHECK(sdk.getNativeBalance(relay) == relayNativeBefore);
+      CHECK(sdk.callViewFunction(fixture.token, &ERC20::balanceOf, fixture.owner)
+        == ownerTokenBefore);
+      CHECK(sdk.callViewFunction(fixture.token, &ERC20::balanceOf, recipient)
+        == recipientTokenBefore);
+      CHECK(sdk.getNativeBalance(recipient) == recipientNativeBefore);
+      CHECK(sdk.getNativeBalance(beneficiary) == beneficiaryNativeBefore);
+      CHECK(sdk.callViewFunction(fixture.token, &ERC20::balanceOf, fixture.router)
+        == routerTokenBefore);
+      CHECK(sdk.callViewFunction(fixture.wrapped, &ERC20::balanceOf, fixture.router)
+        == routerWrappedBefore);
+      CHECK(sdk.getNativeBalance(fixture.router) == routerNativeBefore);
+      CHECK(sdk.callViewFunction(fixture.token, &ERC20::balanceOf, fixture.pair)
+        == pairTokenBefore);
+      CHECK(sdk.callViewFunction(fixture.wrapped, &ERC20::balanceOf, fixture.pair)
+        == pairWrappedBefore);
+      checkCheckedSettlementReserves(
+        sdk, fixture.pair, uint256_t(10000), uint256_t(10000)
+      );
     }
   }
 }

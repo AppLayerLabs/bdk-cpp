@@ -263,6 +263,25 @@ void DEXV2Router02::_withdrawNativeChecked(const uint256_t& amount) {
   }
 }
 
+void DEXV2Router02::_sendNativeChecked(const Address& to, const uint256_t& value) {
+  // Settlement invariant on both sides of the native leg: the router must be
+  // debited exactly `value` AND `to` must be credited exactly `value`. An EVM
+  // recipient whose receive/fallback forwards or swallows the value would
+  // otherwise make `sendTokens` report success while the intended recipient
+  // gains nothing, so it is rejected here instead.
+  const uint256_t routerBefore = this->getBalance(this->getContractAddress());
+  const uint256_t toBefore = this->getBalance(to);
+  this->sendTokens(to, value);
+  const uint256_t routerAfter = this->getBalance(this->getContractAddress());
+  const uint256_t toAfter = this->getBalance(to);
+  if (routerAfter > routerBefore || routerBefore - routerAfter != value) {
+    throw DynamicException("DEXV2Router02: SHORT_TRANSFER");
+  }
+  if (toAfter < toBefore || toAfter - toBefore != value) {
+    throw DynamicException("DEXV2Router02: SHORT_TRANSFER");
+  }
+}
+
 bool DEXV2Router02::ensure(const uint256_t& deadline) const {
   if (deadline < ContractGlobals::getBlockTimestamp()) {
     throw DynamicException("DEXV2Router02::ensure: EXPIRED");
@@ -358,8 +377,11 @@ std::tuple<uint256_t, uint256_t> DEXV2Router02::removeLiquidityNative(
   // The native leg must be delivered to the caller-supplied recipient, exactly
   // like the token leg above. Paying the caller instead would misdeliver the
   // native half whenever `to != caller` and would leave the actual recipient
-  // with only one side of the withdrawal.
-  this->sendTokens(to, amountNative);
+  // with only one side of the withdrawal. The checked helper additionally
+  // requires that the recipient's measured native balance grows by exactly the
+  // withdrawn amount, so a recipient that forwards or swallows the value cannot
+  // make the router believe the leg succeeded.
+  this->_sendNativeChecked(to, amountNative);
   return std::make_tuple(amountToken, amountNative);
 }
 
