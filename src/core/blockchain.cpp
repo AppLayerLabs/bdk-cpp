@@ -1338,7 +1338,24 @@ json Blockchain::getBlockJson(const FinalizedBlock* block, bool includeTransacti
   ret["difficulty"] = "0x1";
   ret["number"] = Hex::fromBytes(Utils::uintToBytes(block->getNHeight()),true).forRPC();
   ret["gasLimit"] = Hex::fromBytes(Utils::uintToBytes(static_cast<uint64_t>(COMETBFT_BLOCK_PARAM_MAX_GAS)),true).forRPC();
-  ret["gasUsed"] = Hex::fromBytes(Utils::uintToBytes(static_cast<uint64_t>(1000000000)),true).forRPC(); // Arbitrary number
+  // The block gas-used value is the checked sum of the accounted execution gas of every
+  // transaction actually included in this block. The per-transaction value is the same
+  // gasUsed reported through ABCI tx results and stored in TxAdditionalData; it is never a
+  // hardcoded sentinel and, for an admitted block, can never exceed the activation-bound
+  // gas limit published above. The accumulation is saturating so even corrupt or foreign
+  // block data keeps the gasUsed <= gasLimit invariant of this RPC surface.
+  const uint64_t blockGasBudget = static_cast<uint64_t>(COMETBFT_BLOCK_PARAM_MAX_GAS);
+  uint64_t blockGasUsed = 0;
+  for (const auto& tx : block->getTxs()) {
+    const std::optional<TxAdditionalData> txAddData = storage_.getTxAdditionalData(tx->hash());
+    if (!txAddData) continue;
+    if (txAddData->gasUsed > blockGasBudget - blockGasUsed) {
+      blockGasUsed = blockGasBudget;
+      break;
+    }
+    blockGasUsed += txAddData->gasUsed;
+  }
+  ret["gasUsed"] = Hex::fromBytes(Utils::uintToBytes(blockGasUsed), true).forRPC();
   ret["timestamp"] = Hex::fromBytes(Utils::uintToBytes((block->getTimestamp()/1000000)),true).forRPC(); // Block tim
   ret["extraData"] = "0x0000000000000000000000000000000000000000000000000000000000000000";
   ret["mixHash"] = Hash().hex(true); // No mixHash.

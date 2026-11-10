@@ -4596,3 +4596,56 @@ TEST_CASE("RPC block JSON reports the activation-bound block gas limit [block-re
         Hex::fromBytes(Utils::uintToBytes(uint64_t(18'446'744'073'709'551'615ULL)), true).forRPC());
 }
 
+TEST_CASE("RPC block gasUsed is the checked accounted block execution gas [rpc-block-gas-used]",
+          "[integration][core][rpc-block-gas-used]") {
+  const TestAccount a = brbSenderA();
+  const std::string path = SDKTestSuite::createTestDumpPath("brbRpcGasUsed");
+  const Options options = SDKTestSuite::getOptionsForTest(path);
+  Blockchain blockchain(options, path);
+  stmInitChain(blockchain, options, 10, 1'000);
+  brbFund(blockchain.state());
+  // Exactly-at-budget declared limits: two transfers of 15,000,000 gas each.
+  std::vector<Bytes> rawTxs{
+    brbRaw(a, options, 0, 15'000'000, 1),
+    brbRaw(a, options, 1, 15'000'000, 1),
+    Bytes(32, 0x42),
+  };
+  std::unique_ptr<CometBlock> block = std::make_unique<CometBlock>();
+  brbCometBlock(*block, rawTxs, 11);
+  Bytes appHash;
+  std::vector<CometExecTxResult> txResults;
+  std::vector<CometValidatorUpdate> validatorUpdates;
+  REQUIRE_NOTHROW(
+    blockchain.incomingBlock(std::move(block), appHash, txResults, validatorUpdates)
+  );
+
+  // One ABCI result per included transaction plus the trailing randomness marker.
+  REQUIRE(txResults.size() == rawTxs.size());
+  uint64_t accountedGas = 0;
+  for (size_t i = 0; i + 1 < txResults.size(); ++i) {
+    REQUIRE(txResults[i].gasUsed >= 0);
+    accountedGas += static_cast<uint64_t>(txResults[i].gasUsed);
+  }
+  REQUIRE(accountedGas > 0);
+  REQUIRE(accountedGas <= brbBudget);
+
+  const json blockJson = blockchain.eth_getBlockByNumber(
+    json{{"params", json::array({"0xb", false})}}
+  );
+  const std::string expectedLimit =
+    Hex::fromBytes(Utils::uintToBytes(uint64_t(brbBudget)), true).forRPC();
+  const std::string expectedUsed =
+    Hex::fromBytes(Utils::uintToBytes(accountedGas), true).forRPC();
+  CHECK(blockJson["gasLimit"] == expectedLimit);
+  // The published gasUsed is the checked sum of the accounted per-transaction execution
+  // gas reported through ABCI, never the historical hardcoded 1,000,000,000 sentinel.
+  CHECK(blockJson["gasUsed"] == expectedUsed);
+  CHECK(blockJson["gasUsed"] !=
+        Hex::fromBytes(Utils::uintToBytes(uint64_t(1'000'000'000)), true).forRPC());
+  // Independent numeric invariant on the same RPC block object: gasUsed <= gasLimit.
+  const auto parseQuantity = [](const json& q) -> uint64_t {
+    return std::stoull(q.get<std::string>(), nullptr, 16);
+  };
+  CHECK(parseQuantity(blockJson["gasUsed"]) <= parseQuantity(blockJson["gasLimit"]));
+}
+
