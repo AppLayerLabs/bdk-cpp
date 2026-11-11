@@ -58,6 +58,7 @@ See the LICENSE.txt file in the project root for more information.
 #include <map>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -294,9 +295,9 @@ TEST_CASE(
     Blockchain blockchain(options, path);
     State& state = blockchain.state();
     state.initChain(0, 0, rvsiSet({0}));
-    const Address proposer = Address(Comet::getCometAddressFromPubKey(rvsiPubKey(0)));
+    Address proposer = Address(Comet::getCometAddressFromPubKey(rvsiPubKey(0)));
     FinalizedBlock block(
-      proposer, Hash(), Hash(), 1'000'000ULL, 1,
+      std::move(proposer), Hash(), Hash(), 1'000'000ULL, 1,
       std::vector<std::shared_ptr<TxBlock>>(), Hash(), Hash()
     );
     std::vector<bool> succeeded;
