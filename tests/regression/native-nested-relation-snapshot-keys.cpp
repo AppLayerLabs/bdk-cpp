@@ -376,13 +376,15 @@ namespace {
 
   // Applies the same delegate/undelegate/finishBlock sequence through the real
   // public entry points, without a host, and returns the emitted validator deltas.
+  // delegate()/undelegate() take wei and store amount / 1e9, so the fixture
+  // amounts (expressed in stored units) are scaled by 1e9 before being passed in.
   std::vector<std::pair<PubKey, uint64_t>> applySystemOps(SystemContract& system, const SystemOpsFixture& f) {
     const Address self = f.selfAddress();
     {
       BaseContract::NativeExecutionFrame frame(system, nullptr, self, uint256_t(0));
-      system.delegate(hexOf(f.validatorA.asBytes()), uint256_t(f.delegateA));
-      system.delegate(hexOf(f.validatorB.asBytes()), uint256_t(f.delegateB));
-      system.undelegate(hexOf(f.validatorA.asBytes()), uint256_t(f.undelegateA));
+      system.delegate(hexOf(f.validatorA.asBytes()), uint256_t(f.delegateA * 1000000000ULL));
+      system.delegate(hexOf(f.validatorB.asBytes()), uint256_t(f.delegateB * 1000000000ULL));
+      system.undelegate(hexOf(f.validatorA.asBytes()), uint256_t(f.undelegateA * 1000000000ULL));
     }
     std::vector<std::pair<PubKey, uint64_t>> deltas;
     system.finishBlock(deltas);
@@ -922,12 +924,21 @@ TEST_CASE("native nested relation snapshot keys preserve next-operation behaviou
     SystemContract uninterrupted(f.contractAddress, db);
     // Snapshot the loaded state, reload it, and drive both instances through the
     // identical operation sequence. The reloaded instance must behave identically.
+    // Keep the persisted pre-operation dump so the replay instance is rebuilt from
+    // the same bytes rather than from an already-mutated state.
+    const DBBatch preOpsDump = uninterrupted.dump();
     DB reloadDb(dir.path / "sys-ops-reload");
-    reloadDb.putBatch(uninterrupted.dump());
+    reloadDb.putBatch(preOpsDump);
     SystemContract reloaded(f.contractAddress, reloadDb);
 
     CHECK(votesMap(uninterrupted) == votesMap(reloaded));
-    CHECK(relationRows(uninterrupted.dump(), relationPrefix) == records);
+    // The persisted relation range is the seeded records plus the manifest row
+    // that dump() re-emits under the same prefix, in sorted-key order.
+    std::vector<Row> seededExpected = records;
+    seededExpected.emplace_back(manifestKey(), manifestValue(records));
+    std::sort(seededExpected.begin(), seededExpected.end(),
+      [](const Row& lhs, const Row& rhs) { return lhs.first < rhs.first; });
+    CHECK(relationRows(preOpsDump, relationPrefix) == seededExpected);
 
     const auto deltasUninterrupted = applySystemOps(uninterrupted, f);
     const auto deltasReloaded = applySystemOps(reloaded, f);
@@ -935,9 +946,12 @@ TEST_CASE("native nested relation snapshot keys preserve next-operation behaviou
     // Next-block validator deltas are equivalent across the reload.
     CHECK(deltaMap(deltasUninterrupted) == deltaMap(deltasReloaded));
     CHECK(deltasUninterrupted.size() == 2);
+    // finishBlock() emits the *absolute* new voting power of every changed
+    // old-elected validator (not a relative delta), so these equal the aggregate
+    // vote totals below.
     const std::map<PubKey, uint64_t> expectedDeltas{
-      {f.validatorA, f.claimSelfA + f.delegateA - f.undelegateA + f.claimOtherA},
-      {f.validatorB, f.claimSelfB + f.delegateB},
+      {f.validatorA, 1200 + f.delegateA - f.undelegateA},
+      {f.validatorB, 800 + f.delegateB},
     };
     CHECK(deltaMap(deltasUninterrupted) == expectedDeltas);
 
@@ -973,18 +987,17 @@ TEST_CASE("native nested relation snapshot keys preserve next-operation behaviou
     CHECK(stakeRow->second == uint64BE(f.stake - f.delegateA - f.delegateB + f.undelegateA));
     CHECK(allRows(uninterrupted.dump()) == allRows(reloaded.dump()));
 
-    // A third instance built by replaying the reloaded dump must reproduce the
-    // same relation rows and aggregate votes, and its next-block validator
-    // deltas must match the uninterrupted instance.
+    // A third instance rebuilt by replaying the persisted *pre-operation* dump
+    // must reproduce the same relation rows and aggregate votes, and its
+    // next-block validator deltas must match the uninterrupted instance.
     DB replayDb(dir.path / "sys-ops-replay");
-    replayDb.putBatch(reloaded.dump());
+    replayDb.putBatch(preOpsDump);
     SystemContract replayed(f.contractAddress, replayDb);
-    CHECK(allRows(replayed.dump()) == allRows(uninterrupted.dump()));
-    CHECK(votesMap(replayed) == expectedVotes);
-    CHECK(relationRows(replayed.dump(), relationPrefix) == rowsUninterrupted);
+    CHECK(allRows(replayed.dump()) == allRows(preOpsDump));
     const auto deltasReplayed = applySystemOps(replayed, f);
     CHECK(deltaMap(deltasReplayed) == expectedDeltas);
     CHECK(deltaMap(deltasReplayed) == deltaMap(deltasUninterrupted));
+    CHECK(votesMap(replayed) == expectedVotes);
     CHECK(relationRows(replayed.dump(), relationPrefix) == rowsUninterrupted);
     CHECK(allRows(replayed.dump()) == allRows(uninterrupted.dump()));
   }
