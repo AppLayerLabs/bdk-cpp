@@ -7,19 +7,100 @@ See the LICENSE.txt file in the project root for more information.
 
 #include "erc20wrapper.h"
 
+#include <algorithm>
+#include <set>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+#include "../../utils/strconv.h"
+#include "../../utils/uintconv.h"
+
+namespace {
+  // Canonical, versioned encoding of the tokensAndBalances_ nested relation.
+  // A record key is "v1_" + token (20) + user (20); a record value is the
+  // fixed-width 32-byte big-endian claim. One manifest row carries the record
+  // count (8-byte big-endian) followed by the digest of every sorted record.
+  constexpr std::string_view RELATION_MANIFEST_KEY = "v1_manifest_";
+  constexpr size_t RELATION_RECORD_KEY_WIDTH = 43;  // 3 + 20 + 20
+  constexpr size_t RELATION_RECORD_VALUE_WIDTH = 32;
+  constexpr size_t RELATION_MANIFEST_VALUE_WIDTH = 40;  // 8 + 32
+
+  bool isManifestRelationKey(const Bytes& key) {
+    return key.size() == RELATION_MANIFEST_KEY.size()
+      && std::equal(key.cbegin(), key.cend(), RELATION_MANIFEST_KEY.cbegin());
+  }
+
+  Hash relationDigest(std::vector<std::pair<Bytes, Bytes>> records) {
+    std::sort(records.begin(), records.end(),
+      [](const auto& lhs, const auto& rhs) { return lhs.first < rhs.first; });
+    Bytes buffer;
+    for (const auto& record : records) {
+      buffer.insert(buffer.end(), record.first.cbegin(), record.first.cend());
+      buffer.insert(buffer.end(), record.second.cbegin(), record.second.cend());
+    }
+    return Utils::sha3(View<Bytes>(buffer));
+  }
+
+  Bytes relationManifestValue(const std::vector<std::pair<Bytes, Bytes>>& records) {
+    Bytes value;
+    Utils::appendBytes(value, UintConv::uint64ToBytes(static_cast<uint64_t>(records.size())));
+    Utils::appendBytes(value, relationDigest(records).asBytes());
+    return value;
+  }
+}
+
 ERC20Wrapper::ERC20Wrapper(const Address& contractAddress, const DB& db
 ) : DynamicContract(contractAddress, db), tokensAndBalances_(this)
 {
-  for (const auto& dbEntry : db.getBatch(this->getNewPrefix("tokensAndBalances_"))) {
-    View<Bytes> valueView(dbEntry.value);
-    const Address token(dbEntry.key);
-    const Address user(valueView.subspan(0, 20));
+  const Bytes relationPrefix = this->getNewPrefix("tokensAndBalances_");
+  std::vector<std::pair<Bytes, Bytes>> records;
+  std::set<Bytes> seenKeys;
+  bool hasManifest = false;
+  Bytes manifestValue;
+  for (const auto& dbEntry : db.getBatch(relationPrefix)) {
+    const Bytes key(dbEntry.key.cbegin(), dbEntry.key.cend());
+    const Bytes value(dbEntry.value.cbegin(), dbEntry.value.cend());
+    if (isManifestRelationKey(key)) {
+      if (hasManifest) throw DynamicException("ERC20Wrapper: Duplicate tokensAndBalances_ manifest");
+      hasManifest = true;
+      manifestValue = value;
+      continue;
+    }
+    if (key.size() >= 3 && key[0] == 'v' && key[1] >= '0' && key[1] <= '9' && key[2] == '_') {
+      if (key[1] != '1') throw DynamicException("ERC20Wrapper: Unsupported tokensAndBalances_ record version");
+      if (key.size() != RELATION_RECORD_KEY_WIDTH)
+        throw DynamicException("ERC20Wrapper: Malformed tokensAndBalances_ record key width");
+      if (value.size() != RELATION_RECORD_VALUE_WIDTH)
+        throw DynamicException("ERC20Wrapper: Malformed tokensAndBalances_ record value width");
+      if (!seenKeys.insert(key).second)
+        throw DynamicException("ERC20Wrapper: Duplicate tokensAndBalances_ record");
+      records.emplace_back(key, value);
+      continue;
+    }
+    throw DynamicException("ERC20Wrapper: Legacy or malformed tokensAndBalances_ record");
+  }
+  if (!hasManifest) throw DynamicException("ERC20Wrapper: Missing tokensAndBalances_ manifest");
+  if (manifestValue.size() != RELATION_MANIFEST_VALUE_WIDTH)
+    throw DynamicException("ERC20Wrapper: Malformed tokensAndBalances_ manifest width");
+  const uint64_t recordCount = Utils::fromBigEndian<uint64_t>(View<Bytes>(manifestValue).subspan(0, 8));
+  if (recordCount != static_cast<uint64_t>(records.size()))
+    throw DynamicException("ERC20Wrapper: tokensAndBalances_ manifest count mismatch");
+  const Bytes digest = relationDigest(records).asBytes();
+  if (!std::equal(digest.cbegin(), digest.cend(), manifestValue.cbegin() + 8))
+    throw DynamicException("ERC20Wrapper: tokensAndBalances_ manifest digest mismatch");
+
+  for (const auto& record : records) {
+    const View<Bytes> recordKey(record.first);
+    const Address token(recordKey.subspan(3, 20));
+    const Address user(recordKey.subspan(23, 20));
+    const uint256_t claim = Utils::fromBigEndian<uint256_t>(View<Bytes>(record.second));
     // Build the complete per-token map locally and write it back through the
     // journaled outer map instead of mutating the nested map in place.
     const auto claims = this->tokensAndBalances_.get();
     boost::unordered_flat_map<Address, uint256_t, SafeHash> userClaims;
     if (auto it = claims.find(token); it != claims.end()) userClaims = it->second;
-    userClaims.insert_or_assign(user, Utils::fromBigEndian<uint256_t>(valueView.subspan(20)));
+    userClaims.insert_or_assign(user, claim);
     this->tokensAndBalances_.insert_or_assign(token, std::move(userClaims));
   }
 
@@ -125,13 +206,22 @@ void ERC20Wrapper::registerContractFunctions() {
 
 DBBatch ERC20Wrapper::dump() const {
   DBBatch dbBatch = BaseContract::dump();
+  const Bytes relationPrefix = this->getNewPrefix("tokensAndBalances_");
+  std::vector<std::pair<Bytes, Bytes>> records;
   for (auto i = tokensAndBalances_.cbegin(); i != tokensAndBalances_.cend(); ++i) {
     for (auto j = i->second.cbegin(); j != i->second.cend(); ++j) {
-      const auto& key = i->first;
-      Bytes value = j->first.asBytes();
-      Utils::appendBytes(value, Utils::uintToBytes(j->second));
-      dbBatch.push_back(key, value, this->getNewPrefix("tokensAndBalances_"));
+      Bytes key;
+      key.reserve(RELATION_RECORD_KEY_WIDTH);
+      Utils::appendBytes(key, Bytes{'v', '1', '_'});
+      Utils::appendBytes(key, i->first.asBytes());
+      Utils::appendBytes(key, j->first.asBytes());
+      Bytes value;
+      Utils::appendBytes(value, UintConv::uint256ToBytes(j->second));
+      dbBatch.push_back(key, value, relationPrefix);
+      records.emplace_back(std::move(key), std::move(value));
     }
   }
+  dbBatch.push_back(Bytes(RELATION_MANIFEST_KEY.cbegin(), RELATION_MANIFEST_KEY.cend()),
+    relationManifestValue(records), relationPrefix);
   return dbBatch;
 }

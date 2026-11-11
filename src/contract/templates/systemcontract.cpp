@@ -9,8 +9,47 @@ See the LICENSE.txt file in the project root for more information.
 
 #include "../../utils/strconv.h"
 
+#include <algorithm>
 #include <set>
+#include <string_view>
 #include <utility>
+#include <vector>
+
+namespace {
+  // Canonical, versioned encoding of the delegations_ nested relation.
+  // A record key is "v1_" + delegator (20) + validator (33); a record value is
+  // the fixed-width 8-byte big-endian vote count. One manifest row carries the
+  // record count (8-byte big-endian) followed by the digest of every sorted
+  // record. The composite key keeps distinct (delegator, validator) pairs from
+  // collapsing into a single row on disk.
+  constexpr std::string_view RELATION_MANIFEST_KEY = "v1_manifest_";
+  constexpr size_t RELATION_RECORD_KEY_WIDTH = 56;  // 3 + 20 + 33
+  constexpr size_t RELATION_RECORD_VALUE_WIDTH = 8;
+  constexpr size_t RELATION_MANIFEST_VALUE_WIDTH = 40;  // 8 + 32
+
+  bool isManifestRelationKey(const Bytes& key) {
+    return key.size() == RELATION_MANIFEST_KEY.size()
+      && std::equal(key.cbegin(), key.cend(), RELATION_MANIFEST_KEY.cbegin());
+  }
+
+  Hash relationDigest(std::vector<std::pair<Bytes, Bytes>> records) {
+    std::sort(records.begin(), records.end(),
+      [](const auto& lhs, const auto& rhs) { return lhs.first < rhs.first; });
+    Bytes buffer;
+    for (const auto& record : records) {
+      buffer.insert(buffer.end(), record.first.cbegin(), record.first.cend());
+      buffer.insert(buffer.end(), record.second.cbegin(), record.second.cend());
+    }
+    return Utils::sha3(View<Bytes>(buffer));
+  }
+
+  Bytes relationManifestValue(const std::vector<std::pair<Bytes, Bytes>>& records) {
+    Bytes value;
+    Utils::appendBytes(value, UintConv::uint64ToBytes(static_cast<uint64_t>(records.size())));
+    Utils::appendBytes(value, relationDigest(records).asBytes());
+    return value;
+  }
+}
 
 // REVIEW: Should we make a PubKey an actual ABI type instead? (that is, a
 // type that can be used as a parameter type for registerd CPP contract methods)
@@ -95,9 +134,55 @@ SystemContract::SystemContract(
     this->stakes_[Address(dbEntry.key)] = Utils::fromBigEndian<uint64_t>(dbEntry.value);
   }
   this->stakes_.commit();
-  for (const auto& dbEntry : db.getBatch(this->getNewPrefix("delegations_"))) {
-    View<Bytes> valueView(dbEntry.value);
-    this->delegations_[Address(dbEntry.key)][PubKey(valueView.subspan(0, 33))] = Utils::fromBigEndian<uint64_t>(valueView.subspan(33));
+  const Bytes relationPrefix = this->getNewPrefix("delegations_");
+  std::vector<std::pair<Bytes, Bytes>> relationRecords;
+  std::set<Bytes> seenRelationKeys;
+  bool hasManifest = false;
+  Bytes manifestValue;
+  for (const auto& dbEntry : db.getBatch(relationPrefix)) {
+    const Bytes key(dbEntry.key.cbegin(), dbEntry.key.cend());
+    const Bytes value(dbEntry.value.cbegin(), dbEntry.value.cend());
+    if (isManifestRelationKey(key)) {
+      if (hasManifest) throw DynamicException("SystemContract: Duplicate delegations_ manifest");
+      hasManifest = true;
+      manifestValue = value;
+      continue;
+    }
+    if (key.size() >= 3 && key[0] == 'v' && key[1] >= '0' && key[1] <= '9' && key[2] == '_') {
+      if (key[1] != '1') throw DynamicException("SystemContract: Unsupported delegations_ record version");
+      if (key.size() != RELATION_RECORD_KEY_WIDTH)
+        throw DynamicException("SystemContract: Malformed delegations_ record key width");
+      if (value.size() != RELATION_RECORD_VALUE_WIDTH)
+        throw DynamicException("SystemContract: Malformed delegations_ record value width");
+      if (!seenRelationKeys.insert(key).second)
+        throw DynamicException("SystemContract: Duplicate delegations_ record");
+      relationRecords.emplace_back(key, value);
+      continue;
+    }
+    throw DynamicException("SystemContract: Legacy or malformed delegations_ record");
+  }
+  if (!hasManifest) throw DynamicException("SystemContract: Missing delegations_ manifest");
+  if (manifestValue.size() != RELATION_MANIFEST_VALUE_WIDTH)
+    throw DynamicException("SystemContract: Malformed delegations_ manifest width");
+  const uint64_t recordCount = Utils::fromBigEndian<uint64_t>(View<Bytes>(manifestValue).subspan(0, 8));
+  if (recordCount != static_cast<uint64_t>(relationRecords.size()))
+    throw DynamicException("SystemContract: delegations_ manifest count mismatch");
+  const Bytes digest = relationDigest(relationRecords).asBytes();
+  if (!std::equal(digest.cbegin(), digest.cend(), manifestValue.cbegin() + 8))
+    throw DynamicException("SystemContract: delegations_ manifest digest mismatch");
+
+  for (const auto& record : relationRecords) {
+    const View<Bytes> recordKey(record.first);
+    const Address delegator(recordKey.subspan(3, 20));
+    const PubKey validator(recordKey.subspan(23, 33));
+    const uint64_t votes = Utils::fromBigEndian<uint64_t>(View<Bytes>(record.second));
+    // Build the complete per-delegator map locally and write it back through the
+    // journaled outer map instead of mutating the nested map in place.
+    const auto delegations = this->delegations_.get();
+    boost::unordered_flat_map<PubKey, uint64_t, SafeHash> validatorVotes;
+    if (auto it = delegations.find(delegator); it != delegations.end()) validatorVotes = it->second;
+    validatorVotes.insert_or_assign(validator, votes);
+    this->delegations_.insert_or_assign(delegator, std::move(validatorVotes));
   }
   this->delegations_.commit();
   for (const auto& dbEntry : db.getBatch(this->getNewPrefix("validators_"))) {
@@ -597,14 +682,23 @@ DBBatch SystemContract::dump() const {
   for (auto it = this->stakes_.cbegin(); it != this->stakes_.cend(); ++it) {
     batch.push_back(it->first.asBytes(), UintConv::uint64ToBytes(it->second), this->getNewPrefix("stakes_"));
   }
+  const Bytes relationPrefix = this->getNewPrefix("delegations_");
+  std::vector<std::pair<Bytes, Bytes>> relationRecords;
   for (auto it = this->delegations_.cbegin(); it != this->delegations_.cend(); ++it) {
     for (auto it2 = it->second.cbegin(); it2 != it->second.cend(); ++it2) {
-      const auto& key = it->first; // Address (delegator)
-      Bytes value = it2->first.asBytes(); // PubKey (validator) = 33 bytes
+      Bytes key;
+      key.reserve(RELATION_RECORD_KEY_WIDTH);
+      Utils::appendBytes(key, Bytes{'v', '1', '_'});
+      Utils::appendBytes(key, it->first.asBytes());  // Address (delegator) = 20 bytes
+      Utils::appendBytes(key, it2->first.asBytes()); // PubKey (validator) = 33 bytes
+      Bytes value;
       Utils::appendBytes(value, UintConv::uint64ToBytes(it2->second)); // uint64_t (votes) = 8 bytes
-      batch.push_back(key, value, this->getNewPrefix("delegations_"));
+      batch.push_back(key, value, relationPrefix);
+      relationRecords.emplace_back(std::move(key), std::move(value));
     }
   }
+  batch.push_back(Bytes(RELATION_MANIFEST_KEY.cbegin(), RELATION_MANIFEST_KEY.cend()),
+    relationManifestValue(relationRecords), relationPrefix);
   for (uint32_t i = 0; i < this->validators_.size(); ++i) {
     batch.push_back(UintConv::uint32ToBytes(i), this->validators_[i].asBytes(), this->getNewPrefix("validators_"));
   }

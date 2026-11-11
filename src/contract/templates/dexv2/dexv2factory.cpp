@@ -11,6 +11,47 @@ See the LICENSE.txt file in the project root for more information.
 #include "../../../utils/uintconv.h"
 #include "../../../utils/strconv.h"
 
+#include <algorithm>
+#include <set>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+namespace {
+  // Canonical, versioned encoding of the getPair_ nested relation.
+  // A record key is "v1_" + tokenA (20) + tokenB (20); a record value is the
+  // fixed-width 20-byte pair address. One manifest row carries the record count
+  // (8-byte big-endian) followed by the digest of every sorted record. Both
+  // directions of a pair are stored, so each direction keeps its own row.
+  constexpr std::string_view RELATION_MANIFEST_KEY = "v1_manifest_";
+  constexpr size_t RELATION_RECORD_KEY_WIDTH = 43;  // 3 + 20 + 20
+  constexpr size_t RELATION_RECORD_VALUE_WIDTH = 20;
+  constexpr size_t RELATION_MANIFEST_VALUE_WIDTH = 40;  // 8 + 32
+
+  bool isManifestRelationKey(const Bytes& key) {
+    return key.size() == RELATION_MANIFEST_KEY.size()
+      && std::equal(key.cbegin(), key.cend(), RELATION_MANIFEST_KEY.cbegin());
+  }
+
+  Hash relationDigest(std::vector<std::pair<Bytes, Bytes>> records) {
+    std::sort(records.begin(), records.end(),
+      [](const auto& lhs, const auto& rhs) { return lhs.first < rhs.first; });
+    Bytes buffer;
+    for (const auto& record : records) {
+      buffer.insert(buffer.end(), record.first.cbegin(), record.first.cend());
+      buffer.insert(buffer.end(), record.second.cbegin(), record.second.cend());
+    }
+    return Utils::sha3(View<Bytes>(buffer));
+  }
+
+  Bytes relationManifestValue(const std::vector<std::pair<Bytes, Bytes>>& records) {
+    Bytes value;
+    Utils::appendBytes(value, UintConv::uint64ToBytes(static_cast<uint64_t>(records.size())));
+    Utils::appendBytes(value, relationDigest(records).asBytes());
+    return value;
+  }
+}
+
 DEXV2Factory::DEXV2Factory(const Address &address, const DB& db
 ) : DynamicContract(address, db), feeTo_(this), feeToSetter_(this),
   allPairs_(this), getPair_(this)
@@ -20,9 +61,55 @@ DEXV2Factory::DEXV2Factory(const Address &address, const DB& db
   for (const auto& dbEntry : db.getBatch(this->getNewPrefix("allPairs_"))) {
     this->allPairs_.push_back(Address(dbEntry.value));
   }
-  for (const auto& dbEntry : db.getBatch(this->getNewPrefix("getPair_"))) {
-    View<Bytes> valueView(dbEntry.value);
-    this->getPair_[Address(dbEntry.key)][Address(valueView.subspan(0, 20))] = Address(valueView.subspan(20));
+  const Bytes relationPrefix = this->getNewPrefix("getPair_");
+  std::vector<std::pair<Bytes, Bytes>> relationRecords;
+  std::set<Bytes> seenRelationKeys;
+  bool hasManifest = false;
+  Bytes manifestValue;
+  for (const auto& dbEntry : db.getBatch(relationPrefix)) {
+    const Bytes key(dbEntry.key.cbegin(), dbEntry.key.cend());
+    const Bytes value(dbEntry.value.cbegin(), dbEntry.value.cend());
+    if (isManifestRelationKey(key)) {
+      if (hasManifest) throw DynamicException("DEXV2Factory: Duplicate getPair_ manifest");
+      hasManifest = true;
+      manifestValue = value;
+      continue;
+    }
+    if (key.size() >= 3 && key[0] == 'v' && key[1] >= '0' && key[1] <= '9' && key[2] == '_') {
+      if (key[1] != '1') throw DynamicException("DEXV2Factory: Unsupported getPair_ record version");
+      if (key.size() != RELATION_RECORD_KEY_WIDTH)
+        throw DynamicException("DEXV2Factory: Malformed getPair_ record key width");
+      if (value.size() != RELATION_RECORD_VALUE_WIDTH)
+        throw DynamicException("DEXV2Factory: Malformed getPair_ record value width");
+      if (!seenRelationKeys.insert(key).second)
+        throw DynamicException("DEXV2Factory: Duplicate getPair_ record");
+      relationRecords.emplace_back(key, value);
+      continue;
+    }
+    throw DynamicException("DEXV2Factory: Legacy or malformed getPair_ record");
+  }
+  if (!hasManifest) throw DynamicException("DEXV2Factory: Missing getPair_ manifest");
+  if (manifestValue.size() != RELATION_MANIFEST_VALUE_WIDTH)
+    throw DynamicException("DEXV2Factory: Malformed getPair_ manifest width");
+  const uint64_t recordCount = Utils::fromBigEndian<uint64_t>(View<Bytes>(manifestValue).subspan(0, 8));
+  if (recordCount != static_cast<uint64_t>(relationRecords.size()))
+    throw DynamicException("DEXV2Factory: getPair_ manifest count mismatch");
+  const Bytes digest = relationDigest(relationRecords).asBytes();
+  if (!std::equal(digest.cbegin(), digest.cend(), manifestValue.cbegin() + 8))
+    throw DynamicException("DEXV2Factory: getPair_ manifest digest mismatch");
+
+  for (const auto& record : relationRecords) {
+    const View<Bytes> recordKey(record.first);
+    const Address tokenA(recordKey.subspan(3, 20));
+    const Address tokenB(recordKey.subspan(23, 20));
+    const Address pair(View<Bytes>(record.second));
+    // Build the complete per-token map locally and write it back through the
+    // journaled outer map instead of mutating the nested map in place.
+    const auto pairs = this->getPair_.get();
+    boost::unordered_flat_map<Address, Address, SafeHash> tokenPairs;
+    if (auto it = pairs.find(tokenA); it != pairs.end()) tokenPairs = it->second;
+    tokenPairs.insert_or_assign(tokenB, pair);
+    this->getPair_.insert_or_assign(tokenA, std::move(tokenPairs));
   }
 
   this->feeTo_.commit();
@@ -141,14 +228,22 @@ DBBatch DEXV2Factory::dump() const {
     i++;
   }
 
+  const Bytes relationPrefix = this->getNewPrefix("getPair_");
+  std::vector<std::pair<Bytes, Bytes>> relationRecords;
   for (auto tokenA = this->getPair_.cbegin(); tokenA != this->getPair_.cend(); tokenA++) {
     for (auto tokenB = tokenA->second.cbegin(); tokenB != tokenA->second.cend(); tokenB++) {
-      const auto& key = tokenA->first;
-      Bytes value = tokenB->first.asBytes();
-      Utils::appendBytes(value, tokenB->second.asBytes());
-      dbBatch.push_back(key, value, this->getNewPrefix("getPair_"));
+      Bytes key;
+      key.reserve(RELATION_RECORD_KEY_WIDTH);
+      Utils::appendBytes(key, Bytes{'v', '1', '_'});
+      Utils::appendBytes(key, tokenA->first.asBytes());
+      Utils::appendBytes(key, tokenB->first.asBytes());
+      Bytes value = tokenB->second.asBytes();
+      dbBatch.push_back(key, value, relationPrefix);
+      relationRecords.emplace_back(std::move(key), std::move(value));
     }
   }
+  dbBatch.push_back(Bytes(RELATION_MANIFEST_KEY.cbegin(), RELATION_MANIFEST_KEY.cend()),
+    relationManifestValue(relationRecords), relationPrefix);
 
   return dbBatch;
 }
