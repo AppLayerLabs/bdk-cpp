@@ -343,18 +343,27 @@ namespace {
     uint64_t claimSelfA = 500;
     uint64_t claimSelfB = 700;
     uint64_t claimOtherA = 900;
+    // Genesis-style zero self-delegation marker for validatorB. The product
+    // delegate() guard only permits a third party to delegate to a validator key
+    // that already has a (delegation, possibly zero-valued) entry addressed from
+    // that validator's own address; without this marker the "delegate to
+    // validatorB from validatorA's address" next operation is rejected as an
+    // unregistered validator before any snapshot/reload equivalence is observed.
+    uint64_t claimValidatorBSelf = 0;
     uint64_t stake = 1000;
     uint64_t delegateA = 100;
     uint64_t delegateB = 250;
     uint64_t undelegateA = 40;
 
     Address selfAddress() const { return Secp256k1::toAddress(validatorA); }
+    Address selfBAddress() const { return Secp256k1::toAddress(validatorB); }
   };
 
   std::vector<Row> systemOpsRecords(const SystemOpsFixture& f) {
     const Address self = f.selfAddress();
     return {
       {compositeKey(f.otherDelegator.asBytes(), f.validatorA.asBytes()), uint64BE(f.claimOtherA)},
+      {compositeKey(f.selfBAddress().asBytes(), f.validatorB.asBytes()), uint64BE(f.claimValidatorBSelf)},
       {compositeKey(self.asBytes(), f.validatorB.asBytes()), uint64BE(f.claimSelfB)},
       {compositeKey(self.asBytes(), f.validatorA.asBytes()), uint64BE(f.claimSelfA)},
     };
@@ -977,6 +986,17 @@ TEST_CASE("native nested relation snapshot keys preserve next-operation behaviou
     CHECK(selfA->second == uint64BE(f.claimSelfA + f.delegateA - f.undelegateA));
     CHECK(selfB->second == uint64BE(f.claimSelfB + f.delegateB));
     CHECK(otherA->second == uint64BE(f.claimOtherA));
+    // The zero-valued genesis self-delegation marker for validatorB is a real
+    // logical relation, not an absent entry: it must survive the reload unchanged
+    // and must not collide with the distinct (self, validatorB) claim row.
+    const Row* markerB = findRow(rowsUninterrupted,
+      compositeKey(f.selfBAddress().asBytes(), f.validatorB.asBytes()));
+    REQUIRE(markerB != nullptr);
+    CHECK(markerB->second == uint64BE(f.claimValidatorBSelf));
+    const Row* reloadedMarkerB = findRow(rowsReloaded,
+      compositeKey(f.selfBAddress().asBytes(), f.validatorB.asBytes()));
+    REQUIRE(reloadedMarkerB != nullptr);
+    CHECK(reloadedMarkerB->second == uint64BE(f.claimValidatorBSelf));
     CHECK(rowsUninterrupted.size() == records.size() + 1);
 
     // The liquid stake debit is identical after reload too.
