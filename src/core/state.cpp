@@ -9,6 +9,7 @@ See the LICENSE.txt file in the project root for more information.
 
 #include <algorithm>
 #include <limits>
+#include <set>
 
 #include "state.h"
 #include "blockchain.h"
@@ -373,8 +374,8 @@ void State::saveSnapshot(const std::string& where) {
     const uint64_t& height = validatorSets_[i].getHeight();
     Bytes serializedValidatorSet;
     for (int j = 0; j < validators.size(); ++j) {
-      Utils::appendBytes(serializedValidatorSet, validators[i].publicKey);
-      Utils::appendBytes(serializedValidatorSet, IntConv::int64ToBytes(validators[i].power));
+      Utils::appendBytes(serializedValidatorSet, validators[j].publicKey);
+      Utils::appendBytes(serializedValidatorSet, IntConv::int64ToBytes(validators[j].power));
     }
     validatorBatch->push_back(
       UintConv::uint64ToBytes(height),
@@ -606,11 +607,18 @@ void State::loadSnapshot(
     }
     int validatorCount = validatorSetBytes.size() / 41;
     std::vector<CometValidatorUpdate> validators;
+    std::set<Bytes> seenValidatorPubKeys;
     for (int i = 0; i < validatorCount; ++i) {
       int offset = 41 * i;
       Bytes validator(validatorSetBytes.begin() + offset, validatorSetBytes.begin() + offset + 33);
       Bytes votesBytes(validatorSetBytes.begin() + offset + 33, validatorSetBytes.begin() + offset + 41);
       int64_t votes = IntConv::bytesToInt64(votesBytes);
+      // A validator identity must be unique within one set: duplicate public keys would
+      // silently overwrite each other in ValidatorSet's address map, so reject the record
+      // instead of sorting or deduplicating it.
+      if (!seenValidatorPubKeys.insert(validator).second) {
+        throw DynamicException("Read corrupt snapshot; a validator set contains a duplicate validator identity.");
+      }
       validators.push_back(
         CometValidatorUpdate{
           validator,
