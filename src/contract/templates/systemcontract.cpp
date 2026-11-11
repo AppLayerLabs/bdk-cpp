@@ -210,12 +210,29 @@ void SystemContract::unstake(const uint256_t& amount) {
   if (stakes_[caller] < amount64) {
     throw DynamicException("Insufficient balance");
   }
+  const uint256_t amount256 = decodeAmount(amount64);
+  // Checks/effects/interactions: debit the stake ledger before the external
+  // native delivery. The delivery is synchronous and an EVM-contract caller can
+  // reenter unstake from its value-receiving fallback, so the debit must already
+  // be applied: a nested frame can then only spend the remaining stake, it
+  // cannot erase the key this frame has debited, and this frame never touches
+  // the map again after the external call (no operator[] re-insert/underflow).
+  // The delivery is still measured: a rejecting or out-of-gas receiver throws
+  // out of sendTokens, and a receiver that accepts the call but forwards or
+  // swallows the value leaves the measured balance short and throws here.
+  // Either way the enclosing frame reverts the stake debit together with every
+  // other effect of the transaction, and the prior balance check above
+  // still bounds the amount.
+  const uint256_t balanceBefore = this->getBalance(caller);
   stakes_[caller] -= amount64;
   if (stakes_[caller] == 0) {
     stakes_.erase(caller);
   }
-  const uint256_t amount256 = decodeAmount(amount64);
   this->sendTokens(caller, amount256);
+  const uint256_t balanceAfter = this->getBalance(caller);
+  if (balanceAfter < balanceBefore || balanceAfter - balanceBefore != amount256) {
+    throw DynamicException("SystemContract::unstake: SHORT_PAYOUT");
+  }
 }
 
 void SystemContract::delegate(const std::string& validatorPubKey, const uint256_t& amount) {

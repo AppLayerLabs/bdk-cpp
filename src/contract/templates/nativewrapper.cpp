@@ -49,7 +49,21 @@ void NativeWrapper::deposit() {
 }
 
 void NativeWrapper::withdraw(const uint256_t &value) {
-  this->burnValue_(this->getCaller(), value);
-  this->sendTokens(this->getCaller(), value);
+  // Checks/effects/interactions: deliver the native value and measure that the
+  // caller was actually credited before committing the burn. A rejecting or
+  // out-of-gas receiver throws out of sendTokens; a receiver that accepts the
+  // call but forwards or swallows the value leaves the measured balance short
+  // and throws here. Either way the burn is never committed for a failed
+  // delivery, and the enclosing frame reverts every effect of the transaction.
+  // The burn still enforces the caller's balance, and a nested
+  // withdrawal that would over-burn aborts the whole transaction.
+  const Address caller = this->getCaller();
+  const uint256_t balanceBefore = this->getBalance(caller);
+  this->sendTokens(caller, value);
+  const uint256_t balanceAfter = this->getBalance(caller);
+  if (balanceAfter < balanceBefore || balanceAfter - balanceBefore != value) {
+    throw DynamicException("NativeWrapper::withdraw: SHORT_PAYOUT");
+  }
+  this->burnValue_(caller, value);
 }
 

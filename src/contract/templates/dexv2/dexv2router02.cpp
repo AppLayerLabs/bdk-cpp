@@ -329,13 +329,18 @@ std::tuple<uint256_t, uint256_t, uint256_t> DEXV2Router02::addLiquidityNative(
   );
   auto pair = DEXV2Library::pairFor(this->host_, this->factory_.get(), token, this->wrappedNative_.get());
   this->_safeTransferFromChecked(token, this->getCaller(), pair, amountToken);
+  // Refund dust native BEFORE wrapping the selected amount, so the router never
+  // holds unbacked native while committing the pair leg. The refund goes
+  // through the single checked native-delivery helper: a rejecting,
+  // out-of-gas or value-swallowing recipient callback throws out of the helper
+  // and therefore aborts the whole router call, so the token/LP
+  // movement above cannot settle alone.
+  if (this->getValue() > amountNative) this->_sendNativeChecked(
+    this->getCaller(), this->getValue() - amountNative
+  );
   this->_depositNativeChecked(amountNative);
   this->_safeTransferChecked(this->wrappedNative_.get(), pair, amountNative);
   auto liquidity = this->callContractFunction(pair, &DEXV2Pair::mint, to);
-  // Refund dust Native, if any.
-  if (this->getValue() > amountNative) this->sendTokens(
-    this->getCaller(), this->getValue() - amountNative
-  );
   return std::make_tuple(amountToken, amountNative, liquidity);
 }
 
@@ -469,7 +474,11 @@ std::vector<uint256_t> DEXV2Router02::swapTokensForExactNative(
   this->_safeTransferFromChecked(path.front(), this->getCaller(), pair, amountIn);
   this->_swap(amounts, path, this->getContractAddress());
   this->_withdrawNativeChecked(amountOut);
-  this->sendTokens(to, amountOut);
+  // Deliver through the checked native helper so an EVM recipient whose
+  // receive/fallback reverts, runs out of gas or swallows the value aborts the
+  // whole router call instead of leaving the pair/reserve and WETH movements
+  // settled without the intended native payout.
+  this->_sendNativeChecked(to, amountOut);
   return amounts;
 }
 
@@ -496,7 +505,11 @@ std::vector<uint256_t> DEXV2Router02::swapExactTokensForNative(
   this->_safeTransferFromChecked(path.front(), this->getCaller(), pair, amounts[0]);
   this->_swap(amounts, path, this->getContractAddress());
   this->_withdrawNativeChecked(amountOut);
-  this->sendTokens(to, amountOut);
+  // Deliver through the checked native helper so an EVM recipient whose
+  // receive/fallback reverts, runs out of gas or swallows the value aborts the
+  // whole router call instead of leaving the pair/reserve and WETH movements
+  // settled without the intended native payout.
+  this->_sendNativeChecked(to, amountOut);
   return amounts;
 }
 
@@ -515,12 +528,21 @@ std::vector<uint256_t> DEXV2Router02::swapNativeForExactTokens(
     "DEXV2Router02::swapNativeForExactTokens: INVALID_PATH"
   );
   auto amounts = DEXV2Library::getAmountsIn(this->host_, this->factory_.get(), amountOut, path);
-  if (const auto amountIn = amounts.front(); amountIn > amountInMax) throw DynamicException(
+  const auto amountIn = amounts.front();
+  if (amountIn > amountInMax) throw DynamicException(
     "DEXV2Router02::swapNativeForExactTokens: EXCESSIVE_INPUT_AMOUNT"
   );
-  this->_depositNativeChecked(amounts[0]);
+  // Refund unused native BEFORE wrapping the selected amount, so the router
+  // never holds unbacked native while committing the swap. The refund uses the
+  // single checked native-delivery helper: a rejecting, out-of-gas or
+  // value-swallowing recipient callback throws out of the helper and aborts the
+  // whole router call.
+  if (this->getValue() > amountIn) this->_sendNativeChecked(
+    this->getCaller(), this->getValue() - amountIn
+  );
+  this->_depositNativeChecked(amountIn);
   auto pair = DEXV2Library::pairFor(this->host_, this->factory_.get(), path[0], path[1]);
-  this->_safeTransferChecked(this->wrappedNative_.get(), pair, amounts[0]);
+  this->_safeTransferChecked(this->wrappedNative_.get(), pair, amountIn);
   this->_swap(amounts, path, to);
   return amounts;
 }
