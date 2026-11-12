@@ -313,6 +313,9 @@ void State::resetState(uint64_t height, uint64_t timeMicros) {
   this->evmContracts_.clear();
   this->vmStorage_.clear();
   this->accounts_.clear();
+  // Mempool admission state is derived from the canonical accounts; a lifetime reset
+  // must not leave stale per-sender nonce, cost or eject entries behind.
+  this->mempoolModel_.clear();
 
   // Wipe the validator set schedule
   validatorSets_.clear();
@@ -452,6 +455,9 @@ void State::saveSnapshot(const std::string& where) {
 void State::loadOldSnapshot(const std::string& where) {
   LOGDEBUG("Found old snapshots directory, attempting to load genesis state from it: " + where);
   DB snapshotDb(where);
+  // This is a fresh lifetime load: discard any admission state derived from the
+  // accounts that are about to be replaced.
+  this->mempoolModel_.clear();
   // Load accounts_
   uint64_t accCount = 0;
   auto accountsFromDB = snapshotDb.getBatch(DBPrefix::nativeAccounts);
@@ -814,6 +820,9 @@ void State::loadSnapshot(
   }
 
   this->accounts_.swap(stagedAccounts);
+  // The canonical accounts were replaced at the commit point; admission state derived
+  // from the previous lifetime is no longer meaningful and must be rebuilt from scratch.
+  this->mempoolModel_.clear();
   this->evmContracts_.swap(stagedEvmContracts);
   this->vmStorage_.swap(stagedVmStorage);
   this->validatorSets_.swap(stagedValidatorSets);
@@ -1344,6 +1353,80 @@ bool State::validateTransactionInternal(const TxBlock& tx, bool affectsMempool, 
 
   // If the originating account can pay for it and the nonce is valid, then it is valid (that is,
   // it can be included in a block because it does not invalidate it).
+  return true;
+}
+
+bool State::validateProposalTransaction(const TxBlock& tx, ProposalModel& model) {
+  // NOTE: This is the ProcessProposal path. It is a deterministic read of the canonical
+  // accounts plus the caller-owned proposal model: it never looks up, removes from, or
+  // ejects from the real mempoolModel_, so PrepareProposal/RPC preflight and local
+  // replacement/ejection policy cannot poison a later consensus decision.
+  std::shared_lock<std::shared_mutex> lock(this->stateMutex_);
+
+  // Pending proposal nonces are keyed by uint64_t, mirroring CheckTx. Reject an
+  // unrepresentable nonce before consulting or mutating the proposal model.
+  const uint256_t txNonce = tx.getNonce();
+  if (txNonce > uint256_t(std::numeric_limits<uint64_t>::max())) {
+    return false;
+  }
+  const uint64_t txNonceUint64 = static_cast<uint64_t>(txNonce);
+
+  // Deterministic pre-admission gas/intrinsic preflight shared with every ingress and
+  // execution path. Pure computation; it touches no mempool state.
+  {
+    const TxGas::Admission admission = TxGas::checkAdmission(
+      tx.getGasLimit(), tx.getData(), !tx.hasTo(), tx.getAccessList(),
+      TxGas::selectedRuleset
+    );
+    if (!admission.representable || admission.initcodeTooLarge || !admission.sufficient) {
+      return false;
+    }
+  }
+
+  // The proposal can only spend from accounts that exist in canonical State.
+  auto accountIt = this->accounts_.find(tx.getFrom());
+  if (accountIt == this->accounts_.end()) {
+    return false;
+  }
+  const uint256_t accBalance = accountIt->second->balance;
+  const uint256_t accNonce = accountIt->second->nonce;
+
+  // ProcessProposal has no mempool from which to fill nonce gaps, so the proposal must
+  // occupy a contiguous sequence starting at the canonical account nonce.
+  if (txNonce < accNonce) {
+    return false;
+  }
+
+  auto senderIt = model.senders.find(tx.getFrom());
+  const uint64_t expectedNonce = (senderIt == model.senders.end())
+    ? static_cast<uint64_t>(accNonce) // accNonce <= txNonce <= uint64_t max here
+    : senderIt->second.nextNonce;
+  // Rejects gaps, past nonces, an exact-byte duplicate and a distinct replacement that
+  // would occupy a nonce already used in this proposal: all of them fail this single
+  // next-expected-nonce comparison.
+  if (txNonceUint64 != expectedNonce) {
+    return false;
+  }
+
+  if (senderIt != model.senders.end() && senderIt->second.admittedHashes.find(tx.hash()) != senderIt->second.admittedHashes.end()) {
+    return false;
+  }
+
+  const uint256_t txWithFees = tx.getValue() + (tx.getGasLimit() * tx.getMaxFeePerGas());
+  const uint256_t newReservedCost = (senderIt == model.senders.end() ? uint256_t(0) : senderIt->second.reservedCost) + txWithFees;
+  if (newReservedCost > accBalance) {
+    return false;
+  }
+
+  // Accept: record the admission only after every check passed, so a rejected
+  // transaction leaves both the canonical State and the proposal model untouched.
+  if (senderIt == model.senders.end()) {
+    senderIt = model.senders.try_emplace(tx.getFrom()).first;
+    senderIt->second.nextNonce = static_cast<uint64_t>(accNonce);
+  }
+  senderIt->second.nextNonce = txNonceUint64 + 1;
+  senderIt->second.reservedCost = newReservedCost;
+  senderIt->second.admittedHashes.emplace(tx.hash(), true);
   return true;
 }
 

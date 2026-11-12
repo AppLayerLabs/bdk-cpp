@@ -77,6 +77,39 @@ using MempoolModelHashIt =
     >
   , SafeHash>::iterator;
 
+/**
+ * Call-local admission model used exclusively by consensus proposal validation.
+ *
+ * Consensus proposal validation must be a deterministic read of the canonical
+ * State: it may not consult, remove from, or flag entries of the State's real
+ * mempoolModel_. This model is owned by the caller (one instance per proposal
+ * validation) and therefore carries exactly the information needed to validate
+ * a block body in order:
+ *
+ *   - nextNonce: the next nonce that this sender may occupy in the proposal,
+ *     starting at the canonical account nonce and advancing by one per admitted
+ *     transaction. A gap or a second transaction at an already-occupied nonce
+ *     (a distinct replacement) is rejected.
+ *   - reservedCost: the cumulative cost (value + max fee) already reserved by
+ *     previously admitted transactions of the same sender in this proposal, so
+ *     the whole nonce sequence is checked against the canonical balance.
+ *   - admittedHashes: the exact transaction hashes admitted so far for this
+ *     sender, so an exact-byte duplicate is rejected deterministically instead
+ *     of being silently admitted twice.
+ *
+ * Nothing in this type aliases or mutates State::mempoolModel_; local CheckTx
+ * replacement/ejection policy remains confined to CheckTx recheck and proposer
+ * selection.
+ */
+struct ProposalModel {
+  struct SenderState {
+    uint64_t nextNonce = 0; ///< Next proposal nonce this sender may occupy.
+    uint256_t reservedCost = 0; ///< Cumulative value + max fee reserved in this proposal.
+    std::unordered_map<Hash, bool, SafeHash> admittedHashes; ///< Exact hashes admitted for this sender.
+  };
+  std::unordered_map<Address, SenderState, SafeHash> senders; ///< Per-sender proposal admission state.
+};
+
 #if defined(BUILD_TESTS) && defined(BUILD_BENCHMARK_TESTS)
 // Forward declaration. Used only for benchmarking purposes.
 class SDKTestSuite;
@@ -381,6 +414,25 @@ class State : public Log::LogicalLocationProvider {
      * @return `true` if the transaction is valid, `false` otherwise.
      */
     bool validateTransaction(const TxBlock& tx, bool affectsMempool, MempoolModel *mm = nullptr);
+
+    /**
+     * Validate one transaction as part of a consensus block proposal against the canonical
+     * State plus a caller-owned proposal model.
+     *
+     * This is a deterministic, read-only view of the canonical accounts: it never reads,
+     * removes or ejects anything from the real `mempoolModel_`, so a PrepareProposal or RPC
+     * preflight cannot poison a later ProcessProposal decision. Each sender must occupy a
+     * contiguous nonce sequence starting at the canonical account nonce, may contribute at
+     * most one transaction per nonce (so an exact-byte duplicate or a distinct replacement
+     * at an already-used nonce is rejected), and the cumulative reserved cost (value plus
+     * maximum fee) of the sender's admitted transactions may not exceed its balance.
+     * On success the transaction is recorded in `model`; on failure `model` is unchanged.
+     * @param tx The proposed transaction to verify.
+     * @param model Call-local proposal admission state (per-sender next nonce, reserved
+     * cost and admitted hashes). Mutated only when the transaction is accepted.
+     * @return `true` if the transaction may be included at this point of the proposal.
+     */
+    bool validateProposalTransaction(const TxBlock& tx, ProposalModel& model);
 
     /**
      * Simulate an `eth_call` to a contract.

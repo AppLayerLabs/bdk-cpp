@@ -931,19 +931,21 @@ void Blockchain::validateBlockProposal(const CometBlock& block, bool& accept) {
     return;
   }
 
-  // By passing a custom (blank) MempoolModel to the verification step of all transactions
-  //  in the proposal we are able to automatically verify if nonces for a same from account
-  //  are out of order, exactly because the mempool model is empty -- so it only accepts
-  //  txs from the same from account and increasing nonces if the nonces are added to the
-  //  mempool model in order, meaning they are ordered in the `block.txs` proposal.
-  // In addition, note that any transactions found to be invalid here will be ejected from
-  //  the State::mempoolModel_ (the 'real' model) and not mm, since mm is a temporary
-  //  model and doing maintenance on it would make no sense.
-  MempoolModel mm;
+  // ProcessProposal is a deterministic read of canonical State plus an explicit,
+  // call-local proposal model. The model tracks each sender's next expected nonce and
+  // cumulative reserved cost, so gaps, exact-byte duplicates and distinct replacements
+  // at an already-used proposal nonce are rejected, while one valid replacement and a
+  // contiguous nonce sequence are accepted. It is deliberately NOT the real
+  // State::mempoolModel_: PrepareProposal, RPC preflight and local CheckTx
+  // replacement/ejection policy must not mutate or poison a later consensus decision.
+  ProposalModel proposalModel;
   uint64_t totalGas = 0;
   for (int i = 0; i < block.txs.size()-1; ++i) { // last block.txs is not a real tx, so skip it (size()-1)
     const Bytes& tx = block.txs[i];
     try {
+      // The canonical parser consumes the configured-domain predicate (chain ID) before
+      // any field, sender, hash or cache state is produced, so a wrong-domain proposal is
+      // rejected identically regardless of the local mempool cache/eject history.
       TxBlock parsedTx(tx, options_.getChainID(), false); // verifySig=false
       // Independently recompute the cumulative gas budget from the decided body instead of
       // trusting the proposer's order or any prior CheckTx state. A body whose admitted gas
@@ -953,7 +955,7 @@ void Blockchain::validateBlockProposal(const CometBlock& block, bool& accept) {
         accept = false;
         return;
       }
-      if (!state_.validateTransaction(parsedTx, false, &mm)) {
+      if (!state_.validateProposalTransaction(parsedTx, proposalModel)) {
         accept = false;
         return;
       }
