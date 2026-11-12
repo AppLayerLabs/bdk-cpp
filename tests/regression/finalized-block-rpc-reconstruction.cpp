@@ -379,9 +379,9 @@ TEST_CASE("Finalized block indexed RPC reconstruction preserves every transactio
 // cacheBlock() path and asserts that the pointer cacheBlock() returns is
 // adopted, the requested index is resolved, and the resulting cache state is
 // exactly the reconstructed block.
-#ifdef BDK_FINALIZED_BLOCK_RPC_TEST_SEAM
 TEST_CASE("Finalized block indexed lookup adopts the reconstructed block on a genuine cache miss",
           "[finalized-block-rpc-cache-miss]") {
+#ifdef BDK_FINALIZED_BLOCK_RPC_TEST_SEAM
   const std::string path = SDKTestSuite::createTestDumpPath("finalizedBlockRpcCacheMiss");
   const Options options = SDKTestSuite::getOptionsForTest(path);
   const uint64_t chainId = options.getChainID();
