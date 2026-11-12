@@ -195,6 +195,8 @@ SystemContract::SystemContract(
   this->validatorVotes_.commit();
   delegationDeltas_.clear();
   delegationDeltas_.commit();
+  zeroMarkerRetirements_.clear();
+  zeroMarkerRetirements_.commit();
   doRegister();
 }
 
@@ -406,6 +408,17 @@ void SystemContract::undelegate(const std::string& validatorPubKey, const uint25
   }
   uint64_t newStake = checkedCumulativeAdd(currentStake, effectiveAmount);
   recordDelegationDelta(validator, effectiveAmount, false);
+  if (effectiveAmount == 0) {
+    // A zero-valued claim can only be the genesis self-delegation marker. The
+    // marker row is removed and no stake is credited (the marker carries no
+    // value), but a previously elected zero-power validator must still be
+    // retired from consensus at the end of the block. Remember the actual
+    // marker removal so finishBlock() does not have to guess from a 0->0 vote
+    // comparison (which another delegator's net-zero claim change can also
+    // produce). Journaled with the rest of the block state so a discarded
+    // simulation cannot leave a retirement behind.
+    zeroMarkerRetirements_[validator] = 1;
+  }
   delegations_[caller][validator] -= effectiveAmount;
   if (delegations_[caller][validator] == 0) {
     delegations_[caller].erase(validator);
@@ -496,11 +509,26 @@ void SystemContract::finishBlock(std::vector<std::pair<PubKey, uint64_t>>& valid
     );
   }
 
+  // Snapshot the zero-marker retirements recorded for this block before the
+  // journaled side set is cleared below. These validators lost their zero-valued
+  // genesis self-delegation marker during this block; their vote total remains
+  // zero, so the plain new-vote/old-vote comparison further down cannot detect
+  // the retirement on its own.
+  std::set<PubKey> retiredZeroMarkers;
+
   // If delegations are unchanged, no need to fix validators_ & validatorVotes_
   if (changedDelegations) {
 
     // done using delegation deltas, so clear them for the next block
     delegationDeltas_.clear();
+
+    const auto& pendingZeroMarkerRetirements = std::as_const(zeroMarkerRetirements_);
+    auto zit = pendingZeroMarkerRetirements.cbegin();
+    while (zit != pendingZeroMarkerRetirements.cend()) {
+      retiredZeroMarkers.insert(zit->first);
+      ++zit;
+    }
+    zeroMarkerRetirements_.clear();
 
     // rebuild validators_ & validatorVotes_
     // computes an ancillary `elected` set for targetSlots_ recalculation
@@ -632,6 +660,18 @@ void SystemContract::finishBlock(std::vector<std::pair<PubKey, uint64_t>>& valid
       // If the new effective voting power for the validator changes, generate an update
       if (newVote != oldvv.votes) {
         validatorDeltas.push_back({oldvv.validator, newVote});
+      } else if (
+        newVote == 0 && oldvv.votes == 0
+        && retiredZeroMarkers.contains(oldvv.validator)
+      ) {
+        // A zero-valued genesis self-delegation marker for this previously
+        // elected validator was removed during this block. Its voting power was
+        // already zero and stays zero, so the comparison above sees no change,
+        // yet CometBFT still needs the explicit power-0 update to retire the
+        // validator from consensus. The journaled retirement set guarantees
+        // this branch only fires for an actual marker removal and never for an
+        // unrelated net-zero vote change on a real genesis validator.
+        validatorDeltas.push_back({oldvv.validator, 0});
       }
     }
 

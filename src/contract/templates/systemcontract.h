@@ -41,6 +41,7 @@ class SystemContract : public DynamicContract {
       this->validators_.enableRegister();
       this->validatorVotes_.enableRegister();
       this->delegationDeltas_.enableRegister();
+      this->zeroMarkerRetirements_.enableRegister();
     }
 
     static constexpr uint64_t AMOUNT_ENCODING_SCALE = 1000000000ULL; // 1e9
@@ -104,6 +105,18 @@ class SystemContract : public DynamicContract {
     /// direction (positive or negative). Could be int128_t as well, but int256_t matches
     /// the intermediary type used for calculating and validating the delta.
     SafeUnorderedMap<PubKey, int256_t> delegationDeltas_;
+
+    /// Validators whose zero-valued genesis self-delegation marker was removed
+    /// during the current block. A zero marker carries no votes, so removing it
+    /// records a zero vote delta and the plain new-vote/old-vote comparison in
+    /// finishBlock() cannot see the change. This journaled side set distinguishes
+    /// an actual marker retirement from an unrelated net-zero vote change (for
+    /// example another delegator adding and removing the same amount) so that
+    /// finishBlock() emits the CometBFT power-0 removal exactly once for a
+    /// previously elected zero-power validator. It is block-scoped like
+    /// delegationDeltas_: cleared by finishBlock() and required to be empty when
+    /// a snapshot is taken.
+    SafeUnorderedMap<PubKey, uint64_t> zeroMarkerRetirements_;
 
   public:
     using ConstructorArguments = std::tuple<
