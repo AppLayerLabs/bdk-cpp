@@ -24,8 +24,12 @@ See the LICENSE.txt file in the project root for more information.
 // The defective tree has no configured-domain parameter at all (it hard-codes
 // `uint64_t requiredChainId = 0; // FIXME` and reuses mirror objects without
 // validating them), so a translation unit that called the configured overloads
-// unconditionally could not be compiled against both trees. The `Replay`
-// dispatcher below selects the configured overload whenever it exists and only
+// unconditionally could not be compiled against both trees. The detection traits
+// below are templated on the type of the chain-ID argument and instantiate that
+// parameter, which keeps the overload probe a dependent expression: on the
+// defective tree, where the second parameter is the mirror-mempool pointer, the
+// probe is a substitution failure instead of a hard error. The `Replay`
+// dispatcher then selects the configured overload whenever it exists and only
 // falls back to the legacy derive-from-first-transaction call on the defective
 // tree. On the current code every replay therefore runs through the same
 // entry point production uses; an implementation that ignored, dropped or
@@ -127,10 +131,12 @@ json makeRpcBlock(const std::vector<Bytes>& txs) {
 // --- Configured-domain replay dispatch -------------------------------------
 // `HasConfiguredCometReplay` / `HasConfiguredRpcReplay` detect whether the
 // configured-domain overloads exist (they do on the current code, they do not
-// on the defective one). `Replay<true>` forwards to them with dependent
-// arguments so overload resolution happens at instantiation; `Replay<false>` is
-// the compilation fallback for the defective tree and is never instantiated on
-// the current code.
+// on the defective one). The probe is templated on the chain-ID argument type
+// and that parameter is instantiated, so the expression stays dependent and a
+// missing overload is a substitution failure rather than a hard error at this
+// translation unit's definition point. `Replay<true>` forwards to the
+// configured overloads; `Replay<false>` is the compilation fallback for the
+// defective tree and is never instantiated on the current code.
 
 template <typename, typename = void>
 struct HasConfiguredCometReplay : std::false_type {};
@@ -138,7 +144,7 @@ struct HasConfiguredCometReplay : std::false_type {};
 template <typename T>
 struct HasConfiguredCometReplay<T, std::void_t<decltype(
   FinalizedBlock::fromCometBlock(
-    std::declval<const CometBlock&>(), std::declval<const uint64_t&>())
+    std::declval<const CometBlock&>(), std::declval<const T&>())
 )>> : std::true_type {};
 
 template <typename, typename = void>
@@ -147,11 +153,11 @@ struct HasConfiguredRpcReplay : std::false_type {};
 template <typename T>
 struct HasConfiguredRpcReplay<T, std::void_t<decltype(
   FinalizedBlock::fromRPC(
-    std::declval<const json&>(), std::declval<const uint64_t&>())
+    std::declval<const json&>(), std::declval<const T&>())
 )>> : std::true_type {};
 
 constexpr bool kConfiguredReplay =
-  HasConfiguredCometReplay<void>::value && HasConfiguredRpcReplay<void>::value;
+  HasConfiguredCometReplay<uint64_t>::value && HasConfiguredRpcReplay<uint64_t>::value;
 
 template <bool Configured>
 struct Replay;
