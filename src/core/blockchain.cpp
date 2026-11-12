@@ -523,7 +523,15 @@ Blockchain::GetTxResultType Blockchain::getTxByBlockHashAndIndex(const Hash& blo
     if (!getBlockRPC(blockHash, ret)) {
       return {};
     }
-    cacheBlock(ret);
+    // Retain the pointer cacheBlock() returns: the local was null on this path,
+    // so the freshly reconstructed block must be adopted here.
+    bp = cacheBlock(ret);
+  }
+  // Validate before indexing: an out-of-range index must yield the documented
+  // null result instead of out-of-bounds vector access, and must not mutate the
+  // cache (cacheBlock() above only runs for a legitimate cache miss).
+  if (bp == nullptr || blockIndex >= bp->getTxs().size()) {
+    return {};
   }
   return {
     bp->getTxs()[blockIndex],
@@ -540,7 +548,15 @@ Blockchain::GetTxResultType Blockchain::getTxByBlockNumberAndIndex(uint64_t bloc
     if (!getBlockRPC(blockHeight, ret)) {
       return {};
     }
-    cacheBlock(ret);
+    // Retain the pointer cacheBlock() returns: the local was null on this path,
+    // so the freshly reconstructed block must be adopted here.
+    bp = cacheBlock(ret);
+  }
+  // Validate before indexing: an out-of-range index must yield the documented
+  // null result instead of out-of-bounds vector access, and must not mutate the
+  // cache (cacheBlock() above only runs for a legitimate cache miss).
+  if (bp == nullptr || blockIndex >= bp->getTxs().size()) {
+    return {};
   }
   return {
     bp->getTxs()[blockIndex],
