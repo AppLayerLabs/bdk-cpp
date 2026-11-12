@@ -307,7 +307,7 @@ TEST_CASE("Snapshot load into the same object clears proposal admission coverage
 
   // A snapshot must carry a validator set to be loadable.
   const Bytes validatorPub = Secp256k1::toPub(PrivKey(Hex::toBytes(
-    "0000000000000000000000000000000000000000000000000000000000000009")));
+    "0000000000000000000000000000000000000000000000000000000000000009"))).asBytes();
   state.initChain(9, 1700000000, {{validatorPub, 10}});
 
   const TestSigner sender = accountFor(6);
