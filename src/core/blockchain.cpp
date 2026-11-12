@@ -147,6 +147,10 @@ int Blockchain::getNumUnconfirmedTxs() {
 }
 
 bool Blockchain::getBlockRPC(const Hash& blockHash, json& ret) {
+  // Test-only seam: drive the cache-miss path without a network round trip.
+  if (this->getBlockRpcByHashForTest_) {
+    return this->getBlockRpcByHashForTest_(blockHash, ret);
+  }
   Bytes hx = Hex::toBytes(blockHash.hex());
   std::string encodedHexBytes = base64::encode_into<std::string>(hx.begin(), hx.end());
   json params = { {"hash", encodedHexBytes} };
@@ -154,6 +158,10 @@ bool Blockchain::getBlockRPC(const Hash& blockHash, json& ret) {
 }
 
 bool Blockchain::getBlockRPC(const uint64_t blockHeight, json& ret) {
+  // Test-only seam: drive the cache-miss path without a network round trip.
+  if (this->getBlockRpcByHeightForTest_) {
+    return this->getBlockRpcByHeightForTest_(blockHeight, ret);
+  }
   json params = { {"height", std::to_string(blockHeight)} };
   return comet_.rpcSyncCall("block", params, ret);
 }

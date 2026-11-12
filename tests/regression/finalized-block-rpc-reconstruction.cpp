@@ -7,7 +7,7 @@ See the LICENSE.txt file in the project root for more information.
 
 // Regression oracle for the reconstruction of finalized blocks from RPC.
 //
-// Two independent behaviours are exercised here, both through real product
+// Three independent behaviours are exercised here, all through real product
 // code (no source inspection, no re-implemented logic in the test):
 //
 // 1. Reconstruction. A CometBFT `/block` payload carries the block's real
@@ -19,7 +19,7 @@ See the LICENSE.txt file in the project root for more information.
 //    which is exactly `FinalizedBlock::fromRPC(block, options_.getChainID())`)
 //    and then reads the transactions back out through the indexed lookup API.
 //
-// 2. Indexed lookup. Blockchain::getTxByBlockNumberAndIndex() and
+// 2. Indexed lookup bounds. Blockchain::getTxByBlockNumberAndIndex() and
 //    getTxByBlockHashAndIndex() must return the transaction at a valid index
 //    and must return the documented null result - not an out-of-bounds vector
 //    access - for an index at or beyond the transaction count. On the unfixed
@@ -30,15 +30,27 @@ See the LICENSE.txt file in the project root for more information.
 //    the ASan/UBSan profile). After the fix they return an empty result and
 //    leave the cache untouched.
 //
-//    The old code additionally discards cacheBlock()'s return value on an
-//    indexed-lookup cache miss, leaving `bp` null and dereferencing it. That
-//    branch requires a successful `block_by_hash`/`block` RPC round trip
-//    (getBlockRPC() is non-virtual and its only injection seam,
-//    httpStartForTest_, is not consulted by getBlockRPC()); driving it here
-//    would open a socket and block on the 10 s rpcSyncCall() timeout, so it is
-//    deliberately not exercised in this networkless test. The fix adopts the
-//    returned pointer; the reachable defect (the missing bounds check) is what
-//    this check covers.
+// 3. Cache-miss pointer retention. On a FinalizedBlock cache miss the same two
+//    lookup functions must retain and use the shared pointer that cacheBlock()
+//    returns. The old code discards that return value, leaving its local
+//    `bp` null after a successful `block`/`block_by_hash` RPC round trip, and
+//    dereferences it on the very next line. The current code adopts the
+//    returned pointer, so a genuine cache miss resolves the requested index and
+//    caches the reconstructed block.
+//
+//    getBlockRPC() is non-virtual and calls comet_.rpcSyncCall() directly, and
+//    httpStartForTest_ only affects the HTTP start path, so the cache-miss
+//    branch has no network-free hook in the old code. The fix adds
+//    test-only std::function seams on Blockchain (empty in production, so
+//    behaviour is unchanged) and marks their presence with
+//    BDK_FINALIZED_BLOCK_RPC_TEST_SEAM. The cache-miss TEST_CASE below is
+//    wrapped in `#ifdef BDK_FINALIZED_BLOCK_RPC_TEST_SEAM`: this file stays
+//    byte-identical on both trees, on the baseline the section compiles out
+//    (there is no way to reach the branch without a socket), and the reachable
+//    missing-bounds-check defect is what the other tag falsifies. On the
+//    current code the section drives genuine misses for 0, 1, 2 and 5
+//    transactions at first/middle/last and out-of-range indices, plus a failed
+//    RPC, and pins the resulting cache state.
 //
 // Chain-domain validation: cacheBlock() reconstructs with the node's configured
 // chain ID, so a block whose transactions are signed for a different domain
@@ -65,9 +77,11 @@ See the LICENSE.txt file in the project root for more information.
 #include "../sdktestsuite.hpp"
 
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -139,6 +153,18 @@ class FinalizedBlockRpcProbe : public Blockchain {
     std::shared_ptr<const FinalizedBlock> cachedByHash(const Hash& hash) {
       return this->fbCache_.getByHash(hash);
     }
+
+#ifdef BDK_FINALIZED_BLOCK_RPC_TEST_SEAM
+    /// Install the block-RPC injection seam so a genuine cache miss is served
+    /// from canned JSON instead of a CometBFT socket. Both callbacks default to
+    /// empty in production, which leaves behaviour unchanged.
+    void installBlockRpcSeams(
+        std::function<bool(const Hash&, json&)> byHash,
+        std::function<bool(uint64_t, json&)> byHeight) {
+      this->getBlockRpcByHashForTest_ = std::move(byHash);
+      this->getBlockRpcByHeightForTest_ = std::move(byHeight);
+    }
+#endif
 };
 
 struct BlockCase {
@@ -345,3 +371,167 @@ TEST_CASE("Finalized block indexed RPC reconstruction preserves every transactio
     REQUIRE(cometParsed.getTxMerkleRoot() == rpcParsed.getTxMerkleRoot());
   }
 }
+
+// Cache-miss pointer-retention oracle. This TEST_CASE is compiled out on the
+// frozen baseline because that tree has no network-free block-RPC hook (see the
+// header comment above). On a tree carrying the seam it drives genuine cache
+// misses through the real getTxByBlock*AndIndex() -> getBlockRPC() ->
+// cacheBlock() path and asserts that the pointer cacheBlock() returns is
+// adopted, the requested index is resolved, and the resulting cache state is
+// exactly the reconstructed block.
+#ifdef BDK_FINALIZED_BLOCK_RPC_TEST_SEAM
+TEST_CASE("Finalized block indexed lookup adopts the reconstructed block on a genuine cache miss",
+          "[finalized-block-rpc-cache-miss]") {
+  const std::string path = SDKTestSuite::createTestDumpPath("finalizedBlockRpcCacheMiss");
+  const Options options = SDKTestSuite::getOptionsForTest(path);
+  const uint64_t chainId = options.getChainID();
+
+  const SignedFixture txA = makeSignedTx(chainId, "11");
+  const SignedFixture txB = makeSignedTx(chainId, "12");
+  const SignedFixture txC = makeSignedTx(chainId, "13");
+  const SignedFixture txD = makeSignedTx(chainId, "14");
+  const SignedFixture txE = makeSignedTx(chainId, "15");
+  const TxBytes fiveTxs{txA.raw, txB.raw, txC.raw, txD.raw, txE.raw};
+
+  struct MissCase {
+    uint64_t height;
+    std::string hashHex;
+    TxBytes txs;
+  };
+  const std::vector<MissCase> cases{
+    {600u, std::string(64, '1'), TxBytes{}},
+    {602u, std::string(64, '2'), TxBytes{txA.raw}},
+    {604u, std::string(64, '3'), TxBytes{txA.raw, txB.raw}},
+    {606u, std::string(64, '4'), fiveTxs},
+  };
+
+  SECTION("a cache miss by block number resolves every valid index and caches the block") {
+    FinalizedBlockRpcProbe probe(options, path);
+    for (const MissCase& c : cases) {
+      if (c.txs.empty()) { continue; } // a zero-transaction block has no valid index
+      const json block = makeRpcBlock(c.height, c.hashHex, c.txs);
+      const Hash expectedHash = FinalizedBlock::fromRPC(block, chainId).getHash();
+      REQUIRE(probe.cachedAt(c.height) == nullptr);
+      REQUIRE(probe.cachedByHash(expectedHash) == nullptr);
+
+      bool heightRpcCalled = false;
+      probe.installBlockRpcSeams(
+        [](const Hash&, json&) { return false; },
+        [&](const uint64_t requested, json& ret) {
+          heightRpcCalled = true;
+          CHECK(requested == c.height);
+          ret = block;
+          return true;
+        });
+
+      for (std::size_t i = 0; i < c.txs.size(); ++i) {
+        const Blockchain::GetTxResultType result =
+          probe.getTxByBlockNumberAndIndex(c.height, static_cast<uint64_t>(i));
+        REQUIRE(result.txBlockPtr != nullptr);
+        REQUIRE(result.txBlockPtr->hash() == Utils::sha3(c.txs[i]));
+        REQUIRE(result.blockIndex == static_cast<uint64_t>(i));
+        REQUIRE(result.blockHeight == c.height);
+      }
+      REQUIRE(heightRpcCalled);
+
+      const std::shared_ptr<const FinalizedBlock> cached = probe.cachedAt(c.height);
+      REQUIRE(cached != nullptr);
+      REQUIRE(cached->getHash() == expectedHash);
+      REQUIRE(cached->getTxs().size() == c.txs.size());
+      REQUIRE(probe.cachedByHash(expectedHash) == cached);
+    }
+  }
+
+  SECTION("a cache miss by block hash resolves every valid index and caches the block") {
+    FinalizedBlockRpcProbe probe(options, path);
+    for (const MissCase& c : cases) {
+      if (c.txs.empty()) { continue; }
+      const json block = makeRpcBlock(c.height, c.hashHex, c.txs);
+      const Hash expectedHash = FinalizedBlock::fromRPC(block, chainId).getHash();
+      REQUIRE(probe.cachedByHash(expectedHash) == nullptr);
+
+      bool hashRpcCalled = false;
+      probe.installBlockRpcSeams(
+        [&](const Hash& requested, json& ret) {
+          hashRpcCalled = true;
+          CHECK(requested == expectedHash);
+          ret = block;
+          return true;
+        },
+        [](uint64_t, json&) { return false; });
+
+      for (std::size_t i = 0; i < c.txs.size(); ++i) {
+        const Blockchain::GetTxResultType result =
+          probe.getTxByBlockHashAndIndex(expectedHash, static_cast<uint64_t>(i));
+        REQUIRE(result.txBlockPtr != nullptr);
+        REQUIRE(result.txBlockPtr->hash() == Utils::sha3(c.txs[i]));
+        REQUIRE(result.blockIndex == static_cast<uint64_t>(i));
+        REQUIRE(result.blockHeight == c.height);
+      }
+      REQUIRE(hashRpcCalled);
+
+      const std::shared_ptr<const FinalizedBlock> cached = probe.cachedByHash(expectedHash);
+      REQUIRE(cached != nullptr);
+      REQUIRE(cached->getNHeight() == c.height);
+      REQUIRE(cached->getTxs().size() == c.txs.size());
+      REQUIRE(probe.cachedAt(c.height) == cached);
+    }
+  }
+
+  SECTION("an out-of-range index on a cache miss returns null and pins the reconstructed entry") {
+    FinalizedBlockRpcProbe probe(options, path);
+    for (const MissCase& c : cases) {
+      const json block = makeRpcBlock(c.height, c.hashHex, c.txs);
+      const Hash expectedHash = FinalizedBlock::fromRPC(block, chainId).getHash();
+      REQUIRE(probe.cachedAt(c.height) == nullptr);
+
+      bool heightRpcCalled = false;
+      probe.installBlockRpcSeams(
+        [](const Hash&, json&) { return false; },
+        [&](const uint64_t requested, json& ret) {
+          heightRpcCalled = true;
+          CHECK(requested == c.height);
+          ret = block;
+          return true;
+        });
+
+      const uint64_t n = static_cast<uint64_t>(c.txs.size());
+      const std::vector<uint64_t> badIndices{
+        n, n + 1u, std::numeric_limits<uint64_t>::max()};
+      for (const uint64_t badIndex : badIndices) {
+        const Blockchain::GetTxResultType byNumber =
+          probe.getTxByBlockNumberAndIndex(c.height, badIndex);
+        CHECK(byNumber.txBlockPtr == nullptr);
+      }
+      REQUIRE(heightRpcCalled);
+
+      // The first out-of-range call was a genuine miss and reconstructed the
+      // block; later calls are cache hits. The entry is stable and holds only
+      // the real transactions.
+      const std::shared_ptr<const FinalizedBlock> cached = probe.cachedAt(c.height);
+      REQUIRE(cached != nullptr);
+      REQUIRE(cached->getHash() == expectedHash);
+      REQUIRE(cached->getTxs().size() == c.txs.size());
+      REQUIRE(probe.cachedByHash(expectedHash) == cached);
+
+      // A repeated bad index must neither crash nor replace the cached pointer.
+      CHECK(probe.getTxByBlockNumberAndIndex(c.height, n).txBlockPtr == nullptr);
+      CHECK(probe.getTxByBlockHashAndIndex(expectedHash, n).txBlockPtr == nullptr);
+      REQUIRE(probe.cachedAt(c.height) == cached);
+    }
+  }
+
+  SECTION("a failed block RPC on a cache miss returns null without cache mutation") {
+    FinalizedBlockRpcProbe probe(options, path);
+    const Hash anyHash = Hash(Hex::toBytes(std::string(64, '9')));
+    probe.installBlockRpcSeams(
+      [](const Hash&, json&) { return false; },
+      [](uint64_t, json&) { return false; });
+
+    CHECK(probe.getTxByBlockNumberAndIndex(700u, 0u).txBlockPtr == nullptr);
+    CHECK(probe.getTxByBlockHashAndIndex(anyHash, 0u).txBlockPtr == nullptr);
+    REQUIRE(probe.cachedAt(700u) == nullptr);
+    REQUIRE(probe.cachedByHash(anyHash) == nullptr);
+  }
+}
+#endif

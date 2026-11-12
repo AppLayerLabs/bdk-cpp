@@ -32,6 +32,13 @@ See the LICENSE.txt file in the project root for more information.
  * This could be paired with a testing interface (something like
  * Blockchain::tester() that would return the node's testing interface).
  */
+
+/// Present in trees that carry the block-RPC injection seam declared on
+/// Blockchain. Test translation units use it to compile the cache-miss oracle
+/// out on trees that do not have the seam (the old code), keeping the
+/// same test source byte-identical on both sides.
+#define BDK_FINALIZED_BLOCK_RPC_TEST_SEAM 1
+
 class Blockchain : public CometListener, public NodeRPCInterface, public Log::LogicalLocationProvider {
   protected: // protected is correct; don't change.
     /// A <blockHeight, blockIndex> tuple.
@@ -97,6 +104,14 @@ class Blockchain : public CometListener, public NodeRPCInterface, public Log::Lo
 
     /// Test-only HTTP-start injection seam; empty uses the real HTTPServer.
     std::function<bool()> httpStartForTest_;
+
+    /// Test-only block-RPC injection seams; empty uses the real CometBFT RPC.
+    /// Setting either callback lets a test drive the finalized-block cache-miss
+    /// path of getTxByBlockNumberAndIndex()/getTxByBlockHashAndIndex() without
+    /// opening a socket. Both default to empty, which keeps production
+    /// behaviour exactly unchanged.
+    std::function<bool(const Hash&, json&)> getBlockRpcByHashForTest_;
+    std::function<bool(uint64_t, json&)> getBlockRpcByHeightForTest_;
 
     std::atomic<std::shared_ptr<const FinalizedBlock>> latest_; ///< Pointer to the "latest" block in the blockchain.
     BucketCache<Hash, TxCacheValueType, SafeHash> txCache_; ///< Cache of transaction hash to (block height, block index).
