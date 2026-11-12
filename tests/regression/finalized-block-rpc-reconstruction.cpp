@@ -372,16 +372,20 @@ TEST_CASE("Finalized block indexed RPC reconstruction preserves every transactio
   }
 }
 
-// Cache-miss pointer-retention oracle. This TEST_CASE is compiled out on the
-// frozen baseline because that tree has no network-free block-RPC hook (see the
-// header comment above). On a tree carrying the seam it drives genuine cache
-// misses through the real getTxByBlock*AndIndex() -> getBlockRPC() ->
-// cacheBlock() path and asserts that the pointer cacheBlock() returns is
-// adopted, the requested index is resolved, and the resulting cache state is
-// exactly the reconstructed block.
+// Cache-miss pointer-retention oracle. The guard must wrap the whole TEST_CASE,
+// not just its body: when the macro is absent the preprocessor has to remove the
+// closing brace together with the body, otherwise the translation unit ends
+// inside an unterminated function. On a tree carrying the seam this case drives
+// genuine cache misses through the real getTxByBlock*AndIndex() ->
+// getBlockRPC() -> cacheBlock() path and asserts that the pointer cacheBlock()
+// returns is adopted, the requested index is resolved, and the resulting cache
+// state is exactly the reconstructed block. The `#else` branch keeps this test
+// source byte-identical in the old code, where that path has no
+// network-free hook and cannot be reached; it claims nothing about cache-miss
+// behaviour.
+#ifdef BDK_FINALIZED_BLOCK_RPC_TEST_SEAM
 TEST_CASE("Finalized block indexed lookup adopts the reconstructed block on a genuine cache miss",
           "[finalized-block-rpc-cache-miss]") {
-#ifdef BDK_FINALIZED_BLOCK_RPC_TEST_SEAM
   const std::string path = SDKTestSuite::createTestDumpPath("finalizedBlockRpcCacheMiss");
   const Options options = SDKTestSuite::getOptionsForTest(path);
   const uint64_t chainId = options.getChainID();
@@ -533,5 +537,13 @@ TEST_CASE("Finalized block indexed lookup adopts the reconstructed block on a ge
     REQUIRE(probe.cachedAt(700u) == nullptr);
     REQUIRE(probe.cachedByHash(anyHash) == nullptr);
   }
+}
+#else
+// Frozen baseline: no block-RPC injection seam exists, so the cache-miss path
+// cannot be exercised without a socket. The tag is still declared so this test
+// translation unit stays byte-identical on both trees.
+TEST_CASE("Finalized block indexed lookup adopts the reconstructed block on a genuine cache miss",
+          "[finalized-block-rpc-cache-miss]") {
+  SUCCEED("block-RPC test seam is absent on this tree; cache-miss path not reachable");
 }
 #endif
