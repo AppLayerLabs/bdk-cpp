@@ -1070,6 +1070,12 @@ bool State::validateTransactionInternal(const TxBlock& tx, bool affectsMempool, 
   if (txNonce > uint256_t(std::numeric_limits<uint64_t>::max())) {
     return false;
   }
+  // A transaction at the maximum representable nonce can never be executed without
+  // wrapping the account nonce back to zero, so reject it here, before any canonical
+  // or temporary mempool model lookup/mutation (CheckTx, recheck, RPC, PrepareProposal).
+  if (txNonce == uint256_t(std::numeric_limits<uint64_t>::max())) {
+    return false;
+  }
 
   // Iterators specific for looking up the tx into the state's mempoolModel_
   // (and NOT the custom MM, if any)
@@ -1369,6 +1375,11 @@ bool State::validateProposalTransaction(const TxBlock& tx, ProposalModel& model)
   if (txNonce > uint256_t(std::numeric_limits<uint64_t>::max())) {
     return false;
   }
+  // Reject the maximum nonce before touching the proposal model: accepting it would
+  // store `nextNonce = UINT64_MAX + 1`, which wraps to zero in uint64_t arithmetic.
+  if (txNonce == uint256_t(std::numeric_limits<uint64_t>::max())) {
+    return false;
+  }
   const uint64_t txNonceUint64 = static_cast<uint64_t>(txNonce);
 
   // Deterministic pre-admission gas/intrinsic preflight shared with every ingress and
@@ -1464,6 +1475,12 @@ void State::processBlock(
   // body leaves the state completely unmutated instead of failing midway.
   uint64_t totalBlockGas = 0;
   for (const auto& txPtr : block.getTxs()) {
+    // Defensive nonce-domain preflight: the canonical account nonce is a uint64_t, so a
+    // finalized transaction at (or above) UINT64_MAX can never be executed without
+    // wrapping it to zero. Reject the whole body before any mutation or height advance.
+    if (txPtr->getNonce() >= uint256_t(std::numeric_limits<uint64_t>::max())) {
+      throw DynamicException("Block transaction nonce exceeds the canonical range");
+    }
     const TxGas::Admission admission = TxGas::checkAdmission(
       txPtr->getGasLimit(), txPtr->getData(), !txPtr->hasTo(), txPtr->getAccessList(),
       TxGas::selectedRuleset
@@ -1585,6 +1602,13 @@ void State::processTransaction(
   );
   if (!admission.representable || admission.initcodeTooLarge || !admission.sufficient) {
     throw DynamicException("Transaction fails gas-domain/intrinsic preflight");
+  }
+  // Defensive execution guard: a direct caller (or a replay fixture that bypassed the
+  // processBlock preflight) must never execute a transaction whose nonce would overflow
+  // the uint64_t account nonce when incremented below. Throwing here keeps the failure
+  // outside the caught execution body, so no nonce, balance, receipt or event mutates.
+  if (tx.getNonce() >= uint256_t(std::numeric_limits<uint64_t>::max())) {
+    throw DynamicException("Transaction nonce exceeds the canonical range");
   }
 
   const auto accountIt = this->accounts_.find(tx.getFrom());
