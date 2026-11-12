@@ -15,6 +15,24 @@ See the LICENSE.txt file in the project root for more information.
 // it is being admitted into, while leaving a matching-domain transaction
 // byte-for-byte intact (sender, hash, serialization and signing preimage).
 //
+// The replay cases below go through the *configured-domain* overloads, i.e. the
+// ones production uses:
+//
+//   src/core/blockchain.cpp:322  FinalizedBlock::fromRPC(block, options_.getChainID())
+//   src/core/blockchain.cpp:733  FinalizedBlock::fromCometBlock(*block, options_.getChainID(), &mempool_)
+//
+// The defective tree has no configured-domain parameter at all (it hard-codes
+// `uint64_t requiredChainId = 0; // FIXME` and reuses mirror objects without
+// validating them), so a translation unit that called the configured overloads
+// unconditionally could not be compiled against both trees. The `Replay`
+// dispatcher below selects the configured overload whenever it exists and only
+// falls back to the legacy derive-from-first-transaction call on the defective
+// tree. On the current code every replay therefore runs through the same
+// entry point production uses; an implementation that ignored, dropped or
+// mis-threaded `requiredChainId` would accept the foreign blocks below and fail
+// these assertions, and one that rejected the configured domain would fail the
+// matching-domain assertions.
+//
 // This file uses no network: no sockets, HTTP,
 // P2P or CometBFT facilities are used. The CometBlock and JSON-RPC fixtures are
 // built by hand and fed to the real product constructors. Every private key,
@@ -35,13 +53,19 @@ See the LICENSE.txt file in the project root for more information.
 
 #include <memory>
 #include <string>
+#include <type_traits>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace {
 
+/// Chain ID configured on the node under test (Options::getChainID()).
 constexpr uint64_t kChainIdA = 1337;
+/// Foreign chain ID that must never be admitted into a 1337-configured node.
 constexpr uint64_t kChainIdB = 1338;
+
+using MirrorMempool = std::unordered_map<Hash, std::shared_ptr<TxBlock>, SafeHash>;
 
 struct SignedFixture {
   PrivKey priv;
@@ -100,6 +124,76 @@ json makeRpcBlock(const std::vector<Bytes>& txs) {
   return ret;
 }
 
+// --- Configured-domain replay dispatch -------------------------------------
+// `HasConfiguredCometReplay` / `HasConfiguredRpcReplay` detect whether the
+// configured-domain overloads exist (they do on the current code, they do not
+// on the defective one). `Replay<true>` forwards to them with dependent
+// arguments so overload resolution happens at instantiation; `Replay<false>` is
+// the compilation fallback for the defective tree and is never instantiated on
+// the current code.
+
+template <typename, typename = void>
+struct HasConfiguredCometReplay : std::false_type {};
+
+template <typename T>
+struct HasConfiguredCometReplay<T, std::void_t<decltype(
+  FinalizedBlock::fromCometBlock(
+    std::declval<const CometBlock&>(), std::declval<const uint64_t&>())
+)>> : std::true_type {};
+
+template <typename, typename = void>
+struct HasConfiguredRpcReplay : std::false_type {};
+
+template <typename T>
+struct HasConfiguredRpcReplay<T, std::void_t<decltype(
+  FinalizedBlock::fromRPC(
+    std::declval<const json&>(), std::declval<const uint64_t&>())
+)>> : std::true_type {};
+
+constexpr bool kConfiguredReplay =
+  HasConfiguredCometReplay<void>::value && HasConfiguredRpcReplay<void>::value;
+
+template <bool Configured>
+struct Replay;
+
+template <>
+struct Replay<true> {
+  template <typename BlockT, typename MempoolT>
+  static FinalizedBlock comet(BlockT&& block, uint64_t chainId, MempoolT* mempool) {
+    return FinalizedBlock::fromCometBlock(std::forward<BlockT>(block), chainId, mempool);
+  }
+  template <typename JsonT>
+  static FinalizedBlock rpc(JsonT&& ret, uint64_t chainId) {
+    return FinalizedBlock::fromRPC(std::forward<JsonT>(ret), chainId);
+  }
+};
+
+template <>
+struct Replay<false> {
+  template <typename BlockT, typename MempoolT>
+  static FinalizedBlock comet(BlockT&& block, uint64_t, MempoolT* mempool) {
+    return FinalizedBlock::fromCometBlock(std::forward<BlockT>(block), mempool);
+  }
+  template <typename JsonT>
+  static FinalizedBlock rpc(JsonT&& ret, uint64_t) {
+    return FinalizedBlock::fromRPC(std::forward<JsonT>(ret));
+  }
+};
+
+using ConfiguredReplay = Replay<kConfiguredReplay>;
+
+// Replays through the configured-domain overloads production calls, passing the
+// node's configured chain ID (kChainIdA) as the required domain.
+FinalizedBlock replayComet(
+  const CometBlock& block, const uint64_t nodeChainId, MirrorMempool* mempool = nullptr
+) {
+  return ConfiguredReplay::comet(block, nodeChainId, mempool);
+}
+
+FinalizedBlock replayRpc(const json& ret, const uint64_t nodeChainId) {
+  return ConfiguredReplay::rpc(ret, nodeChainId);
+}
+
 } // namespace
 
 TEST_CASE("Type-2 chain domain is enforced on every transaction parse and replay path",
@@ -128,39 +222,66 @@ TEST_CASE("Type-2 chain domain is enforced on every transaction parse and replay
     REQUIRE_THROWS_AS(TxBlock(a.raw, kChainIdB, true), DynamicException);
   }
 
-  SECTION("FinalizeBlock replay rejects a mixed-domain block") {
-    const CometBlock block = makeCometBlock({a.raw, b.raw});
-    REQUIRE_THROWS_AS(FinalizedBlock::fromCometBlock(block), DynamicException);
+  SECTION("configured FinalizeBlock replay rejects a fully-foreign block") {
+    // Every real transaction in this block is signed for 1338; the node is
+    // configured for 1337, so finalization must reject the block instead of
+    // adopting the block's own domain.
+    const CometBlock foreign = makeCometBlock({b.raw});
+    REQUIRE_THROWS_AS(replayComet(foreign, kChainIdA), DynamicException);
   }
 
-  SECTION("historical RPC replay rejects a mixed-domain block") {
-    REQUIRE_THROWS_AS(FinalizedBlock::fromRPC(makeRpcBlock({a.raw, b.raw})), DynamicException);
+  SECTION("configured historical RPC replay rejects a fully-foreign block") {
+    REQUIRE_THROWS_AS(replayRpc(makeRpcBlock({b.raw}), kChainIdA), DynamicException);
   }
 
-  SECTION("matching domain is accepted by both replay paths") {
-    const FinalizedBlock fromComet = FinalizedBlock::fromCometBlock(makeCometBlock({a.raw}));
+  SECTION("configured replay rejects a mixed-domain block") {
+    const CometBlock mixed = makeCometBlock({a.raw, b.raw});
+    REQUIRE_THROWS_AS(replayComet(mixed, kChainIdA), DynamicException);
+    REQUIRE_THROWS_AS(replayRpc(makeRpcBlock({a.raw, b.raw}), kChainIdA), DynamicException);
+  }
+
+  SECTION("configured replay accepts the matching domain and preserves transaction identity") {
+    const FinalizedBlock fromComet = replayComet(makeCometBlock({a.raw}), kChainIdA);
     REQUIRE(fromComet.getTxs().size() == 1u);
     REQUIRE(fromComet.getTxs()[0]->getChainId() == kChainIdA);
     REQUIRE(fromComet.getTxs()[0]->getFrom() == a.sender);
+    REQUIRE(fromComet.getTxs()[0]->hash() == Utils::sha3(a.raw));
+    REQUIRE(fromComet.getTxs()[0]->rlpSerialize() == a.raw);
 
-    const FinalizedBlock fromRpc = FinalizedBlock::fromRPC(makeRpcBlock({a.raw}));
+    const FinalizedBlock fromRpc = replayRpc(makeRpcBlock({a.raw}), kChainIdA);
     REQUIRE(fromRpc.getTxs().size() == 1u);
     REQUIRE(fromRpc.getTxs()[0]->getChainId() == kChainIdA);
     REQUIRE(fromRpc.getTxs()[0]->getFrom() == a.sender);
+    REQUIRE(fromRpc.getTxs()[0]->hash() == Utils::sha3(a.raw));
+    REQUIRE(fromRpc.getTxs()[0]->rlpSerialize() == a.raw);
   }
 
-  SECTION("reused mirror objects are validated and no partial publication occurs") {
-    std::unordered_map<Hash, std::shared_ptr<TxBlock>, SafeHash> mempool;
+  SECTION("configured replay reuses a matching mirror object and drains only that tx") {
+    MirrorMempool mempool;
+    auto blockA = std::make_shared<TxBlock>(a.raw, kChainIdA, false);
+    mempool.emplace(blockA->hash(), blockA);
+
+    const FinalizedBlock fromComet = replayComet(makeCometBlock({a.raw}), kChainIdA, &mempool);
+    REQUIRE(fromComet.getTxs().size() == 1u);
+    // The already-parsed mirror object is reused, not rebuilt from bytes.
+    REQUIRE(fromComet.getTxs()[0].get() == blockA.get());
+    REQUIRE(fromComet.getTxs()[0]->getChainId() == kChainIdA);
+    REQUIRE(mempool.empty());
+  }
+
+  SECTION("configured replay rejects foreign mirror objects and publishes nothing") {
+    MirrorMempool mempool;
     auto blockA = std::make_shared<TxBlock>(a.raw, kChainIdA, false);
     auto blockB = std::make_shared<TxBlock>(b.raw, kChainIdB, false);
     mempool.emplace(blockA->hash(), blockA);
     mempool.emplace(blockB->hash(), blockB);
 
-    const CometBlock block = makeCometBlock({a.raw, b.raw});
-    REQUIRE_THROWS_AS(FinalizedBlock::fromCometBlock(block, &mempool), DynamicException);
+    const CometBlock foreign = makeCometBlock({b.raw});
+    REQUIRE_THROWS_AS(replayComet(foreign, kChainIdA, &mempool), DynamicException);
 
     // Neither entry may be drained: a failed finalization must not publish a
-    // partially consumed mirror mempool.
+    // partially consumed mirror mempool, and the foreign reused object must be
+    // rejected rather than trusted because it was already parsed.
     REQUIRE(mempool.size() == 2u);
     REQUIRE(mempool.count(blockA->hash()) == 1u);
     REQUIRE(mempool.count(blockB->hash()) == 1u);
