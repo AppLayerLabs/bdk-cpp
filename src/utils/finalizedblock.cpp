@@ -13,8 +13,9 @@ See the LICENSE.txt file in the project root for more information.
 
 #include "../libs/base64.hpp"
 
-FinalizedBlock FinalizedBlock::fromCometBlock(
-  const CometBlock& block, std::unordered_map<Hash, std::shared_ptr<TxBlock>, SafeHash>* mempoolPtr
+FinalizedBlock FinalizedBlock::fromCometBlockImpl(
+  const CometBlock& block, const std::optional<uint64_t>& requiredChainId,
+  std::unordered_map<Hash, std::shared_ptr<TxBlock>, SafeHash>* mempoolPtr
 ) {
 
   // proposerAddr is optional in CometBlock
@@ -29,8 +30,6 @@ FinalizedBlock FinalizedBlock::fromCometBlock(
     prevBlockHash = Hash(block.prevHash);
   }
 
-  uint64_t requiredChainId = 0; // FIXME
-
   // the last tx is the block randomness (random hash)
   if (block.txs.empty()) {
     throw DynamicException("Invalid CometBlock: empty tx list (no block randomness)");
@@ -41,6 +40,25 @@ FinalizedBlock FinalizedBlock::fromCometBlock(
   }
   Hash randomness = Hash(block.txs[lastTxIndex]);
 
+  // Resolve the expected domain before constructing or publishing anything.
+  uint64_t expectedChainId = 0;
+  if (requiredChainId.has_value()) {
+    expectedChainId = *requiredChainId;
+  } else {
+    // Legacy compatibility path only: derive the expected domain from the first
+    // real type-2 transaction, then require every transaction to match it.
+    bool derived = false;
+    for (uint64_t i = 0; i < lastTxIndex; i++) {
+      if (block.txs[i].empty() || block.txs[i][0] != 0x02) continue;
+      expectedChainId = TxBlock::peekChainId(block.txs[i]);
+      derived = true;
+      break;
+    }
+    if (!derived) {
+      throw DynamicException("Invalid CometBlock: cannot derive chain ID (no type-2 transaction)");
+    }
+  }
+
   // compute txs here txblocks
   std::vector<std::shared_ptr<TxBlock>> txs;
   uint64_t txCount = lastTxIndex; // NOTE: last tx is skipped (block.txs.size()-1) since that is the randomHash
@@ -50,24 +68,44 @@ FinalizedBlock FinalizedBlock::fromCometBlock(
       // We can skip signature verification because fromCometBlock() is called from
       // the FinalizedBlock ABCI callback. If the block is finalized, then all transactions
       // have long been all checked for signature validity upstream.
-      txs.push_back(std::make_shared<TxBlock>(block.txs[i], requiredChainId, false));
+      txs.push_back(std::make_shared<TxBlock>(block.txs[i], expectedChainId, false));
     }
   } else {
-    // Moving transactions from the mirror mempool
+    // Moving transactions from the mirror mempool.
+    // Pass 1 validates and gathers; the mirror is not mutated until every
+    // transaction has been validated so a failure cannot publish a partial mirror.
+    std::vector<std::pair<Hash, std::shared_ptr<TxBlock>>> toErase;
     for (uint64_t i = 0; i < txCount; i++) {
       Hash txHash = Utils::sha3(block.txs[i]);
       auto it = mempoolPtr->find(txHash);
       if (it != mempoolPtr->end()) {
         // Found the unconfirmed TxBlock object already built and in the mirror mempool, so reuse it
-        txs.push_back(it->second);
-        // And now remove it from the unconfirmed txs list since it has been included in a block, which is final
-        mempoolPtr->erase(it);
+        std::shared_ptr<TxBlock> reusedTx = it->second;
+        if (reusedTx == nullptr) {
+          throw DynamicException("Invalid mirror mempool entry: null TxBlock");
+        }
+        if (reusedTx->hash() != txHash) {
+          throw DynamicException("Invalid mirror mempool entry: hash does not match envelope");
+        }
+        if (reusedTx->getChainId() != expectedChainId) {
+          throw DynamicException(
+            "FinalizedBlock: mirror mempool tx chainId " + std::to_string(reusedTx->getChainId())
+            + " != " + std::to_string(expectedChainId)
+          );
+        }
+        txs.push_back(reusedTx);
+        toErase.emplace_back(txHash, reusedTx);
       } else {
         SLOGTRACE("WARNING! Transaction not found in mirror mempool: " + txHash.hex().get());
         // This recomputes txHash, but since we don't really expect this to ever execute (since txs included
         // in a new block should always have been in the mirror mempool first as unconfirmed txs), that's fine.
-        txs.push_back(std::make_shared<TxBlock>(block.txs[i], requiredChainId, false));
+        txs.push_back(std::make_shared<TxBlock>(block.txs[i], expectedChainId, false));
       }
+    }
+    // Pass 2 publishes only after all transactions validated successfully.
+    for (auto& entry : toErase) {
+      auto it = mempoolPtr->find(entry.first);
+      if (it != mempoolPtr->end() && it->second == entry.second) mempoolPtr->erase(it);
     }
   }
 
@@ -90,7 +128,20 @@ FinalizedBlock FinalizedBlock::fromCometBlock(
   };
 }
 
-FinalizedBlock FinalizedBlock::fromRPC(const json& ret) {
+FinalizedBlock FinalizedBlock::fromCometBlock(
+  const CometBlock& block, const uint64_t& requiredChainId,
+  std::unordered_map<Hash, std::shared_ptr<TxBlock>, SafeHash>* mempoolPtr
+) {
+  return FinalizedBlock::fromCometBlockImpl(block, std::optional<uint64_t>(requiredChainId), mempoolPtr);
+}
+
+FinalizedBlock FinalizedBlock::fromCometBlock(
+  const CometBlock& block, std::unordered_map<Hash, std::shared_ptr<TxBlock>, SafeHash>* mempoolPtr
+) {
+  return FinalizedBlock::fromCometBlockImpl(block, std::nullopt, mempoolPtr);
+}
+
+FinalizedBlock FinalizedBlock::fromRPCImpl(const json& ret, const std::optional<uint64_t>& requiredChainId) {
   if (!ret.is_object() || !ret.contains("result") || !ret["result"].is_object()) {
     throw DynamicException("Invalid block data (result)");
   }
@@ -123,7 +174,6 @@ FinalizedBlock FinalizedBlock::fromRPC(const json& ret) {
 
   // Deserializing transactions
   Hash randomness;
-  uint64_t requiredChainId = 0; // FIXME
   std::vector<std::shared_ptr<TxBlock>> txs;
   if (data.contains("txs") && data["txs"].is_array()) {
     // There is data.txs in the response, so unpack the transactions
@@ -142,6 +192,27 @@ FinalizedBlock FinalizedBlock::fromRPC(const json& ret) {
     }
     randomness = Hash(randomHashBytes);
 
+    // Resolve the expected domain before constructing any transaction object.
+    uint64_t expectedChainId = 0;
+    if (requiredChainId.has_value()) {
+      expectedChainId = *requiredChainId;
+    } else {
+      // Legacy compatibility path only: derive the expected domain from the
+      // first real type-2 transaction, then require every transaction to match.
+      bool derived = false;
+      for (uint64_t i = 0; i < dataTxsSize-1; ++i) {
+        if (!dataTxs[i].is_string()) continue;
+        Bytes peekBytes = base64::decode_into<Bytes>(dataTxs[i].get<std::string>());
+        if (peekBytes.empty() || peekBytes[0] != 0x02) continue;
+        expectedChainId = TxBlock::peekChainId(peekBytes);
+        derived = true;
+        break;
+      }
+      if (!derived) {
+        throw DynamicException("Invalid RPC block: cannot derive chain ID (no type-2 transaction)");
+      }
+    }
+
     // NOTE: skip last tx (-1) since that is not a real tx but the block randomness hash.
     // The first real transaction is at index 0; only the trailing randomness entry is excluded.
     for (uint64_t i = 0; i < dataTxsSize-1; ++i) {
@@ -153,7 +224,7 @@ FinalizedBlock FinalizedBlock::fromRPC(const json& ret) {
         // Create TxBlock object from tx Bytes
         // We can skip signature verification because this is retrieving a finalized block
         // from CometBFT node storage; signatures for all txs have been validated long ago.
-        txs.push_back(std::make_shared<TxBlock>(txBytes, requiredChainId, false));
+        txs.push_back(std::make_shared<TxBlock>(txBytes, expectedChainId, false));
       } else {
         throw DynamicException("Invalid block data (tx)");
       }
@@ -211,4 +282,12 @@ FinalizedBlock FinalizedBlock::fromRPC(const json& ret) {
     std::move(hash),
     std::move(randomness)
   };
+}
+
+FinalizedBlock FinalizedBlock::fromRPC(const json& ret, const uint64_t& requiredChainId) {
+  return FinalizedBlock::fromRPCImpl(ret, std::optional<uint64_t>(requiredChainId));
+}
+
+FinalizedBlock FinalizedBlock::fromRPC(const json& ret) {
+  return FinalizedBlock::fromRPCImpl(ret, std::nullopt);
 }

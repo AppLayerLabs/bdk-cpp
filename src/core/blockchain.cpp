@@ -319,7 +319,7 @@ uint64_t Blockchain::getLatestHeight() const {
 
 std::shared_ptr<const FinalizedBlock> Blockchain::cacheBlock(const json& block) {
   // If the JSON response is invalid, fromRPC() will throw.
-  std::shared_ptr<const FinalizedBlock> bp = std::make_shared<const FinalizedBlock>(FinalizedBlock::fromRPC(block));
+  std::shared_ptr<const FinalizedBlock> bp = std::make_shared<const FinalizedBlock>(FinalizedBlock::fromRPC(block, options_.getChainID()));
   fbCache_.insert(bp);
   blockHeightToHashCache_.put(bp->getNHeight(), bp->getHash());
   return bp;
@@ -708,7 +708,7 @@ void Blockchain::incomingBlock(
     if (!block->txs.empty() && block->txs.back().size() == 32) {
       uint64_t totalBlockGas = 0;
       for (size_t i = 0; i + 1 < block->txs.size(); ++i) {
-        const TxBlock preflightTx(block->txs[i], 0, false);
+        const TxBlock preflightTx(block->txs[i], options_.getChainID(), false);
         const TxGas::Admission admission = TxGas::checkAdmission(
           preflightTx.getGasLimit(), preflightTx.getData(), !preflightTx.hasTo(),
           preflightTx.getAccessList(), TxGas::selectedRuleset
@@ -730,7 +730,7 @@ void Blockchain::incomingBlock(
     {
       std::unique_lock<std::shared_mutex> lock(mempoolMutex_);
       fbPtr = std::make_shared<const FinalizedBlock>(
-        FinalizedBlock::fromCometBlock(*block, &mempool_)
+        FinalizedBlock::fromCometBlock(*block, options_.getChainID(), &mempool_)
       );
     }
 

@@ -79,7 +79,7 @@ void NetworkSimulator::setup() {
                 allAccounts[currentTo].get().address,
                 account.get().address,
                 {},
-                808080,
+                this->chainId_,
                 account.get().nonce,
                 txValue,
                 1000000000,

@@ -31,11 +31,33 @@ See the LICENSE.txt file in the project root for more information.
 #include "merkle.h" // tx.h -> ecdsa.h -> utils.h -> strings.h, (logger.h -> future), bytes/join.h
 #include "safehash.h"
 
+#include <optional>
+
 class CometBlock;
 
 /// Abstraction of a finalized block. Members are purposefully const due to the immutable nature of the structure.
 class FinalizedBlock {
   private:
+    /**
+     * Shared implementation for the public fromCometBlock() overloads.
+     * @param block The CometBlock object to use as source.
+     * @param requiredChainId Configured chain ID to enforce, or std::nullopt to
+     * derive it from the first real type-2 transaction (legacy compatibility).
+     * @param mempoolPtr If not nullptr, the mirror mempool to reuse and drain.
+     */
+    static FinalizedBlock fromCometBlockImpl(
+      const CometBlock& block, const std::optional<uint64_t>& requiredChainId,
+      std::unordered_map<Hash, std::shared_ptr<TxBlock>, SafeHash>* mempoolPtr
+    );
+
+    /**
+     * Shared implementation for the public fromRPC() overloads.
+     * @param ret The CometBFT block query response.
+     * @param requiredChainId Configured chain ID to enforce, or std::nullopt to
+     * derive it from the first real type-2 transaction (legacy compatibility).
+     */
+    static FinalizedBlock fromRPCImpl(const json& ret, const std::optional<uint64_t>& requiredChainId);
+
     // If we want to get a per-block hash that is computed on our side, then that
     // hash can only be the hash computed over the Eth1 block header structure
     // we'd be emulating for each CometBlock.
@@ -122,19 +144,39 @@ class FinalizedBlock {
     }
 
     /**
-     * Build a FinalizedBlock from a CometBlock.
+     * Build a FinalizedBlock from a CometBlock, enforcing the configured chain ID.
      * @param block The CometBlock object to use as source.
+     * @param requiredChainId The chain ID configured for this node.
      * @param mempoolPtr If not nullptr, pointer to the Blockchain mirror mempool to reuse
      * its parsed TxBlock objects and insert them into FinalizedBlock::txs_, and also remove
      * them from the mirror mempool as these txs are no longer unconfirmed.
      */
     static FinalizedBlock fromCometBlock(
-      const CometBlock& block, std::unordered_map<Hash, std::shared_ptr<TxBlock>, SafeHash>* mempoolPtr = nullptr
+      const CometBlock& block, const uint64_t& requiredChainId,
+      std::unordered_map<Hash, std::shared_ptr<TxBlock>, SafeHash>* mempoolPtr = nullptr
     );
 
     /**
-     * Build a FinalizedBlock from a CometBFT block query response.
+     * Legacy fromCometBlock() overload that derives the expected chain ID from
+     * the block's first real type-2 transaction. Production callers must use the
+     * configured-chain-ID overload above.
+     */
+    static FinalizedBlock fromCometBlock(
+      const CometBlock& block,
+      std::unordered_map<Hash, std::shared_ptr<TxBlock>, SafeHash>* mempoolPtr = nullptr
+    );
+
+    /**
+     * Build a FinalizedBlock from a CometBFT block query response, enforcing the
+     * configured chain ID.
      * To get a shared_ptr for the returned object X, just use make_shared(std::move(X)).
+     */
+    static FinalizedBlock fromRPC(const json& ret, const uint64_t& requiredChainId);
+
+    /**
+     * Legacy fromRPC() overload that derives the expected chain ID from the
+     * response's first real type-2 transaction. Production callers must use the
+     * configured-chain-ID overload above.
      */
     static FinalizedBlock fromRPC(const json& ret);
 

@@ -176,6 +176,15 @@ class TxBlock {
     TxBlock(const View<Bytes> bytes, const uint64_t& requiredChainId, bool verifySig = true);
 
     /**
+     * Parse only the chain ID field of a raw type-2 envelope, without
+     * constructing a TxBlock or performing signature recovery.
+     * @param bytes The raw tx bytes to inspect.
+     * @return The chain ID encoded in the transaction.
+     * @throw DynamicException on malformed or unsupported type-2 input.
+     */
+    static uint64_t peekChainId(const View<Bytes> bytes);
+
+    /**
      * Manual constructor. Leave fields blank ("" or 0) if they're not required.
      * @param to The receiver address.
      * @param from The sender address.

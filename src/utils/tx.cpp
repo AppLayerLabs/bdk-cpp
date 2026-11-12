@@ -185,12 +185,11 @@ TxBlock::TxBlock(const View<Bytes> bytes, const uint64_t& requiredChainId, bool 
   RlpCursor fields(list.payload);
 
   this->chainId_ = integerField<uint64_t>(fields, 8);
-  // FIXME: To enable this feature, need to fix some broken tests.
-  //        Either that or just remove the requiredChainId param/feature entirely.
-  //if (this->chainId_ != requiredChainId) {
-  //  throw DynamicException("TxBlock(): chainId_ " + std::to_string(this->chainId_) + " != " + std::to_string(requiredChainId));
-  //}
-  (void)requiredChainId;
+  // The canonical parsed transaction domain must match the configured chain ID
+  // before any field, sender, hash or cache/index/persistence state is produced.
+  if (this->chainId_ != requiredChainId) {
+    throw DynamicException("TxBlock(): chainId_ " + std::to_string(this->chainId_) + " != " + std::to_string(requiredChainId));
+  }
   this->nonce_ = integerField<uint256_t>(fields, 32);
   this->maxPriorityFeePerGas_ = integerField<uint256_t>(fields, 32);
   this->maxFeePerGas_ = integerField<uint256_t>(fields, 32);
@@ -231,6 +230,15 @@ TxBlock::TxBlock(const View<Bytes> bytes, const uint64_t& requiredChainId, bool 
   }
   this->from_ = Secp256k1::toAddress(key);
   this->hash_ = Utils::sha3(bytes);
+}
+
+uint64_t TxBlock::peekChainId(const View<Bytes> bytes) {
+  if (bytes.empty() || bytes[0] != 0x02) throw DynamicException("Tx is not type 2");
+  RlpCursor envelope(bytes.subspan(1));
+  const RlpItem list = envelope.read();
+  if (!list.isList || !envelope.atEnd()) throw DynamicException("Tx is not one complete RLP list");
+  RlpCursor fields(list.payload);
+  return integerField<uint64_t>(fields, 8);
 }
 
 TxBlock::TxBlock(
