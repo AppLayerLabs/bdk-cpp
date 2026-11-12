@@ -90,22 +90,24 @@ const Address& recipient() {
 // return its canonical RLP bytes.
 Bytes makeRaw(
   const TestSigner& from, const uint256_t& nonce, const Bytes& data,
-  const uint64_t chainId, const uint256_t& gasLimit, const uint256_t& maxFeePerGas
+  const uint64_t chainId, const uint256_t& gasLimit, const uint256_t& maxFeePerGas,
+  const uint256_t& value = uint256_t(0)
 ) {
   TxBlock tx(
     std::optional<Address>(recipient()), from.address, data, chainId, nonce,
-    uint256_t(0), maxFeePerGas, maxFeePerGas, gasLimit, from.priv, {});
+    value, maxFeePerGas, maxFeePerGas, gasLimit, from.priv, {});
   return tx.rlpSerialize();
 }
 
 // Build a signed type-2 CREATE envelope (no `to`) through the product constructor.
 Bytes makeCreateRaw(
   const TestSigner& from, const uint256_t& nonce, const Bytes& initCode,
-  const uint64_t chainId, const uint256_t& gasLimit, const uint256_t& maxFeePerGas
+  const uint64_t chainId, const uint256_t& gasLimit, const uint256_t& maxFeePerGas,
+  const uint256_t& value = uint256_t(0)
 ) {
   TxBlock tx(
     std::nullopt, from.address, initCode, chainId, nonce,
-    uint256_t(0), maxFeePerGas, maxFeePerGas, gasLimit, from.priv, {});
+    value, maxFeePerGas, maxFeePerGas, gasLimit, from.priv, {});
   return tx.rlpSerialize();
 }
 
@@ -400,8 +402,25 @@ TEST_CASE("FinalizeBlock rejects a UINT64_MAX nonce body before any mutation",
   std::vector<bool> succeeded;
   std::vector<uint64_t> gasUsed;
   std::vector<CometValidatorUpdate> validatorUpdates;
-  REQUIRE_THROWS_AS(
-    state.processBlock(makeBlock(), succeeded, gasUsed, validatorUpdates), DynamicException);
+  bool bodyAccepted = true;
+  try {
+    state.processBlock(makeBlock(), succeeded, gasUsed, validatorUpdates);
+  } catch (const DynamicException&) {
+    bodyAccepted = false;
+  }
+
+  // Observe the durable outcome BEFORE asserting that the body was rejected: on the
+  // unpatched baseline `processBlock()` returns normally, executes the UINT64_MAX
+  // transaction and wraps the account nonce to zero, so this assertion is the
+  // regression check for this oracle.
+  REQUIRE(state.getNativeNonce(sender.address) == kUint64Max);
+  REQUIRE(state.getNativeBalance(sender.address) == initialBalance);
+  REQUIRE(state.getHeight() == 9);
+  REQUIRE(state.getEvmContracts().size() == evmContractsBefore);
+  REQUIRE_FALSE(blockchain.storage().getTxAdditionalData(maxHash).has_value());
+  REQUIRE_FALSE(blockchain.storage().getCallTrace(maxHash).has_value());
+  REQUIRE(blockchain.storage().events().getEvents({.fromBlock = 10, .toBlock = 10}, 100).empty());
+  REQUIRE_FALSE(bodyAccepted);
   REQUIRE(succeeded.empty());
   REQUIRE(gasUsed.empty());
 
@@ -454,16 +473,24 @@ TEST_CASE("FinalizeBlock rejects a mixed body atomically when a later tx is at U
   std::vector<bool> succeeded;
   std::vector<uint64_t> gasUsed;
   std::vector<CometValidatorUpdate> validatorUpdates;
-  REQUIRE_THROWS_AS(
-    state.processBlock(makeBlock(), succeeded, gasUsed, validatorUpdates), DynamicException);
-  REQUIRE(succeeded.empty());
-  REQUIRE(gasUsed.empty());
+  bool bodyAccepted = true;
+  try {
+    state.processBlock(makeBlock(), succeeded, gasUsed, validatorUpdates);
+  } catch (const DynamicException&) {
+    bodyAccepted = false;
+  }
 
+  // Observed before the rejection assertion: on the baseline the earlier valid
+  // transaction is applied (nonce 0 -> 1) and the UINT64_MAX one wraps its account,
+  // so the untouched-state assertions below are the regression check.
   requireAccountUnchanged(state, validSender.address, validBalanceBefore, 0);
   requireAccountUnchanged(state, maxSender.address, maxBalanceBefore, kUint64Max);
   REQUIRE(state.getHeight() == 9);
   REQUIRE_FALSE(blockchain.storage().getTxAdditionalData(Utils::sha3(validRaw)).has_value());
   REQUIRE_FALSE(blockchain.storage().getTxAdditionalData(Utils::sha3(maxRaw)).has_value());
+  REQUIRE_FALSE(bodyAccepted);
+  REQUIRE(succeeded.empty());
+  REQUIRE(gasUsed.empty());
 }
 
 // (b) Defensive State execution guard: a direct finalization fixture that calls
@@ -587,10 +614,84 @@ TEST_CASE("A UINT64_MAX-1 transaction settles exactly once and reaches the termi
   REQUIRE_FALSE(blockchain.storage().getTxAdditionalData(Utils::sha3(maxRaw)).has_value());
 }
 
-// (d) Ordinary nonce k keeps exactly one increment plus a legitimate fee even when
-// the EVM body reverts (included-failure settlement). This control passes on
+// (a) An account that has reached terminal UINT64_MAX must never admit a signed
+// nonce-zero replay: not through JSON-RPC, CheckTx, ProcessProposal or direct
+// finalization/replay. The baseline executes the UINT64_MAX body, wraps the
+// account nonce to zero and thereby makes the same signed zero-nonce envelope
+// valid again, so this oracle fails there on the observed wrapped nonce.
+TEST_CASE("A terminal UINT64_MAX account never admits a signed nonce-zero replay",
+          "[signed-outer-nonce-u64-max]"
+          "[signed-outer-nonce-u64-max-replay-zero]") {
+  const std::string path = SDKTestSuite::createTestDumpPath("nonceMaxReplayZero");
+  const Options options = SDKTestSuite::getOptionsForTest(path);
+  Blockchain blockchain(options, path);
+  State& state = blockchain.state();
+
+  const TestSigner sender = accountFor(15);
+  const uint256_t initialBalance = fundedBalance();
+  seedAccounts(state, path + "/seed", {{sender.address, initialBalance, kUint64Max}});
+  REQUIRE(state.getNativeNonce(sender.address) == kUint64Max);
+
+  // Baseline-observable step: a decided body carrying the UINT64_MAX transaction.
+  const Bytes maxRaw = makeRaw(sender, uint256_t(kUint64Max), Bytes{},
+                               options.getChainID(), uint256_t(21000), uint256_t(3));
+  const Hash maxHash = Utils::sha3(maxRaw);
+
+  std::vector<bool> succeeded;
+  std::vector<uint64_t> gasUsed;
+  std::vector<CometValidatorUpdate> validatorUpdates;
+  bool maxBodyAccepted = true;
+  try {
+    state.processBlock(
+      makeFinalizedBlock(validatorPub(), 10, {maxRaw}, options.getChainID()),
+      succeeded, gasUsed, validatorUpdates);
+  } catch (const DynamicException&) {
+    maxBodyAccepted = false;
+  }
+
+  // Observed BEFORE asserting rejection: the baseline wraps the nonce to zero here.
+  REQUIRE(state.getNativeNonce(sender.address) == kUint64Max);
+  REQUIRE(state.getNativeBalance(sender.address) == initialBalance);
+  REQUIRE(state.getHeight() == 9);
+  REQUIRE_FALSE(blockchain.storage().getTxAdditionalData(maxHash).has_value());
+  REQUIRE_FALSE(maxBodyAccepted);
+  REQUIRE(succeeded.empty());
+  REQUIRE(gasUsed.empty());
+
+  // The signed nonce-zero replay from the terminal account must be rejected by
+  // every admission gate and by direct finalization.
+  const Bytes zeroRaw = makeRaw(sender, uint256_t(0), Bytes{},
+                                options.getChainID(), uint256_t(21000), uint256_t(3));
+  const Hash zeroHash = Utils::sha3(zeroRaw);
+
+  REQUIRE(captureRpcError([&] {
+    blockchain.eth_sendRawTransaction(json{{
+      "params", json::array({Hex::fromBytes(zeroRaw, true).get()})}});
+  }) == "Invalid transaction");
+  REQUIRE_FALSE(checkTx(blockchain, zeroRaw, false));
+  REQUIRE_FALSE(checkTx(blockchain, zeroRaw, true));
+  REQUIRE_FALSE(propose(blockchain, {zeroRaw}));
+  REQUIRE(blockchain.getUnconfirmedTx(zeroHash) == nullptr);
+
+  REQUIRE_THROWS_AS(
+    state.processBlock(
+      makeFinalizedBlock(validatorPub(), 10, {zeroRaw}, options.getChainID()),
+      succeeded, gasUsed, validatorUpdates),
+    DynamicException);
+  REQUIRE(succeeded.empty());
+  REQUIRE(gasUsed.empty());
+
+  REQUIRE(state.getNativeNonce(sender.address) == kUint64Max);
+  REQUIRE(state.getNativeBalance(sender.address) == initialBalance);
+  REQUIRE(state.getHeight() == 9);
+  REQUIRE_FALSE(blockchain.storage().getTxAdditionalData(zeroHash).has_value());
+}
+
+// (d) Ordinary nonce k keeps exactly one outer increment and a legitimate fee for
+// both a successful included transaction and a body-failed included
+// transaction, with full body rollback for the failing body. This control passes on
 // both the baseline and the fix and guards against over-broad nonce rejection.
-TEST_CASE("Ordinary nonce k advances once and charges only gas when the body reverts",
+TEST_CASE("Ordinary nonce k advances once with one fee for success and body failure",
           "[signed-outer-nonce-u64-max]"
           "[signed-outer-nonce-u64-max-ordinary-nonce]") {
   const std::string path = SDKTestSuite::createTestDumpPath("nonceMaxOrdinaryNonce");
@@ -602,20 +703,63 @@ TEST_CASE("Ordinary nonce k advances once and charges only gas when the body rev
   const uint256_t initialBalance = uint256_t(1'000'000'000);
   const uint256_t gasLimit = uint256_t(100'000);
   const uint256_t maxFeePerGas = uint256_t(3);
-  seedAccounts(state, path + "/seed", {{sender.address, initialBalance, uint64_t(7)}});
+  const uint256_t transferValue = uint256_t(1'000);
+  seedAccounts(state, path + "/seed", {
+    {sender.address, initialBalance, uint64_t(7)},
+    {recipient(), uint256_t(0), uint64_t(0)},
+  });
   REQUIRE(state.getNativeNonce(sender.address) == uint64_t(7));
+  REQUIRE(state.getNativeBalance(recipient()) == 0);
 
-  const Bytes initCode{0x60, 0x00, 0x60, 0x00, 0xfd}; // REVERT(0, 0)
-  const Bytes raw = makeCreateRaw(
-    sender, uint256_t(7), initCode, options.getChainID(), gasLimit, maxFeePerGas);
-  TxBlock tx(raw, options.getChainID());
-  const Hash txHash = tx.hash();
+  // Successful included transfer at ordinary nonce k = 7: exactly one outer
+  // increment, exactly one fee, and the value credited to the recipient.
+  const Bytes transferRaw = makeRaw(
+    sender, uint256_t(7), Bytes{}, options.getChainID(), gasLimit, maxFeePerGas,
+    transferValue);
+  TxBlock transferTx(transferRaw, options.getChainID());
+  const Hash transferHash = transferTx.hash();
 
   std::vector<bool> succeeded;
   std::vector<uint64_t> gasUsed;
   std::vector<CometValidatorUpdate> validatorUpdates;
   state.processBlock(
-    makeFinalizedBlock(validatorPub(), 10, {raw}, options.getChainID()),
+    makeFinalizedBlock(validatorPub(), 10, {transferRaw}, options.getChainID()),
+    succeeded, gasUsed, validatorUpdates);
+
+  REQUIRE(succeeded.size() == 1);
+  REQUIRE(gasUsed.size() == 1);
+  REQUIRE(succeeded[0]);
+  REQUIRE(gasUsed[0] == uint64_t(21'000));
+  REQUIRE(state.getNativeNonce(sender.address) == uint64_t(8));
+  REQUIRE(state.getNativeBalance(recipient()) == transferValue);
+  REQUIRE(state.getNativeBalance(sender.address)
+          == initialBalance - transferValue - uint256_t(gasUsed[0]) * maxFeePerGas);
+
+  const auto transferMetadata = blockchain.storage().getTxAdditionalData(transferHash);
+  REQUIRE(transferMetadata.has_value());
+  REQUIRE(transferMetadata->hash == transferHash);
+  REQUIRE(transferMetadata->succeeded);
+  REQUIRE(transferMetadata->gasUsed == gasUsed[0]);
+
+  // Included-failure settlement at ordinary nonce k = 8: the CREATE body
+  // reverts, so the value transfer and any contract creation are rolled back and
+  // only gas is charged.
+  const uint256_t balanceBeforeCreate = state.getNativeBalance(sender.address);
+  const size_t contractsBefore = state.getEvmContracts().size();
+
+  const Bytes initCode{0x60, 0x00, 0x60, 0x00, 0xfd}; // REVERT(0, 0)
+  const uint256_t createValue = uint256_t(500);
+  const Bytes raw = makeCreateRaw(
+    sender, uint256_t(8), initCode, options.getChainID(), gasLimit, maxFeePerGas,
+    createValue);
+  TxBlock tx(raw, options.getChainID());
+  const Hash txHash = tx.hash();
+
+  succeeded.clear();
+  gasUsed.clear();
+  validatorUpdates.clear();
+  state.processBlock(
+    makeFinalizedBlock(validatorPub(), 11, {raw}, options.getChainID()),
     succeeded, gasUsed, validatorUpdates);
 
   REQUIRE(succeeded.size() == 1);
@@ -623,9 +767,13 @@ TEST_CASE("Ordinary nonce k advances once and charges only gas when the body rev
   REQUIRE_FALSE(succeeded[0]);
   REQUIRE(gasUsed[0] >= uint64_t(21'000));
   REQUIRE(gasUsed[0] <= uint64_t(100'000));
-  REQUIRE(state.getNativeNonce(sender.address) == uint64_t(8));
+  REQUIRE(state.getNativeNonce(sender.address) == uint64_t(9));
+  // Only gas is charged: the CREATE value is rolled back and the recipient's
+  // earlier credit is untouched.
   REQUIRE(state.getNativeBalance(sender.address)
-          == initialBalance - uint256_t(gasUsed[0]) * maxFeePerGas);
+          == balanceBeforeCreate - uint256_t(gasUsed[0]) * maxFeePerGas);
+  REQUIRE(state.getNativeBalance(recipient()) == transferValue);
+  REQUIRE(state.getEvmContracts().size() == contractsBefore);
 
   const auto metadata = blockchain.storage().getTxAdditionalData(txHash);
   REQUIRE(metadata.has_value());
