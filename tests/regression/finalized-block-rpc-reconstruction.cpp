@@ -53,6 +53,7 @@ See the LICENSE.txt file in the project root for more information.
 #include "libs/catch2/catch_amalgamated.hpp"
 
 #include "core/blockchain.h"
+#include "core/comet.h"
 #include "libs/base64.hpp"
 #include "utils/dynamicexception.h"
 #include "utils/ecdsa.h"
@@ -311,5 +312,36 @@ TEST_CASE("Finalized block indexed RPC reconstruction preserves every transactio
     badTx["result"]["block"]["data"]["txs"][0] = std::string("!!!!not-base64!!!!");
     REQUIRE_THROWS(probe.cacheBlock(badTx));
     REQUIRE(probe.cachedAt(height) == nullptr);
+  }
+
+  // Regression check for the zero-real-transaction legacy
+  // overloads. A block whose transaction list holds only the trailing 32-byte
+  // randomness item carries no transaction and therefore no chain domain to
+  // derive. The legacy overloads (no configured chain ID) must accept such a
+  // well-formed block instead of rejecting it for lacking a type-2 transaction;
+  // the configured overloads still enforce the node's domain, as the mismatch
+  // section above asserts.
+  SECTION("legacy zero-transaction payloads are accepted by both reconstruction entry points") {
+    const uint64_t rpcHeight = 500;
+    const json rpcBlock = makeRpcBlock(rpcHeight, std::string(64, 'd'), TxBytes{});
+    const FinalizedBlock rpcParsed = FinalizedBlock::fromRPC(rpcBlock);
+    REQUIRE(rpcParsed.getNHeight() == rpcHeight);
+    REQUIRE(rpcParsed.getTxs().empty());
+    REQUIRE(rpcParsed.getTimestamp() == 1736959594326703ULL);
+
+    CometBlock cometBlock;
+    cometBlock.height = rpcHeight + 1;
+    cometBlock.timeNanos = 1736959594326703208ULL;
+    cometBlock.proposerAddr = Bytes(20, 0x0b);
+    cometBlock.txs.push_back(blockRandomness());
+    cometBlock.hash = Bytes(32, 0x0d);
+    cometBlock.prevHash = Bytes(32, 0x00);
+    const FinalizedBlock cometParsed = FinalizedBlock::fromCometBlock(cometBlock);
+    REQUIRE(cometParsed.getNHeight() == rpcHeight + 1);
+    REQUIRE(cometParsed.getTxs().empty());
+    REQUIRE(cometParsed.getTimestamp() == 1736959594326703ULL);
+
+    // Both entry points agree that the randomness item is not a transaction.
+    REQUIRE(cometParsed.getTxMerkleRoot() == rpcParsed.getTxMerkleRoot());
   }
 }

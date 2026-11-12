@@ -44,9 +44,12 @@ FinalizedBlock FinalizedBlock::fromCometBlockImpl(
   uint64_t expectedChainId = 0;
   if (requiredChainId.has_value()) {
     expectedChainId = *requiredChainId;
-  } else {
+  } else if (lastTxIndex > 0) {
     // Legacy compatibility path only: derive the expected domain from the first
     // real type-2 transaction, then require every transaction to match it.
+    // A block whose transaction list holds only the trailing randomness item
+    // carries no transaction domain to derive or validate, so the legacy path
+    // accepts it with the default domain instead of rejecting a well-formed block.
     bool derived = false;
     for (uint64_t i = 0; i < lastTxIndex; i++) {
       if (block.txs[i].empty() || block.txs[i][0] != 0x02) continue;
@@ -196,9 +199,12 @@ FinalizedBlock FinalizedBlock::fromRPCImpl(const json& ret, const std::optional<
     uint64_t expectedChainId = 0;
     if (requiredChainId.has_value()) {
       expectedChainId = *requiredChainId;
-    } else {
+    } else if (dataTxsSize > 1) {
       // Legacy compatibility path only: derive the expected domain from the
       // first real type-2 transaction, then require every transaction to match.
+      // A block whose transaction list holds only the trailing randomness item
+      // carries no transaction domain to derive or validate, so the legacy path
+      // accepts it with the default domain instead of rejecting a well-formed block.
       bool derived = false;
       for (uint64_t i = 0; i < dataTxsSize-1; ++i) {
         if (!dataTxs[i].is_string()) continue;
