@@ -348,13 +348,19 @@ const char* const kSnapshotSchema = "bdk-snapshot-v2";
 const char* const kSnapshotActivation = "native-snapshot-v2";
 
 /// Core relational prefixes whose rows the loader can reconstruct independently.
+///
+/// `DBPrefix::contracts` covers the per-contract nested relation dumps, which
+/// is where native ERC721 `operatorAddressApprovals_` rows are persisted. They
+/// therefore take part in the completed-generation counts/digest instead of
+/// being written unverified alongside the certified rows.
 const std::vector<Bytes>& snapshotCertifiedPrefixes() {
   static const std::vector<Bytes> prefixes = {
     DBPrefix::validatorSets,
     DBPrefix::nativeAccounts,
     DBPrefix::evmContracts,
     DBPrefix::vmStorage,
-    DBPrefix::contractManager
+    DBPrefix::contractManager,
+    DBPrefix::contracts
   };
   return prefixes;
 }
@@ -401,8 +407,6 @@ std::string snapshotPrefixCountKey(const Bytes& prefix) {
 } // namespace
 
 #if defined(BUILD_TESTS)
-State::SnapshotWriteFaultPredicate State::snapshotWriteFaultPredicate_ = nullptr;
-
 void State::setSnapshotWriteFaultPredicateForTest(SnapshotWriteFaultPredicate predicate) {
   snapshotWriteFaultPredicate_ = predicate;
 }

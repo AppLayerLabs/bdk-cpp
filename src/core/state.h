@@ -347,7 +347,11 @@ class State : public Log::LogicalLocationProvider {
 #endif
 
     /// Installed deterministic write-fault predicate (null in production).
-    static SnapshotWriteFaultPredicate snapshotWriteFaultPredicate_;
+    ///
+    /// Defined inline so the unguarded reads in the writer link against a
+    /// single definition in every configuration: the production archive is
+    /// built without BUILD_TESTS while test objects are built with it.
+    inline static SnapshotWriteFaultPredicate snapshotWriteFaultPredicate_ = nullptr;
 
     /**
      * Write the entire consensus machine state held in RAM to persistent storage.

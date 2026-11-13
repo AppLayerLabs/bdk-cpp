@@ -2569,6 +2569,217 @@ namespace {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Checked snapshot publication: native ERC721 operator approval rows are
+// part of the completed-generation logical counts/digest. The fixture seeds a
+// real ERC721Test contract with one operatorAddressApprovals_ row and drives
+// the product loader/writer pair; no CometBFT/RPC/P2P endpoint starts.
+// ---------------------------------------------------------------------------
+namespace {
+  void bdkSeedErc721OperatorSnapshot(
+    const std::string& snapshotPath, const Address& contractAddress,
+    const Address& owner, const Bytes& operatorKey, const Bytes& operatorValue
+  ) {
+    stlWriteErc721Candidate(
+      snapshotPath, contractAddress, operatorKey, operatorValue, true, 21, 21'000'000ULL
+    );
+    DB db(snapshotPath);
+    Account contractAccount;
+    contractAccount.nonce = 1;
+    contractAccount.contractType = ContractType::CPP;
+    Account ownerAccount;
+    DBBatch accountRows;
+    accountRows.push_back(
+      Bytes(contractAddress.asBytes()), contractAccount.serialize(), DBPrefix::nativeAccounts
+    );
+    accountRows.push_back(
+      Bytes(owner.asBytes()), ownerAccount.serialize(), DBPrefix::nativeAccounts
+    );
+    db.putBatch(accountRows);
+  }
+
+  bool bdkSnapshotContractsPrefixFault(const Bytes& fullKey, const Bytes&) {
+    if (fullKey.size() < 2) {
+      return false;
+    }
+    return fullKey[0] == DBPrefix::contracts[0] && fullKey[1] == DBPrefix::contracts[1];
+  }
+
+  template <typename S>
+  void bdkRunSnapshotContractsWriteFault(S& state, const std::string& failedPath) {
+    if constexpr (requires { S::setSnapshotWriteFaultPredicateForTest(&bdkSnapshotContractsPrefixFault); }) {
+      S::setSnapshotWriteFaultPredicateForTest(&bdkSnapshotContractsPrefixFault);
+      bool threw = false;
+      try {
+        state.saveSnapshot(failedPath);
+      } catch (const DynamicException&) {
+        threw = true;
+      }
+      S::clearSnapshotWriteFaultPredicateForTest();
+      CHECK(threw);
+    } else {
+      FAIL(
+        "checked-publication write-fault seam is absent: an ERC721 operator "
+        "write fault cannot prevent completion"
+      );
+    }
+  }
+}
+
+TEST_CASE("Checked publication counts native ERC721 operator approvals [snapshot-publication-checked]",
+          "[integration][core][snapshot-publication-checked]") {
+  SECTION("completed-generation counts and digest include the operator approval row") {
+    const std::string path = SDKTestSuite::createTestDumpPath("snapshotPublicationErc721Counts");
+    const Options options = SDKTestSuite::getOptionsForTest(path);
+    Blockchain blockchain(options, path);
+    State& state = blockchain.state();
+    stmInitChain(blockchain, options, 21, 21);
+
+    const Address contractAddress = bytes::hex("0x42000000000000000000000000000000000000f1");
+    const Address owner = bytes::hex("0x0202020202020202020202020202020202020202");
+    const Address operatorAddress = bytes::hex("0x0303030303030303030303030303030303030303");
+    Bytes operatorKey;
+    Utils::appendBytes(operatorKey, owner.asBytes());
+    Utils::appendBytes(operatorKey, operatorAddress.asBytes());
+    const Bytes operatorValue(1, 0x01);
+
+    const std::string seedPath = path + "/erc721-operator-seed";
+    bdkSeedErc721OperatorSnapshot(seedPath, contractAddress, owner, operatorKey, operatorValue);
+    state.loadSnapshot(seedPath, true, 0, 0);
+    REQUIRE(state.getHeight() == 21);
+
+    const std::string snapshotPath = path + "/erc721-operator-certified";
+    state.saveSnapshot(snapshotPath);
+
+    {
+      DB published(snapshotPath);
+      REQUIRE(published.has(std::string("schema_"), DBPrefix::snapshotMetadata));
+      CHECK(
+        StrConv::bytesToString(published.get(std::string("schema_"), DBPrefix::snapshotMetadata))
+        == "bdk-snapshot-v2"
+      );
+      const std::string contractsCountKey = "count.0006";
+      REQUIRE(published.has(contractsCountKey, DBPrefix::snapshotMetadata));
+      const uint64_t declaredContracts = UintConv::bytesToUint64(
+        published.get(contractsCountKey, DBPrefix::snapshotMetadata)
+      );
+      CHECK(
+        declaredContracts
+        == static_cast<uint64_t>(published.getBatch(DBPrefix::contracts).size())
+      );
+      CHECK(declaredContracts >= 2);
+      CHECK(
+        UintConv::bytesToUint64(published.get(std::string("rows_"), DBPrefix::snapshotMetadata))
+        >= declaredContracts
+      );
+      CHECK(published.has(std::string("digest_"), DBPrefix::snapshotMetadata));
+
+      Bytes approvalPrefix = DBPrefix::contracts;
+      Utils::appendBytes(approvalPrefix, contractAddress.asBytes());
+      Utils::appendBytes(
+        approvalPrefix, StrConv::stringToBytes("operatorAddressApprovals_")
+      );
+      bool approvalPersisted = false;
+      for (const DBEntry& entry : published.getBatch(approvalPrefix)) {
+        if (entry.key == operatorKey && entry.value == operatorValue) {
+          approvalPersisted = true;
+        }
+      }
+      CHECK(approvalPersisted);
+    }
+  }
+
+  SECTION("a collided contract-relation row count is refused") {
+    const std::string path = SDKTestSuite::createTestDumpPath("snapshotPublicationCollidedContracts");
+    const Options options = SDKTestSuite::getOptionsForTest(path);
+    Blockchain blockchain(options, path);
+    State& state = blockchain.state();
+    stmInitChain(blockchain, options, 12, 120);
+
+    const std::string snapshotPath = path + "/collided-contracts-snapshot";
+    state.saveSnapshot(snapshotPath);
+
+    uint64_t declaredContracts = 0;
+    {
+      DB published(snapshotPath);
+      REQUIRE(published.has(std::string("count.0006"), DBPrefix::snapshotMetadata));
+      declaredContracts = UintConv::bytesToUint64(
+        published.get(std::string("count.0006"), DBPrefix::snapshotMetadata)
+      );
+    }
+    {
+      DB tampered(snapshotPath);
+      DBBatch bad;
+      bad.push_back(
+        StrConv::stringToBytes("count.0006"), UintConv::uint64ToBytes(declaredContracts + 1),
+        DBPrefix::snapshotMetadata
+      );
+      tampered.putBatch(bad);
+      tampered.flush(true);
+    }
+
+    bool refused = false;
+    try {
+      state.loadSnapshot(snapshotPath, false);
+    } catch (const DynamicException& e) {
+      refused = true;
+      CHECK(std::string(e.what()).find("collided row set") != std::string::npos);
+    }
+    CHECK(refused);
+  }
+}
+
+TEST_CASE("Checked publication refuses to complete on an ERC721 operator write fault [snapshot-publication-write-fault]",
+          "[integration][core][snapshot-publication-write-fault]") {
+  SECTION("an injected fault on the contracts relation prevents any certifiable generation") {
+    const std::string path = SDKTestSuite::createTestDumpPath("snapshotPublicationErc721Fault");
+    const Options options = SDKTestSuite::getOptionsForTest(path);
+    Blockchain blockchain(options, path);
+    State& state = blockchain.state();
+    stmInitChain(blockchain, options, 22, 22);
+
+    const Address contractAddress = bytes::hex("0x42000000000000000000000000000000000000f1");
+    const Address owner = bytes::hex("0x0202020202020202020202020202020202020202");
+    const Address operatorAddress = bytes::hex("0x0303030303030303030303030303030303030303");
+    Bytes operatorKey;
+    Utils::appendBytes(operatorKey, owner.asBytes());
+    Utils::appendBytes(operatorKey, operatorAddress.asBytes());
+    const Bytes operatorValue(1, 0x01);
+
+    const std::string seedPath = path + "/erc721-operator-seed";
+    bdkSeedErc721OperatorSnapshot(seedPath, contractAddress, owner, operatorKey, operatorValue);
+    state.loadSnapshot(seedPath, true, 0, 0);
+
+    const std::string failedPath = path + "/erc721-operator-write-fault";
+    bdkRunSnapshotContractsWriteFault(state, failedPath);
+
+    {
+      DB failed(failedPath);
+      CHECK_FALSE(failed.has(std::string("__END__"), DBPrefix::snapshotMetadata));
+      CHECK_FALSE(failed.has(std::string("schema_"), DBPrefix::snapshotMetadata));
+      CHECK_FALSE(failed.has(std::string("rows_"), DBPrefix::snapshotMetadata));
+      CHECK_FALSE(failed.has(std::string("digest_"), DBPrefix::snapshotMetadata));
+    }
+
+    bool refused = false;
+    try {
+      state.loadSnapshot(failedPath, false);
+    } catch (const DynamicException&) {
+      refused = true;
+    }
+    CHECK(refused);
+
+    const std::string goodPath = path + "/erc721-operator-recovery";
+    state.saveSnapshot(goodPath);
+    {
+      DB good(goodPath);
+      CHECK(good.has(std::string("__END__"), DBPrefix::snapshotMetadata));
+      CHECK(good.has(std::string("schema_"), DBPrefix::snapshotMetadata));
+      CHECK(good.has(std::string("count.0006"), DBPrefix::snapshotMetadata));
+    }
+  }
+}
+
 TEST_CASE("Rejected snapshot candidates leave the live State untouched [snapshot-txload-atomic]",
           "[snapshot-txload-atomic]") {
   SECTION("a truncated validator schedule cannot wipe live accounts or the metadata pair") {
