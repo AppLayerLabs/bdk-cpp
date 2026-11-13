@@ -915,7 +915,11 @@ namespace TFIXORDERBOOKCLAIMPERSISTENCE {
 
       const std::string snapshotPath = SDKTestSuite::createTestDumpPath("orderBookClaimRestartSnapshot");
       sdk.getState().saveSnapshot(snapshotPath);
-      sdk.getState().loadSnapshot(snapshotPath, true, 0, 0);
+      // The dump was produced by saveSnapshot() from a live chain, so it
+      // already carries the SystemContract and the persisted height/time.
+      // Replaying it as a genesis snapshot is rejected by State::loadSnapshot;
+      // restore it as an ordinary snapshot instead.
+      sdk.getState().loadSnapshot(snapshotPath, false, 0, 0);
 
       // The reloaded book must republish every reachable order with its full
       // identity (unique id, remaining amount, price) instead of an empty
