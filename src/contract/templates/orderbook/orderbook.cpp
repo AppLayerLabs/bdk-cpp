@@ -7,7 +7,135 @@
 
 #include "orderbook.h"
 
+#include <set>
 #include <stdexcept>
+#include <string>
+
+namespace {
+
+/// Canonical versioned persisted order-record schema.
+///
+/// Every restored container row is self-describing: a schema version byte, the
+/// order side, and the complete order identity (unique ID, creation timestamp,
+/// owner, remaining amount, price and type), plus the stop limit for stop
+/// orders. Rows live under `getNewPrefix("<container>_")`, keyed by the
+/// big-endian order ID, so dumps are deterministic and reloads can detect
+/// key/value identity mismatches before publishing any state.
+constexpr uint8_t kOrderRecordSchemaVersion = 1;
+constexpr size_t kPersistedAddressSize = 20;
+constexpr size_t kPersistedOrderRecordSize =
+  1 + 1 + 32 + 8 + kPersistedAddressSize + 32 + 32 + 1;
+constexpr size_t kPersistedStopRecordSize =
+  1 + 1 + 32 + 8 + kPersistedAddressSize + 32 + 32 + 32 + 1;
+
+[[noreturn]] void throwOrderRecord(const char* reason) {
+  throw std::runtime_error(std::string("OrderBook: ") + reason);
+}
+
+uint8_t readRecordByte(const View<Bytes>& view, size_t& offset) {
+  return view[offset++];
+}
+
+uint256_t readRecordUint256(const View<Bytes>& view, size_t& offset) {
+  const uint256_t value = Utils::fromBigEndian<uint256_t>(view.subspan(offset, 32));
+  offset += 32;
+  return value;
+}
+
+uint64_t readRecordUint64(const View<Bytes>& view, size_t& offset) {
+  const uint64_t value = Utils::fromBigEndian<uint64_t>(view.subspan(offset, 8));
+  offset += 8;
+  return value;
+}
+
+Address readRecordAddress(const View<Bytes>& view, size_t& offset) {
+  Address value(view.subspan(offset, kPersistedAddressSize));
+  offset += kPersistedAddressSize;
+  return value;
+}
+
+Bytes encodeOrderRecord(const Order& order, const OrderSide side) {
+  Bytes record;
+  record.reserve(kPersistedOrderRecordSize);
+  record.push_back(kOrderRecordSchemaVersion);
+  record.push_back(static_cast<uint8_t>(side));
+  Utils::appendBytes(record, UintConv::uint256ToBytes(std::get<0>(order)));
+  Utils::appendBytes(record, UintConv::uint64ToBytes(std::get<1>(order)));
+  Utils::appendBytes(record, std::get<2>(order).asBytes());
+  Utils::appendBytes(record, UintConv::uint256ToBytes(std::get<3>(order)));
+  Utils::appendBytes(record, UintConv::uint256ToBytes(std::get<4>(order)));
+  record.push_back(static_cast<uint8_t>(std::get<5>(order)));
+  return record;
+}
+
+Bytes encodeStopRecord(const StopOrder& order) {
+  Bytes record;
+  record.reserve(kPersistedStopRecordSize);
+  record.push_back(kOrderRecordSchemaVersion);
+  record.push_back(static_cast<uint8_t>(std::get<6>(order)));
+  Utils::appendBytes(record, UintConv::uint256ToBytes(std::get<0>(order)));
+  Utils::appendBytes(record, UintConv::uint64ToBytes(std::get<1>(order)));
+  Utils::appendBytes(record, std::get<2>(order).asBytes());
+  Utils::appendBytes(record, UintConv::uint256ToBytes(std::get<3>(order)));
+  Utils::appendBytes(record, UintConv::uint256ToBytes(std::get<4>(order)));
+  Utils::appendBytes(record, UintConv::uint256ToBytes(std::get<5>(order)));
+  record.push_back(static_cast<uint8_t>(std::get<7>(order)));
+  return record;
+}
+
+Order decodeOrderRecord(const Bytes& value, const OrderSide expectedSide) {
+  if (value.size() != kPersistedOrderRecordSize) {
+    throwOrderRecord("invalid order record width");
+  }
+  const View<Bytes> view(value);
+  size_t offset = 0;
+  if (readRecordByte(view, offset) != kOrderRecordSchemaVersion) {
+    throwOrderRecord("unsupported order record schema version");
+  }
+  if (readRecordByte(view, offset) != static_cast<uint8_t>(expectedSide)) {
+    throwOrderRecord("order record side does not match its container");
+  }
+  const uint256_t id = readRecordUint256(view, offset);
+  const uint64_t timestamp = readRecordUint64(view, offset);
+  const Address owner = readRecordAddress(view, offset);
+  const uint256_t amount = readRecordUint256(view, offset);
+  const uint256_t price = readRecordUint256(view, offset);
+  const uint8_t type = readRecordByte(view, offset);
+  if (type != static_cast<uint8_t>(MARKET) && type != static_cast<uint8_t>(LIMIT)) {
+    throwOrderRecord("order record type is not a supported book order type");
+  }
+  return Order(id, timestamp, owner, amount, price, static_cast<OrderType>(type));
+}
+
+StopOrder decodeStopRecord(const Bytes& value) {
+  if (value.size() != kPersistedStopRecordSize) {
+    throwOrderRecord("invalid stop order record width");
+  }
+  const View<Bytes> view(value);
+  size_t offset = 0;
+  if (readRecordByte(view, offset) != kOrderRecordSchemaVersion) {
+    throwOrderRecord("unsupported stop order record schema version");
+  }
+  const uint8_t side = readRecordByte(view, offset);
+  if (side != static_cast<uint8_t>(BID) && side != static_cast<uint8_t>(ASK)) {
+    throwOrderRecord("stop order record side is out of range");
+  }
+  const uint256_t id = readRecordUint256(view, offset);
+  const uint64_t timestamp = readRecordUint64(view, offset);
+  const Address owner = readRecordAddress(view, offset);
+  const uint256_t amount = readRecordUint256(view, offset);
+  const uint256_t price = readRecordUint256(view, offset);
+  const uint256_t stopLimit = readRecordUint256(view, offset);
+  const uint8_t type = readRecordByte(view, offset);
+  if (type != static_cast<uint8_t>(STOPMARKET) &&
+      type != static_cast<uint8_t>(STOPLIMIT)) {
+    throwOrderRecord("stop order record type is out of range");
+  }
+  return StopOrder(id, timestamp, owner, amount, price, stopLimit,
+                   static_cast<OrderSide>(side), static_cast<OrderType>(type));
+}
+
+}  // namespace
 
 OrderBook::OrderBook(const Address& addA, const std::string& tickerA, const uint8_t decA,
                      const Address& addB, const std::string& tickerB, const uint8_t decB,
@@ -83,10 +211,16 @@ OrderBook::OrderBook(const Address& address,
   : DynamicContract(address, db),
     nextOrderID_(this),
     addressAssetA_(this),
-    tickerAssetA_(this),
     addressAssetB_(this),
+    tickerAssetA_(this),
     tickerAssetB_(this),
-    spread_(this)
+    spread_(this),
+    tickSize_(this),
+    lotSize_(this),
+    lastPrice_(this),
+    bids_(this),
+    asks_(this),
+    stops_(this)
 {
   // set
   this->nextOrderID_ = UintConv::bytesToUint256(db.get(std::string("nextOrderID_"), this->getDBPrefix()));
@@ -98,6 +232,68 @@ OrderBook::OrderBook(const Address& address,
   this->tickSize_ = UintConv::bytesToUint256(db.get(std::string("tickSize_"), this->getDBPrefix()));
   this->lotSize_ = UintConv::bytesToUint256(db.get(std::string("lotSize_"), this->getDBPrefix()));
   this->lastPrice_ = UintConv::bytesToUint256(db.get(std::string("lastPrice_"), this->getDBPrefix()));
+
+  // Restore the canonical persisted order-record schema. A dump written by
+  // this version always carries `orderRecordSchema_`; its absence identifies a
+  // legacy scalar-only snapshot, which never persisted any order rows, so no
+  // orders may be fabricated from it. Rows without the marker are inconsistent.
+  const Bytes schema = db.get(std::string("orderRecordSchema_"), this->getDBPrefix());
+  const std::vector<DBEntry> bidRows = db.getBatch(this->getNewPrefix("bids_"));
+  const std::vector<DBEntry> askRows = db.getBatch(this->getNewPrefix("asks_"));
+  const std::vector<DBEntry> stopRows = db.getBatch(this->getNewPrefix("stops_"));
+  if (schema.empty()) {
+    if (!bidRows.empty() || !askRows.empty() || !stopRows.empty()) {
+      throwOrderRecord("order rows present without a schema marker");
+    }
+  } else {
+    if (schema.size() != 32 ||
+        UintConv::bytesToUint256(schema) != kOrderRecordSchemaVersion) {
+      throwOrderRecord("unsupported order record schema version");
+    }
+    std::set<uint256_t> restoredIds;
+    auto restoreOrder = [&restoredIds, this](const DBEntry& row, const OrderSide side) {
+      if (row.key.size() != 32) {
+        throwOrderRecord("invalid order record key width");
+      }
+      const Order order = decodeOrderRecord(row.value, side);
+      if (Utils::fromBigEndian<uint256_t>(row.key) != std::get<0>(order)) {
+        throwOrderRecord("order record key does not match its identity");
+      }
+      if (std::get<0>(order) >= this->nextOrderID_.get()) {
+        throwOrderRecord("order record id is not below nextOrderID_");
+      }
+      if (!restoredIds.insert(std::get<0>(order)).second) {
+        throwOrderRecord("duplicate order record id");
+      }
+      if (side == BID) {
+        this->bids_.insert(order);
+      } else {
+        this->asks_.insert(order);
+      }
+    };
+    for (const auto& row : bidRows) {
+      restoreOrder(row, BID);
+    }
+    for (const auto& row : askRows) {
+      restoreOrder(row, ASK);
+    }
+    for (const auto& row : stopRows) {
+      if (row.key.size() != 32) {
+        throwOrderRecord("invalid stop order record key width");
+      }
+      const StopOrder order = decodeStopRecord(row.value);
+      if (Utils::fromBigEndian<uint256_t>(row.key) != std::get<0>(order)) {
+        throwOrderRecord("stop order record key does not match its identity");
+      }
+      if (std::get<0>(order) >= this->nextOrderID_.get()) {
+        throwOrderRecord("stop order record id is not below nextOrderID_");
+      }
+      if (!restoredIds.insert(std::get<0>(order)).second) {
+        throwOrderRecord("duplicate stop order record id");
+      }
+      this->stops_.insert(order);
+    }
+  }
   // commit
   this->nextOrderID_.commit();
   this->addressAssetA_.commit();
@@ -729,6 +925,7 @@ DBBatch OrderBook::dump() const
 {
   DBBatch b = BaseContract::dump();
 
+  b.push_back(StrConv::stringToBytes("orderRecordSchema_"), UintConv::uint256ToBytes(kOrderRecordSchemaVersion), this->getDBPrefix());
   b.push_back(StrConv::stringToBytes("nextOrderID_"), UintConv::uint256ToBytes(this->nextOrderID_.get()), this->getDBPrefix());
   b.push_back(StrConv::stringToBytes("addressAssetA_"), this->addressAssetA_.get().view(), this->getDBPrefix());
   b.push_back(StrConv::stringToBytes("addressAssetB_"), this->addressAssetB_.get().view(), this->getDBPrefix());
@@ -738,6 +935,22 @@ DBBatch OrderBook::dump() const
   b.push_back(StrConv::stringToBytes("tickSize_"), UintConv::uint256ToBytes(this->tickSize_.get()), this->getDBPrefix());
   b.push_back(StrConv::stringToBytes("lotSize_"), UintConv::uint256ToBytes(this->lotSize_.get()), this->getDBPrefix());
   b.push_back(StrConv::stringToBytes("lastPrice_"), UintConv::uint256ToBytes(this->lastPrice_.get()), this->getDBPrefix());
+
+  for (auto it = this->bids_.cbegin(); it != this->bids_.cend(); ++it) {
+    b.push_back(UintConv::uint256ToBytes(std::get<0>(*it)).view(),
+                encodeOrderRecord(*it, BID).view(),
+                this->getNewPrefix("bids_"));
+  }
+  for (auto it = this->asks_.cbegin(); it != this->asks_.cend(); ++it) {
+    b.push_back(UintConv::uint256ToBytes(std::get<0>(*it)).view(),
+                encodeOrderRecord(*it, ASK).view(),
+                this->getNewPrefix("asks_"));
+  }
+  for (auto it = this->stops_.cbegin(); it != this->stops_.cend(); ++it) {
+    b.push_back(UintConv::uint256ToBytes(std::get<0>(*it)).view(),
+                encodeStopRecord(*it).view(),
+                this->getNewPrefix("stops_"));
+  }
 
   return b;
 }
