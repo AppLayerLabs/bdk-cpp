@@ -3030,7 +3030,6 @@ TEST_CASE("Snapshot cadence counts live commits only and zero disables it [snaps
     CHECK(hasGeneration(path, 13));
     CHECK(generationCount(path) == 1);
   }
-  }
 
   SECTION("replayed cadence never disturbs an incomplete same-height generation") {
     const std::string path = SDKTestSuite::createTestDumpPath("snapshotCadenceReplayEvidence");
