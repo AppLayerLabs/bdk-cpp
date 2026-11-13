@@ -7,11 +7,48 @@ See the LICENSE.txt file in the project root for more information.
 
 // A non-std exception thrown by a native contract body must never be
 // reported as accepted body success, must never commit accounts, native
-// SafeVariables, EVM storage or events, and must never cross the noexcept EVMC
-// C ABI. The fixture below is a real DynamicContract whose registered bodies
-// throw an integer and a local tag type (both non-std), plus a
-// std::runtime_error control and a success control. Every call goes through the
-// production dispatcher, ContractHost and EvmContractExecutor code paths.
+// SafeVariables, EVM storage, events or the persisted call trace, and must
+// never cross the noexcept EVMC C ABI. The fixture below is a real
+// DynamicContract whose registered bodies throw an integer and a local tag
+// type (both non-std), plus a std::runtime_error control and a success
+// control. Every call goes through the production dispatcher, ContractHost and
+// EvmContractExecutor code paths.
+//
+// Throw inventory: every throw expression shipped
+// in the production native/host paths under src/contract is std::exception
+// derived -- std::runtime_error, std::overflow_error, std::underflow_error,
+// std::domain_error, and DynamicException, which is declared as
+// "class DynamicException : public std::exception" in
+// src/utils/dynamicexception.h. There is no shipped non-std throw in that
+// production surface, and no ordinary calldata route reaches this case, so the
+// NonStdTag/integer throws below are a deterministic LOCAL fixture. They are
+// not a claim that shipped code throws non-std types.
+//
+// Receipts: this fixture drives ContractHost
+// directly over Blockchain::storage() (no Storage::start(), no State, no
+// processBlock/processTransaction). Receipts are materialized only by
+// State::processBlock/processTransaction, so this offline fixture cannot
+// produce a receipt. The required included-transaction receipt status and the
+// outer nonce/fee settlement are asserted by the sibling oracle
+// "[mixed-native-tx-settlement]" in
+// tests/regression/mixed-evm-native-failure-boundary.cpp, so they are
+// not repeated in this file. The trace
+// state of included calls IS reachable
+// here: ContractHost's destructor persists messageHandler_.getCallTrace() under
+// the transaction hash (src/contract/contracthost.cpp), so every section below
+// enables IndexingMode::RPC_TRACE and asserts the persisted trace, using a
+// distinct transaction hash per call so no row is masked by a previous one.
+//
+// Every TEST_CASE below also carries the shared tag
+// "[nonstandard-native-throw]" so one exact tag filter exercises the
+// top-level, EVM-to-native nested, simulation and repeated-state boundaries.
+//
+// The State included-body boundary is covered structurally rather than by a
+// receipt assertion: ContractHost::execute converts the non-std fault into a
+// VMExecutionError (std::exception derived) before State can observe it, and
+// State's only catch(...) is the snapshot verification at
+// src/core/state.cpp. The settlement oracle named above exercises that
+// boundary through State::processBlock.
 
 #include "libs/catch2/catch_amalgamated.hpp"
 
@@ -190,6 +227,16 @@ Code callIgnoringFailure(const Address& target, const Bytes& calldata) {
   return code;
 }
 
+// CallTracer short-circuits to the raw handler unless the storage indexing mode
+// is RPC_TRACE, so the fixture must opt in to get a persisted trace at all.
+Options withIndexingMode(const Options& base, IndexingMode mode) {
+  return Options(
+    base.getRootPath(), base.getWeb3ClientVersion(), base.getVersion(), base.getChainID(),
+    base.getChainOwner(), base.getChainOwnerInitialBalance(), base.getHttpPort(),
+    base.getEventBlockCap(), base.getEventLogCap(), base.getStateDumpTrigger(),
+    mode, base.getCometBFT());
+}
+
 // Blockchain construction provides Storage without start(), so this fixture
 // executes the real ContractHost path without launching Comet or ABCI.
 struct OfflineChain final : Blockchain {
@@ -206,10 +253,11 @@ struct Outcome {
 class ThrowFixture {
  public:
   explicit ThrowFixture(const std::string& root)
-    : options(SDKTestSuite::getOptionsForTest(root)),
+    : options(withIndexingMode(SDKTestSuite::getOptionsForTest(root), IndexingMode::RPC_TRACE)),
       chain(options, "nonstandard-native-throw"),
       vm(evmc_create_evmone(), evmc_destroy) {
     REQUIRE(vm != nullptr);
+    REQUIRE(chain.storage().getIndexingMode() == IndexingMode::RPC_TRACE);
     sender = rawAddress(0x55, 0x01);
     accounts.emplace(sender, NonNullUniquePtr<Account>(uint256_t(1'000'000), uint64_t(0)));
     ThrowingNativeContract::registerContract();
@@ -235,11 +283,27 @@ class ThrowFixture {
     evmContracts.emplace(Utils::sha3(*shared), std::move(shared));
   }
 
+  /// Distinct transaction hash per host invocation so each persisted trace row
+  /// is addressable and cannot be masked by a previous call's row.
+  Hash nextTxHash() {
+    Bytes seed{
+      0x52, 0x42,
+      static_cast<uint8_t>(callCounter_ & 0xFF),
+      static_cast<uint8_t>((callCounter_ >> 8) & 0xFF)};
+    ++callCounter_;
+    return Utils::sha3(seed);
+  }
+
+  /// Persisted trace of the most recent host invocation. The ContractHost
+  /// destructor writes it under the transaction hash used for that call.
+  std::optional<trace::Call> lastTrace() { return chain.storage().getCallTrace(lastTxHash); }
+
   Outcome call(const Address& target, const Bytes& input) {
+    lastTxHash = nextTxHash();
     ExecutionContext context = ExecutionContext::Builder()
       .storage(slots).accounts(accounts).contracts(contracts).evmContracts(evmContracts)
       .blockGasLimit(30'000'000).blockNumber(1).blockTimestamp(1).txIndex(0)
-      .blockCoinbase(Address{}).txOrigin(sender).blockHash(Hash{}).txHash(Hash{})
+      .blockCoinbase(Address{}).txOrigin(sender).blockHash(Hash{}).txHash(lastTxHash)
       .chainId(uint256_t(1)).txGasPrice(uint256_t(0)).build();
     Gas gas(30'000'000);
     Outcome result;
@@ -261,10 +325,11 @@ class ThrowFixture {
   }
 
   Outcome simulate(const Address& target, const Bytes& input) {
+    lastTxHash = nextTxHash();
     ExecutionContext context = ExecutionContext::Builder()
       .storage(slots).accounts(accounts).contracts(contracts).evmContracts(evmContracts)
       .blockGasLimit(30'000'000).blockNumber(1).blockTimestamp(1).txIndex(0)
-      .blockCoinbase(Address{}).txOrigin(sender).blockHash(Hash{}).txHash(Hash{})
+      .blockCoinbase(Address{}).txOrigin(sender).blockHash(Hash{}).txHash(lastTxHash)
       .chainId(uint256_t(1)).txGasPrice(uint256_t(0)).build();
     Gas gas(30'000'000);
     Outcome result;
@@ -290,7 +355,25 @@ class ThrowFixture {
   ExecutionContext::Contracts contracts;
   ExecutionContext::EVMContracts evmContracts;
   Address sender;
+  Hash lastTxHash{};
+  std::size_t callCounter_ = 0;
 };
+
+// Requires the persisted trace of the most recent host invocation to exist and
+// returns it by value.
+trace::Call lastTraceOrFail(ThrowFixture& fixture) {
+  auto trace = fixture.lastTrace();
+  REQUIRE(trace.has_value());
+  return *trace;
+}
+
+// True when the trace contains a child frame calling `to` that ended reverted.
+bool hasRevertedCallTo(const trace::Call& trace, const Address& to) {
+  for (const auto& child : trace.calls) {
+    if (child.to == to && child.status == trace::CallStatus::EXECUTION_REVERTED) return true;
+  }
+  return false;
+}
 
 } // namespace
 
@@ -320,10 +403,20 @@ TEST_CASE(
     CHECK(fixture.chain.storage().events().getEvents(EventsDB::Filters{}, 100).empty());
     CHECK(contract->getNumber() == uint256_t(7));
 
+    // The persisted trace must record the failed frame as reverted, not as an
+    // accepted body success.
+    const trace::Call trace = lastTraceOrFail(fixture);
+    CHECK(trace.status == trace::CallStatus::EXECUTION_REVERTED);
+    CHECK(trace.from == fixture.sender);
+    CHECK(trace.to == native);
+
     // Process/host survival: the same host path still answers a normal call.
     const Outcome after = fixture.call(native, selectorCalldata<>("peek"));
     CHECK(after.succeeded);
     CHECK(after.output == ABI::Encoder::encodeData(uint256_t(7)));
+    const trace::Call successTrace = lastTraceOrFail(fixture);
+    CHECK(successTrace.status == trace::CallStatus::SUCCEEDED);
+    CHECK(successTrace.to == native);
   }
 
   SECTION("non-std integer throw is contained") {
@@ -337,6 +430,10 @@ TEST_CASE(
     CHECK(fixture.slots.empty());
     CHECK(contract->getNumber() == uint256_t(7));
     CHECK(fixture.chain.storage().events().getEvents(EventsDB::Filters{}, 100).empty());
+    const trace::Call trace = lastTraceOrFail(fixture);
+    CHECK(trace.status == trace::CallStatus::EXECUTION_REVERTED);
+    CHECK(trace.from == fixture.sender);
+    CHECK(trace.to == native);
   }
 
   SECTION("native mutation then non-std throw does not commit") {
@@ -353,6 +450,10 @@ TEST_CASE(
     CHECK(contract->getNumber() == uint256_t(7));
     CHECK(fixture.accounts.at(native)->balance == balanceBefore);
     CHECK(fixture.chain.storage().events().getEvents(EventsDB::Filters{}, 100).empty());
+    const trace::Call trace = lastTraceOrFail(fixture);
+    CHECK(trace.status == trace::CallStatus::EXECUTION_REVERTED);
+    CHECK(trace.from == fixture.sender);
+    CHECK(trace.to == native);
   }
 
   SECTION("std::runtime_error keeps the pre-existing native failure path") {
@@ -366,6 +467,11 @@ TEST_CASE(
     CHECK(result.error.find("non-standard exception") == std::string::npos);
     CHECK(fixture.slots.empty());
     CHECK(contract->getNumber() == uint256_t(7));
+    // A std::runtime_error stays on the ordinary reverted path (not the
+    // poison channel) and the trace still records the failed frame.
+    const trace::Call trace = lastTraceOrFail(fixture);
+    CHECK(trace.status == trace::CallStatus::EXECUTION_REVERTED);
+    CHECK(trace.to == native);
   }
 
   SECTION("success control still commits the native body") {
@@ -377,10 +483,17 @@ TEST_CASE(
     CHECK(result.succeeded);
     CHECK(result.error.empty());
     CHECK(contract->getNumber() == uint256_t(8));
+    const trace::Call pokeTrace = lastTraceOrFail(fixture);
+    CHECK(pokeTrace.status == trace::CallStatus::SUCCEEDED);
+    CHECK(pokeTrace.from == fixture.sender);
+    CHECK(pokeTrace.to == native);
 
     const Outcome peeked = fixture.call(native, selectorCalldata<>("peek"));
     CHECK(peeked.succeeded);
     CHECK(peeked.output == ABI::Encoder::encodeData(uint256_t(8)));
+    const trace::Call peekTrace = lastTraceOrFail(fixture);
+    CHECK(peekTrace.status == trace::CallStatus::SUCCEEDED);
+    CHECK(peekTrace.to == native);
   }
 }
 
@@ -390,7 +503,7 @@ TEST_CASE(
 // commit its own storage or the native mutation.
 TEST_CASE(
   "nested EVM to native non-std throws abort the enclosing body",
-  "[nonstandard-native-throw-evm]"
+  "[nonstandard-native-throw][nonstandard-native-throw-evm]"
 ) {
   SECTION("non-std tag throw inside a CALL is not swallowed") {
     ThrowFixture fixture(SDKTestSuite::createTestDumpPath("rb2NestedTag"));
@@ -412,6 +525,13 @@ TEST_CASE(
     CHECK(fixture.accounts.count(native) == 1);
     CHECK(fixture.contracts.count(native) == 1);
     CHECK(fixture.chain.storage().events().getEvents(EventsDB::Filters{}, 100).empty());
+
+    // The enclosing EVM frame superficially succeeds, but the trace must still
+    // show the child native frame as reverted: the fault was not swallowed.
+    const trace::Call trace = lastTraceOrFail(fixture);
+    CHECK(trace.from == fixture.sender);
+    CHECK(trace.to == outer);
+    CHECK(hasRevertedCallTo(trace, native));
   }
 
   SECTION("non-std mutation then throw rolls the native mutation back") {
@@ -433,6 +553,10 @@ TEST_CASE(
     CHECK(replay.error == result.error);
     CHECK(fixture.slots.empty());
     CHECK(contract->getNumber() == uint256_t(7));
+
+    const trace::Call trace = lastTraceOrFail(fixture);
+    CHECK(trace.to == outer);
+    CHECK(hasRevertedCallTo(trace, native));
   }
 
   SECTION("std::runtime_error nested control stays an ordinary native failure") {
@@ -454,6 +578,9 @@ TEST_CASE(
     const Outcome after = fixture.call(native, selectorCalldata<>("peek"));
     CHECK(after.succeeded);
     CHECK(after.output == ABI::Encoder::encodeData(uint256_t(7)));
+    const trace::Call successTrace = lastTraceOrFail(fixture);
+    CHECK(successTrace.status == trace::CallStatus::SUCCEEDED);
+    CHECK(successTrace.to == native);
   }
 
   SECTION("pure EVM child failure is not converted into native poison") {
@@ -466,6 +593,10 @@ TEST_CASE(
     const Outcome result = fixture.call(outer, {});
     CHECK(result.succeeded);
     CHECK_FALSE(fixture.slots.empty());
+    const trace::Call trace = lastTraceOrFail(fixture);
+    CHECK(trace.status == trace::CallStatus::SUCCEEDED);
+    CHECK(trace.from == fixture.sender);
+    CHECK(trace.to == outer);
   }
 }
 
@@ -473,7 +604,7 @@ TEST_CASE(
 // throws non-std and when it succeeds and mutates native state.
 TEST_CASE(
   "simulated non-std native throws and successes publish nothing",
-  "[nonstandard-native-throw-simulate]"
+  "[nonstandard-native-throw][nonstandard-native-throw-simulate]"
 ) {
   SECTION("simulated non-std throw publishes nothing") {
     ThrowFixture fixture(SDKTestSuite::createTestDumpPath("rb2SimulateThrow"));
@@ -486,6 +617,10 @@ TEST_CASE(
     CHECK(contract->getNumber() == uint256_t(7));
     CHECK(fixture.chain.storage().events().getEvents(EventsDB::Filters{}, 100).empty());
     CHECK(fixture.accounts.count(native) == 1);
+    const trace::Call trace = lastTraceOrFail(fixture);
+    CHECK(trace.status == trace::CallStatus::EXECUTION_REVERTED);
+    CHECK(trace.from == fixture.sender);
+    CHECK(trace.to == native);
   }
 
   SECTION("simulated native success publishes nothing") {
@@ -498,6 +633,10 @@ TEST_CASE(
     CHECK(fixture.slots.empty());
     CHECK(contract->getNumber() == uint256_t(7));
     CHECK(fixture.chain.storage().events().getEvents(EventsDB::Filters{}, 100).empty());
+    const trace::Call trace = lastTraceOrFail(fixture);
+    CHECK(trace.status == trace::CallStatus::SUCCEEDED);
+    CHECK(trace.from == fixture.sender);
+    CHECK(trace.to == native);
   }
 }
 
@@ -505,13 +644,14 @@ TEST_CASE(
 // state as a single failure, and the process must keep serving calls.
 TEST_CASE(
   "repeated contained native non-std throws leave state unchanged",
-  "[nonstandard-native-throw-state]"
+  "[nonstandard-native-throw][nonstandard-native-throw-state]"
 ) {
   ThrowFixture fixture(SDKTestSuite::createTestDumpPath("rb2Repeated"));
   const Address native = rawAddress(0x00, 0xe1);
   ThrowingNativeContract* contract = fixture.addThrowing(native, fixture.sender);
   const uint256_t balanceBefore = fixture.accounts.at(native)->balance;
   const Hash codeHashBefore = fixture.accounts.at(native)->codeHash;
+  std::vector<Hash> seenTxHashes;
 
   for (int i = 0; i < 3; ++i) {
     const Outcome result = fixture.call(native, selectorCalldata<>("mutateThenBoomTag"));
@@ -524,9 +664,23 @@ TEST_CASE(
     CHECK(fixture.accounts.count(native) == 1);
     CHECK(fixture.contracts.count(native) == 1);
     CHECK(fixture.chain.storage().events().getEvents(EventsDB::Filters{}, 100).empty());
+
+    // Each failure keeps its own reverted trace row under a distinct tx hash,
+    // and earlier rows stay addressable instead of being overwritten.
+    for (const Hash& earlier : seenTxHashes) {
+      CHECK(earlier != fixture.lastTxHash);
+      CHECK(fixture.chain.storage().getCallTrace(earlier).has_value());
+    }
+    seenTxHashes.push_back(fixture.lastTxHash);
+    const trace::Call trace = lastTraceOrFail(fixture);
+    CHECK(trace.status == trace::CallStatus::EXECUTION_REVERTED);
+    CHECK(trace.to == native);
   }
 
   const Outcome after = fixture.call(native, selectorCalldata<>("peek"));
   CHECK(after.succeeded);
   CHECK(after.output == ABI::Encoder::encodeData(uint256_t(7)));
+  const trace::Call successTrace = lastTraceOrFail(fixture);
+  CHECK(successTrace.status == trace::CallStatus::SUCCEEDED);
+  CHECK(successTrace.to == native);
 }
