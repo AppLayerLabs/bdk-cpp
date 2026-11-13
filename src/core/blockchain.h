@@ -121,7 +121,20 @@ class Blockchain : public CometListener, public NodeRPCInterface, public Log::Lo
     std::unordered_map<Hash, std::shared_ptr<TxBlock>, SafeHash> mempool_; ///< Cache of pending transactions.
     std::shared_mutex mempoolMutex_; ///< Mutex protecting mempool_.
 
-    uint64_t persistStateSkipCount_ = 0; ///< Count of non-syncing_ Blockchain::persistState() calls that skipped saveSnapshot().
+    uint64_t persistStateSkipCount_ = 0; ///< Live Commit count since the last automatic snapshot; replay/catch-up Commits never advance it.
+
+    /// Highest block height present in CometBFT's block store at startup, captured
+    /// from the one-time currentCometBFTHeight() callback. A Commit at or below this
+    /// height is a replay/catch-up of already-stored blocks and must never trigger an
+    /// automatic snapshot: such a generation would sit at or below CometBFT's own
+    /// block-store tip and is therefore unusable (or panic-prone) on recovery. Zero
+    /// means "no observation yet"; a zero live height is genesis and never snapshots.
+    uint64_t blockStoreTipHeight_ = 0;
+
+    /// Highest height for which an automatic snapshot was published by this process.
+    /// Used to keep automatic publication monotone: a Commit cadence must never ask
+    /// for an older or already-published generation and disturb retained evidence.
+    uint64_t lastSnapshotHeight_ = 0;
 
     SnapshotSelection snapshotSelection_; ///< Explicit identity of the selected recovery source.
 
@@ -328,9 +341,10 @@ class Blockchain : public CometListener, public NodeRPCInterface, public Log::Lo
 
     /**
      * Save the current machine state to <blockchainPath>/snapshots/<current-State-height>.
+     * @return The published height, or 0 when the state is at genesis (nothing written).
      * May throw on error.
      */
-    void saveSnapshot();
+    uint64_t saveSnapshot();
 
     /**
      * Start the blockchain node. If already running, does nothing.

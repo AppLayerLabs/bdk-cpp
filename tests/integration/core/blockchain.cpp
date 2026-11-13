@@ -2920,6 +2920,174 @@ TEST_CASE("Blockchain publication retries the same height idempotently [snapshot
   }
 }
 
+TEST_CASE("Snapshot cadence counts live commits only and zero disables it [snapshot-cadence-replay]",
+          "[integration][core][snapshot-cadence-replay]") {
+  // Count only canonical numeric generations directly under <root>/snapshots.
+  const auto generationCount = [](const std::string& root) -> uint64_t {
+    uint64_t count = 0;
+    const std::filesystem::path snapshots = std::filesystem::path(root) / "snapshots";
+    if (!std::filesystem::is_directory(snapshots)) return count;
+    for (const auto& entry : std::filesystem::directory_iterator(snapshots)) {
+      if (!entry.is_directory()) continue;
+      const std::string name = entry.path().filename().string();
+      bool numeric = !name.empty();
+      for (const char c : name) {
+        if (c < '0' || c > '9') numeric = false;
+      }
+      if (numeric) ++count;
+    }
+    return count;
+  };
+
+  const auto hasGeneration = [](const std::string& root, uint64_t height) {
+    return std::filesystem::is_directory(
+      std::filesystem::path(root) / "snapshots" / std::to_string(height)
+    );
+  };
+
+  const auto hasIncompleteEvidence = [](const std::string& root, uint64_t height) {
+    const std::filesystem::path snapshots = std::filesystem::path(root) / "snapshots";
+    if (!std::filesystem::is_directory(snapshots)) return false;
+    const std::string prefix = std::to_string(height) + ".incomplete.";
+    for (const auto& entry : std::filesystem::directory_iterator(snapshots)) {
+      if (entry.path().filename().string().rfind(prefix, 0) == 0) return true;
+    }
+    return false;
+  };
+
+  // Drive one Commit exactly as the Comet listener does: advance State, then call
+  // persistState(), which owns the automatic snapshot cadence.
+  const auto commit = [](Blockchain& blockchain, uint64_t height, uint64_t timestamp) {
+    stmProcessEmptyBlock(blockchain.state(), height, timestamp);
+    uint64_t retainHeight = 0;
+    blockchain.persistState(retainHeight);
+    REQUIRE(retainHeight == 0);
+  };
+
+  SECTION("stateDumpTrigger zero disables automatic snapshot generation") {
+    const std::string path = SDKTestSuite::createTestDumpPath("snapshotCadenceZero");
+    const Options options = SDKTestSuite::getOptionsForTest(
+      path, false, "", -1, -1, 0, 1, {}, 0, 0, "100ms"
+    );
+    Blockchain blockchain(options, path);
+    blockchain.currentCometBFTHeight(0, json());
+    stmInitChain(blockchain, options, 1, 1000);
+    for (uint64_t h = 2; h <= 7; ++h) {
+      commit(blockchain, h, 1000 + h);
+    }
+    CHECK(generationCount(path) == 0);
+    for (uint64_t h = 2; h <= 7; ++h) {
+      CHECK_FALSE(hasGeneration(path, h));
+    }
+  }
+
+  SECTION("live commits publish every N while replay commits never do") {
+    const std::string path = SDKTestSuite::createTestDumpPath("snapshotCadenceLiveReplay");
+    const Options options = SDKTestSuite::getOptionsForTest(
+      path, false, "", -1, -1, 0, 1, {}, 0, 3, "100ms"
+    );
+    {
+      Blockchain blockchain(options, path);
+      // The pinned custom Comet reports the block-store tip before replay starts.
+      blockchain.currentCometBFTHeight(10, json());
+      stmInitChain(blockchain, options, 5, 1000);
+      for (uint64_t h = 6; h <= 10; ++h) { // replay/catch-up
+        commit(blockchain, h, 1000 + h);
+      }
+      CHECK(generationCount(path) == 0);
+      for (uint64_t h = 11; h <= 13; ++h) { // live
+        commit(blockchain, h, 1000 + h);
+      }
+      CHECK(hasGeneration(path, 13));
+      CHECK_FALSE(hasGeneration(path, 11));
+      CHECK_FALSE(hasGeneration(path, 12));
+      CHECK(generationCount(path) == 1);
+      REQUIRE(hasGeneration(path, 13));
+      blockchain.state().loadSnapshot(path + "/snapshots/13", false);
+      CHECK(blockchain.state().getHeight() == 13);
+    }
+
+    // Restart: a fresh process restores the certified generation into its own
+    // database root and learns the pinned custom Comet block-store tip (13)
+    // before serving new blocks.
+    const std::string restartPath = SDKTestSuite::createTestDumpPath("snapshotCadenceRestart");
+    const Options restartOptions = SDKTestSuite::getOptionsForTest(
+      restartPath, false, "", -1, -1, 0, 1, {}, 0, 3, "100ms"
+    );
+    Blockchain restarted(restartOptions, restartPath);
+    restarted.currentCometBFTHeight(13, json());
+    restarted.state().loadSnapshot(path + "/snapshots/13", false);
+    CHECK(restarted.state().getHeight() == 13);
+    CHECK(generationCount(restartPath) == 0);
+    for (uint64_t h = 14; h <= 16; ++h) { // later-height live progress
+      commit(restarted, h, 1000 + h);
+    }
+    CHECK(hasGeneration(restartPath, 16));
+    CHECK_FALSE(hasGeneration(restartPath, 14));
+    CHECK_FALSE(hasGeneration(restartPath, 15));
+    CHECK(generationCount(restartPath) == 1);
+    // The generation published before the restart is still intact and unique.
+    CHECK(hasGeneration(path, 13));
+    CHECK(generationCount(path) == 1);
+  }
+  }
+
+  SECTION("replayed cadence never disturbs an incomplete same-height generation") {
+    const std::string path = SDKTestSuite::createTestDumpPath("snapshotCadenceReplayEvidence");
+    const Options options = SDKTestSuite::getOptionsForTest(
+      path, false, "", -1, -1, 0, 1, {}, 0, 3, "100ms"
+    );
+    Blockchain blockchain(options, path);
+    blockchain.currentCometBFTHeight(10, json());
+    stmInitChain(blockchain, options, 5, 1000);
+    const std::string incomplete = path + "/snapshots/8";
+    (void)std::filesystem::create_directories(incomplete);
+    {
+      DB partial(incomplete);
+      DBBatch data;
+      data.push_back(Bytes(20, 0x11), Bytes(1, 0x01), DBPrefix::nativeAccounts);
+      partial.putBatch(data);
+      partial.flush(true);
+    }
+    for (uint64_t h = 6; h <= 10; ++h) { // replay/catch-up includes height 8
+      commit(blockchain, h, 1000 + h);
+    }
+    CHECK(std::filesystem::is_directory(incomplete));
+    CHECK_FALSE(hasIncompleteEvidence(path, 8));
+    CHECK_FALSE(hasGeneration(path, 9));
+    CHECK_FALSE(hasGeneration(path, 10));
+    for (uint64_t h = 11; h <= 13; ++h) { // live
+      commit(blockchain, h, 1000 + h);
+    }
+    CHECK(hasGeneration(path, 13));
+    CHECK_FALSE(hasGeneration(path, 11));
+    CHECK(std::filesystem::is_directory(incomplete));
+    CHECK_FALSE(hasIncompleteEvidence(path, 8));
+  }
+
+  SECTION("a second trigger value keeps the same live-only cadence") {
+    const std::string path = SDKTestSuite::createTestDumpPath("snapshotCadenceSecondTrigger");
+    const Options options = SDKTestSuite::getOptionsForTest(
+      path, false, "", -1, -1, 0, 1, {}, 0, 2, "100ms"
+    );
+    Blockchain blockchain(options, path);
+    blockchain.currentCometBFTHeight(4, json());
+    stmInitChain(blockchain, options, 2, 1000);
+    for (uint64_t h = 3; h <= 4; ++h) { // replay/catch-up
+      commit(blockchain, h, 1000 + h);
+    }
+    CHECK(generationCount(path) == 0);
+    for (uint64_t h = 5; h <= 8; ++h) { // live: snapshots at 6 and 8
+      commit(blockchain, h, 1000 + h);
+    }
+    CHECK(hasGeneration(path, 6));
+    CHECK(hasGeneration(path, 8));
+    CHECK_FALSE(hasGeneration(path, 5));
+    CHECK_FALSE(hasGeneration(path, 7));
+    CHECK(generationCount(path) == 2);
+  }
+}
+
 TEST_CASE("Snapshot loader binds provenance to the certified generation [snapshot-publication-loader-provenance]",
           "[integration][core][snapshot-publication-loader-provenance]") {
   SECTION("a numeric directory name must match the embedded snapshot height") {

@@ -182,7 +182,7 @@ void Blockchain::setGetTxCacheSize(const uint64_t cacheSize) {
   txCache_.resize(cacheSize);
 }
 
-void Blockchain::saveSnapshot() {
+uint64_t Blockchain::saveSnapshot() {
   // NOTE/IMPORTANT: Validator nodes should never be used to save snapshots.
   // Must always use a dedicated snapshotter node.
   // Setting stateDumpTrigger > 0 in Options for a validator node is probably an user error or a documentation fail.
@@ -199,11 +199,15 @@ void Blockchain::saveSnapshot() {
     // the directory name can never describe a different height than the rows it
     // contains. An already-complete same-height generation is an idempotent no-op;
     // an incomplete one is preserved as nonnumeric evidence before republication.
-    state_.saveSnapshotForCurrentHeight(
+    const uint64_t publishedHeight = state_.saveSnapshotForCurrentHeight(
       [&snapshotsRoot](uint64_t height) {
         return (snapshotsRoot / std::to_string(height)).string();
       }
     );
+    if (publishedHeight > lastSnapshotHeight_) {
+      lastSnapshotHeight_ = publishedHeight;
+    }
+    return publishedHeight;
   } catch (std::exception& ex) {
     throw DynamicException("Cannot save snapshot: " + std::string(ex.what()));
   }
@@ -1020,18 +1024,51 @@ void Blockchain::persistState(uint64_t& height) {
   // TODO: block history pruning based on a BDK option
   height = 0;
 
-  // Trigger snapshotting every X blocks.
-  // Do not save snapshots when syncing the blockchain or if snapshotting is disabled via stateDumpTrigger == 0.
+  // Automatic snapshot cadence. There are exactly two explicit Commit classes and
+  // only one of them counts, which keeps the behaviour compatible with the pinned
+  // custom Comet:
+  //
+  //  * Replay/catch-up Commit: the committed block is already in CometBFT's block
+  //    store, i.e. state height <= the block-store tip observed at startup through
+  //    currentCometBFTHeight(). Such a Commit never snapshots and never advances the
+  //    live counter. A generation written here would be at or below the block-store
+  //    tip (currentCometBFTHeight() only accepts snapshotHeight < tip) and would
+  //    therefore be unusable on recovery, while also risking a collision with a
+  //    valid or incomplete generation retained at the same height.
+  //  * Live Commit: the committed block is beyond the block-store tip. These advance
+  //    the counter and publish an automatic snapshot every `stateDumpTrigger` live
+  //    Commits.
+  //
+  // `stateDumpTrigger == 0` disables automatic snapshot generation entirely: the
+  // counter is not touched, so enabling a trigger later starts a fresh cadence.
+  const uint64_t trigger = options_.getStateDumpTrigger();
+  if (trigger == 0) {
+    return;
+  }
 
-  // If the dump trigger is satisifed and we don't have a snapshot save already active (future is invalid) then start one.
-  if (++persistStateSkipCount_ >= options_.getStateDumpTrigger()) {
+  const uint64_t committedHeight = state_.getHeight();
+  if (committedHeight <= blockStoreTipHeight_) {
+    // Replay/catch-up of an already-stored block; never part of the live cadence.
+    return;
+  }
+
+  // Keep automatic publication monotone for this process: never re-request a height
+  // that this process already published, so a cadence can never disturb a valid or
+  // incomplete generation retained at that height. saveSnapshot() itself preserves
+  // an incomplete generation as nonnumeric evidence before any republication.
+  if (committedHeight <= lastSnapshotHeight_) {
+    return;
+  }
+
+  // If the dump trigger is satisfied and we don't have a snapshot save already active (future is invalid) then start one.
+  if (++persistStateSkipCount_ >= trigger) {
     LOGXTRACE("Saving snapshot for height: " + std::to_string(state_.getHeight()));
 
     // This can take an arbitrary amount of time, and cause CometBFT to lose connections, etc.
     // That is OK, since this should be happening in a dedicated snapshotter node.
-    saveSnapshot();
+    const uint64_t publishedHeight = saveSnapshot();
 
-    LOGXTRACE("Saved snapshot for height: " + std::to_string(state_.getHeight()));
+    LOGXTRACE("Saved snapshot for height: " + std::to_string(publishedHeight));
 
     // Reset the dump trigger skip counter.
     persistStateSkipCount_ = 0;
@@ -1073,6 +1110,10 @@ namespace {
 
 void Blockchain::currentCometBFTHeight(const uint64_t height, const json& lastBlock) {
   LOGINFO("Blockchain::currentCometBFTHeight(): " + std::to_string(height));
+
+  // Remember CometBFT's block-store tip. persistState() uses it to tell a replayed
+  // (<= tip) Commit from a live (> tip) Commit for the automatic snapshot cadence.
+  blockStoreTipHeight_ = height;
 
   // NOTE: We will use this one-time Comet driver callback, which runs *before* we run CometBFT
   // as a node (it takes the `height` param from cometbft inspect) to prepare the State at the

@@ -67,7 +67,12 @@ class Options {
     const uint16_t httpPort_; ///< HTTP server port.
     const uint64_t eventBlockCap_;  ///< Maximum block range for querying contract events.
     const int64_t eventLogCap_;  ///< Maximum number of contract events that can be queried at once.
-    const uint64_t stateDumpTrigger_;  ///< Block number at which to dump the state (every X blocks dump the state).
+    /// Automatic snapshot cadence, in live Commits. Every N live Commits publish
+    /// <root>/snapshots/<height>. Replay/catch-up Commits of blocks already in the
+    /// pinned custom Comet's block store never count and never snapshot; only Commits
+    /// beyond the block-store tip observed at startup advance this cadence. 0 disables
+    /// automatic snapshot generation entirely.
+    const uint64_t stateDumpTrigger_;
     const Address chainOwner_;  ///< Chain owner address (used by ContractManager for deploying contracts).
     const uint256_t chainOwnerInitialBalance_;  ///< Initial balance in WEI for the chain owner address, applied during first init.
     const IndexingMode indexingMode_; ///< The node's indexing mode.
