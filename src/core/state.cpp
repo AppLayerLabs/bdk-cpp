@@ -7,7 +7,14 @@ See the LICENSE.txt file in the project root for more information.
 
 #include <evmone/evmone.h>
 
+#include <fcntl.h>
+#include <unistd.h>
+
 #include <algorithm>
+#include <atomic>
+#include <cerrno>
+#include <chrono>
+#include <cstring>
 #include <limits>
 #include <set>
 
@@ -404,6 +411,94 @@ std::string snapshotPrefixCountKey(const Bytes& prefix) {
   return "count." + suffix;
 }
 
+/// Unique, nonnumeric suffix for staging and evidence directories.
+///
+/// A directory whose name is not a plain decimal number is never treated as a
+/// published snapshot by height-based discovery, so an unpublished or quarantined
+/// generation cannot be picked up as if it were complete.
+std::string snapshotUniqueNonce() {
+  static std::atomic<uint64_t> counter{0};
+  const uint64_t n = counter.fetch_add(1, std::memory_order_relaxed);
+  return std::to_string(static_cast<long long>(::getpid())) + "-" + std::to_string(n) + "-"
+    + std::to_string(static_cast<unsigned long long>(
+        std::chrono::steady_clock::now().time_since_epoch().count()
+      ));
+}
+
+/// True when `dir` holds a complete checked generation written at `expectedHeight`.
+///
+/// This re-derives the logical row set from RocksDB and compares it with the
+/// generation's own completeness metadata, i.e. it uses the same certification
+/// rule as the loader instead of trusting the presence of a directory name.
+bool snapshotGenerationComplete(const std::filesystem::path& dir, uint64_t expectedHeight) {
+  try {
+    DB in(dir, DB::OpenMode::OpenExisting);
+    if (!in.has(std::string("__END__"), DBPrefix::snapshotMetadata)) return false;
+    if (!in.has(std::string("schema_"), DBPrefix::snapshotMetadata)) return false;
+    if (StrConv::bytesToString(in.get(std::string("schema_"), DBPrefix::snapshotMetadata)) != kSnapshotSchema) {
+      return false;
+    }
+    if (!in.has(std::string("activation_"), DBPrefix::snapshotMetadata)) return false;
+    if (StrConv::bytesToString(in.get(std::string("activation_"), DBPrefix::snapshotMetadata)) != kSnapshotActivation) {
+      return false;
+    }
+    if (!in.has(std::string("height_"), DBPrefix::snapshotMetadata)) return false;
+    if (UintConv::bytesToUint64(in.get(std::string("height_"), DBPrefix::snapshotMetadata)) != expectedHeight) {
+      return false;
+    }
+    if (!in.has(std::string("rows_"), DBPrefix::snapshotMetadata)
+        || !in.has(std::string("digest_"), DBPrefix::snapshotMetadata)) {
+      return false;
+    }
+    std::map<Bytes, Bytes> rows;
+    uint64_t actualRows = 0;
+    for (const Bytes& prefix : snapshotCertifiedPrefixes()) {
+      const auto prefixRows = in.getBatch(prefix);
+      actualRows += static_cast<uint64_t>(prefixRows.size());
+      for (const DBEntry& entry : prefixRows) {
+        Bytes full(prefix.begin(), prefix.end());
+        full.insert(full.end(), entry.key.begin(), entry.key.end());
+        rows.emplace(std::move(full), entry.value);
+      }
+      const std::string countKey = snapshotPrefixCountKey(prefix);
+      if (!in.has(countKey, DBPrefix::snapshotMetadata)) return false;
+      if (UintConv::bytesToUint64(in.get(countKey, DBPrefix::snapshotMetadata))
+          != static_cast<uint64_t>(prefixRows.size())) {
+        return false;
+      }
+    }
+    if (UintConv::bytesToUint64(in.get(std::string("rows_"), DBPrefix::snapshotMetadata)) != actualRows) {
+      return false;
+    }
+    if (in.get(std::string("digest_"), DBPrefix::snapshotMetadata) != snapshotDigestOf(rows)) {
+      return false;
+    }
+    return true;
+  } catch (...) {
+    return false;
+  }
+}
+
+/// fsync a directory so that a rename performed inside it survives a crash.
+void snapshotFsyncDirectory(const std::filesystem::path& dir) {
+  const int fd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  if (fd < 0) {
+    throw DynamicException(
+      "Snapshot write failed; could not open parent directory for fsync: "
+      + std::string(std::strerror(errno))
+    );
+  }
+  const int rc = ::fsync(fd);
+  const int savedErrno = errno;
+  ::close(fd);
+  if (rc != 0) {
+    throw DynamicException(
+      "Snapshot write failed; parent directory fsync did not complete: "
+      + std::string(std::strerror(savedErrno))
+    );
+  }
+}
+
 } // namespace
 
 #if defined(BUILD_TESTS)
@@ -423,9 +518,33 @@ void State::saveSnapshot(const std::string& where) {
   writeSnapshotLocked(where);
 }
 
+uint64_t State::saveSnapshotForCurrentHeight(
+  const std::function<std::string(uint64_t)>& pathForHeight
+) {
+  // Capture the height and the immutable State image under the same boundary, so
+  // the numeric directory name can never describe a different height than the rows
+  // it is about to contain.
+  std::shared_lock<std::shared_mutex> lock(stateMutex_);
+  if (height_ == 0) {
+    return 0; // genesis state, nothing to save
+  }
+  writeSnapshotLocked(pathForHeight(height_));
+  return height_;
+}
+
 void State::writeSnapshotLocked(const std::string& where) {
+  // Publish through a unique, nonnumeric staging directory in the same parent as
+  // the final numeric snapshot directory. The final name therefore only ever
+  // appears via one atomic rename after every batch has been written, synced and
+  // the database handle has been closed cleanly.
+  const std::filesystem::path targetPath(where);
+  const std::filesystem::path parentPath =
+    targetPath.has_parent_path() ? targetPath.parent_path() : std::filesystem::path(".");
+  const std::filesystem::path stagingPath =
+    parentPath / ("." + targetPath.filename().string() + ".staging." + snapshotUniqueNonce());
+
   // Create DB directory for output
-  DB out(where);
+  DB out(stagingPath);
 
   std::vector<std::unique_ptr<DBBatch>> dataBatches;
   std::map<Bytes, uint64_t> prefixCounts;
@@ -504,18 +623,40 @@ void State::writeSnapshotLocked(const std::string& where) {
   }
 
   // Derive the completeness metadata from the exact core rows being written.
+  //
+  // The count and the digest are both derived from one full-key map, so a row that
+  // appears twice (for example the same ERC721 operator approval emitted by two
+  // contract dumps) is counted exactly once, matching the deduplicated row set the
+  // loader reconstructs from RocksDB. Two different values for the same full key
+  // cannot be published: the loader could only observe one of them, so the declared
+  // digest would not describe the stored row set.
+  std::map<Bytes, Bytes> certifiedRows;
   for (const auto& batch : dataBatches) {
     for (const DBEntry& entry : batch->getPuts()) {
       for (const Bytes& prefix : snapshotCertifiedPrefixes()) {
         if (entry.key.size() >= prefix.size()
             && Bytes(entry.key.begin(), entry.key.begin() + static_cast<std::ptrdiff_t>(prefix.size())) == prefix) {
-          ++prefixCounts[prefix];
-          digestRows.emplace(entry.key, entry.value);
+          auto [it, inserted] = certifiedRows.emplace(entry.key, entry.value);
+          if (!inserted && it->second != entry.value) {
+            throw DynamicException(
+              "Snapshot write failed; conflicting duplicate value for one full key."
+            );
+          }
           break;
         }
       }
     }
   }
+  for (const auto& [key, value] : certifiedRows) {
+    for (const Bytes& prefix : snapshotCertifiedPrefixes()) {
+      if (key.size() >= prefix.size()
+          && Bytes(key.begin(), key.begin() + static_cast<std::ptrdiff_t>(prefix.size())) == prefix) {
+        ++prefixCounts[prefix];
+        break;
+      }
+    }
+  }
+  digestRows = certifiedRows;
   uint64_t totalCertifiedRows = 0;
   for (const auto& [prefix, prefixCount] : prefixCounts) {
     totalCertifiedRows += prefixCount;
@@ -590,14 +731,58 @@ void State::writeSnapshotLocked(const std::string& where) {
   }
 
   // Phase two: commit data batches first and the completeness/terminal batch last.
+  // putBatch reports a RocksDB failure by throwing, so a silently ignored return
+  // value is not possible here.
   for (const auto& batch : dataBatches) {
     out.putBatch(*batch);
   }
   out.putBatch(*metaBatch);
 
-  // Durability: force the generation to disk before the caller may publish it.
-  // DB's destructor performs the close (and releases the LOCK file) after this sync.
+  // Durability: force the generation (including the terminal marker) to disk and
+  // close the handle before publication. A close failure leaves the staging
+  // directory unpublished and therefore non-discoverable.
   out.flush(true);
+  if (!out.close()) {
+    throw DynamicException(
+      "Snapshot write failed; database close did not complete for the staged generation."
+    );
+  }
+
+  // Same-height retry: if the final name already exists, either it is a complete
+  // generation at exactly this height (idempotent no-op) or it is incomplete and is
+  // preserved as nonnumeric evidence before the new generation is published.
+  std::error_code existsEc;
+  if (std::filesystem::exists(targetPath, existsEc) && !existsEc) {
+    if (snapshotGenerationComplete(targetPath, height_)) {
+      std::error_code removeEc;
+      std::filesystem::remove_all(stagingPath, removeEc);
+      return;
+    }
+    const std::filesystem::path evidencePath =
+      parentPath / (targetPath.filename().string() + ".incomplete." + snapshotUniqueNonce());
+    std::error_code renameEc;
+    std::filesystem::rename(targetPath, evidencePath, renameEc);
+    if (renameEc) {
+      throw DynamicException(
+        "Snapshot write failed; could not preserve incomplete existing generation: "
+        + renameEc.message()
+      );
+    }
+  }
+
+  // Publish atomically: a numeric snapshot directory is either absent or holds a
+  // fully written, synced, closed generation.
+  std::error_code publishEc;
+  std::filesystem::rename(stagingPath, targetPath, publishEc);
+  if (publishEc) {
+    throw DynamicException(
+      "Snapshot write failed; atomic publication rename did not complete: "
+      + publishEc.message()
+    );
+  }
+
+  // Make the rename itself durable in the parent directory.
+  snapshotFsyncDirectory(parentPath);
 }
 
 void State::loadOldSnapshot(const std::string& where) {
@@ -738,6 +923,19 @@ void State::loadSnapshot(
     snapshotTimeMicros = fallbackTimeMicros;
   }
 
+  // A numeric snapshot directory name must match the height embedded in the
+  // generation, so a directory cannot silently claim a height it does not hold.
+  if (hasHeight) {
+    const std::string dirName = std::filesystem::path(where).filename().string();
+    const bool numericName = !dirName.empty()
+      && std::all_of(dirName.begin(), dirName.end(), [](unsigned char c) { return c >= '0' && c <= '9'; });
+    if (numericName && dirName != std::to_string(snapshotHeight)) {
+      throw DynamicException(
+        "Refusing to certify snapshot; directory name does not match embedded snapshot height."
+      );
+    }
+  }
+
   // Verify the versioned completeness metadata against the rows actually present
   // *before* any structural decoding. A pre-fix generation that merely carries an
   // __END__ marker is not certifiable: it must also carry publication
@@ -757,6 +955,9 @@ void State::loadSnapshot(
     }
     if (!in.has(std::string("activation_"), DBPrefix::snapshotMetadata)) {
       throw DynamicException("Refusing to certify snapshot; missing publication activation provenance.");
+    }
+    if (StrConv::bytesToString(in.get(std::string("activation_"), DBPrefix::snapshotMetadata)) != kSnapshotActivation) {
+      throw DynamicException("Refusing to certify snapshot; unsupported publication activation.");
     }
     if (!in.has(std::string("rows_"), DBPrefix::snapshotMetadata)
         || !in.has(std::string("digest_"), DBPrefix::snapshotMetadata)) {

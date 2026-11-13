@@ -186,10 +186,6 @@ void Blockchain::saveSnapshot() {
   // NOTE/IMPORTANT: Validator nodes should never be used to save snapshots.
   // Must always use a dedicated snapshotter node.
   // Setting stateDumpTrigger > 0 in Options for a validator node is probably an user error or a documentation fail.
-  uint64_t currentHeight = state_.getHeight();
-  if (currentHeight == 0) {
-    return; // genesis state, nothing to save
-  }
   try {
     // Ensure we can find or create the snapshots root; skip if we can't
     std::filesystem::path snapshotsRoot = options_.getRootPath() + std::string("/snapshots/");
@@ -198,19 +194,18 @@ void Blockchain::saveSnapshot() {
         throw DynamicException("Failed to create snapshots directory " + snapshotsRoot.string());
       }
     }
-    // Snapshot (DB) dir will be <bdk-root-dir>/snapshots/<heightnum>/
-    std::filesystem::path snapshotDir = snapshotsRoot / std::to_string(currentHeight);
-    // Skip snapshot generation if the snapshot dir for the current height already exists
-    if (std::filesystem::exists(snapshotDir)) {
-      throw DynamicException("Skipping saveSnapshot (directory already exists): " + snapshotDir.string());
-    }
-    // Write the snapshot
-    state_.saveSnapshot(snapshotDir);
-  } catch (std::exception& ex) {
-    throw DynamicException(
-      "Cannot save snapshot for height " + std::to_string(currentHeight) +
-      ": " + std::string(ex.what())
+    // Snapshot (DB) dir will be <bdk-root-dir>/snapshots/<heightnum>/. The height is
+    // observed and the generation is written under the same State lock boundary, so
+    // the directory name can never describe a different height than the rows it
+    // contains. An already-complete same-height generation is an idempotent no-op;
+    // an incomplete one is preserved as nonnumeric evidence before republication.
+    state_.saveSnapshotForCurrentHeight(
+      [&snapshotsRoot](uint64_t height) {
+        return (snapshotsRoot / std::to_string(height)).string();
+      }
     );
+  } catch (std::exception& ex) {
+    throw DynamicException("Cannot save snapshot: " + std::string(ex.what()));
   }
 }
 

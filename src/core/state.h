@@ -361,6 +361,23 @@ class State : public Log::LogicalLocationProvider {
     void saveSnapshot(const std::string& where);
 
     /**
+     * Write the snapshot of the current height under the same state lock boundary
+     * that observes the height, so the published directory name and the rows it
+     * contains can never describe different heights.
+     *
+     * The generation is staged in a unique nonnumeric directory, synced, closed
+     * and then renamed atomically to the numeric path returned by `pathForHeight`.
+     * An already-complete generation at that height is an idempotent no-op; an
+     * incomplete one is preserved as nonnumeric evidence before republication.
+     * @param pathForHeight Maps the locked height to the final snapshot directory.
+     * @return The published height, or 0 for genesis (nothing written).
+     * @throw DynamicException on an injected fault or a database failure.
+     */
+    uint64_t saveSnapshotForCurrentHeight(
+      const std::function<std::string(uint64_t)>& pathForHeight
+    );
+
+    /**
      * Read the entire consensus machine state held in persistent storage to RAM.
      * May throw on errors.
      * @param where Existing DB directory name the snapshot will be read from.

@@ -2780,6 +2780,332 @@ TEST_CASE("Checked publication refuses to complete on an ERC721 operator write f
   }
 }
 
+// ---------------------------------------------------------------------------
+// Checked snapshot publication: staging + atomic publication, same-height
+// retry with evidence preservation, directory/embedded-height binding and
+// loader provenance. Every section drives the product writer/loader; no
+// CometBFT/RPC/P2P endpoint starts.
+// ---------------------------------------------------------------------------
+#include <filesystem>
+
+namespace {
+  bool bdkIsDecimalName(const std::string& name) {
+    if (name.empty()) return false;
+    for (char c : name) {
+      if (c < '0' || c > '9') return false;
+    }
+    return true;
+  }
+
+  bool bdkSnapshotNativeAccountFault(const Bytes& fullKey, const Bytes&) {
+    if (fullKey.size() < DBPrefix::nativeAccounts.size()) return false;
+    return Bytes(
+      fullKey.begin(),
+      fullKey.begin() + static_cast<std::ptrdiff_t>(DBPrefix::nativeAccounts.size())
+    ) == DBPrefix::nativeAccounts;
+  }
+
+  // Template-dependent seam probe: the baseline translation unit has no
+  // fault-predicate member, so this instantiates to `return false` there and
+  // the calling section fails behaviorally instead of failing to compile.
+  template <typename S>
+  bool bdkRunSnapshotNativeAccountWriteFault(S& state, const std::string& failedPath) {
+    if constexpr (requires { S::setSnapshotWriteFaultPredicateForTest(&bdkSnapshotNativeAccountFault); }) {
+      S::setSnapshotWriteFaultPredicateForTest(&bdkSnapshotNativeAccountFault);
+      bool threw = false;
+      try {
+        state.saveSnapshot(failedPath);
+      } catch (const DynamicException&) {
+        threw = true;
+      }
+      S::clearSnapshotWriteFaultPredicateForTest();
+      CHECK(threw);
+      return true;
+    } else {
+      return false;
+    }
+  }
+}
+
+TEST_CASE("Checked publication stages and publishes atomically [snapshot-publication-staging]",
+          "[integration][core][snapshot-publication-staging]") {
+  SECTION("a mid-write fault leaves the final path absent and any staging name nonnumeric") {
+    const std::string path = SDKTestSuite::createTestDumpPath("snapshotStagingFault");
+    const Options options = SDKTestSuite::getOptionsForTest(path);
+    Blockchain blockchain(options, path);
+    State& state = blockchain.state();
+    stmInitChain(blockchain, options, 91, 910);
+    state.setBalance(bytes::hex("0x42000000000000000000000000000000000000b1"), uint256_t(1));
+
+    const std::string finalPath = path + "/staged-91";
+    const bool seamPresent = bdkRunSnapshotNativeAccountWriteFault(state, finalPath);
+    REQUIRE(seamPresent);
+    // The checked writer must never expose a partially written generation under
+    // the final name; only a nonnumeric staging name may exist.
+    CHECK_FALSE(std::filesystem::exists(finalPath));
+    for (const auto& entry : std::filesystem::directory_iterator(path)) {
+      const std::string name = entry.path().filename().string();
+      if (name.find("staging") != std::string::npos) {
+        CHECK_FALSE(bdkIsDecimalName(name));
+      }
+    }
+  }
+
+  SECTION("a complete generation is only visible under its final name") {
+    const std::string path = SDKTestSuite::createTestDumpPath("snapshotStagingPublish");
+    const Options options = SDKTestSuite::getOptionsForTest(path);
+    Blockchain blockchain(options, path);
+    State& state = blockchain.state();
+    stmInitChain(blockchain, options, 92, 920);
+    const std::string finalPath = path + "/published-92";
+    state.saveSnapshot(finalPath);
+    REQUIRE(std::filesystem::is_directory(finalPath));
+    bool stagingSibling = false;
+    for (const auto& entry : std::filesystem::directory_iterator(path)) {
+      if (entry.path().filename().string().find(".staging.") != std::string::npos) {
+        stagingSibling = true;
+      }
+    }
+    CHECK_FALSE(stagingSibling);
+    state.loadSnapshot(finalPath, false);
+    CHECK(state.getHeight() == 92);
+  }
+}
+
+TEST_CASE("Blockchain publication retries the same height idempotently [snapshot-publication-retry]",
+          "[integration][core][snapshot-publication-retry]") {
+  SECTION("a second save at the same height returns the already-complete generation") {
+    const std::string path = SDKTestSuite::createTestDumpPath("snapshotSameHeightRetry");
+    const Options options = SDKTestSuite::getOptionsForTest(path);
+    Blockchain blockchain(options, path);
+    stmInitChain(blockchain, options, 41, 410);
+    blockchain.saveSnapshot();
+    const std::string published = path + "/snapshots/41";
+    REQUIRE(std::filesystem::is_directory(published));
+    blockchain.saveSnapshot();
+    REQUIRE(std::filesystem::is_directory(published));
+    blockchain.state().loadSnapshot(published, false);
+    CHECK(blockchain.state().getHeight() == 41);
+  }
+
+  SECTION("an incomplete same-height generation is preserved as evidence before publication") {
+    const std::string path = SDKTestSuite::createTestDumpPath("snapshotSameHeightEvidence");
+    const Options options = SDKTestSuite::getOptionsForTest(path);
+    Blockchain blockchain(options, path);
+    stmInitChain(blockchain, options, 42, 420);
+    (void)std::filesystem::create_directories(path + "/snapshots");
+    const std::string finalPath = path + "/snapshots/42";
+    (void)std::filesystem::create_directories(finalPath);
+    {
+      DB partial(finalPath);
+      DBBatch data;
+      data.push_back(Bytes(20, 0x11), Bytes(1, 0x01), DBPrefix::nativeAccounts);
+      partial.putBatch(data);
+      partial.flush(true);
+    }
+    blockchain.saveSnapshot();
+    REQUIRE(std::filesystem::is_directory(finalPath));
+    bool foundEvidence = false;
+    for (const auto& entry : std::filesystem::directory_iterator(path + "/snapshots")) {
+      if (entry.path().filename().string().rfind("42.incomplete.", 0) == 0) {
+        foundEvidence = true;
+      }
+    }
+    CHECK(foundEvidence);
+    blockchain.state().loadSnapshot(finalPath, false);
+    CHECK(blockchain.state().getHeight() == 42);
+  }
+}
+
+TEST_CASE("Snapshot loader binds provenance to the certified generation [snapshot-publication-loader-provenance]",
+          "[integration][core][snapshot-publication-loader-provenance]") {
+  SECTION("a numeric directory name must match the embedded snapshot height") {
+    const std::string path = SDKTestSuite::createTestDumpPath("snapshotDirectoryHeight");
+    const Options options = SDKTestSuite::getOptionsForTest(path);
+    Blockchain blockchain(options, path);
+    State& state = blockchain.state();
+    stmInitChain(blockchain, options, 51, 510);
+    const std::string saved = path + "/51";
+    state.saveSnapshot(saved);
+    state.loadSnapshot(saved, false);
+    CHECK(state.getHeight() == 51);
+
+    const std::string mismatched = path + "/52";
+    std::filesystem::rename(saved, mismatched);
+    REQUIRE_THROWS_AS(state.loadSnapshot(mismatched, false), DynamicException);
+  }
+
+  SECTION("a nonmatching activation value is refused") {
+    const std::string path = SDKTestSuite::createTestDumpPath("snapshotActivationProvenance");
+    const Options options = SDKTestSuite::getOptionsForTest(path);
+    Blockchain blockchain(options, path);
+    State& state = blockchain.state();
+    stmInitChain(blockchain, options, 53, 530);
+    const std::string saved = path + "/activation-53";
+    state.saveSnapshot(saved);
+    {
+      DB tampered(saved);
+      DBBatch bad;
+      bad.push_back(
+        StrConv::stringToBytes("activation_"), StrConv::stringToBytes("bogus-activation"),
+        DBPrefix::snapshotMetadata
+      );
+      tampered.putBatch(bad);
+      tampered.flush(true);
+    }
+    bool refused = false;
+    try {
+      state.loadSnapshot(saved, false);
+    } catch (const DynamicException& e) {
+      refused = true;
+      CHECK(std::string(e.what()).find("activation") != std::string::npos);
+    }
+    CHECK(refused);
+  }
+}
+
+TEST_CASE("Snapshot crash cutpoints never certify a partial generation [snapshot-publication-crash-cutpoints]",
+          "[integration][core][snapshot-publication-crash-cutpoints]") {
+  SECTION("data rows without a terminal marker are refused") {
+    const std::string path = SDKTestSuite::createTestDumpPath("snapshotCutpointData");
+    const Options options = SDKTestSuite::getOptionsForTest(path);
+    Blockchain blockchain(options, path);
+    State& state = blockchain.state();
+    stmInitChain(blockchain, options, 61, 610);
+    const std::string cut = path + "/cut-61";
+    {
+      DB db(cut);
+      DBBatch data;
+      data.push_back(Bytes(20, 0x22), Bytes(1, 0x01), DBPrefix::nativeAccounts);
+      db.putBatch(data);
+      db.flush(true);
+    }
+    REQUIRE_THROWS_AS(state.loadSnapshot(cut, false), DynamicException);
+  }
+
+  SECTION("metadata without a terminal marker is refused") {
+    const std::string path = SDKTestSuite::createTestDumpPath("snapshotCutpointMeta");
+    const Options options = SDKTestSuite::getOptionsForTest(path);
+    Blockchain blockchain(options, path);
+    State& state = blockchain.state();
+    stmInitChain(blockchain, options, 62, 620);
+    const std::string cut = path + "/cut-62";
+    state.saveSnapshot(cut);
+    {
+      DB db(cut);
+      db.del(std::string("__END__"), DBPrefix::snapshotMetadata);
+      db.flush(true);
+    }
+    REQUIRE_THROWS_AS(state.loadSnapshot(cut, false), DynamicException);
+  }
+
+  SECTION("a declared row total larger than the stored rows is refused") {
+    const std::string path = SDKTestSuite::createTestDumpPath("snapshotCutpointRows");
+    const Options options = SDKTestSuite::getOptionsForTest(path);
+    Blockchain blockchain(options, path);
+    State& state = blockchain.state();
+    stmInitChain(blockchain, options, 63, 630);
+    const std::string cut = path + "/cut-63";
+    state.saveSnapshot(cut);
+    uint64_t declaredRows = 0;
+    {
+      DB db(cut);
+      REQUIRE(db.has(std::string("rows_"), DBPrefix::snapshotMetadata));
+      declaredRows = UintConv::bytesToUint64(db.get(std::string("rows_"), DBPrefix::snapshotMetadata));
+    }
+    {
+      DB db(cut);
+      DBBatch bad;
+      bad.push_back(
+        StrConv::stringToBytes("rows_"), UintConv::uint64ToBytes(declaredRows + 1),
+        DBPrefix::snapshotMetadata
+      );
+      db.putBatch(bad);
+      db.flush(true);
+    }
+    REQUIRE_THROWS_AS(state.loadSnapshot(cut, false), DynamicException);
+  }
+}
+
+TEST_CASE("Checked publication certifies the complete ERC721 operator row set [snapshot-publication-operator-set]",
+          "[integration][core][snapshot-publication-operator-set]") {
+  SECTION("published counts and digest cover exactly the stored certified rows") {
+    const std::string path = SDKTestSuite::createTestDumpPath("snapshotOperatorCertifiedSet");
+    const Options options = SDKTestSuite::getOptionsForTest(path);
+    Blockchain blockchain(options, path);
+    State& state = blockchain.state();
+    stmInitChain(blockchain, options, 21, 21);
+
+    const Address contractAddress = bytes::hex("0x42000000000000000000000000000000000000f1");
+    const Address owner = bytes::hex("0x0202020202020202020202020202020202020202");
+    const Address operatorAddress = bytes::hex("0x0303030303030303030303030303030303030303");
+    Bytes operatorKey;
+    Utils::appendBytes(operatorKey, owner.asBytes());
+    Utils::appendBytes(operatorKey, operatorAddress.asBytes());
+    const Bytes operatorValue(1, 0x01);
+
+    const std::string seedPath = path + "/erc721-operator-seed";
+    bdkSeedErc721OperatorSnapshot(seedPath, contractAddress, owner, operatorKey, operatorValue);
+    state.loadSnapshot(seedPath, true, 0, 0);
+    REQUIRE(state.getHeight() == 21);
+
+    const std::string snapshotPath = path + "/erc721-operator-certified-set";
+    state.saveSnapshot(snapshotPath);
+
+    uint64_t declaredRows = 0;
+    uint64_t storedRows = 0;
+    {
+      DB published(snapshotPath);
+      REQUIRE(published.has(std::string("rows_"), DBPrefix::snapshotMetadata));
+      REQUIRE(published.has(std::string("digest_"), DBPrefix::snapshotMetadata));
+      declaredRows = UintConv::bytesToUint64(
+        published.get(std::string("rows_"), DBPrefix::snapshotMetadata)
+      );
+      for (const Bytes& prefix : {
+             DBPrefix::validatorSets, DBPrefix::nativeAccounts, DBPrefix::evmContracts,
+             DBPrefix::vmStorage, DBPrefix::contractManager, DBPrefix::contracts}) {
+        storedRows += static_cast<uint64_t>(published.getBatch(prefix).size());
+      }
+      Bytes approvalPrefix = DBPrefix::contracts;
+      Utils::appendBytes(approvalPrefix, contractAddress.asBytes());
+      Utils::appendBytes(approvalPrefix, StrConv::stringToBytes("operatorAddressApprovals_"));
+      bool approvalPersisted = false;
+      for (const DBEntry& entry : published.getBatch(approvalPrefix)) {
+        if (entry.key == operatorKey && entry.value == operatorValue) approvalPersisted = true;
+      }
+      CHECK(approvalPersisted);
+    }
+    CHECK(declaredRows == storedRows);
+
+    // The certified set is loadable by the product loader.
+    state.loadSnapshot(snapshotPath, false);
+    CHECK(state.getHeight() == 21);
+  }
+
+  SECTION("an operator write fault prevents the generation from being published") {
+    const std::string path = SDKTestSuite::createTestDumpPath("snapshotOperatorFaultPublish");
+    const Options options = SDKTestSuite::getOptionsForTest(path);
+    Blockchain blockchain(options, path);
+    State& state = blockchain.state();
+    stmInitChain(blockchain, options, 22, 22);
+
+    const Address contractAddress = bytes::hex("0x42000000000000000000000000000000000000f1");
+    const Address owner = bytes::hex("0x0202020202020202020202020202020202020202");
+    const Address operatorAddress = bytes::hex("0x0303030303030303030303030303030303030303");
+    Bytes operatorKey;
+    Utils::appendBytes(operatorKey, owner.asBytes());
+    Utils::appendBytes(operatorKey, operatorAddress.asBytes());
+    const Bytes operatorValue(1, 0x01);
+    const std::string seedPath = path + "/erc721-operator-seed";
+    bdkSeedErc721OperatorSnapshot(seedPath, contractAddress, owner, operatorKey, operatorValue);
+    state.loadSnapshot(seedPath, true, 0, 0);
+
+    const std::string failedPath = path + "/erc721-operator-unpublished";
+    bdkRunSnapshotContractsWriteFault(state, failedPath);
+    CHECK_FALSE(std::filesystem::exists(failedPath));
+  }
+}
+
 TEST_CASE("Rejected snapshot candidates leave the live State untouched [snapshot-txload-atomic]",
           "[snapshot-txload-atomic]") {
   SECTION("a truncated validator schedule cannot wipe live accounts or the metadata pair") {
