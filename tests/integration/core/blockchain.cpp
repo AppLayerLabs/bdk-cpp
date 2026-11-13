@@ -237,8 +237,11 @@ TEST_CASE("Snapshot discovery selects only canonical generations [snapshot-db-st
 
   // Positive half of the oracle: a canonical final generation must be
   // discovered and loaded, not merely tolerated alongside rejected artifacts.
+  // A canonical directory name must equal the height embedded in the
+  // generation, so this genesis-height (0) generation is published as
+  // snapshots/0. A numeric name claiming a different height is not certifiable.
   state.setBalance(marker, uint256_t(4242));
-  const std::filesystem::path canonical = snapshots / "42";
+  const std::filesystem::path canonical = snapshots / "0";
   state.saveSnapshot(canonical.string());
   REQUIRE(std::filesystem::is_directory(canonical));
   // Mutate after saving so a successful load is observable.
