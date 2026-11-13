@@ -213,6 +213,14 @@ namespace TFIXORDERBOOKCLAIMPERSISTENCE {
       batch.push_back(key, value, book.getNewPrefix(container));
     }
 
+    /// Dispatch to the product dump writer through the public BaseContract
+    /// virtual. OrderBook::dump() is a private override, so the test must not
+    /// name it directly; static dispatch through the base class still invokes
+    /// the OrderBook override.
+    DBBatch dumpBook(const OrderBook& book) {
+      return static_cast<const BaseContract&>(book).dump();
+    }
+
     /// Every non-order record of a fresh deploy dump, so a fixture is a
     /// complete snapshot rather than a partial one. Order records and the
     /// schema marker are owned by the test-side fixture encoder.
@@ -223,7 +231,7 @@ namespace TFIXORDERBOOKCLAIMPERSISTENCE {
       const std::vector<Bytes> containerPrefixes{
         bidsPrefix(seed), seed.getNewPrefix("asks_"), seed.getNewPrefix("stops_")
       };
-      const DBBatch seedBatch = seed.dump();
+      const DBBatch seedBatch = dumpBook(seed);
       DBBatch batch;
       for (const auto& entry : seedBatch.getPuts()) {
         if (entry.key == markerFullKey || entry.key == nextIdFullKey) continue;
@@ -386,7 +394,7 @@ namespace TFIXORDERBOOKCLAIMPERSISTENCE {
 
       // A legacy scalar-only snapshot has no provenance for orders: it must
       // reload empty, and the next dump must state that explicitly.
-      const DBBatch dumpBatch = restored.dump();
+      const DBBatch dumpBatch = dumpBook(restored);
       REQUIRE(markerIsCanonical(dumpBatch, restored));
       REQUIRE(countKey(dumpBatch, concat(restored.getDBPrefix(), markerKey())) == 1);
       REQUIRE(relativeRows(dumpBatch, bidsPrefix(restored)).empty());
@@ -436,7 +444,7 @@ namespace TFIXORDERBOOKCLAIMPERSISTENCE {
 
       // The product writer must emit exactly the canonical rows, keyed by the
       // big-endian order id, with the declared widths.
-      const DBBatch dumpBatch = restored.dump();
+      const DBBatch dumpBatch = dumpBook(restored);
       REQUIRE(markerIsCanonical(dumpBatch, restored));
       REQUIRE(countKey(dumpBatch, concat(restored.getDBPrefix(), markerKey())) == 1);
 
@@ -462,7 +470,7 @@ namespace TFIXORDERBOOKCLAIMPERSISTENCE {
       REQUIRE(sortedById(restoredAgain.getAsks()) == sortedById(fixture.asks));
       REQUIRE(restoredAgain.getBids() == restored.getBids());
       REQUIRE(restoredAgain.getAsks() == restored.getAsks());
-      const DBBatch secondDump = restoredAgain.dump();
+      const DBBatch secondDump = dumpBook(restoredAgain);
       REQUIRE(canonical(relativeRows(secondDump, bidsPrefix(restoredAgain))) == canonical(bidRows));
       REQUIRE(canonical(relativeRows(secondDump, restoredAgain.getNewPrefix("asks_"))) == canonical(askRows));
       REQUIRE(canonical(relativeRows(secondDump, restoredAgain.getNewPrefix("stops_"))) == canonical(stopRows));
@@ -494,7 +502,7 @@ namespace TFIXORDERBOOKCLAIMPERSISTENCE {
 
       // Both equal-priority orders survive as distinct records, and the
       // bounded ordering is stable across a dump/reload cycle.
-      const DBBatch dumpBatch = restored.dump();
+      const DBBatch dumpBatch = dumpBook(restored);
       const std::vector<DBEntry> bidRows = relativeRows(dumpBatch, bidsPrefix(restored));
       REQUIRE(bidRows.size() == 2);
       REQUIRE(canonical(bidRows) == canonical(expectedOrderRows(fixture.bids, BID)));
@@ -529,7 +537,7 @@ namespace TFIXORDERBOOKCLAIMPERSISTENCE {
       for (const auto& order : bobBids) if (std::get<0>(order) == uint256_t(3)) cancelledIdPresent = true;
       REQUIRE_FALSE(cancelledIdPresent);
 
-      const DBBatch dumpBatch = restored.dump();
+      const DBBatch dumpBatch = dumpBook(restored);
       const std::vector<DBEntry> bidRows = relativeRows(dumpBatch, bidsPrefix(restored));
       REQUIRE(bidRows.size() == fixture.bids.size());
       REQUIRE(canonical(bidRows) == canonical(expectedOrderRows(fixture.bids, BID)));
@@ -545,7 +553,7 @@ namespace TFIXORDERBOOKCLAIMPERSISTENCE {
       REQUIRE(secondDb.putBatch(dumpBatch));
       const OrderBook restoredAgain(bookAddress, secondDb);
       REQUIRE(sortedById(restoredAgain.getBids()) == sortedById(fixture.bids));
-      REQUIRE(canonical(relativeRows(restoredAgain.dump(), bidsPrefix(restoredAgain))) == canonical(bidRows));
+      REQUIRE(canonical(relativeRows(dumpBook(restoredAgain), bidsPrefix(restoredAgain))) == canonical(bidRows));
     }
 
     SECTION("later matching keeps partial-fill remainders and conserves claims") {
@@ -577,7 +585,7 @@ namespace TFIXORDERBOOKCLAIMPERSISTENCE {
       REQUIRE(carolStops.size() == 1);
       REQUIRE(std::get<0>(carolStops.at(0)) == uint256_t(6));
 
-      const DBBatch dumpBatch = restored.dump();
+      const DBBatch dumpBatch = dumpBook(restored);
       REQUIRE(canonical(relativeRows(dumpBatch, bidsPrefix(restored))) ==
               canonical(expectedOrderRows(fixture.bids, BID)));
       REQUIRE(canonical(relativeRows(dumpBatch, restored.getNewPrefix("asks_"))) ==
@@ -613,7 +621,7 @@ namespace TFIXORDERBOOKCLAIMPERSISTENCE {
 
       // One claim record per order, and no order id appears twice across the
       // bid/ask/stop containers (no duplicated custody claim).
-      const DBBatch dumpBatch = restored.dump();
+      const DBBatch dumpBatch = dumpBook(restored);
       const std::size_t rowCount =
         relativeRows(dumpBatch, bidsPrefix(restored)).size() +
         relativeRows(dumpBatch, restored.getNewPrefix("asks_")).size() +

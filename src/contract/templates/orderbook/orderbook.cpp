@@ -937,18 +937,18 @@ DBBatch OrderBook::dump() const
   b.push_back(StrConv::stringToBytes("lastPrice_"), UintConv::uint256ToBytes(this->lastPrice_.get()), this->getDBPrefix());
 
   for (auto it = this->bids_.cbegin(); it != this->bids_.cend(); ++it) {
-    b.push_back(UintConv::uint256ToBytes(std::get<0>(*it)).view(),
-                encodeOrderRecord(*it, BID).view(),
+    b.push_back(UintConv::uint256ToBytes(std::get<0>(*it)),
+                encodeOrderRecord(*it, BID),
                 this->getNewPrefix("bids_"));
   }
   for (auto it = this->asks_.cbegin(); it != this->asks_.cend(); ++it) {
-    b.push_back(UintConv::uint256ToBytes(std::get<0>(*it)).view(),
-                encodeOrderRecord(*it, ASK).view(),
+    b.push_back(UintConv::uint256ToBytes(std::get<0>(*it)),
+                encodeOrderRecord(*it, ASK),
                 this->getNewPrefix("asks_"));
   }
   for (auto it = this->stops_.cbegin(); it != this->stops_.cend(); ++it) {
-    b.push_back(UintConv::uint256ToBytes(std::get<0>(*it)).view(),
-                encodeStopRecord(*it).view(),
+    b.push_back(UintConv::uint256ToBytes(std::get<0>(*it)),
+                encodeStopRecord(*it),
                 this->getNewPrefix("stops_"));
   }
 
