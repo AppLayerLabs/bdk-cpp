@@ -7,7 +7,9 @@
   build the persisted fixture with an independent encoder (never with the
   production writer), load it through the real `OrderBook(address, db)` load
   constructor, and then assert restored behaviour through the public product
-  getters and through the product `dump()` writer.
+  getters and through the product `dump()` writer. The write-fault section
+  publishes that product `dump()` through `DB::putBatch`, the same
+  checked-publication boundary `State::saveSnapshot` uses.
 
   The DB-fixture sections are socket-free: they never start CometBFT, HTTP,
   P2P or an EVM host. The lifecycle sections additionally drive the real
@@ -880,6 +882,85 @@ namespace TFIXORDERBOOKCLAIMPERSISTENCE {
       REQUIRE(sdk.callViewFunction(tokenB, &ERC20::balanceOf, owner) +
               sdk.callViewFunction(tokenB, &ERC20::balanceOf, book) ==
               beforeMatchOwnerB + beforeMatchBookB);
+    }
+
+    SECTION("order-row write failure surfaces without partial publication") {
+      const OrderBook seed(assetA, "ALPHA", 18, assetB, "BETA", 18, bookAddress, creator, 8080);
+      const BookFixture fixture = mainFixture(alice, bob, carol);
+      ScopedDbDir sourceDir("write-fault-source");
+      DB sourceDb{sourceDir.path()};
+      DBBatch sourceBatch = seedBase(seed);
+      addFixture(sourceBatch, seed, fixture);
+      REQUIRE(sourceDb.putBatch(sourceBatch));
+
+      // Load through the product constructor, then publish the product dump()
+      // through the same DB::putBatch boundary State::saveSnapshot uses.
+      const OrderBook restored(bookAddress, sourceDb);
+      REQUIRE(restored.getBids().size() == fixture.bids.size());
+      REQUIRE(restored.getAsks().size() == fixture.asks.size());
+      const DBBatch publication = dumpBook(restored);
+      REQUIRE(markerIsCanonical(publication, restored));
+      REQUIRE(relativeRows(publication, bidsPrefix(restored)).size() == fixture.bids.size());
+      REQUIRE(relativeRows(publication, restored.getNewPrefix("asks_")).size() == fixture.asks.size());
+      REQUIRE(relativeRows(publication, restored.getNewPrefix("stops_")).size() == fixture.stops.size());
+
+      ScopedDbDir publishedDir("write-fault-published");
+      DB published{publishedDir.path()};
+      REQUIRE(published.putBatch(publication));
+      const Bytes dbPrefix = restored.getDBPrefix();
+      const std::vector<DBEntry> beforeBids = published.getBatch(bidsPrefix(restored));
+      const std::vector<DBEntry> beforeAsks = published.getBatch(restored.getNewPrefix("asks_"));
+      const std::vector<DBEntry> beforeStops = published.getBatch(restored.getNewPrefix("stops_"));
+      const Bytes beforeMarker = published.get(std::string(kSchemaKey), dbPrefix);
+      const Bytes beforeDigest = orderDigest(published, restored);
+      REQUIRE(beforeBids.size() == fixture.bids.size());
+      REQUIRE(beforeAsks.size() == fixture.asks.size());
+      REQUIRE(beforeStops.size() == fixture.stops.size());
+
+      // A second order-row batch must never be half-published: the wrapper
+      // surfaces the injected write failure at the checked-publication boundary
+      // and the previously published records survive byte-for-byte.
+      DBBatch secondPublication = publication;
+      const Order extraBid(uint256_t(9), 1004, alice, uint256_t(77), uint256_t(999), LIMIT);
+      secondPublication.push_back(rowKey(std::get<0>(extraBid)), orderRow(extraBid, BID), bidsPrefix(restored));
+      {
+        DB::StatusInjection injection(
+          published, "batch write", rocksdb::Status::IOError("injected order-row write failure"));
+        REQUIRE_THROWS_AS(published.putBatch(secondPublication), DynamicException);
+      }
+      REQUIRE(canonical(published.getBatch(bidsPrefix(restored))) == canonical(beforeBids));
+      REQUIRE(canonical(published.getBatch(restored.getNewPrefix("asks_"))) == canonical(beforeAsks));
+      REQUIRE(canonical(published.getBatch(restored.getNewPrefix("stops_"))) == canonical(beforeStops));
+      REQUIRE(published.get(std::string(kSchemaKey), dbPrefix) == beforeMarker);
+      REQUIRE(orderDigest(published, restored) == beforeDigest);
+
+      // The intact database still restores the exact pre-failure book, so the
+      // rejected batch published neither the extra bid nor a truncated record.
+      {
+        const OrderBook afterFailure(bookAddress, published);
+        REQUIRE(afterFailure.getNextOrderID() == fixture.nextOrderID);
+        REQUIRE(sortedById(afterFailure.getBids()) == sortedById(fixture.bids));
+        REQUIRE(sortedById(afterFailure.getAsks()) == sortedById(fixture.asks));
+        REQUIRE(stopIdentity(std::get<2>(afterFailure.getUserOrders(carol))) ==
+                stopIdentity(stopsOf(fixture.stops, carol)));
+        REQUIRE(stopIdentity(std::get<2>(afterFailure.getUserOrders(bob))) ==
+                stopIdentity(stopsOf(fixture.stops, bob)));
+      }
+
+      // Once disarmed the same batch publishes completely and reloads with the
+      // additional order, proving the failure was the only thing suppressed.
+      REQUIRE(published.putBatch(secondPublication));
+      const OrderBook afterPublish(bookAddress, published);
+      REQUIRE(afterPublish.getBids().size() == fixture.bids.size() + 1);
+      const std::vector<Order> publishedBids = afterPublish.getBids();
+      bool extraSeen = false;
+      for (const auto& order : publishedBids) {
+        if (std::get<0>(order) != uint256_t(9)) continue;
+        extraSeen = true;
+        REQUIRE(std::get<3>(order) == uint256_t(77));
+        REQUIRE(std::get<4>(order) == uint256_t(999));
+      }
+      REQUIRE(extraSeen);
     }
 
     SECTION("state snapshot reload republishes order identities and custody") {
