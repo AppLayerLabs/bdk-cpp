@@ -237,11 +237,16 @@ OrderBook::OrderBook(const Address& address,
   // this version always carries `orderRecordSchema_`; its absence identifies a
   // legacy scalar-only snapshot, which never persisted any order rows, so no
   // orders may be fabricated from it. Rows without the marker are inconsistent.
-  const Bytes schema = db.get(std::string("orderRecordSchema_"), this->getDBPrefix());
+  // Presence and width are independent facts: a marker that is present but
+  // zero-width is a corrupt record and must be rejected even when no order rows
+  // were written, so it may never fall through to the legacy branch.
+  const std::string schemaKey = std::string("orderRecordSchema_");
+  const bool hasSchema = db.has(schemaKey, this->getDBPrefix());
+  const Bytes schema = hasSchema ? db.get(schemaKey, this->getDBPrefix()) : Bytes();
   const std::vector<DBEntry> bidRows = db.getBatch(this->getNewPrefix("bids_"));
   const std::vector<DBEntry> askRows = db.getBatch(this->getNewPrefix("asks_"));
   const std::vector<DBEntry> stopRows = db.getBatch(this->getNewPrefix("stops_"));
-  if (schema.empty()) {
+  if (!hasSchema) {
     if (!bidRows.empty() || !askRows.empty() || !stopRows.empty()) {
       throwOrderRecord("order rows present without a schema marker");
     }

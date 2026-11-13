@@ -9,15 +9,21 @@
   constructor, and then assert restored behaviour through the public product
   getters and through the product `dump()` writer.
 
-  The fixture is socket-free: it never starts CometBFT, HTTP, P2P or an EVM
-  host, so it can run without a network.
+  The DB-fixture sections are socket-free: they never start CometBFT, HTTP,
+  P2P or an EVM host. The lifecycle sections additionally drive the real
+  product mutation paths through the in-process `SDKTestSuite` test
+  environment, so cancellation, cross-match and snapshot-reload oracles observe
+  actual ERC20 custody instead of reimplementing the book's token arithmetic.
 */
 
 #include "libs/catch2/catch_amalgamated.hpp"
 
 #include "contract/templates/orderbook/orderbook.h"
+#include "contract/templates/standards/erc20.h"
 #include "utils/db.h"
 #include "utils/uintconv.h"
+
+#include "../sdktestsuite.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -689,6 +695,16 @@ namespace TFIXORDERBOOKCLAIMPERSISTENCE {
         addRawRow(batch, seed, "bids_", rowKey(uint256_t(1)), orderRow(validBid, BID));
       });
 
+      // A marker key that is present with a zero-length value is not the same
+      // fact as an absent legacy marker. The canonical schema is exactly 32
+      // bytes, so a present-but-empty marker is corrupt and must be rejected
+      // even when no order rows were written; it may never fall through to the
+      // legacy scalar-only branch and be silently rewritten as canonical.
+      expectRejected("schema-zero-width", [&](DBBatch& batch) {
+        addNextId(batch, 1);
+        batch.push_back(markerKey(), Bytes(), seed.getDBPrefix());
+      });
+
       expectRejected("rows-without-marker", [&](DBBatch& batch) {
         addNextId(batch, 2);
         addRawRow(batch, seed, "bids_", rowKey(uint256_t(1)), orderRow(validBid, BID));
@@ -802,6 +818,122 @@ namespace TFIXORDERBOOKCLAIMPERSISTENCE {
         row.pop_back();
         addRawRow(batch, seed, "asks_", rowKey(uint256_t(2)), row);
       });
+    }
+
+    SECTION("product cancel and cross-match keep custody and claims conserved") {
+      SDKTestSuite sdk = SDKTestSuite::createNewEnvironment("orderBookClaimCustody");
+      const Address owner = sdk.getChainOwnerAccount().address;
+      const Address tokenA = sdk.deployContract<ERC20>(std::string("A_Token"), std::string("TKN_A"),
+                                                       uint8_t(18), uint256_t("2000000000000000000"));
+      const Address tokenB = sdk.deployContract<ERC20>(std::string("B_Token"), std::string("TKN_B"),
+                                                       uint8_t(18), uint256_t("2000000000000000000"));
+      const uint8_t decA = sdk.callViewFunction(tokenA, &ERC20::decimals);
+      const uint8_t decB = sdk.callViewFunction(tokenB, &ERC20::decimals);
+      const Address book = sdk.deployContract<OrderBook>(tokenA, std::string("A_Token"), decA,
+                                                        tokenB, std::string("B_Token"), decB);
+      sdk.callFunction(tokenA, &ERC20::approve, book, uint256_t("2000000000000000000"));
+      sdk.callFunction(tokenB, &ERC20::approve, book, uint256_t("2000000000000000000"));
+
+      const uint256_t ownerA0 = sdk.callViewFunction(tokenA, &ERC20::balanceOf, owner);
+      const uint256_t ownerB0 = sdk.callViewFunction(tokenB, &ERC20::balanceOf, owner);
+      const uint256_t bookA0 = sdk.callViewFunction(tokenA, &ERC20::balanceOf, book);
+      const uint256_t bookB0 = sdk.callViewFunction(tokenB, &ERC20::balanceOf, book);
+      REQUIRE(ownerA0 > uint256_t(0));
+      REQUIRE(ownerB0 > uint256_t(0));
+      REQUIRE(bookA0 == uint256_t(0));
+      REQUIRE(bookB0 == uint256_t(0));
+
+      // Cancelling an untouched bid must restore the exact pre-order balance of
+      // both the owner and the book: custody returns to the claim holder.
+      sdk.callFunction(book, &OrderBook::addBidLimitOrder, uint256_t(1000), uint256_t(100));
+      REQUIRE(sdk.callViewFunction(book, &OrderBook::getBids).size() == 1);
+      const uint256_t cancelledId = std::get<0>(sdk.callViewFunction(book, &OrderBook::getBids).front());
+      REQUIRE(sdk.callViewFunction(tokenB, &ERC20::balanceOf, owner) < ownerB0);
+      sdk.callFunction(book, &OrderBook::delBidLimitOrder, cancelledId);
+      REQUIRE(sdk.callViewFunction(book, &OrderBook::getBids).size() == 0);
+      REQUIRE(sdk.callViewFunction(tokenB, &ERC20::balanceOf, owner) == ownerB0);
+      REQUIRE(sdk.callViewFunction(tokenB, &ERC20::balanceOf, book) == bookB0);
+
+      // A crossing ask partially fills the single resting bid: the bid keeps
+      // its identity and price while its remaining amount shrinks by exactly
+      // the matched quantity, and owner+book custody of both assets is
+      // conserved across the match.
+      const uint256_t beforeMatchOwnerA = sdk.callViewFunction(tokenA, &ERC20::balanceOf, owner);
+      const uint256_t beforeMatchOwnerB = sdk.callViewFunction(tokenB, &ERC20::balanceOf, owner);
+      const uint256_t beforeMatchBookA = sdk.callViewFunction(tokenA, &ERC20::balanceOf, book);
+      const uint256_t beforeMatchBookB = sdk.callViewFunction(tokenB, &ERC20::balanceOf, book);
+      sdk.callFunction(book, &OrderBook::addBidLimitOrder, uint256_t(1000), uint256_t(200));
+      REQUIRE(sdk.callViewFunction(book, &OrderBook::getBids).size() == 1);
+      const uint256_t restingId = std::get<0>(sdk.callViewFunction(book, &OrderBook::getBids).front());
+      // Ask price 100 is at or below the resting bid price 200, so the ask
+      // crosses and is fully consumed by the bid's 1000-unit remainder.
+      sdk.callFunction(book, &OrderBook::addAskLimitOrder, uint256_t(150), uint256_t(100));
+      REQUIRE(sdk.callViewFunction(book, &OrderBook::getAsks).size() == 0);
+      const auto remainingBids = sdk.callViewFunction(book, &OrderBook::getBids);
+      REQUIRE(remainingBids.size() == 1);
+      REQUIRE(std::get<0>(remainingBids.front()) == restingId);
+      REQUIRE(std::get<3>(remainingBids.front()) == uint256_t(850));
+      REQUIRE(std::get<4>(remainingBids.front()) == uint256_t(200));
+      REQUIRE(sdk.callViewFunction(tokenA, &ERC20::balanceOf, owner) +
+              sdk.callViewFunction(tokenA, &ERC20::balanceOf, book) ==
+              beforeMatchOwnerA + beforeMatchBookA);
+      REQUIRE(sdk.callViewFunction(tokenB, &ERC20::balanceOf, owner) +
+              sdk.callViewFunction(tokenB, &ERC20::balanceOf, book) ==
+              beforeMatchOwnerB + beforeMatchBookB);
+    }
+
+    SECTION("state snapshot reload republishes order identities and custody") {
+      SDKTestSuite sdk = SDKTestSuite::createNewEnvironment("orderBookClaimRestart");
+      const Address owner = sdk.getChainOwnerAccount().address;
+      const Address tokenA = sdk.deployContract<ERC20>(std::string("A_Token"), std::string("TKN_A"),
+                                                       uint8_t(18), uint256_t("2000000000000000000"));
+      const Address tokenB = sdk.deployContract<ERC20>(std::string("B_Token"), std::string("TKN_B"),
+                                                       uint8_t(18), uint256_t("2000000000000000000"));
+      const uint8_t decA = sdk.callViewFunction(tokenA, &ERC20::decimals);
+      const uint8_t decB = sdk.callViewFunction(tokenB, &ERC20::decimals);
+      const Address book = sdk.deployContract<OrderBook>(tokenA, std::string("A_Token"), decA,
+                                                        tokenB, std::string("B_Token"), decB);
+      sdk.callFunction(tokenA, &ERC20::approve, book, uint256_t("2000000000000000000"));
+      sdk.callFunction(tokenB, &ERC20::approve, book, uint256_t("2000000000000000000"));
+
+      const uint256_t ownerA0 = sdk.callViewFunction(tokenA, &ERC20::balanceOf, owner);
+      const uint256_t ownerB0 = sdk.callViewFunction(tokenB, &ERC20::balanceOf, owner);
+      // Bid price 100 is below the ask price 120, so the two orders rest
+      // instead of matching and both escrow claims stay on the book.
+      sdk.callFunction(book, &OrderBook::addBidLimitOrder, uint256_t(1000), uint256_t(100));
+      sdk.callFunction(book, &OrderBook::addAskLimitOrder, uint256_t(700), uint256_t(120));
+      REQUIRE(sdk.callViewFunction(book, &OrderBook::getBids).size() == 1);
+      REQUIRE(sdk.callViewFunction(book, &OrderBook::getAsks).size() == 1);
+      const uint256_t bidId = std::get<0>(sdk.callViewFunction(book, &OrderBook::getBids).front());
+      const uint256_t askId = std::get<0>(sdk.callViewFunction(book, &OrderBook::getAsks).front());
+      const uint256_t ownerA1 = sdk.callViewFunction(tokenA, &ERC20::balanceOf, owner);
+      const uint256_t ownerB1 = sdk.callViewFunction(tokenB, &ERC20::balanceOf, owner);
+      const uint256_t bookA1 = sdk.callViewFunction(tokenA, &ERC20::balanceOf, book);
+      const uint256_t bookB1 = sdk.callViewFunction(tokenB, &ERC20::balanceOf, book);
+      REQUIRE(ownerA1 < ownerA0);
+      REQUIRE(ownerB1 < ownerB0);
+
+      const std::string snapshotPath = SDKTestSuite::createTestDumpPath("orderBookClaimRestartSnapshot");
+      sdk.getState().saveSnapshot(snapshotPath);
+      sdk.getState().loadSnapshot(snapshotPath, true, 0, 0);
+
+      // The reloaded book must republish every reachable order with its full
+      // identity (unique id, remaining amount, price) instead of an empty
+      // legacy book, and the escrowed custody must survive the reload intact.
+      const auto restoredBids = sdk.callViewFunction(book, &OrderBook::getBids);
+      const auto restoredAsks = sdk.callViewFunction(book, &OrderBook::getAsks);
+      REQUIRE(restoredBids.size() == 1);
+      REQUIRE(restoredAsks.size() == 1);
+      REQUIRE(std::get<0>(restoredBids.front()) == bidId);
+      REQUIRE(std::get<3>(restoredBids.front()) == uint256_t(1000));
+      REQUIRE(std::get<4>(restoredBids.front()) == uint256_t(100));
+      REQUIRE(std::get<0>(restoredAsks.front()) == askId);
+      REQUIRE(std::get<3>(restoredAsks.front()) == uint256_t(700));
+      REQUIRE(std::get<4>(restoredAsks.front()) == uint256_t(120));
+      REQUIRE(sdk.callViewFunction(tokenA, &ERC20::balanceOf, owner) == ownerA1);
+      REQUIRE(sdk.callViewFunction(tokenB, &ERC20::balanceOf, owner) == ownerB1);
+      REQUIRE(sdk.callViewFunction(tokenA, &ERC20::balanceOf, book) == bookA1);
+      REQUIRE(sdk.callViewFunction(tokenB, &ERC20::balanceOf, book) == bookB1);
     }
   }
 }  // namespace TFIXORDERBOOKCLAIMPERSISTENCE
