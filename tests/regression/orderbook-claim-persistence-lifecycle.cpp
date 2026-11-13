@@ -328,10 +328,12 @@ namespace TFIXORDERBOOKCLAIMPERSISTENCE {
         Order(uint256_t(2), 1000, carol, uint256_t(60), uint256_t(600), LIMIT),
         Order(uint256_t(4), 1001, alice, uint256_t(33), uint256_t(600), LIMIT)
       };
-      fixture.stops = {
-        StopOrder(uint256_t(6), 1002, carol, uint256_t(10), uint256_t(650), uint256_t(700), ASK, STOPLIMIT),
-        StopOrder(uint256_t(8), 1003, bob,   uint256_t(12), uint256_t(300), uint256_t(350), BID, STOPMARKET)
-      };
+      // StopOrder holds const tuple elements, so it is not assignable and its
+      // vector cannot be populated with an initializer-list assignment.
+      fixture.stops.push_back(
+        StopOrder(uint256_t(6), 1002, carol, uint256_t(10), uint256_t(650), uint256_t(700), ASK, STOPLIMIT));
+      fixture.stops.push_back(
+        StopOrder(uint256_t(8), 1003, bob,   uint256_t(12), uint256_t(300), uint256_t(350), BID, STOPMARKET));
       return fixture;
     }
   }  // namespace
