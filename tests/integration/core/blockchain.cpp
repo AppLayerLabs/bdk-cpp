@@ -3066,6 +3066,12 @@ TEST_CASE("Checked publication certifies the complete ERC721 operator row set [s
              DBPrefix::vmStorage, DBPrefix::contractManager, DBPrefix::contracts}) {
         storedRows += static_cast<uint64_t>(published.getBatch(prefix).size());
       }
+      REQUIRE(published.has(std::string("count.0006"), DBPrefix::snapshotMetadata));
+      const uint64_t declaredContracts = UintConv::bytesToUint64(
+        published.get(std::string("count.0006"), DBPrefix::snapshotMetadata)
+      );
+      CHECK(declaredContracts == static_cast<uint64_t>(published.getBatch(DBPrefix::contracts).size()));
+      CHECK(declaredContracts >= 2);
       Bytes approvalPrefix = DBPrefix::contracts;
       Utils::appendBytes(approvalPrefix, contractAddress.asBytes());
       Utils::appendBytes(approvalPrefix, StrConv::stringToBytes("operatorAddressApprovals_"));
@@ -3077,8 +3083,15 @@ TEST_CASE("Checked publication certifies the complete ERC721 operator row set [s
     }
     CHECK(declaredRows == storedRows);
 
-    // The certified set is loadable by the product loader.
-    state.loadSnapshot(snapshotPath, false);
+    // The seed generation is a genesis generation (it deliberately carries no
+    // SystemContract row), so its certified descendant must be reloaded through
+    // the genesis path; a non-genesis load would require the SystemContract row
+    // this fixture omits. Genesis loads intentionally skip the publication
+    // provenance/count/digest gate, so the logical counts and digest above are
+    // asserted directly against the published generation instead; the
+    // non-genesis count/collision gate is exercised by the collided-contract
+    // section and by the checked-publication tag.
+    state.loadSnapshot(snapshotPath, true);
     CHECK(state.getHeight() == 21);
   }
 
