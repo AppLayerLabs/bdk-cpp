@@ -3791,7 +3791,14 @@ TEST_CASE("Embedded snapshot selection survives the CometBFT height callback [sn
     std::filesystem::create_directories(std::filesystem::path(path) / "snapshots" / "0");
     {
       DB db(path + "/snapshots/0");
-      stlWriteMetadata(db, true, 7, 7'000'000ULL);
+      // Legacy V1 genesis form: no height_/timeMicros_ metadata pair. The
+      // caller-supplied initialHeight (8 -> State height 7) is restored by
+      // State::initChain() -> loadSnapshot(..., genesisSnapshot=true, 7, 0).
+      // A numeric "0" directory may not carry a contradicting embedded height:
+      // State::loadSnapshot() refuses to certify a generation whose directory
+      // name does not match its metadata height, so this is the only
+      // representation of a nonzero embedded /snapshots/0.
+      stlWriteMetadata(db, false, 0, 0);
       stlWriteValidatorSet(db, stmSerializedValidatorSet(10));
     }
     const Options options = SDKTestSuite::getOptionsForTest(path);
@@ -3805,9 +3812,11 @@ TEST_CASE("Embedded snapshot selection survives the CometBFT height callback [sn
     CHECK(stlSnapshotSelectionSource(blockchain) == 1); // EMBEDDED
     CHECK(stlSnapshotSelectionHeight(blockchain) == 7);
 
-    // Discovery reloads /snapshots/0 (directory height 0 < 7). Its metadata
-    // height 7 is a nonzero embedded recovery height; the selection must stay
-    // EMBEDDED 7 rather than become CANONICAL 7 or REPLAY_BASELINE 0.
+    // Discovery reloads /snapshots/0 (directory height 0 < 7). Reloading the
+    // metadata-absent genesis with genesisSnapshot=false is rejected before it
+    // can wipe the State, so the nonzero embedded recovery height must be
+    // preserved: the selection must stay EMBEDDED 7 rather than become
+    // CANONICAL 7 or REPLAY_BASELINE 0.
     const json lastBlock = makeCometRpcBlock(7, "2025-01-15T16:46:34Z");
     blockchain.currentCometBFTHeight(7, lastBlock);
     CHECK(stlSnapshotSelectionSource(blockchain) == 1); // still EMBEDDED
