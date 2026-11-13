@@ -738,6 +738,64 @@ void State::loadSnapshot(
     snapshotTimeMicros = fallbackTimeMicros;
   }
 
+  // Verify the versioned completeness metadata against the rows actually present
+  // *before* any structural decoding. A pre-fix generation that merely carries an
+  // __END__ marker is not certifiable: it must also carry publication
+  // schema/activation provenance plus independent logical row counts and a digest
+  // of the exact core row set. Checking provenance first is what makes an
+  // ambiguous __END__-only generation fail with a publication-provenance error
+  // instead of an incidental decode error from whatever rows it happens to hold.
+  if (!genesisSnapshot) {
+    if (!in.has(std::string("schema_"), DBPrefix::snapshotMetadata)) {
+      throw DynamicException(
+        "Refusing to certify snapshot; missing publication schema metadata "
+        "(ambiguous pre-fix generation)."
+      );
+    }
+    if (StrConv::bytesToString(in.get(std::string("schema_"), DBPrefix::snapshotMetadata)) != kSnapshotSchema) {
+      throw DynamicException("Refusing to certify snapshot; unsupported publication schema.");
+    }
+    if (!in.has(std::string("activation_"), DBPrefix::snapshotMetadata)) {
+      throw DynamicException("Refusing to certify snapshot; missing publication activation provenance.");
+    }
+    if (!in.has(std::string("rows_"), DBPrefix::snapshotMetadata)
+        || !in.has(std::string("digest_"), DBPrefix::snapshotMetadata)) {
+      throw DynamicException("Refusing to certify snapshot; missing logical completeness metadata.");
+    }
+    std::map<Bytes, uint64_t> actualCounts;
+    std::map<Bytes, Bytes> actualDigestRows;
+    for (const Bytes& prefix : snapshotCertifiedPrefixes()) {
+      auto rows = in.getBatch(prefix);
+      actualCounts[prefix] = static_cast<uint64_t>(rows.size());
+      for (const DBEntry& entry : rows) {
+        Bytes full(prefix.begin(), prefix.end());
+        full.insert(full.end(), entry.key.begin(), entry.key.end());
+        actualDigestRows.emplace(std::move(full), entry.value);
+      }
+      const std::string countKey = snapshotPrefixCountKey(prefix);
+      if (!in.has(countKey, DBPrefix::snapshotMetadata)) {
+        throw DynamicException("Refusing to certify snapshot; missing per-relation row count.");
+      }
+      const uint64_t declared = UintConv::bytesToUint64(in.get(countKey, DBPrefix::snapshotMetadata));
+      if (declared != static_cast<uint64_t>(rows.size())) {
+        throw DynamicException("Refusing to certify snapshot; logical row count mismatch (collided row set).");
+      }
+    }
+    uint64_t actualRows = 0;
+    for (const auto& [prefix, prefixCount] : actualCounts) {
+      actualRows += prefixCount;
+    }
+    const uint64_t declaredRows = UintConv::bytesToUint64(
+      in.get(std::string("rows_"), DBPrefix::snapshotMetadata)
+    );
+    if (declaredRows != actualRows) {
+      throw DynamicException("Refusing to certify snapshot; total logical row count mismatch.");
+    }
+    if (snapshotDigestOf(actualDigestRows) != in.get(std::string("digest_"), DBPrefix::snapshotMetadata)) {
+      throw DynamicException("Refusing to certify snapshot; logical row digest mismatch.");
+    }
+  }
+
   // Decode the entire snapshot into candidate containers first. Nothing below this
   // point mutates live State members: a malformed or truncated snapshot throws with
   // the live state (accounts, code, storage, contracts, validator schedule, height,
@@ -871,61 +929,6 @@ void State::loadSnapshot(
     ++ctCount;
   }
   LOGXTRACE("Snapshot contracts size: " + std::to_string(ctCount));
-
-  // Verify the versioned completeness metadata against the rows actually present.
-  // A pre-fix generation that merely carries an __END__ marker is not certifiable:
-  // it must also carry publication schema/activation provenance plus independent
-  // logical row counts and a digest of the exact core row set.
-  if (!genesisSnapshot) {
-    if (!in.has(std::string("schema_"), DBPrefix::snapshotMetadata)) {
-      throw DynamicException(
-        "Refusing to certify snapshot; missing publication schema metadata "
-        "(ambiguous pre-fix generation)."
-      );
-    }
-    if (StrConv::bytesToString(in.get(std::string("schema_"), DBPrefix::snapshotMetadata)) != kSnapshotSchema) {
-      throw DynamicException("Refusing to certify snapshot; unsupported publication schema.");
-    }
-    if (!in.has(std::string("activation_"), DBPrefix::snapshotMetadata)) {
-      throw DynamicException("Refusing to certify snapshot; missing publication activation provenance.");
-    }
-    if (!in.has(std::string("rows_"), DBPrefix::snapshotMetadata)
-        || !in.has(std::string("digest_"), DBPrefix::snapshotMetadata)) {
-      throw DynamicException("Refusing to certify snapshot; missing logical completeness metadata.");
-    }
-    std::map<Bytes, uint64_t> actualCounts;
-    std::map<Bytes, Bytes> actualDigestRows;
-    for (const Bytes& prefix : snapshotCertifiedPrefixes()) {
-      auto rows = in.getBatch(prefix);
-      actualCounts[prefix] = static_cast<uint64_t>(rows.size());
-      for (const DBEntry& entry : rows) {
-        Bytes full(prefix.begin(), prefix.end());
-        full.insert(full.end(), entry.key.begin(), entry.key.end());
-        actualDigestRows.emplace(std::move(full), entry.value);
-      }
-      const std::string countKey = snapshotPrefixCountKey(prefix);
-      if (!in.has(countKey, DBPrefix::snapshotMetadata)) {
-        throw DynamicException("Refusing to certify snapshot; missing per-relation row count.");
-      }
-      const uint64_t declared = UintConv::bytesToUint64(in.get(countKey, DBPrefix::snapshotMetadata));
-      if (declared != static_cast<uint64_t>(rows.size())) {
-        throw DynamicException("Refusing to certify snapshot; logical row count mismatch (collided row set).");
-      }
-    }
-    uint64_t actualRows = 0;
-    for (const auto& [prefix, prefixCount] : actualCounts) {
-      actualRows += prefixCount;
-    }
-    const uint64_t declaredRows = UintConv::bytesToUint64(
-      in.get(std::string("rows_"), DBPrefix::snapshotMetadata)
-    );
-    if (declaredRows != actualRows) {
-      throw DynamicException("Refusing to certify snapshot; total logical row count mismatch.");
-    }
-    if (snapshotDigestOf(actualDigestRows) != in.get(std::string("digest_"), DBPrefix::snapshotMetadata)) {
-      throw DynamicException("Refusing to certify snapshot; logical row digest mismatch.");
-    }
-  }
 
   const Address& contractManagerAddress = ProtocolContractAddresses.at("ContractManager");
 
