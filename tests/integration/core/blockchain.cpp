@@ -1998,6 +1998,158 @@ namespace {
   }
 }
 
+TEST_CASE("Snapshot publication certifies a versioned checked generation [snapshot-publication-checked]",
+          "[integration][core][snapshot-publication-checked]") {
+  SECTION("saveSnapshot publishes schema, activation provenance, logical counts and digest") {
+    const std::string path = SDKTestSuite::createTestDumpPath("snapshotPublicationChecked");
+    const Options options = SDKTestSuite::getOptionsForTest(path);
+    Blockchain blockchain(options, path);
+    State& state = blockchain.state();
+    stmInitChain(blockchain, options, 7, 70);
+    const Address marker = bytes::hex("0x42000000000000000000000000000000000000ab");
+    state.setBalance(marker, uint256_t(424242));
+
+    const std::string snapshotPath = path + "/checked-publication-snapshot";
+    state.saveSnapshot(snapshotPath);
+
+    {
+      DB published(snapshotPath);
+      REQUIRE(published.has(std::string("schema_"), DBPrefix::snapshotMetadata));
+      CHECK(
+        StrConv::bytesToString(published.get(std::string("schema_"), DBPrefix::snapshotMetadata))
+        == "bdk-snapshot-v2"
+      );
+      REQUIRE(published.has(std::string("activation_"), DBPrefix::snapshotMetadata));
+      REQUIRE(published.has(std::string("rows_"), DBPrefix::snapshotMetadata));
+      REQUIRE(published.has(std::string("digest_"), DBPrefix::snapshotMetadata));
+      REQUIRE(published.has(std::string("__END__"), DBPrefix::snapshotMetadata));
+      CHECK(
+        UintConv::bytesToUint64(published.get(std::string("rows_"), DBPrefix::snapshotMetadata)) > 0
+      );
+    }
+
+    // The certified generation still round-trips through the product loader.
+    state.loadSnapshot(snapshotPath, false);
+    CHECK(state.getHeight() == 7);
+  }
+
+  SECTION("a pre-fix __END__-only generation is refused as ambiguous") {
+    const std::string path = SDKTestSuite::createTestDumpPath("snapshotPublicationAmbiguous");
+    const Options options = SDKTestSuite::getOptionsForTest(path);
+    Blockchain blockchain(options, path);
+    State& state = blockchain.state();
+    stmInitChain(blockchain, options, 9, 90);
+
+    const std::string ambiguousPath = path + "/ambiguous-prefix-snapshot";
+    {
+      DB out(ambiguousPath);
+      DBBatch metadata;
+      metadata.push_back(
+        StrConv::stringToBytes("height_"), UintConv::uint64ToBytes(9), DBPrefix::snapshotMetadata
+      );
+      metadata.push_back(
+        StrConv::stringToBytes("timeMicros_"), UintConv::uint64ToBytes(90'000'000ULL),
+        DBPrefix::snapshotMetadata
+      );
+      metadata.push_back(
+        StrConv::stringToBytes("__END__"), Bytes(), DBPrefix::snapshotMetadata
+      );
+      out.putBatch(metadata);
+      out.flush(true);
+    }
+
+    bool refused = false;
+    try {
+      state.loadSnapshot(ambiguousPath, false);
+    } catch (const DynamicException& e) {
+      refused = true;
+      CHECK(std::string(e.what()).find("publication schema") != std::string::npos);
+    }
+    CHECK(refused);
+  }
+}
+
+namespace {
+  // Fault selector for the checked-publication writer: reject the terminal
+  // "__END__" marker. The marker is written last, so a writer that commits it
+  // before (or without) every data batch leaves a certifiable generation behind.
+  bool bdkSnapshotTerminalFault(const Bytes& fullKey, const Bytes&) {
+    static const Bytes terminal = StrConv::stringToBytes("__END__");
+    if (fullKey.size() < terminal.size()) {
+      return false;
+    }
+    return Bytes(
+      fullKey.end() - static_cast<std::ptrdiff_t>(terminal.size()), fullKey.end()
+    ) == terminal;
+  }
+
+  // The seam only exists in the current code; the dependent requires-expression
+  // keeps the baseline (unfixed) translation unit compiling.
+  template <typename S>
+  void bdkRunSnapshotWriteFault(S& state, const std::string& failedPath) {
+    if constexpr (requires { S::setSnapshotWriteFaultPredicateForTest(&bdkSnapshotTerminalFault); }) {
+      S::setSnapshotWriteFaultPredicateForTest(&bdkSnapshotTerminalFault);
+      bool threw = false;
+      try {
+        state.saveSnapshot(failedPath);
+      } catch (const DynamicException&) {
+        threw = true;
+      }
+      S::clearSnapshotWriteFaultPredicateForTest();
+      CHECK(threw);
+    } else {
+      FAIL(
+        "checked-publication write-fault seam is absent: the unchecked writer "
+        "cannot refuse a failed generation"
+      );
+    }
+  }
+}
+
+TEST_CASE("Checked publication refuses to complete on an injected write fault [snapshot-publication-write-fault]",
+          "[integration][core][snapshot-publication-write-fault]") {
+  SECTION("an injected fault at the terminal marker prevents any certifiable generation") {
+    const std::string path = SDKTestSuite::createTestDumpPath("snapshotPublicationWriteFault");
+    const Options options = SDKTestSuite::getOptionsForTest(path);
+    Blockchain blockchain(options, path);
+    State& state = blockchain.state();
+    stmInitChain(blockchain, options, 11, 110);
+    const Address marker = bytes::hex("0x42000000000000000000000000000000000000ac");
+    state.setBalance(marker, uint256_t(5));
+
+    const std::string failedPath = path + "/write-fault-snapshot";
+    bdkRunSnapshotWriteFault(state, failedPath);
+
+    // No completion marker and no completeness metadata may survive the failure.
+    {
+      DB failed(failedPath);
+      CHECK_FALSE(failed.has(std::string("__END__"), DBPrefix::snapshotMetadata));
+      CHECK_FALSE(failed.has(std::string("schema_"), DBPrefix::snapshotMetadata));
+      CHECK_FALSE(failed.has(std::string("rows_"), DBPrefix::snapshotMetadata));
+      CHECK_FALSE(failed.has(std::string("digest_"), DBPrefix::snapshotMetadata));
+    }
+
+    // The failed directory cannot be certified by the product loader.
+    bool refused = false;
+    try {
+      state.loadSnapshot(failedPath, false);
+    } catch (const DynamicException&) {
+      refused = true;
+    }
+    CHECK(refused);
+
+    // The injection is one-shot state, not a permanently poisoned writer.
+    const std::string goodPath = path + "/write-fault-recovery-snapshot";
+    state.saveSnapshot(goodPath);
+    {
+      DB good(goodPath);
+      CHECK(good.has(std::string("__END__"), DBPrefix::snapshotMetadata));
+      CHECK(good.has(std::string("schema_"), DBPrefix::snapshotMetadata));
+      CHECK(good.has(std::string("digest_"), DBPrefix::snapshotMetadata));
+    }
+  }
+}
+
 TEST_CASE("State advances and restores the block height/time metadata pair",
           "[integration][core][state-time-metadata]") {
   SECTION("accepted block advances height and time at the same boundary") {

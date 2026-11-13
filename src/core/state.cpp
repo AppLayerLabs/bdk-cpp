@@ -341,29 +341,91 @@ void State::resetState(uint64_t height, uint64_t timeMicros) {
   ContractGlobals::blockTimestamp_ = 0;
 }
 
+namespace {
+
+/// Publication schema/provenance written by this checked writer.
+const char* const kSnapshotSchema = "bdk-snapshot-v2";
+const char* const kSnapshotActivation = "native-snapshot-v2";
+
+/// Core relational prefixes whose rows the loader can reconstruct independently.
+const std::vector<Bytes>& snapshotCertifiedPrefixes() {
+  static const std::vector<Bytes> prefixes = {
+    DBPrefix::validatorSets,
+    DBPrefix::nativeAccounts,
+    DBPrefix::evmContracts,
+    DBPrefix::vmStorage,
+    DBPrefix::contractManager
+  };
+  return prefixes;
+}
+
+/// Order-independent logical digest over the certified core rows.
+Bytes snapshotDigestOf(const std::map<Bytes, Bytes>& rows) {
+  uint64_t h1 = 1469598103934665603ULL;
+  uint64_t h2 = 1099511628211ULL;
+  auto mix = [&](const Bytes& bytes) {
+    for (uint8_t byte : bytes) {
+      h1 = (h1 ^ byte) * 1099511628211ULL;
+      h2 = (h2 + byte + 0x9eU) * 0x100000001b3ULL;
+      h2 ^= (h2 >> 29);
+    }
+    h1 ^= 0xffU;
+    h2 += 0x9e3779b97f4a7c15ULL;
+  };
+  for (const auto& [key, value] : rows) {
+    mix(key);
+    mix(value);
+  }
+  Bytes out;
+  out.reserve(16);
+  for (int i = 0; i < 8; ++i) {
+    out.push_back(static_cast<uint8_t>((h1 >> (8 * i)) & 0xffU));
+  }
+  for (int i = 0; i < 8; ++i) {
+    out.push_back(static_cast<uint8_t>((h2 >> (8 * i)) & 0xffU));
+  }
+  return out;
+}
+
+/// Metadata key holding the logical row count for one prefix.
+std::string snapshotPrefixCountKey(const Bytes& prefix) {
+  static const char* hexDigits = "0123456789abcdef";
+  std::string suffix;
+  for (uint8_t byte : prefix) {
+    suffix.push_back(hexDigits[byte >> 4]);
+    suffix.push_back(hexDigits[byte & 0x0f]);
+  }
+  return "count." + suffix;
+}
+
+} // namespace
+
+#if defined(BUILD_TESTS)
+State::SnapshotWriteFaultPredicate State::snapshotWriteFaultPredicate_ = nullptr;
+
+void State::setSnapshotWriteFaultPredicateForTest(SnapshotWriteFaultPredicate predicate) {
+  snapshotWriteFaultPredicate_ = predicate;
+}
+
+void State::clearSnapshotWriteFaultPredicateForTest() {
+  snapshotWriteFaultPredicate_ = nullptr;
+}
+#endif
+
 void State::saveSnapshot(const std::string& where) {
   LOGINFO("Saving snapshot to: " + where);
+  // Capture the height and the immutable State image under the same boundary.
+  std::shared_lock<std::shared_mutex> lock(stateMutex_);
+  writeSnapshotLocked(where);
+}
 
+void State::writeSnapshotLocked(const std::string& where) {
   // Create DB directory for output
   DB out(where);
 
-  // Lock state while writing snapshot.
-  std::shared_lock<std::shared_mutex> lock(stateMutex_);
-
-  // Write snapshot header
-  std::unique_ptr<DBBatch> metaBatch = std::make_unique<DBBatch>();
-  metaBatch->push_back(
-    StrConv::stringToBytes("height_"),
-    UintConv::uint64ToBytes(height_),
-    DBPrefix::snapshotMetadata
-  );
-  metaBatch->push_back(
-    StrConv::stringToBytes("timeMicros_"),
-    UintConv::uint64ToBytes(timeMicros_),
-    DBPrefix::snapshotMetadata
-  );
-  out.putBatch(*metaBatch);
-  metaBatch.reset();
+  std::vector<std::unique_ptr<DBBatch>> dataBatches;
+  std::map<Bytes, uint64_t> prefixCounts;
+  std::map<Bytes, Bytes> digestRows;
 
   // Write the validator set schedule (all validator sets that State is keeping track of).
   // We need this when restoring a machine state because the SystemContract only keeps
@@ -386,8 +448,7 @@ void State::saveSnapshot(const std::string& where) {
       DBPrefix::validatorSets
     );
   }
-  out.putBatch(*validatorBatch);
-  validatorBatch.reset();
+  dataBatches.push_back(std::move(validatorBatch));
 
   size_t count;
 
@@ -399,19 +460,17 @@ void State::saveSnapshot(const std::string& where) {
     accBatch->push_back(address, account->serialize(), DBPrefix::nativeAccounts);
     if (++count >= 1'000) {
       count = 0;
-      out.putBatch(*accBatch);
+      dataBatches.push_back(std::move(accBatch));
       accBatch = std::make_unique<DBBatch>();
     }
   }
-  out.putBatch(*accBatch);
-  accBatch.reset();
+  dataBatches.push_back(std::move(accBatch));
 
   std::unique_ptr<DBBatch> contractBatch = std::make_unique<DBBatch>();
   for (const auto& [codeHash, code] : this->evmContracts_) {
     contractBatch->push_back(codeHash, *code, DBPrefix::evmContracts);
   }
-  out.putBatch(*contractBatch);
-  contractBatch.reset();
+  dataBatches.push_back(std::move(contractBatch));
 
   // Write vmStorage_ in batches of 1,000; uses a bit more memory but should be faster
   // than just a loop of db.put(k,v).
@@ -425,31 +484,116 @@ void State::saveSnapshot(const std::string& where) {
     );
     if (++count >= 1'000) {
       count = 0;
-      out.putBatch(*vmBatch);
+      dataBatches.push_back(std::move(vmBatch));
       vmBatch = std::make_unique<DBBatch>();
     }
   }
-  out.putBatch(*vmBatch);
-  vmBatch.reset();
+  dataBatches.push_back(std::move(vmBatch));
 
-  // Write contracts_
+  // Write contracts_ (including any nested relations a contract persists in dump()).
   for (const auto& [address, baseContractPtr] : this->contracts_) {
     // REVIEW: Snapshotting should be done by a dedicated snapshotter node, and it may
     // make sense to add parallelization here (if the snapshotter will be using a dedicated
     // machine, for example). In that case, the number of snapshotter threads should be
     // a command-line, process-wide option e.g. --snapshot_threads <N>.
-    out.putBatch(baseContractPtr->dump());
+    dataBatches.push_back(std::make_unique<DBBatch>(baseContractPtr->dump()));
   }
 
-  // Write an __END__ metadata key so that the loader will know the snapshot is not truncated
-  metaBatch = std::make_unique<DBBatch>();
+  // Derive the completeness metadata from the exact core rows being written.
+  for (const auto& batch : dataBatches) {
+    for (const DBEntry& entry : batch->getPuts()) {
+      for (const Bytes& prefix : snapshotCertifiedPrefixes()) {
+        if (entry.key.size() >= prefix.size()
+            && Bytes(entry.key.begin(), entry.key.begin() + static_cast<std::ptrdiff_t>(prefix.size())) == prefix) {
+          ++prefixCounts[prefix];
+          digestRows.emplace(entry.key, entry.value);
+          break;
+        }
+      }
+    }
+  }
+  uint64_t totalCertifiedRows = 0;
+  for (const auto& [prefix, prefixCount] : prefixCounts) {
+    totalCertifiedRows += prefixCount;
+  }
+
+  // Completeness metadata and the terminal marker are built as the last batch so that
+  // they can only become visible after every data batch has been committed.
+  std::unique_ptr<DBBatch> metaBatch = std::make_unique<DBBatch>();
+  metaBatch->push_back(
+    StrConv::stringToBytes("height_"),
+    UintConv::uint64ToBytes(height_),
+    DBPrefix::snapshotMetadata
+  );
+  metaBatch->push_back(
+    StrConv::stringToBytes("timeMicros_"),
+    UintConv::uint64ToBytes(timeMicros_),
+    DBPrefix::snapshotMetadata
+  );
+  metaBatch->push_back(
+    StrConv::stringToBytes("schema_"),
+    StrConv::stringToBytes(kSnapshotSchema),
+    DBPrefix::snapshotMetadata
+  );
+  metaBatch->push_back(
+    StrConv::stringToBytes("activation_"),
+    StrConv::stringToBytes(kSnapshotActivation),
+    DBPrefix::snapshotMetadata
+  );
+  metaBatch->push_back(
+    StrConv::stringToBytes("rows_"),
+    UintConv::uint64ToBytes(totalCertifiedRows),
+    DBPrefix::snapshotMetadata
+  );
+  metaBatch->push_back(
+    StrConv::stringToBytes("digest_"),
+    snapshotDigestOf(digestRows),
+    DBPrefix::snapshotMetadata
+  );
+  for (const Bytes& prefix : snapshotCertifiedPrefixes()) {
+    metaBatch->push_back(
+      StrConv::stringToBytes(snapshotPrefixCountKey(prefix)),
+      UintConv::uint64ToBytes(prefixCounts[prefix]),
+      DBPrefix::snapshotMetadata
+    );
+  }
   metaBatch->push_back(
     StrConv::stringToBytes("__END__"),
     Bytes(),
     DBPrefix::snapshotMetadata
   );
+
+  // Phase one: evaluate every pending put of every batch, including the completeness
+  // and terminal metadata, before committing anything. A fault in a later data batch
+  // therefore cannot leave an earlier terminal marker over an incomplete generation.
+  for (const auto& batch : dataBatches) {
+    for (const DBEntry& entry : batch->getPuts()) {
+      if (snapshotWriteFaultPredicate_ != nullptr
+          && snapshotWriteFaultPredicate_(entry.key, entry.value)) {
+        throw DynamicException(
+          "Snapshot write failed; injected write fault prevented publication."
+        );
+      }
+    }
+  }
+  for (const DBEntry& entry : metaBatch->getPuts()) {
+    if (snapshotWriteFaultPredicate_ != nullptr
+        && snapshotWriteFaultPredicate_(entry.key, entry.value)) {
+      throw DynamicException(
+        "Snapshot write failed; injected write fault prevented publication."
+      );
+    }
+  }
+
+  // Phase two: commit data batches first and the completeness/terminal batch last.
+  for (const auto& batch : dataBatches) {
+    out.putBatch(*batch);
+  }
   out.putBatch(*metaBatch);
-  metaBatch.reset();
+
+  // Durability: force the generation to disk before the caller may publish it.
+  // DB's destructor performs the close (and releases the LOCK file) after this sync.
+  out.flush(true);
 }
 
 void State::loadOldSnapshot(const std::string& where) {
@@ -723,6 +867,61 @@ void State::loadSnapshot(
     ++ctCount;
   }
   LOGXTRACE("Snapshot contracts size: " + std::to_string(ctCount));
+
+  // Verify the versioned completeness metadata against the rows actually present.
+  // A pre-fix generation that merely carries an __END__ marker is not certifiable:
+  // it must also carry publication schema/activation provenance plus independent
+  // logical row counts and a digest of the exact core row set.
+  if (!genesisSnapshot) {
+    if (!in.has(std::string("schema_"), DBPrefix::snapshotMetadata)) {
+      throw DynamicException(
+        "Refusing to certify snapshot; missing publication schema metadata "
+        "(ambiguous pre-fix generation)."
+      );
+    }
+    if (StrConv::bytesToString(in.get(std::string("schema_"), DBPrefix::snapshotMetadata)) != kSnapshotSchema) {
+      throw DynamicException("Refusing to certify snapshot; unsupported publication schema.");
+    }
+    if (!in.has(std::string("activation_"), DBPrefix::snapshotMetadata)) {
+      throw DynamicException("Refusing to certify snapshot; missing publication activation provenance.");
+    }
+    if (!in.has(std::string("rows_"), DBPrefix::snapshotMetadata)
+        || !in.has(std::string("digest_"), DBPrefix::snapshotMetadata)) {
+      throw DynamicException("Refusing to certify snapshot; missing logical completeness metadata.");
+    }
+    std::map<Bytes, uint64_t> actualCounts;
+    std::map<Bytes, Bytes> actualDigestRows;
+    for (const Bytes& prefix : snapshotCertifiedPrefixes()) {
+      auto rows = in.getBatch(prefix);
+      actualCounts[prefix] = static_cast<uint64_t>(rows.size());
+      for (const DBEntry& entry : rows) {
+        Bytes full(prefix.begin(), prefix.end());
+        full.insert(full.end(), entry.key.begin(), entry.key.end());
+        actualDigestRows.emplace(std::move(full), entry.value);
+      }
+      const std::string countKey = snapshotPrefixCountKey(prefix);
+      if (!in.has(countKey, DBPrefix::snapshotMetadata)) {
+        throw DynamicException("Refusing to certify snapshot; missing per-relation row count.");
+      }
+      const uint64_t declared = UintConv::bytesToUint64(in.get(countKey, DBPrefix::snapshotMetadata));
+      if (declared != static_cast<uint64_t>(rows.size())) {
+        throw DynamicException("Refusing to certify snapshot; logical row count mismatch (collided row set).");
+      }
+    }
+    uint64_t actualRows = 0;
+    for (const auto& [prefix, prefixCount] : actualCounts) {
+      actualRows += prefixCount;
+    }
+    const uint64_t declaredRows = UintConv::bytesToUint64(
+      in.get(std::string("rows_"), DBPrefix::snapshotMetadata)
+    );
+    if (declaredRows != actualRows) {
+      throw DynamicException("Refusing to certify snapshot; total logical row count mismatch.");
+    }
+    if (snapshotDigestOf(actualDigestRows) != in.get(std::string("digest_"), DBPrefix::snapshotMetadata)) {
+      throw DynamicException("Refusing to certify snapshot; logical row digest mismatch.");
+    }
+  }
 
   const Address& contractManagerAddress = ProtocolContractAddresses.at("ContractManager");
 

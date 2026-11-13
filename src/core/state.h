@@ -317,6 +317,39 @@ class State : public Log::LogicalLocationProvider {
     );
 
     /**
+     * Deterministic write-fault predicate for the checked-publication writer.
+     *
+     * Receives the exact full key (prefix already merged) and value of one
+     * pending put. Returning `true` makes the writer treat that put as failed.
+     * Production builds never install one, so the check is a single null test.
+     */
+    using SnapshotWriteFaultPredicate = bool (*)(const Bytes& fullKey, const Bytes& value);
+
+    /**
+     * Write the snapshot's logical rows through the checked-publication path.
+     *
+     * All pending puts of every data batch *and* of the completeness/terminal
+     * metadata batch are evaluated before any batch is committed, so a fault in
+     * a later batch can never leave an earlier terminal marker visible. The
+     * completeness metadata (row count, row-set digest and per-prefix relation
+     * counts) is derived from the exact rows being written, which makes an
+     * operator-approval row set part of the certified generation.
+     * @param where New DB directory the generation is written to.
+     * @throw DynamicException on an injected fault or a database failure.
+     */
+    void writeSnapshotLocked(const std::string& where);
+
+#if defined(BUILD_TESTS)
+    /// Install a deterministic write-fault predicate (test builds only).
+    static void setSnapshotWriteFaultPredicateForTest(SnapshotWriteFaultPredicate predicate);
+    /// Remove any installed write-fault predicate (test builds only).
+    static void clearSnapshotWriteFaultPredicateForTest();
+#endif
+
+    /// Installed deterministic write-fault predicate (null in production).
+    static SnapshotWriteFaultPredicate snapshotWriteFaultPredicate_;
+
+    /**
      * Write the entire consensus machine state held in RAM to persistent storage.
      * May throw on errors.
      * @param where New DB directory name the snapshot will be written to.
