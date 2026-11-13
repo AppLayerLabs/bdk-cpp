@@ -716,11 +716,19 @@ namespace TFIXORDERBOOKCLAIMPERSISTENCE {
         addRawRow(batch, seed, "bids_", rowKey(uint256_t(1)), orderRow(validBid, ASK));
       });
 
+      // The type byte is the last byte of a canonical order record. Mutate the
+      // raw byte rather than casting 7 into OrderType: OrderType is an
+      // unscoped enum without a fixed underlying type, so that conversion (and
+      // the resulting invalid-enum load inside the tuple copy) is undefined
+      // behaviour and UBSan aborts before the product loader is ever entered.
       expectRejected("order-type-out-of-range", [&](DBBatch& batch) {
         addMarker(batch, seed);
         addNextId(batch, 2);
-        const Order badType(uint256_t(1), 1000, alice, uint256_t(10), uint256_t(500), static_cast<OrderType>(7));
-        addRawRow(batch, seed, "bids_", rowKey(uint256_t(1)), orderRow(badType, BID));
+        Bytes row = orderRow(validBid, BID);
+        REQUIRE(row.size() == kOrderRowSize);
+        REQUIRE(row.back() == static_cast<uint8_t>(LIMIT));
+        row.back() = 0x07;
+        addRawRow(batch, seed, "bids_", rowKey(uint256_t(1)), row);
       });
 
       expectRejected("order-type-not-a-book-order", [&](DBBatch& batch) {
@@ -757,12 +765,18 @@ namespace TFIXORDERBOOKCLAIMPERSISTENCE {
         addRawRow(batch, seed, "stops_", rowKey(uint256_t(1)), row);
       });
 
+      // The side byte is offset 1 of a canonical stop record. Mutate the raw
+      // byte rather than casting 7 into OrderSide (an unscoped enum without a
+      // fixed underlying type): that conversion is undefined behaviour and the
+      // UBSan invalid-enum load aborts before the loader validates the domain.
       expectRejected("stop-side-out-of-range", [&](DBBatch& batch) {
         addMarker(batch, seed);
         addNextId(batch, 2);
-        const StopOrder badSide(uint256_t(1), 1000, carol, uint256_t(10), uint256_t(650),
-                                uint256_t(700), static_cast<OrderSide>(7), STOPLIMIT);
-        addRawRow(batch, seed, "stops_", rowKey(uint256_t(1)), stopRow(badSide));
+        Bytes row = stopRow(validStop);
+        REQUIRE(row.size() == kStopRowSize);
+        REQUIRE(row[1] == static_cast<uint8_t>(ASK));
+        row[1] = 0x07;
+        addRawRow(batch, seed, "stops_", rowKey(uint256_t(1)), row);
       });
 
       expectRejected("stop-type-not-a-stop-order", [&](DBBatch& batch) {
