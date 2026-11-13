@@ -567,6 +567,25 @@ evmc::Result EvmContractExecutor::call(const evmc_message& msg) noexcept {
           output = ABI::Encoder::encodeError(err.what()); // TODO: this may throw...
         }
         return evmc::Result(EVMC_REVERT, int64_t(gas), 0, output.data(), output.size());
+      } catch (...) {
+        // A non-std exception escaping a native body cannot cross this noexcept
+        // EVMC callback. It must not be reported as accepted body success
+        // either: latch the whole-body abort for native targets so the
+        // enclosing host reverts instead of committing a partial body. Pure
+        // EVM targets keep their ordinary failure handling and stay unlatched.
+        bool nativeTarget = nativeCandidate;
+        if (nativeTarget) {
+          try {
+            nativeTarget = context_.getAccount(codeTarget).getContractType() == ContractType::CPP;
+          } catch (...) {
+            // Fail closed: a target that cannot be read is not proven pure EVM.
+            nativeTarget = true;
+          }
+        }
+        if (nativeTarget) {
+          latchBodyAbort();
+        }
+        return evmc::Result(EVMC_FAILURE);
       }
     };
     if (msg.kind == EVMC_DELEGATECALL) {

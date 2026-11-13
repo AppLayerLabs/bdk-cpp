@@ -93,6 +93,14 @@ class ContractHost {
       } catch (const std::exception& err) {
         mustRevert_ = true;
         throw;
+      } catch (...) {
+        // A native body may throw a non-std exception. It must not be
+        // reported as accepted body success and must not let this host commit.
+        // Latch the whole-body abort so every enclosing frame reverts, then
+        // convert the fault to the ordinary execution-error channel.
+        mustRevert_ = true;
+        messageHandler_.handler().evmExecutor().latchBodyAbort();
+        throw VMExecutionError(-32000, "Native contract threw a non-standard exception", Bytes());
       }
     }
 
