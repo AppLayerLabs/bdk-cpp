@@ -895,6 +895,148 @@ void installStorageSeedProbe() {
     }
   });
 }
+
+struct ManagerPretransferFrame {
+  const Options options;
+  OfflineChain chain;
+  CreateContractFuncsType createFuncs;
+  Fixture fixture;
+  const Address creator = bytes::hex("0x5900000000000000000000000000000000000001");
+  const Address manager = ProtocolContractAddresses.at("ContractManager");
+  const Address destination = generateContractAddress(uint64_t(0), creator);
+  const Hash slot = bytes::hex("0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff");
+  const Hash word{uint256_t(1)};
+  std::unique_ptr<ContractHost> host;
+
+  ManagerPretransferFrame(const std::string& root, bool occupied)
+    : options(SDKTestSuite::getOptionsForTest(root)),
+      chain(options, "create-exact-storage-pretransfer-edges") {
+    StorageSeedProbe::registerContract();
+    ContractFactory::addAllContractFuncs<std::tuple<StorageSeedProbe>>(createFuncs);
+    fixture.accounts.emplace(creator, Account(5, 0));
+    fixture.accounts.emplace(manager, Account(0, 1));
+    fixture.accounts.at(manager)->contractType = ContractType::CPP;
+    fixture.contracts.emplace(manager,
+      std::make_unique<ContractManager>(fixture.contracts, createFuncs, options));
+    if (occupied) fixture.storage.emplace(StorageKeyView(destination, slot), word);
+    host = std::make_unique<ContractHost>(fixture.vm.get(), chain.storage(), Hash{}, fixture.context);
+  }
+
+  Bytes creationInput() const {
+    const std::string signature = "createNew" +
+      Utils::getRealTypeName<StorageSeedProbe>() + "Contract()";
+    const Hash selector = Utils::sha3(Utils::create_view_span(signature));
+    return Bytes(selector.begin(), selector.begin() + 4);
+  }
+};
+}
+
+TEST_CASE("Manager creation preflight preserves gas and selector boundaries",
+          "[unit][contract][create-pretransfer-edges-edge]") {
+  using namespace TCreateExactStorageControls;
+  constexpr uint64_t initialGas = 1'000'000;
+  uint256_t collisionUsed;
+  uint256_t staticUsed;
+
+  {
+    ManagerPretransferFrame frame(
+      SDKTestSuite::createTestDumpPath("createPretransferCollisionEdges"), true);
+    REQUIRE(frame.createFuncs.size() == 1);
+    const Bytes creatorBefore = frame.fixture.accounts.at(frame.creator)->serialize();
+    const Bytes managerBefore = frame.fixture.accounts.at(frame.manager)->serialize();
+    const unsigned constructorsBefore = StorageSeedProbe::constructionCount;
+    const Bytes input = frame.creationInput();
+    Gas gas(initialGas);
+    EncodedCallMessage msg(frame.creator, frame.manager, gas, uint256_t(17), input);
+    CHECK_THROWS_WITH(frame.host->execute(msg),
+      Catch::Matchers::ContainsSubstring("creation destination collides"));
+    collisionUsed = uint256_t(initialGas) - uint256_t(gas);
+    CHECK(frame.fixture.accounts.at(frame.creator)->serialize() == creatorBefore);
+    CHECK(frame.fixture.accounts.at(frame.manager)->serialize() == managerBefore);
+    CHECK_FALSE(frame.fixture.accounts.contains(frame.destination));
+    CHECK(frame.fixture.storage.at(StorageKeyView(frame.destination, frame.slot)) == frame.word);
+    CHECK(frame.fixture.contracts.size() == 1);
+    CHECK(StorageSeedProbe::constructionCount == constructorsBefore);
+
+    // A caught native collision still poisons the enclosing body. A later
+    // manager view must not make the same host report successful execution.
+    const Bytes viewInput{0xaa, 0x9a, 0x06, 0x8f};
+    Gas continuedGas(initialGas);
+    EncodedCallMessage continued(frame.creator, frame.manager, continuedGas,
+      uint256_t(0), viewInput);
+    CHECK_THROWS_WITH(frame.host->execute(continued),
+      Catch::Matchers::ContainsSubstring("Reverted due to C++ call failure"));
+    CHECK(frame.fixture.accounts.at(frame.creator)->serialize() == creatorBefore);
+    CHECK(frame.fixture.accounts.at(frame.manager)->serialize() == managerBefore);
+    CHECK(frame.fixture.storage.at(StorageKeyView(frame.destination, frame.slot)) == frame.word);
+  }
+
+  {
+    ManagerPretransferFrame frame(
+      SDKTestSuite::createTestDumpPath("createPretransferStaticEdges"), true);
+    const Bytes creatorBefore = frame.fixture.accounts.at(frame.creator)->serialize();
+    const Bytes managerBefore = frame.fixture.accounts.at(frame.manager)->serialize();
+    const Bytes input = frame.creationInput();
+    Gas gas(initialGas);
+    EncodedStaticCallMessage msg(frame.creator, frame.manager, gas, input);
+    CHECK_THROWS_WITH(frame.host->execute(msg),
+      Catch::Matchers::ContainsSubstring("Static calls trying to create a contract"));
+    staticUsed = uint256_t(initialGas) - uint256_t(gas);
+    // The static path reaches the ordinary manager creation charge once.
+    // Equal gas use proves the collision preflight did not duplicate it.
+    CHECK(collisionUsed == staticUsed);
+    CHECK(frame.fixture.accounts.at(frame.creator)->serialize() == creatorBefore);
+    CHECK(frame.fixture.accounts.at(frame.manager)->serialize() == managerBefore);
+    CHECK_FALSE(frame.fixture.accounts.contains(frame.destination));
+    CHECK(frame.fixture.storage.at(StorageKeyView(frame.destination, frame.slot)) == frame.word);
+  }
+
+  {
+    ManagerPretransferFrame frame(
+      SDKTestSuite::createTestDumpPath("createPretransferUnknownEdges"), true);
+    const Bytes unknownInput{0xde, 0xad, 0xbe, 0xef};
+    REQUIRE(frame.createFuncs.begin()->first.value != 0xdeadbeefU);
+    Gas gas(initialGas);
+    EncodedCallMessage msg(frame.creator, frame.manager, gas, uint256_t(17), unknownInput);
+    CHECK_THROWS_WITH(frame.host->execute(msg),
+      Catch::Matchers::ContainsSubstring("insufficient funds"));
+    CHECK(uint256_t(initialGas) - uint256_t(gas) < collisionUsed);
+    CHECK(frame.fixture.accounts.at(frame.creator)->balance == uint256_t(5));
+    CHECK(frame.fixture.accounts.at(frame.manager)->balance == uint256_t(0));
+    CHECK_FALSE(frame.fixture.accounts.contains(frame.destination));
+    CHECK(frame.fixture.storage.at(StorageKeyView(frame.destination, frame.slot)) == frame.word);
+  }
+
+  {
+    ManagerPretransferFrame frame(
+      SDKTestSuite::createTestDumpPath("createPretransferViewEdges"), true);
+    const Bytes viewInput{0xaa, 0x9a, 0x06, 0x8f};
+    Gas gas(initialGas);
+    EncodedCallMessage msg(frame.creator, frame.manager, gas, uint256_t(0), viewInput);
+    Bytes output;
+    REQUIRE_NOTHROW(output = frame.host->execute(msg));
+    CHECK_FALSE(output.empty());
+    CHECK(frame.fixture.accounts.at(frame.creator)->balance == uint256_t(5));
+    CHECK(frame.fixture.accounts.at(frame.manager)->balance == uint256_t(0));
+    CHECK_FALSE(frame.fixture.accounts.contains(frame.destination));
+    CHECK(frame.fixture.storage.at(StorageKeyView(frame.destination, frame.slot)) == frame.word);
+  }
+
+  {
+    ManagerPretransferFrame frame(
+      SDKTestSuite::createTestDumpPath("createPretransferFreshEdges"), false);
+    const unsigned constructorsBefore = StorageSeedProbe::constructionCount;
+    const Bytes input = frame.creationInput();
+    Gas gas(initialGas);
+    EncodedCallMessage msg(frame.creator, frame.manager, gas, uint256_t(0), input);
+    REQUIRE_NOTHROW(frame.host->execute(msg));
+    CHECK(frame.fixture.accounts.contains(frame.destination));
+    CHECK(frame.fixture.contracts.contains(frame.destination));
+    CHECK(StorageSeedProbe::constructionCount == constructorsBefore + 1);
+    CHECK(frame.fixture.accounts.at(frame.creator)->balance == uint256_t(5));
+    CHECK(frame.fixture.accounts.at(frame.manager)->balance == uint256_t(0));
+    CHECK(frame.fixture.accounts.at(frame.destination)->balance == uint256_t(0));
+  }
 }
 
 TEST_CASE("Native destination gate runs before the constructor",
