@@ -7,6 +7,7 @@
 #include "concepts.h"
 #include "contractstack.h"
 #include "executioncontext.h"
+#include "contractmanager.h"
 #include "evmcontractexecutor.h"
 #include "cppcontractexecutor.h"
 #include "precompiledcontractexecutor.h"
@@ -74,6 +75,22 @@ public:
 
   decltype(auto) dispatchMessage(concepts::CallMessage auto&& msg) {
     if constexpr (!concepts::DelegateCallMessage<decltype(msg)> && !concepts::CallCodeMessage<decltype(msg)>) {
+      if constexpr (concepts::EncodedMessage<decltype(msg)> &&
+                    !concepts::StaticCallMessage<decltype(msg)>) {
+        const Address& managerAddress = ProtocolContractAddresses.at("ContractManager");
+        if (msg.to() == managerAddress &&
+            context_.getAccount(managerAddress).getContractType() == ContractType::CPP) {
+          const auto* manager = dynamic_cast<const ContractManager*>(&context_.getContract(managerAddress));
+          if (manager != nullptr && manager->creationDestinationCollides(msg.input(), msg.from(), context_)) {
+            // The ordinary native call charges this cost before reaching the
+            // factory. Charge it once on the earlier collision path too.
+            cppContractReverted_ = true;
+            msg.gas().use(CPP_CONTRACT_CREATION_COST);
+            throw DynamicException(
+              "ContractManager: creation destination collides with existing state");
+          }
+        }
+      }
       // If it is NOT a DELEGATECALL or CALLCODE
       // We need to transfer the funds before executing the message
       transferFunds(msg);

@@ -1140,8 +1140,10 @@ TEST_CASE("Actual CREATE rejects every occupied destination combination before v
     const Bytes creatorBefore = fixture.accounts.at(creator)->serialize();
     const Bytes destinationBefore = present ? fixture.accounts.at(destination)->serialize() : Bytes{};
     Gas gas(1'000'000);
-    EncodedCreateMessage msg(creator, gas, uint256_t(17), initcode);
     const bool occupied = nonce || code || storage || native;
+    // Direct executor calls do not settle a sender debit. Keep value-bearing
+    // collision attempts, but use zero value for admitted creation controls.
+    EncodedCreateMessage msg(creator, gas, uint256_t(occupied ? 17 : 0), initcode);
     if (occupied) {
       CHECK_THROWS_WITH(fixture.executor.execute(msg),
         Catch::Matchers::ContainsSubstring("creation destination collides"));
@@ -1156,7 +1158,7 @@ TEST_CASE("Actual CREATE rejects every occupied destination combination before v
     } else {
       CHECK(fixture.executor.execute(msg) == destination);
       REQUIRE(fixture.accounts.contains(destination));
-      CHECK(fixture.accounts.at(destination)->balance == uint256_t(17 + (present ? 23 : 0)));
+      CHECK(fixture.accounts.at(destination)->balance == uint256_t(present ? 23 : 0));
       CHECK(fixture.accounts.at(creator)->serialize() == creatorBefore);
     }
     ++combinations;

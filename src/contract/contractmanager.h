@@ -130,6 +130,15 @@ class ContractManager : public BaseContract {
     ~ContractManager() override; ///< Destructor. Automatically saves contracts to the database before wiping them.
 
     /**
+     * Inspect a registered encoded creation call before its attached value is
+     * transferred to this manager. Unknown selectors and view calls are not
+     * creation calls and keep their ordinary dispatch behavior.
+     */
+    bool creationDestinationCollides(
+      View<Bytes> input, View<Address> creator, const ExecutionContext& context
+    ) const;
+
+    /**
      * Override the default contract function call.
      * ContractManager processes things in a non-standard way
      * (you cannot use SafeVariables as contract creation actively writes to DB).

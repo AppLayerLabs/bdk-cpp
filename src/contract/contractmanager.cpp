@@ -111,6 +111,20 @@ ContractManager::ContractManager(
 
 ContractManager::~ContractManager() {}
 
+bool ContractManager::creationDestinationCollides(
+  View<Bytes> input, View<Address> creator, const ExecutionContext& context
+) const {
+  if (input.size() < 4) return false;
+  const Functor functor{UintConv::bytesToUint32(View<Bytes>(input.data(), 4))};
+  if (!createContractFuncs_.contains(functor)) return false;
+
+  // Use the same creator nonce and registered selector as ethCall. Do not
+  // retain the facts: an enclosing journal frame may change the destination
+  // before the next creation attempt.
+  const Address destination = generateContractAddress(context.getAccount(creator).getNonce(), creator);
+  return context.inspectCreationDestination(destination).collision();
+}
+
 DBBatch ContractManager::dump() const {
   DBBatch contractsBatch;
   for (const auto& [address, contract] : this->contracts_) {
