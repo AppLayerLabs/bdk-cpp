@@ -51,7 +51,7 @@ ContractHost::~ContractHost() {
   // failure explicitly in the log and never rethrow, including when this
   // destructor runs while another exception is unwinding. A trace that could
   // not be written is never reported as persisted.
-  if (messageHandler_.hasCallTrace()) {
+  if (executionMode_ == ExecutionMode::IncludedTransaction && messageHandler_.hasCallTrace()) {
     try {
       storage_.putCallTrace(Hash(context_.getTxHash()), messageHandler_.getCallTrace());
     } catch (const std::exception& e) {

@@ -1287,7 +1287,8 @@ Bytes State::ethCall(EncodedStaticCallMessage& msg) {
         this->vm_,
         this->blockchain_.storage(),
         randomSeed,
-        context
+        context,
+        ContractHost::ExecutionMode::Simulation
       ).execute(msg);
     } else {
       return {};
@@ -1352,7 +1353,8 @@ int64_t State::estimateGas(EncodedMessageVariant msg) {
       this->vm_,
       this->blockchain_.storage(),
       randomSeed,
-      *context
+      *context,
+      ContractHost::ExecutionMode::Simulation
     );
 
     return std::visit([&host] (auto&& msg) {

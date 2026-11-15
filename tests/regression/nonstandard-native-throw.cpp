@@ -34,10 +34,10 @@ See the LICENSE.txt file in the project root for more information.
 // tests/regression/mixed-evm-native-failure-boundary.cpp, so they are
 // not repeated in this file. The trace
 // state of included calls IS reachable
-// here: ContractHost's destructor persists messageHandler_.getCallTrace() under
-// the transaction hash (src/contract/contracthost.cpp), so every section below
-// enables IndexingMode::RPC_TRACE and asserts the persisted trace, using a
-// distinct transaction hash per call so no row is masked by a previous one.
+// here: ContractHost's destructor persists included-transaction traces under
+// the transaction hash (src/contract/contracthost.cpp), so included-call
+// sections assert persisted traces using distinct hashes. Simulated calls
+// assert that no trace row is published, including when the body throws.
 //
 // Every TEST_CASE below also carries the shared tag
 // "[nonstandard-native-throw]" so one exact tag filter exercises the
@@ -617,10 +617,7 @@ TEST_CASE(
     CHECK(contract->getNumber() == uint256_t(7));
     CHECK(fixture.chain.storage().events().getEvents(EventsDB::Filters{}, 100).empty());
     CHECK(fixture.accounts.count(native) == 1);
-    const trace::Call trace = lastTraceOrFail(fixture);
-    CHECK(trace.status == trace::CallStatus::EXECUTION_REVERTED);
-    CHECK(trace.from == fixture.sender);
-    CHECK(trace.to == native);
+    CHECK_FALSE(fixture.lastTrace().has_value());
   }
 
   SECTION("simulated native success publishes nothing") {
@@ -633,10 +630,7 @@ TEST_CASE(
     CHECK(fixture.slots.empty());
     CHECK(contract->getNumber() == uint256_t(7));
     CHECK(fixture.chain.storage().events().getEvents(EventsDB::Filters{}, 100).empty());
-    const trace::Call trace = lastTraceOrFail(fixture);
-    CHECK(trace.status == trace::CallStatus::SUCCEEDED);
-    CHECK(trace.from == fixture.sender);
-    CHECK(trace.to == native);
+    CHECK_FALSE(fixture.lastTrace().has_value());
   }
 }
 

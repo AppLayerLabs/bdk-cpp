@@ -41,10 +41,14 @@
  */
 
 class ContractHost {
+  public:
+    enum class ExecutionMode { IncludedTransaction, Simulation };
+
   private:
     Storage& storage_;
     mutable ContractStack stack_;
     bool mustRevert_ = true; // We always assume that we must revert until proven otherwise.
+    ExecutionMode executionMode_;
     ExecutionContext& context_;
     CallTracer<MessageDispatcher> messageHandler_;
 
@@ -52,9 +56,11 @@ class ContractHost {
     ContractHost(evmc_vm* vm,
                  Storage& storage,
                  const Hash& randomnessSeed,
-                 ExecutionContext& context) :
+                 ExecutionContext& context,
+                 ExecutionMode executionMode = ExecutionMode::IncludedTransaction) :
     storage_(storage),
     stack_(),
+    executionMode_(executionMode),
     context_(context),
     messageHandler_(MessageDispatcher(context_, stack_, CppContractExecutor(context_, *this), EvmContractExecutor(context_, vm, storage.getIndexingMode()), PrecompiledContractExecutor(RandomGen(randomnessSeed))), storage.getIndexingMode()) {
       messageHandler_.handler().evmExecutor().setMessageHandler(AnyEncodedMessageHandler::from(messageHandler_)); // TODO: is this really required?
@@ -68,6 +74,7 @@ class ContractHost {
     ~ContractHost();
 
     decltype(auto) simulate(concepts::Message auto&& msg) {
+      executionMode_ = ExecutionMode::Simulation;
       decltype(auto) result = execute(std::forward<decltype(msg)>(msg));
       mustRevert_ = true;
       return result;
