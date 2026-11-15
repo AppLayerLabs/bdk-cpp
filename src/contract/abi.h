@@ -477,6 +477,12 @@ namespace ABI {
     return static_cast<unsigned int>(((size + 31) / 32) * 32);
   }
 
+  // The ordinary dynamic encoder uses a minimal empty payload. Existing
+  // std::array codecs historically included one zero data word for empty
+  // string/Bytes elements. This explicit policy is entered only by an array
+  // encoder and follows nested elements without changing standalone values.
+  template <bool Event, typename T> struct LegacyArrayElementEncoder;
+
   /// Namespace for ABI-encoding functions.
   namespace Encoder {
     /**
@@ -688,7 +694,7 @@ namespace ABI {
         // Encode each item within the array
         for (const auto& t : v) {
           append(dynamicOffSets, UintConv::uint256ToBytes(nextOffset));
-          Bytes dynamicBytes = TypeEncoder<T>::encode(t);  // We're calling the encode function specialized for the T type.
+          Bytes dynamicBytes = LegacyArrayElementEncoder<false, T>::encode(t);
           nextOffset += dynamicBytes.size();
           dynamicData.insert(dynamicData.end(), dynamicBytes.begin(), dynamicBytes.end());
         }
@@ -701,7 +707,7 @@ namespace ABI {
       } else {
         // Add array length and append
         append(result, StrConv::padLeftBytes(Utils::uintToBytes(v.size()), 32));
-        for (const auto& t : v) append(result, TypeEncoder<T>::encode(t));
+        for (const auto& t : v) append(result, LegacyArrayElementEncoder<false, T>::encode(t));
         return result;
       }
     };
@@ -864,7 +870,7 @@ namespace ABI {
     // Specialization for std::array<T,N>
     template <typename T, size_t N> Bytes TypeEncoder<std::array<T,N>>::encode(const std::array<T,N>& v) {
       Bytes result;
-      for (const T& item : v) append(result, TypeEncoder<T>::encode(item));
+      for (const T& item : v) append(result, LegacyArrayElementEncoder<true, T>::encode(item));
       return result;
     };
 
@@ -919,6 +925,98 @@ namespace ABI {
     }
 
   }; // namespace EventEncoder
+
+  // Propagate historical empty-element padding only while an existing
+  // std::array is encoded. The policy is an explicit template argument rather
+  // than mutable thread-local state, so nested encoding and exceptions cannot
+  // change an unrelated ordinary call's wire bytes.
+  template <bool Event, typename T> struct LegacyArrayElementEncoder {
+    static Bytes encode(const T& value) {
+      Bytes result;
+      if constexpr (Event) result = EventEncoder::TypeEncoder<T>::encode(value);
+      else result = Encoder::TypeEncoder<T>::encode(value);
+      if constexpr (std::is_same_v<T, std::string> || std::is_same_v<T, std::string_view>) {
+        if (value.empty()) result.insert(result.end(), 32, uint8_t{0});
+      }
+      return result;
+    }
+  };
+
+  template <bool Event, typename T> struct LegacyArrayElementEncoder<Event, std::vector<T>> {
+    static Bytes encode(const std::vector<T>& value) {
+      if constexpr (std::is_same_v<std::vector<T>, Bytes>) {
+        Bytes result;
+        if constexpr (Event) result = EventEncoder::TypeEncoder<Bytes>::encode(value);
+        else result = Encoder::TypeEncoder<Bytes>::encode(value);
+        if (value.empty()) result.insert(result.end(), 32, uint8_t{0});
+        return result;
+      } else if constexpr (Event) {
+        Bytes result;
+        for (const T& item : value)
+          append(result, LegacyArrayElementEncoder<Event, T>::encode(item));
+        return result;
+      } else {
+        Bytes result;
+        if (value.size() > std::numeric_limits<uint64_t>::max() / 32)
+          throw std::length_error("ABI legacy array element head size overflow");
+        const uint64_t headBytes = static_cast<uint64_t>(value.size()) * 32;
+        if constexpr (isDynamic<T>()) {
+          Bytes tails;
+          for (const T& item : value) {
+            const uint64_t offset = headBytes + tails.size();
+            append(result, UintConv::uint256ToBytes(offset));
+            append(tails, LegacyArrayElementEncoder<Event, T>::encode(item));
+          }
+          Bytes encoded = StrConv::padLeftBytes(Utils::uintToBytes(value.size()), 32);
+          append(encoded, result);
+          append(encoded, tails);
+          return encoded;
+        } else {
+          append(result, StrConv::padLeftBytes(Utils::uintToBytes(value.size()), 32));
+          for (const T& item : value)
+            append(result, LegacyArrayElementEncoder<Event, T>::encode(item));
+          return result;
+        }
+      }
+    }
+  };
+
+  template <bool Event, typename... Ts>
+  struct LegacyArrayElementEncoder<Event, std::tuple<Ts...>> {
+    static Bytes encode(const std::tuple<Ts...>& value) {
+      Bytes result;
+      if constexpr (Event) {
+        std::apply([&](const auto&... items) {
+          (append(result, LegacyArrayElementEncoder<Event,
+            std::remove_cvref_t<decltype(items)>>::encode(items)), ...);
+        }, value);
+      } else {
+        Bytes tails;
+        uint64_t nextOffset = calculateTotalOffset<Ts...>();
+        std::apply([&](const auto&... items) {
+          auto encodeItem = [&]<typename Item>(const Item& item) {
+            Bytes packed = LegacyArrayElementEncoder<Event, Item>::encode(item);
+            if constexpr (isDynamic<Item>()) {
+              append(result, StrConv::padLeftBytes(Utils::uintToBytes(nextOffset), 32));
+              nextOffset += packed.size();
+              append(tails, packed);
+            } else append(result, packed);
+          };
+          (encodeItem(items), ...);
+        }, value);
+        append(result, tails);
+      }
+      return result;
+    }
+  };
+
+  template <bool Event, typename T, typename U>
+  struct LegacyArrayElementEncoder<Event, std::pair<T, U>> {
+    static Bytes encode(const std::pair<T, U>& value) {
+      using Tuple = std::tuple<const T&, const U&>;
+      return LegacyArrayElementEncoder<Event, Tuple>::encode(Tuple(value.first, value.second));
+    }
+  };
 
   /// Namespace for ABI-decoding functions.
   namespace Decoder {
