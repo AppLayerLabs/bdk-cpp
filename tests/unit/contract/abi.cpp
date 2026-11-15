@@ -4005,4 +4005,69 @@ TEST_CASE("ABI vector dynamic element offsets cannot point inside the element he
   }
 }
 
+// Edge-case oracle: for three dynamic elements, the element frame begins after
+// the count word and its complete head occupies offsets [0, 0x60). These wire
+// words are constructed independently of the encoder and the decoder.
+TEST_CASE("ABI vector decoding preserves reordered tails and rejects a late head alias",
+          "[abi-vector-tail-edge]") {
+  const auto W = [](uint64_t value) {
+    Bytes bytes(32, 0);
+    for (size_t i = 0; i < 8; ++i) bytes[31 - i] = static_cast<uint8_t>(value >> (8 * i));
+    return bytes;
+  };
+  const auto D = [](std::initializer_list<uint8_t> values) {
+    Bytes bytes(32, 0);
+    size_t at = 0;
+    for (uint8_t value : values) bytes[at++] = value;
+    return bytes;
+  };
+  const auto frame = [](std::initializer_list<Bytes> words) {
+    Bytes bytes;
+    for (const Bytes& word : words) bytes.insert(bytes.end(), word.begin(), word.end());
+    return bytes;
+  };
+  using V = std::vector<Bytes>;
+
+  SECTION("third element pointing into its own head rejects even when its forged payload fits") {
+    // Offset 0x40 selects the third head word itself (also 0x40), which an
+    // unchecked Bytes reader mistakes for a 64-byte length. Two full zero
+    // words make that forged body fit in the frame; this is behavioral red.
+    const Bytes wire = frame({W(0x20), W(3), W(0x60), W(0x60), W(0x40),
+                              W(0), W(0), W(0)});
+    REQUIRE_THROWS_AS((ABI::Decoder::decodeData<V>(wire)), std::length_error);
+  }
+
+  SECTION("three heads may alias and permute two later tails") {
+    // Element head is 0x60 bytes. At 0x60: one-byte Z tail; at 0xa0:
+    // two-byte XY tail. The first head selects XY; the other two share Z.
+    const Bytes wire = frame({W(0x20), W(3), W(0xa0), W(0x60), W(0x60),
+                              W(1), D({0x5a}), W(2), D({0x58, 0x59})});
+    REQUIRE(std::get<0>(ABI::Decoder::decodeData<V>(wire)) ==
+            V{Bytes{0x58, 0x59}, Bytes{0x5a}, Bytes{0x5a}});
+  }
+
+  SECTION("high bits in the last offset cannot alias a valid low word") {
+    Bytes wire = frame({W(0x20), W(3), W(0x60), W(0x60), W(0x60), W(0)});
+    wire[4 * 32 + 23] = 1; // 2^64 in the third offset, low bits still 0x60.
+    REQUIRE_THROWS_AS((ABI::Decoder::decodeData<V>(wire)), std::length_error);
+  }
+
+  SECTION("count product cannot wrap or allocate from a tiny frame") {
+    const Bytes wire = frame({W(0x20), W(UINT64_MAX), W(0x20), W(0)});
+    REQUIRE_THROWS_AS((ABI::Decoder::decodeData<V>(wire)), std::length_error);
+  }
+
+  SECTION("nested second inner vector rejects its own head overlap") {
+    using Nested = std::vector<V>;
+    // Outer heads at offsets 0x00 and 0x20; two inner vectors start at 0x40
+    // and 0xa0. The second inner count is 2; its first element offset 0x20
+    // lies in the 0x40-byte inner head, while the following words make the
+    // forged Bytes body fit. The first inner vector is valid and empty.
+    const Bytes wire = frame({W(0x20), W(2), W(0x40), W(0xa0),
+                              W(0), W(0), W(0), W(2), W(0x20), W(0x40),
+                              W(0x20), W(0)});
+    REQUIRE_THROWS_AS((ABI::Decoder::decodeData<Nested>(wire)), std::length_error);
+  }
+}
+
 } // namespace TABI
