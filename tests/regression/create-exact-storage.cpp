@@ -8,9 +8,23 @@ Distributed under the MIT License.
 #include "evmone/evmone.h"
 #include "contract/common.h"
 #include "contract/evmcontractexecutor.h"
+#include "contract/contractfactory.h"
+#include "contract/templates/throwtestB.h"
 #include "bytes/hex.h"
+#include "bytes/cast.h"
+#include "core/blockchain.h"
+#include "core/comet.h"
+#include "utils/db.h"
+#include "utils/ecdsa.h"
+#include "utils/finalizedblock.h"
+#include "utils/tx.h"
 
+#include "../sdktestsuite.hpp"
+
+#include <filesystem>
+#include <algorithm>
 #include <memory>
+#include <optional>
 
 namespace TCreateExactStorage {
 struct Fixture {
@@ -66,4 +80,202 @@ TEST_CASE("CREATE entry rejects sparse storage in an absent account before initc
     CHECK(fixture.code.empty());
     CHECK(fixture.context.getEvents().empty());
   }
+}
+
+TEST_CASE("Creation destination facts cover complete current storage and preserve membership",
+          "[unit][contract][create-exact-storage-facts]") {
+  using namespace TCreateExactStorage;
+  Fixture fixture;
+  const Address destination = bytes::hex("0x4100000000000000000000000000000000000001");
+  const Address other = bytes::hex("0x4000000000000000000000000000000000000001");
+  const Hash lowSlot(uint256_t(32));
+  const Hash highSlot = bytes::hex("0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff");
+  const Hash highValue = bytes::hex("0x8000000000000000000000000000000000000000000000000000000000000000");
+  fixture.storage.emplace(StorageKeyView(other, highSlot), highValue);
+  fixture.storage.emplace(StorageKeyView(destination, lowSlot), Hash{});
+
+  auto facts = fixture.context.inspectCreationDestination(destination);
+  CHECK_FALSE(facts.present);
+  CHECK_FALSE(facts.collision());
+  CHECK(fixture.accounts.empty());
+  CHECK(fixture.storage.size() == 2);
+
+  fixture.accounts.emplace(destination, Account(100, 0));
+  const Bytes prefunded = fixture.accounts.at(destination)->serialize();
+  facts = fixture.context.inspectCreationDestination(destination);
+  CHECK(facts.present);
+  CHECK_FALSE(facts.collision());
+  CHECK(fixture.accounts.at(destination)->serialize() == prefunded);
+
+  fixture.storage.emplace(StorageKeyView(destination, highSlot), highValue);
+  facts = fixture.context.inspectCreationDestination(destination);
+  CHECK(facts.storageOccupied);
+  CHECK(facts.collision());
+  CHECK(fixture.storage.size() == 3);
+
+  {
+    auto clear = fixture.context.checkpoint();
+    fixture.context.store(destination, highSlot, Hash{});
+    facts = fixture.context.inspectCreationDestination(destination);
+    CHECK_FALSE(facts.storageOccupied);
+    CHECK_FALSE(facts.collision());
+    clear.revert();
+  }
+  CHECK(fixture.context.inspectCreationDestination(destination).collision());
+  CHECK(fixture.storage.at(StorageKeyView(destination, highSlot)) == highValue);
+
+  fixture.accounts.at(destination)->nonce = 1;
+  CHECK(fixture.context.inspectCreationDestination(destination).collision());
+  fixture.accounts.at(destination)->nonce = 0;
+  fixture.accounts.at(destination)->code = std::make_shared<Bytes>(Bytes{0x00});
+  CHECK(fixture.context.inspectCreationDestination(destination).collision());
+  fixture.accounts.at(destination)->code.reset();
+  fixture.accounts.at(destination)->contractType = ContractType::CPP;
+  CHECK(fixture.context.inspectCreationDestination(destination).collision());
+  fixture.accounts.at(destination)->contractType = ContractType::NOT_A_CONTRACT;
+
+  fixture.context.store(destination, highSlot, Hash{});
+  CHECK_FALSE(fixture.context.inspectCreationDestination(destination).collision());
+  fixture.contracts.emplace(destination, nullptr);
+  CHECK(fixture.context.inspectCreationDestination(destination).collision());
+  CHECK(fixture.accounts.at(destination)->serialize() == prefunded);
+}
+
+TEST_CASE("Fresh creation may initialize a high slot after admission",
+          "[unit][contract][create-exact-storage-initcode]") {
+  using namespace TCreateExactStorage;
+  Fixture fixture;
+  const Address creator = bytes::hex("0x5200000000000000000000000000000000000001");
+  fixture.accounts.emplace(creator, Account(1000, 3));
+  const Bytes initcode{0x60, 0x01, 0x60, 0x20, 0x55, 0x60, 0x00, 0x60, 0x00, 0xf3};
+  const Address destination = generateContractAddress(uint64_t(3), creator);
+  Gas gas(1'000'000);
+  EncodedCreateMessage msg(creator, gas, uint256_t(0), initcode);
+  CHECK(fixture.executor.execute(msg) == destination);
+  CHECK(fixture.accounts.contains(destination));
+  CHECK(fixture.storage.at(StorageKeyView(destination, Hash(uint256_t(32)))) == Hash(uint256_t(1)));
+}
+
+TEST_CASE("Creation inspection compares all slot, address and value bytes",
+          "[unit][contract][create-exact-storage-width]") {
+  using namespace TCreateExactStorage;
+  Fixture fixture;
+  const Address target = bytes::hex("0x01000000000000000000000000000000000000aa");
+  const Address otherFirstByte = bytes::hex("0x02000000000000000000000000000000000000aa");
+  const Address otherLastByte = bytes::hex("0x01000000000000000000000000000000000000ab");
+  const Hash lowSlot = bytes::hex("0x0000000000000000000000000000000000000000000000000000000000000021");
+  const Hash highSlot = bytes::hex("0x8000000000000000000000000000000000000000000000000000000000000021");
+  const Hash highValue = bytes::hex("0x8000000000000000000000000000000000000000000000000000000000000000");
+  fixture.storage.emplace(StorageKeyView(otherFirstByte, highSlot), highValue);
+  fixture.storage.emplace(StorageKeyView(otherLastByte, lowSlot), highValue);
+  fixture.storage.emplace(StorageKeyView(target, lowSlot), Hash{});
+  for (uint64_t i = 0; i < 128; ++i) {
+    fixture.storage.emplace(StorageKeyView(otherFirstByte, Hash(uint256_t(1000 + i))), Hash(uint256_t(i + 1)));
+  }
+  const size_t before = fixture.storage.size();
+  CHECK_FALSE(fixture.context.inspectCreationDestination(target).collision());
+  CHECK(fixture.storage.size() == before);
+  fixture.storage.emplace(StorageKeyView(target, highSlot), highValue);
+  CHECK(fixture.context.inspectCreationDestination(target).storageOccupied);
+  CHECK(fixture.storage.size() == before + 1);
+  CHECK_FALSE(fixture.accounts.contains(target));
+}
+
+namespace TCreateExactStorage {
+struct OfflineChain final : Blockchain {
+  using Blockchain::Blockchain;
+  Storage& storage() { return storage_; }
+};
+}
+
+TEST_CASE("Native factory rejects sparse destination before construction",
+          "[unit][contract][create-exact-storage-native]") {
+  using namespace TCreateExactStorage;
+  ThrowTestB::registerContract();
+  const std::string root = Utils::getTestDumpPath() + "/createExactStorageNative";
+  std::filesystem::remove_all(root);
+  OfflineChain chain(SDKTestSuite::getOptionsForTest(root), "create-exact-storage-native");
+  Fixture fixture;
+  ContractHost host(fixture.vm.get(), chain.storage(), Hash{}, fixture.context);
+  const Address creator = bytes::hex("0x4300000000000000000000000000000000000001");
+  const Address destination = bytes::hex("0x4300000000000000000000000000000000000002");
+  const Hash slot(uint256_t(65536));
+  const Hash value(uint256_t(1));
+  fixture.storage.emplace(StorageKeyView(destination, slot), value);
+  evmc_message message{};
+  message.sender = bytes::cast<evmc_address>(creator);
+
+  CHECK_THROWS_WITH(ContractFactory::createNewContract<ThrowTestB>(
+      message, destination, fixture.contracts, uint64_t(8080), &host),
+    Catch::Matchers::ContainsSubstring("creation destination collides"));
+  CHECK_FALSE(fixture.accounts.contains(destination));
+  CHECK(fixture.storage.at(StorageKeyView(destination, slot)) == value);
+  CHECK(fixture.contracts.empty());
+  CHECK(fixture.context.getEvents().empty());
+}
+
+TEST_CASE("Restored sparse storage rejects a signed creation without prewarming",
+          "[integration][contract][create-exact-storage-durable]") {
+  using namespace TCreateExactStorage;
+  const std::string root = SDKTestSuite::createTestDumpPath("createExactStorageDurable");
+  const Options options = SDKTestSuite::getOptionsForTest(root);
+  const std::string snapshot = root + "/snapshot";
+  const PrivKey privateKey = Hash(bytes::hex(
+    "0x0000000000000000000000000000000000000000000000000000000000000003"));
+  const Address sender = Secp256k1::toAddress(Secp256k1::toUPub(privateKey));
+  const Bytes validatorPub = Secp256k1::toPub(PrivKey(bytes::hex(
+    "0x0000000000000000000000000000000000000000000000000000000000000002"))).asBytes();
+  const Address destination = generateContractAddress(uint64_t(0), sender);
+  const Hash slot = bytes::hex("0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff");
+  const Hash value(uint256_t(1));
+
+  {
+    Blockchain initial(options, root);
+    initial.state().initChain(9, 1'700'000'000ULL, {{validatorPub, 10}});
+    initial.state().setBalance(sender, uint256_t(1'000'000'000'000'000'000ULL));
+    initial.state().saveSnapshot(snapshot);
+  }
+  // Place an otherwise unread sparse word in the canonical VM-storage DB
+  // namespace. The fresh State below must load all rows before any SLOAD.
+  {
+    DB db(snapshot);
+    DBBatch batch;
+    batch.push_back(Utils::makeBytes(bytes::join(destination, slot)), value, DBPrefix::vmStorage);
+    db.putBatch(batch);
+  }
+
+  const std::string reloadRoot = SDKTestSuite::createTestDumpPath("createExactStorageDurableReload");
+  Blockchain restored(SDKTestSuite::getOptionsForTest(reloadRoot), reloadRoot);
+  restored.state().loadSnapshot(snapshot, false);
+  CHECK(restored.state().getNativeNonce(sender) == 0);
+  // Valid initcode returns a one-byte runtime. If admission is skipped, this
+  // transaction succeeds and overwrites the storage-only destination.
+  const Bytes initcode{0x60, 0x01, 0x60, 0x00, 0x53, 0x60, 0x01, 0x60, 0x00, 0xf3};
+  TxBlock tx(std::nullopt, sender, initcode, options.getChainID(), uint256_t(0),
+    uint256_t(0), uint256_t(1), uint256_t(1), uint256_t(1'000'000), privateKey, {});
+  std::vector<std::shared_ptr<TxBlock>> transactions;
+  transactions.push_back(std::make_shared<TxBlock>(tx.rlpSerialize(), options.getChainID()));
+  FinalizedBlock block(Address(Comet::getCometAddressFromPubKey(validatorPub)),
+    Hash{}, Hash{}, 1'700'000'000'000'001ULL, 10, std::move(transactions), Hash{}, Hash{});
+  std::vector<bool> succeeded;
+  std::vector<uint64_t> gasUsed;
+  std::vector<CometValidatorUpdate> validatorUpdates;
+  restored.state().processBlock(block, succeeded, gasUsed, validatorUpdates);
+  REQUIRE(succeeded.size() == 1);
+  CHECK_FALSE(succeeded.front());
+  CHECK(restored.state().getNativeNonce(sender) == 1);
+  CHECK(restored.state().getNativeBalance(destination) == 0);
+
+  const std::string after = reloadRoot + "/after";
+  restored.state().saveSnapshot(after);
+  DB db(after);
+  const auto accounts = db.getBatch(DBPrefix::nativeAccounts);
+  CHECK(std::none_of(accounts.begin(), accounts.end(), [&](const DBEntry& row) {
+    return row.key == Utils::makeBytes(destination);
+  }));
+  const auto words = db.getBatch(DBPrefix::vmStorage);
+  CHECK(std::any_of(words.begin(), words.end(), [&](const DBEntry& row) {
+    return row.key == Utils::makeBytes(bytes::join(destination, slot)) &&
+           row.value == Utils::makeBytes(value);
+  }));
 }
