@@ -141,6 +141,13 @@ TEST_CASE("Creation destination facts cover complete current storage and preserv
 
   fixture.context.store(destination, highSlot, Hash{});
   CHECK_FALSE(fixture.context.inspectCreationDestination(destination).collision());
+  // A stale hash or an EVM type marker is not itself executable code. The
+  // selected predicate is nonce, actual nonempty code, or nonzero storage.
+  fixture.accounts.at(destination)->codeHash = Hash(uint256_t(9));
+  fixture.accounts.at(destination)->contractType = ContractType::EVM;
+  CHECK_FALSE(fixture.context.inspectCreationDestination(destination).collision());
+  fixture.accounts.at(destination)->codeHash = Hash{};
+  fixture.accounts.at(destination)->contractType = ContractType::NOT_A_CONTRACT;
   fixture.contracts.emplace(destination, nullptr);
   CHECK(fixture.context.inspectCreationDestination(destination).collision());
   CHECK(fixture.accounts.at(destination)->serialize() == prefunded);
@@ -226,9 +233,13 @@ namespace TCreateExactStorage {
 class StorageSeedProbe final : public DynamicContract {
 public:
   using ConstructorArguments = std::tuple<>;
+  inline static unsigned constructionCount = 0;
 
   StorageSeedProbe(const Address& self, const Address& creator, const uint64_t& chainId)
-    : DynamicContract("StorageSeedProbe", self, creator, chainId) { registerContractFunctions(); }
+    : DynamicContract("StorageSeedProbe", self, creator, chainId) {
+    ++constructionCount;
+    registerContractFunctions();
+  }
   StorageSeedProbe(const Address& self, const DB& db)
     : DynamicContract(self, db) { registerContractFunctions(); }
 
@@ -270,6 +281,31 @@ void installStorageSeedProbe() {
 }
 }
 
+TEST_CASE("Native destination gate runs before the constructor",
+          "[unit][contract][create-exact-storage-constructor]") {
+  using namespace TCreateExactStorage;
+  installStorageSeedProbe();
+  const std::string root = Utils::getTestDumpPath() + "/createExactStorageConstructor";
+  std::filesystem::remove_all(root);
+  OfflineChain chain(SDKTestSuite::getOptionsForTest(root), "create-exact-storage-constructor");
+  Fixture fixture;
+  ContractHost host(fixture.vm.get(), chain.storage(), Hash{}, fixture.context);
+  const Address destination = bytes::hex("0x4400000000000000000000000000000000000001");
+  const Address creator = bytes::hex("0x4400000000000000000000000000000000000002");
+  const Hash slot(uint256_t(33));
+  fixture.storage.emplace(StorageKeyView(destination, slot), Hash(uint256_t(1)));
+  evmc_message message{};
+  message.sender = bytes::cast<evmc_address>(creator);
+  const unsigned before = StorageSeedProbe::constructionCount;
+  CHECK_THROWS_WITH(ContractFactory::createNewContract<StorageSeedProbe>(
+      message, destination, fixture.contracts, uint64_t(8080), &host),
+    Catch::Matchers::ContainsSubstring("creation destination collides"));
+  CHECK(StorageSeedProbe::constructionCount == before);
+  CHECK_FALSE(fixture.accounts.contains(destination));
+  CHECK(fixture.contracts.empty());
+  CHECK(fixture.storage.at(StorageKeyView(destination, slot)) == Hash(uint256_t(1)));
+}
+
 TEST_CASE("Restored sparse storage rejects a signed creation without prewarming",
           "[integration][contract][create-exact-storage-durable]") {
   using namespace TCreateExactStorage;
@@ -288,6 +324,7 @@ TEST_CASE("Restored sparse storage rejects a signed creation without prewarming"
   const Address destination = generateContractAddress(uint64_t(0), creator);
   const Hash slot = bytes::hex("0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff");
   const Hash value(uint256_t(1));
+  Address probeAddress;
 
   const auto apply = [&](State& state, const PrivKey& key, const Address& from,
                          std::optional<Address> to, const Bytes& input,
@@ -326,6 +363,7 @@ TEST_CASE("Restored sparse storage rejects a signed creation without prewarming"
       return entry.first == "StorageSeedProbe";
     });
     REQUIRE(probe != native.end());
+    probeAddress = probe->second;
 
     const auto seedSelector = UintConv::uint32ToBytes(
       ABI::FunctorEncoder::encode<Address, Hash, Hash>("seed").value);
@@ -364,4 +402,28 @@ TEST_CASE("Restored sparse storage rejects a signed creation without prewarming"
     return row.key == Utils::makeBytes(bytes::join(destination, slot)) &&
            row.value == Utils::makeBytes(value);
   }));
+
+  // A committed clear retains a zero-valued row in the current storage map.
+  // After another canonical snapshot/reload, that row must admit creation.
+  const std::string clearRoot = SDKTestSuite::createTestDumpPath("createExactStorageDurableClear");
+  Blockchain clearChain(SDKTestSuite::getOptionsForTest(clearRoot), clearRoot);
+  clearChain.state().loadSnapshot(snapshot, false);
+  const auto seedSelector = UintConv::uint32ToBytes(
+    ABI::FunctorEncoder::encode<Address, Hash, Hash>("seed").value);
+  Bytes clearInput(seedSelector.begin(), seedSelector.end());
+  Utils::appendBytes(clearInput, ABI::Encoder::encodeData(destination, slot, Hash{}));
+  REQUIRE(apply(clearChain.state(), writerKey, writer, probeAddress, clearInput, 2, 12));
+  const std::string clearSnapshot = clearRoot + "/cleared";
+  clearChain.state().saveSnapshot(clearSnapshot);
+  const auto zeroRows = DB(clearSnapshot).getBatch(DBPrefix::vmStorage);
+  REQUIRE(std::any_of(zeroRows.begin(), zeroRows.end(), [&](const DBEntry& row) {
+    return row.key == Utils::makeBytes(bytes::join(destination, slot)) &&
+           row.value == Utils::makeBytes(Hash{});
+  }));
+  const std::string clearReloadRoot = SDKTestSuite::createTestDumpPath("createExactStorageClearReload");
+  Blockchain clearReload(SDKTestSuite::getOptionsForTest(clearReloadRoot), clearReloadRoot);
+  clearReload.state().loadSnapshot(clearSnapshot, false);
+  CHECK(apply(clearReload.state(), creatorKey, creator, std::nullopt, initcode, 0, 13));
+  const auto evmAddresses = clearReload.state().getEvmContracts();
+  CHECK(std::find(evmAddresses.begin(), evmAddresses.end(), destination) != evmAddresses.end());
 }
