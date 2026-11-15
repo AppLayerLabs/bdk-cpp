@@ -313,9 +313,10 @@ TEST_CASE("Restored sparse storage rejects a signed creation without prewarming"
     initial.state().setBalance(writer, uint256_t(1'000'000'000'000'000'000ULL));
     initial.state().setBalance(creator, uint256_t(1'000'000'000'000'000'000ULL));
 
-    const auto createSelector = UintConv::uint32ToBytes(
-      ABI::FunctorEncoder::encode<>("createNewStorageSeedProbeContract()").value);
-    const Bytes createInput(createSelector.begin(), createSelector.end());
+    const std::string createSignature = "createNew" +
+      Utils::getRealTypeName<StorageSeedProbe>() + "Contract()";
+    const Hash createHash = Utils::sha3(Utils::create_view_span(createSignature));
+    const Bytes createInput(createHash.begin(), createHash.begin() + 4);
     REQUIRE(apply(initial.state(), writerKey, writer,
       ProtocolContractAddresses.at("ContractManager"), createInput, 0, 10));
     const auto native = initial.state().getCppContracts();
