@@ -482,6 +482,7 @@ namespace ABI {
   // string/Bytes elements. This explicit policy is entered only by an array
   // encoder and follows nested elements without changing standalone values.
   template <bool Event, typename T> struct LegacyArrayElementEncoder;
+  inline uint64_t checkedLegacyArrayOffset(uint64_t base, size_t amount);
 
   /// Namespace for ABI-encoding functions.
   namespace Encoder {
@@ -695,7 +696,7 @@ namespace ABI {
         for (const auto& t : v) {
           append(dynamicOffSets, UintConv::uint256ToBytes(nextOffset));
           Bytes dynamicBytes = LegacyArrayElementEncoder<false, T>::encode(t);
-          nextOffset += dynamicBytes.size();
+          nextOffset = checkedLegacyArrayOffset(nextOffset, dynamicBytes.size());
           dynamicData.insert(dynamicData.end(), dynamicBytes.begin(), dynamicBytes.end());
         }
 
@@ -926,6 +927,12 @@ namespace ABI {
 
   }; // namespace EventEncoder
 
+  inline uint64_t checkedLegacyArrayOffset(uint64_t base, size_t amount) {
+    if (amount > std::numeric_limits<uint64_t>::max() - base)
+      throw std::length_error("ABI legacy array tail offset overflow");
+    return base + static_cast<uint64_t>(amount);
+  }
+
   // Propagate historical empty-element padding only while an existing
   // std::array is encoded. The policy is an explicit template argument rather
   // than mutable thread-local state, so nested encoding and exceptions cannot
@@ -963,7 +970,7 @@ namespace ABI {
         if constexpr (isDynamic<T>()) {
           Bytes tails;
           for (const T& item : value) {
-            const uint64_t offset = headBytes + tails.size();
+            const uint64_t offset = checkedLegacyArrayOffset(headBytes, tails.size());
             append(result, UintConv::uint256ToBytes(offset));
             append(tails, LegacyArrayElementEncoder<Event, T>::encode(item));
           }
@@ -998,7 +1005,7 @@ namespace ABI {
             Bytes packed = LegacyArrayElementEncoder<Event, Item>::encode(item);
             if constexpr (isDynamic<Item>()) {
               append(result, StrConv::padLeftBytes(Utils::uintToBytes(nextOffset), 32));
-              nextOffset += packed.size();
+              nextOffset = checkedLegacyArrayOffset(nextOffset, packed.size());
               append(tails, packed);
             } else append(result, packed);
           };
