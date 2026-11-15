@@ -4192,8 +4192,9 @@ TEST_CASE("Legacy std::array empty dynamic padding follows the historical wire",
       EventParam<std::remove_cvref_t<decltype(one)>, false>(one)};
     REQUIRE(ABI::EventEncoder::encodeEventData(params) ==
             frame({word(1), word(0x20), word(0), word(0)}));
+    const std::string ordinaryEmpty;
     const std::tuple<EventParam<std::string, false>> ordinary{
-      EventParam<std::string, false>(std::string{})};
+      EventParam<std::string, false>(ordinaryEmpty)};
     REQUIRE(ABI::EventEncoder::encodeEventData(ordinary) ==
             frame({word(0x20), word(0)}));
   }
