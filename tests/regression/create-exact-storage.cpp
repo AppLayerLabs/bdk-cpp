@@ -181,14 +181,17 @@ TEST_CASE("Creation inspection compares all slot, address and value bytes",
   fixture.storage.emplace(StorageKeyView(otherFirstByte, highSlot), highValue);
   fixture.storage.emplace(StorageKeyView(otherLastByte, lowSlot), highValue);
   fixture.storage.emplace(StorageKeyView(target, lowSlot), Hash{});
-  for (uint64_t i = 0; i < 128; ++i) {
+  for (uint64_t i = 0; i < 4096; ++i) {
     fixture.storage.emplace(StorageKeyView(otherFirstByte, Hash(uint256_t(1000 + i))), Hash(uint256_t(i + 1)));
   }
   const size_t before = fixture.storage.size();
   CHECK_FALSE(fixture.context.inspectCreationDestination(target).collision());
   CHECK(fixture.storage.size() == before);
   fixture.storage.emplace(StorageKeyView(target, highSlot), highValue);
-  CHECK(fixture.context.inspectCreationDestination(target).storageOccupied);
+  // Repeated lookups in a larger distractor state must have the same answer;
+  // no latency or constant-time claim is inferred from this bounded test.
+  for (unsigned attempt = 0; attempt < 32; ++attempt)
+    CHECK(fixture.context.inspectCreationDestination(target).storageOccupied);
   CHECK(fixture.storage.size() == before + 1);
   CHECK_FALSE(fixture.accounts.contains(target));
 }
@@ -325,6 +328,7 @@ TEST_CASE("Restored sparse storage rejects a signed creation without prewarming"
   const Hash slot = bytes::hex("0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff");
   const Hash value(uint256_t(1));
   Address probeAddress;
+  uint64_t lastGasUsed = 0;
 
   const auto apply = [&](State& state, const PrivKey& key, const Address& from,
                          std::optional<Address> to, const Bytes& input,
@@ -341,6 +345,8 @@ TEST_CASE("Restored sparse storage rejects a signed creation without prewarming"
     std::vector<CometValidatorUpdate> validatorUpdates;
     state.processBlock(block, succeeded, gasUsed, validatorUpdates);
     REQUIRE(succeeded.size() == 1);
+    REQUIRE(gasUsed.size() == 1);
+    lastGasUsed = gasUsed.front();
     // vector<bool>::front() returns a proxy tied to the local vector.
     // Materialize the receipt before the vector is destroyed.
     return bool(succeeded.front());
@@ -383,11 +389,14 @@ TEST_CASE("Restored sparse storage rejects a signed creation without prewarming"
   Blockchain restored(SDKTestSuite::getOptionsForTest(reloadRoot), reloadRoot);
   restored.state().loadSnapshot(snapshot, false);
   CHECK(restored.state().getNativeNonce(creator) == 0);
+  const uint256_t creatorBalanceBefore = restored.state().getNativeBalance(creator);
   // Valid initcode returns a one-byte runtime. If admission is skipped, this
   // transaction succeeds and overwrites the storage-only destination.
   const Bytes initcode{0x60, 0x01, 0x60, 0x00, 0x53, 0x60, 0x01, 0x60, 0x00, 0xf3};
   CHECK_FALSE(apply(restored.state(), creatorKey, creator, std::nullopt, initcode, 0, 12));
   CHECK(restored.state().getNativeNonce(creator) == 1);
+  CHECK(lastGasUsed > 0);
+  CHECK(restored.state().getNativeBalance(creator) + uint256_t(lastGasUsed) == creatorBalanceBefore);
   CHECK(restored.state().getNativeBalance(destination) == 0);
 
   const std::string after = reloadRoot + "/after";
