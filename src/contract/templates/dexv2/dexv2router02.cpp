@@ -373,6 +373,11 @@ std::tuple<uint256_t, uint256_t> DEXV2Router02::removeLiquidityNative(
   const uint256_t& deadline
 ) {
   this->ensure(deadline);
+  // This route only pays native value out. Attached value is not part of the
+  // LP withdrawal and must not be retained as another caller's native budget.
+  if (this->getValue() != uint256_t(0)) throw DynamicException(
+    "DEXV2Router02::removeLiquidityNative: UNEXPECTED_NATIVE_VALUE"
+  );
   auto [amountToken, amountNative] = this->removeLiquidity(
     token, this->wrappedNative_.get(), liquidity, amountTokenMin,
     amountNativeMin, this->getContractAddress(), deadline
@@ -459,6 +464,10 @@ std::vector<uint256_t> DEXV2Router02::swapTokensForExactNative(
   const uint256_t& deadline
 ) {
   this->ensure(deadline);
+  // The input is a token transfer, so no attached native value is consumed.
+  if (this->getValue() != uint256_t(0)) throw DynamicException(
+    "DEXV2Router02::swapTokensForExactNative: UNEXPECTED_NATIVE_VALUE"
+  );
   if (path.size() < 2) throw DynamicException(
     "DEXV2Router02::swapTokensForExactNative: INVALID_PATH"
   );
@@ -490,6 +499,10 @@ std::vector<uint256_t> DEXV2Router02::swapExactTokensForNative(
   const uint256_t& deadline
 ) {
   this->ensure(deadline);
+  // The input is a token transfer, so no attached native value is consumed.
+  if (this->getValue() != uint256_t(0)) throw DynamicException(
+    "DEXV2Router02::swapExactTokensForNative: UNEXPECTED_NATIVE_VALUE"
+  );
   if (path.size() < 2) throw DynamicException(
     "DEXV2Router02::swapExactTokensForNative: INVALID_PATH"
   );
@@ -531,6 +544,11 @@ std::vector<uint256_t> DEXV2Router02::swapNativeForExactTokens(
   const auto amountIn = amounts.front();
   if (amountIn > amountInMax) throw DynamicException(
     "DEXV2Router02::swapNativeForExactTokens: EXCESSIVE_INPUT_AMOUNT"
+  );
+  // Only this call's attached value may fund the swap. A pre-existing router
+  // balance belongs to neither this caller nor this input budget.
+  if (this->getValue() < amountIn) throw DynamicException(
+    "DEXV2Router02::swapNativeForExactTokens: INSUFFICIENT_NATIVE_VALUE"
   );
   // Refund unused native BEFORE wrapping the selected amount, so the router
   // never holds unbacked native while committing the swap. The refund uses the

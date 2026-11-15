@@ -319,8 +319,12 @@ namespace TDEXV2 {
         std::chrono::system_clock::now().time_since_epoch()
       ).count() + 60000000;  // 60 seconds
       // token, liquidity, amountTokenMin, amountNativeMin, to, deadline
+      // removeLiquidityNative only returns the withdrawn native leg; it consumes
+      // no native input. Attaching value here would become unexplained router
+      // balance (and the fixed router safely rejects it), so this legacy case
+      // calls the route with zero value and verifies the withdrawal itself.
       Hash removeLiquidityTx = sdk.callFunction(
-        router, uint256_t("100000000000000000000"), &DEXV2Router02::removeLiquidityNative,
+        router, uint256_t(0), &DEXV2Router02::removeLiquidityNative,
         tokenA, uint256_t("50000000000000000000"), uint256_t("10000000000000000000"),
         uint256_t("10000000000000000000"), owner, deadline
       );
@@ -3021,6 +3025,69 @@ namespace TDEXV2 {
       data.insert(data.end(), encoded.begin(), encoded.end());
       return data;
     }
+
+    // Forward calldata to the address in its first 20 bytes and forward the
+    // attached native value with CALLVALUE. Empty calldata instead enters a
+    // reverting receive frame, so the relay can call a payable router route
+    // but cannot accept its refund. The exact-value positive control below
+    // proves that forwarding itself succeeds when no refund is due.
+    // The forwarding CALL's failure destination is 0x2f; the receive frame's
+    // destination is 0x3a. Both propagate failure to the outer transaction.
+    Bytes checkedSettlementValueRelayRevertRuntime() {
+      return Bytes{
+        0x36, 0x15, 0x60, 0x3a, 0x57,
+        0x36, 0x60, 0x00, 0x60, 0x00, 0x37,
+        0x60, 0x00, 0x60, 0x00,
+        0x60, 0x14, 0x36, 0x03,
+        0x60, 0x14,
+        0x34,
+        0x6c, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x60, 0x00, 0x35, 0x04,
+        0x5a, 0xf1,
+        0x15, 0x60, 0x2f, 0x57, 0x00,
+        0x5b,
+        0x3d, 0x60, 0x00, 0x60, 0x00, 0x3e,
+        0x3d, 0x60, 0x00, 0xfd,
+        0x5b, 0x5f, 0x5f, 0xfd
+      };
+    }
+
+    // Receive frame that forwards its entire call value to a fixed beneficiary
+    // and then stops. The dispatched frame reports success, but the intended
+    // recipient's balance never grows; only the measured payout can reject it.
+    Bytes checkedSettlementForwardingRecipientRuntime() {
+      return Bytes{
+        0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00,
+        0x34,
+        0x73,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xbb,
+        0x5a, 0xf1, 0x50, 0x00
+      };
+    }
+
+    // Sends one transaction with a pinned gas limit so an execution-time revert
+    // is reported as an included failure instead of surfacing as a preflight
+    // gas-estimation exception. Used for expected-failure callback oracles.
+    SDKTestSuite::AdvanceChainTxResult runPinnedTx(
+      SDKTestSuite& sdk, const TestAccount& signer, const Address& to,
+      const uint256_t& value, const Bytes& callData
+    ) {
+      TxBlock tx(
+        to, signer.address, callData,
+        sdk.getOptions().getChainID(),
+        sdk.getState().getNativeNonce(signer.address),
+        value,
+        uint256_t(1000000000),
+        uint256_t(1000000000),
+        uint256_t(9000000),
+        signer.privKey
+      );
+      const auto results = sdk.advanceChainWithStatus({tx});
+      REQUIRE(results.size() == 1);
+      return results.front();
+    }
   }
 
   TEST_CASE(
@@ -4488,6 +4555,630 @@ namespace TDEXV2 {
       checkCheckedSettlementReserves(
         sdk, fixture.pair, uint256_t(10000), uint256_t(10000)
       );
+    }
+  }
+
+  TEST_CASE(
+    "DEXV2 native routes settle a per-call native value budget",
+    "[dexv2-native-value-budget]"
+  ) {
+    SECTION("contract caller forwards an exact native budget without a refund") {
+      SDKTestSuite sdk = SDKTestSuite::createNewEnvironment(
+        "testDEXV2NativeValueBudgetExactRelay"
+      );
+      CheckedSettlementNativeFixture fixture = deployCheckedSettlementNativeFixture(
+        sdk, "BudgetExactRelay", uint256_t(10000)
+      );
+      const TestAccount owner = sdk.getChainOwnerAccount();
+      const Address relay = sdk.deployBytecode(
+        checkedSettlementInitCode(checkedSettlementValueRelayRevertRuntime())
+      );
+      const Address recipient = checkedSettlementRecipient();
+      const std::vector<Address> path = {fixture.wrapped, fixture.token};
+      const uint256_t requiredIn =
+        reserveOrderAmountIn(uint256_t(1000), uint256_t(10000), uint256_t(10000));
+      REQUIRE(requiredIn == uint256_t(1115));
+      const Bytes swapCallData = checkedSettlementCalldata<
+        uint256_t, uint256_t, std::vector<Address>, Address, uint256_t
+      >(
+        "swapNativeForExactTokens", uint256_t(1000), requiredIn,
+        path, recipient, fixture.deadline
+      );
+      const auto result = runPinnedTx(
+        sdk, owner, relay, requiredIn,
+        checkedSettlementRelayInput(fixture.router, swapCallData)
+      );
+      CHECK(result.status == SDKTestSuite::AdvanceChainTxStatus::IncludedSucceeded);
+      CHECK(sdk.getNativeBalance(relay) == uint256_t(0));
+      CHECK(sdk.getNativeBalance(fixture.router) == uint256_t(0));
+      CHECK(sdk.callViewFunction(fixture.token, &ERC20::balanceOf, recipient)
+        == uint256_t(1000));
+      CHECK(sdk.callViewFunction(fixture.wrapped, &ERC20::balanceOf, fixture.pair)
+        == uint256_t(11115));
+      CHECK(sdk.callViewFunction(fixture.token, &ERC20::balanceOf, fixture.pair)
+        == uint256_t(9000));
+    }
+
+    SECTION("addLiquidityNative refund callback failure aborts the call") {
+      SDKTestSuite sdk = SDKTestSuite::createNewEnvironment(
+        "testDEXV2NativeValueBudgetAddLiquidityRefundCallback"
+      );
+      CheckedSettlementNativeFixture fixture = deployCheckedSettlementNativeFixture(
+        sdk, "BudgetAddRefund", uint256_t(10000)
+      );
+      const TestAccount owner = sdk.getChainOwnerAccount();
+      const Address relay = sdk.deployBytecode(
+        checkedSettlementInitCode(checkedSettlementValueRelayRevertRuntime())
+      );
+      // The relay pays the token leg, so fund it and let it approve the router.
+      sdk.callFunction(fixture.token, &ERC20::transfer, relay, uint256_t(1000));
+      const auto approve = runPinnedTx(
+        sdk, owner, relay, uint256_t(0),
+        checkedSettlementRelayInput(
+          fixture.token,
+          checkedSettlementCalldata<Address, uint256_t>(
+            "approve", fixture.router, uint256_t(1000)
+          )
+        )
+      );
+      CHECK(approve.status == SDKTestSuite::AdvanceChainTxStatus::IncludedSucceeded);
+      const uint256_t ownerTokenBefore = sdk.callViewFunction(
+        fixture.token, &ERC20::balanceOf, fixture.owner
+      );
+      const uint256_t relayTokenBefore = sdk.callViewFunction(
+        fixture.token, &ERC20::balanceOf, relay
+      );
+      const uint256_t relayNativeBefore = sdk.getNativeBalance(relay);
+      // 1:1 reserves make the 1000 token desired consume exactly 1000 native,
+      // so the router owes the relay a 4000 refund. The relay's empty-calldata
+      // receive frame reverts, so a checked refund must fail the whole call.
+      const Bytes addCallData = checkedSettlementCalldata<
+        Address, uint256_t, uint256_t, uint256_t, Address, uint256_t
+      >(
+        "addLiquidityNative", fixture.token, uint256_t(1000),
+        uint256_t(0), uint256_t(0), relay, fixture.deadline
+      );
+      const auto result = runPinnedTx(
+        sdk, owner, relay, uint256_t(5000),
+        checkedSettlementRelayInput(fixture.router, addCallData)
+      );
+      CHECK(result.status == SDKTestSuite::AdvanceChainTxStatus::IncludedFailed);
+      CHECK(sdk.getNativeBalance(fixture.router) == uint256_t(0));
+      CHECK(sdk.getNativeBalance(relay) == relayNativeBefore);
+      CHECK(sdk.callViewFunction(fixture.token, &ERC20::balanceOf, relay)
+        == relayTokenBefore);
+      CHECK(sdk.callViewFunction(fixture.token, &ERC20::balanceOf, fixture.owner)
+        == ownerTokenBefore);
+      CHECK(sdk.callViewFunction(fixture.pair, &ERC20::balanceOf, relay)
+        == uint256_t(0));
+      checkCheckedSettlementReserves(
+        sdk, fixture.pair, uint256_t(10000), uint256_t(10000)
+      );
+    }
+
+    SECTION("swapNativeForExactTokens refund callback failure aborts the call") {
+      SDKTestSuite sdk = SDKTestSuite::createNewEnvironment(
+        "testDEXV2NativeValueBudgetExactOutRefundCallback"
+      );
+      CheckedSettlementNativeFixture fixture = deployCheckedSettlementNativeFixture(
+        sdk, "BudgetExactOutRefund", uint256_t(10000)
+      );
+      const TestAccount owner = sdk.getChainOwnerAccount();
+      const Address relay = sdk.deployBytecode(
+        checkedSettlementInitCode(checkedSettlementValueRelayRevertRuntime())
+      );
+      const Address recipient = checkedSettlementRecipient();
+      std::vector<Address> path = {fixture.wrapped, fixture.token};
+      const uint256_t requiredIn =
+        reserveOrderAmountIn(uint256_t(1000), uint256_t(10000), uint256_t(10000));
+      CHECK(requiredIn == uint256_t(1115));
+      const uint256_t recipientTokenBefore = sdk.callViewFunction(
+        fixture.token, &ERC20::balanceOf, recipient
+      );
+      const uint256_t relayNativeBefore = sdk.getNativeBalance(relay);
+      // 10000 attached against a required 1115 leaves an 8885 refund owed to
+      // the relay, whose receive frame reverts.
+      const Bytes swapCallData = checkedSettlementCalldata<
+        uint256_t, uint256_t, std::vector<Address>, Address, uint256_t
+      >(
+        "swapNativeForExactTokens", uint256_t(1000), uint256_t(10000),
+        path, recipient, fixture.deadline
+      );
+      const auto result = runPinnedTx(
+        sdk, owner, relay, uint256_t(10000),
+        checkedSettlementRelayInput(fixture.router, swapCallData)
+      );
+      CHECK(result.status == SDKTestSuite::AdvanceChainTxStatus::IncludedFailed);
+      CHECK(sdk.getNativeBalance(fixture.router) == uint256_t(0));
+      CHECK(sdk.getNativeBalance(relay) == relayNativeBefore);
+      CHECK(sdk.callViewFunction(fixture.token, &ERC20::balanceOf, recipient)
+        == recipientTokenBefore);
+      CHECK(sdk.callViewFunction(fixture.wrapped, &ERC20::balanceOf, fixture.pair)
+        == uint256_t(10000));
+      CHECK(sdk.callViewFunction(fixture.token, &ERC20::balanceOf, fixture.pair)
+        == uint256_t(10000));
+    }
+
+    SECTION("token-to-native payouts require the recipient to be credited") {
+      SDKTestSuite sdk = SDKTestSuite::createNewEnvironment(
+        "testDEXV2NativeValueBudgetPayoutCallback"
+      );
+      CheckedSettlementNativeFixture fixture = deployCheckedSettlementNativeFixture(
+        sdk, "BudgetPayout", uint256_t(10000)
+      );
+      const TestAccount owner = sdk.getChainOwnerAccount();
+      const Address recipient = sdk.deployBytecode(
+        checkedSettlementInitCode(checkedSettlementForwardingRecipientRuntime())
+      );
+      const uint256_t ownerTokenBefore = sdk.callViewFunction(
+        fixture.token, &ERC20::balanceOf, fixture.owner
+      );
+      std::vector<Address> path = {fixture.token, fixture.wrapped};
+      const Bytes exactInCallData = checkedSettlementCalldata<
+        uint256_t, uint256_t, std::vector<Address>, Address, uint256_t
+      >(
+        "swapExactTokensForNative", uint256_t(1000), uint256_t(0),
+        path, recipient, fixture.deadline
+      );
+      const auto exactIn = runPinnedTx(
+        sdk, owner, fixture.router, uint256_t(0), exactInCallData
+      );
+      CHECK(exactIn.status == SDKTestSuite::AdvanceChainTxStatus::IncludedFailed);
+      CHECK(sdk.getNativeBalance(fixture.router) == uint256_t(0));
+      CHECK(sdk.callViewFunction(fixture.token, &ERC20::balanceOf, fixture.owner)
+        == ownerTokenBefore);
+      CHECK(sdk.callViewFunction(fixture.wrapped, &ERC20::balanceOf, fixture.pair)
+        == uint256_t(10000));
+      const Bytes exactOutCallData = checkedSettlementCalldata<
+        uint256_t, uint256_t, std::vector<Address>, Address, uint256_t
+      >(
+        "swapTokensForExactNative", uint256_t(1000), uint256_t(10000),
+        path, recipient, fixture.deadline
+      );
+      const auto exactOut = runPinnedTx(
+        sdk, owner, fixture.router, uint256_t(0), exactOutCallData
+      );
+      CHECK(exactOut.status == SDKTestSuite::AdvanceChainTxStatus::IncludedFailed);
+      CHECK(sdk.getNativeBalance(fixture.router) == uint256_t(0));
+      CHECK(sdk.callViewFunction(fixture.token, &ERC20::balanceOf, fixture.owner)
+        == ownerTokenBefore);
+      CHECK(sdk.callViewFunction(fixture.wrapped, &ERC20::balanceOf, fixture.pair)
+        == uint256_t(10000));
+    }
+
+    SECTION("refunded native value does not reappear after reload") {
+      std::unique_ptr<Options> options;
+      CheckedSettlementNativeFixture fixture;
+      const Address recipient = checkedSettlementRecipient();
+      {
+        SDKTestSuite sdk = SDKTestSuite::createNewEnvironment(
+          "testDEXV2NativeValueBudgetReload"
+        );
+        fixture = deployCheckedSettlementNativeFixture(
+          sdk, "BudgetReload", uint256_t(10000)
+        );
+        std::vector<Address> path = {fixture.wrapped, fixture.token};
+        sdk.callFunction(
+          fixture.router, uint256_t(10000),
+          &DEXV2Router02::swapNativeForExactTokens,
+          uint256_t(1000), uint256_t(10000), path, recipient, fixture.deadline
+        );
+        CHECK(sdk.getNativeBalance(fixture.router) == uint256_t(0));
+        options = std::make_unique<Options>(sdk.getOptions());
+        sdk.saveSnapshot();
+      }
+      SDKTestSuite sdk(*options);
+      // The overpayment was refunded inside the call, so the reloaded chain
+      // must still show an empty router balance (the defect left 8885 behind).
+      CHECK(sdk.getNativeBalance(fixture.router) == uint256_t(0));
+      CHECK(sdk.callViewFunction(fixture.token, &ERC20::balanceOf, recipient)
+        == uint256_t(1000));
+      CHECK(sdk.callViewFunction(fixture.wrapped, &ERC20::balanceOf, fixture.pair)
+        == uint256_t(11115));
+      // The 1000-token exact output left the pair, so its token reserve is the
+      // seeded 10000 minus that output. Asserting 10000 here would contradict
+      // the swap itself and mask the reserve conservation being checked.
+      CHECK(sdk.callViewFunction(fixture.token, &ERC20::balanceOf, fixture.pair)
+        == uint256_t(9000));
+    }
+
+    SECTION("zero native value is rejected on every native-input route") {
+      SDKTestSuite sdk = SDKTestSuite::createNewEnvironment(
+        "testDEXV2NativeValueBudgetZeroValue"
+      );
+      CheckedSettlementNativeFixture fixture = deployCheckedSettlementNativeFixture(
+        sdk, "BudgetZeroValue", uint256_t(10000)
+      );
+      const Address recipient = checkedSettlementRecipient();
+      std::vector<Address> path = {fixture.wrapped, fixture.token};
+
+      // Exact-output native route with no attached value: no budget, so it must
+      // be rejected for insufficient native value rather than borrowing funds.
+      requireCheckedSettlementRejection([&] {
+        sdk.callFunction(
+          fixture.router, uint256_t(0), &DEXV2Router02::swapNativeForExactTokens,
+          uint256_t(1000), uint256_t(10000), path, recipient, fixture.deadline
+        );
+      }, "INSUFFICIENT_NATIVE_VALUE");
+      CHECK(sdk.getNativeBalance(fixture.router) == uint256_t(0));
+      CHECK(sdk.callViewFunction(fixture.token, &ERC20::balanceOf, recipient)
+        == uint256_t(0));
+      CHECK(sdk.callViewFunction(fixture.wrapped, &ERC20::balanceOf, fixture.pair)
+        == uint256_t(10000));
+
+      // Positive controls: the other native-input routes reject a zero-value
+      // call on their own library guard in both trees.
+      requireCheckedSettlementRejection([&] {
+        sdk.callFunction(
+          fixture.router, uint256_t(0), &DEXV2Router02::swapExactNativeForTokens,
+          uint256_t(0), path, recipient, fixture.deadline
+        );
+      }, "");
+      requireCheckedSettlementRejection([&] {
+        sdk.callFunction(
+          fixture.router, uint256_t(0), &DEXV2Router02::addLiquidityNative,
+          fixture.token, uint256_t(1000), uint256_t(0), uint256_t(0),
+          recipient, fixture.deadline
+        );
+      }, "");
+
+      // removeLiquidityNative is a native-output route: zero attached value is
+      // the correct budget and the payout must settle to an EOA recipient.
+      const uint256_t lp = sdk.callViewFunction(
+        fixture.pair, &ERC20::balanceOf, fixture.owner
+      );
+      CHECK(lp == uint256_t(9000));
+      sdk.callFunction(fixture.pair, &ERC20::approve, fixture.router, uint256_t(1000));
+      const uint256_t recipientTokenBefore = sdk.callViewFunction(
+        fixture.token, &ERC20::balanceOf, recipient
+      );
+      const uint256_t recipientNativeBefore = sdk.getNativeBalance(recipient);
+      sdk.callFunction(
+        fixture.router, uint256_t(0), &DEXV2Router02::removeLiquidityNative,
+        fixture.token, uint256_t(1000), uint256_t(0), uint256_t(0),
+        recipient, fixture.deadline
+      );
+      CHECK(sdk.callViewFunction(fixture.token, &ERC20::balanceOf, recipient)
+        == recipientTokenBefore + uint256_t(1000));
+      CHECK(sdk.getNativeBalance(recipient)
+        == recipientNativeBefore + uint256_t(1000));
+      CHECK(sdk.getNativeBalance(fixture.router) == uint256_t(0));
+      CHECK(sdk.callViewFunction(fixture.pair, &ERC20::balanceOf, fixture.owner)
+        == lp - uint256_t(1000));
+      CHECK(sdk.callViewFunction(fixture.wrapped, &ERC20::balanceOf, fixture.pair)
+        == uint256_t(9000));
+      CHECK(sdk.callViewFunction(fixture.token, &ERC20::balanceOf, fixture.pair)
+        == uint256_t(9000));
+    }
+
+    SECTION("a prefunded router cannot spend value it was not sent") {
+      TestAccount second = TestAccount::newRandomAccount();
+      SDKTestSuite sdk = SDKTestSuite::createNewEnvironment(
+        "testDEXV2NativeValueBudgetPrefundedFollowup", {second}
+      );
+      CheckedSettlementNativeFixture fixture = deployCheckedSettlementNativeFixture(
+        sdk, "BudgetPrefundFollowup", uint256_t(10000)
+      );
+      const uint256_t prefund(8885);
+      // The router has no receive/fallback, so a plain transfer cannot fund it;
+      // write the balance directly to model value left by an earlier caller.
+      sdk.getState().setBalance(fixture.router, prefund);
+      CHECK(sdk.getNativeBalance(fixture.router) == prefund);
+      const Address recipient = checkedSettlementRecipient();
+      std::vector<Address> path = {fixture.wrapped, fixture.token};
+      const uint256_t recipientTokenBefore = sdk.callViewFunction(
+        fixture.token, &ERC20::balanceOf, recipient
+      );
+      // A second caller attaches no native value. It must not consume the
+      // router's prefunded balance, so the call is rejected and the prefund
+      // stays put.
+      const Bytes swapCallData = checkedSettlementCalldata<
+        uint256_t, uint256_t, std::vector<Address>, Address, uint256_t
+      >(
+        "swapNativeForExactTokens", uint256_t(1000), uint256_t(10000),
+        path, recipient, fixture.deadline
+      );
+      const auto result = runPinnedTx(
+        sdk, second, fixture.router, uint256_t(0), swapCallData
+      );
+      CHECK(result.status == SDKTestSuite::AdvanceChainTxStatus::IncludedFailed);
+      CHECK(sdk.getNativeBalance(fixture.router) == prefund);
+      CHECK(sdk.callViewFunction(fixture.token, &ERC20::balanceOf, recipient)
+        == recipientTokenBefore);
+      CHECK(sdk.callViewFunction(fixture.wrapped, &ERC20::balanceOf, fixture.pair)
+        == uint256_t(10000));
+    }
+
+    SECTION("swapNativeForExactTokens refunds overpayment in the same call") {
+      SDKTestSuite sdk = SDKTestSuite::createNewEnvironment(
+        "testDEXV2NativeValueBudgetExactOutOverpay"
+      );
+      CheckedSettlementNativeFixture fixture = deployCheckedSettlementNativeFixture(
+        sdk, "BudgetExactOut", uint256_t(10000)
+      );
+      Address recipient = checkedSettlementRecipient();
+      std::vector<Address> path = {fixture.wrapped, fixture.token};
+      const uint256_t exactOut(1000);
+      // Independent integer oracle for the required input (same constant-product
+      // fee formula written here, not read from the library under test).
+      const uint256_t requiredIn =
+        reserveOrderAmountIn(exactOut, uint256_t(10000), uint256_t(10000));
+      CHECK(requiredIn == uint256_t(1115));
+      CHECK(sdk.getNativeBalance(fixture.router) == uint256_t(0));
+      const uint256_t callerBefore = sdk.getNativeBalance(fixture.owner);
+      const uint256_t recipientTokenBefore = sdk.callViewFunction(
+        fixture.token, &ERC20::balanceOf, recipient
+      );
+      const uint256_t wrappedPairBefore = sdk.callViewFunction(
+        fixture.wrapped, &ERC20::balanceOf, fixture.pair
+      );
+      // Overpay the exact-output route: the attached value exceeds the required
+      // input, so the surplus must be returned by this same call.
+      const Hash overpayTx = sdk.callFunction(
+        fixture.router, uint256_t(10000), &DEXV2Router02::swapNativeForExactTokens,
+        exactOut, uint256_t(10000), path, recipient, fixture.deadline
+      );
+      auto txInfo = sdk.getTx(overpayTx);
+      auto tx = *txInfo.txBlockPtr;
+      auto txExtra = sdk.getStorage().getTxAdditionalData(overpayTx);
+      const uint256_t gasCost = txExtra->gasUsed * tx.getMaxFeePerGas();
+
+      // The exact output is delivered and the pair's wrapped reserve grows by
+      // exactly the required input, no more.
+      CHECK(sdk.callViewFunction(fixture.token, &ERC20::balanceOf, recipient)
+        == recipientTokenBefore + exactOut);
+      CHECK(sdk.callViewFunction(fixture.wrapped, &ERC20::balanceOf, fixture.pair)
+        == wrappedPairBefore + requiredIn);
+      // No unexplained value is retained by the router, and the caller is
+      // debited exactly the required input plus gas (the excess was refunded).
+      CHECK(sdk.getNativeBalance(fixture.router) == uint256_t(0));
+      CHECK(sdk.getNativeBalance(fixture.owner)
+        == callerBefore - gasCost - requiredIn);
+    }
+
+    SECTION("swapNativeForExactTokens accepts exactly the required value") {
+      SDKTestSuite sdk = SDKTestSuite::createNewEnvironment(
+        "testDEXV2NativeValueBudgetExactOutEqual"
+      );
+      CheckedSettlementNativeFixture fixture = deployCheckedSettlementNativeFixture(
+        sdk, "BudgetExactOutEqual", uint256_t(10000)
+      );
+      Address recipient = checkedSettlementRecipient();
+      std::vector<Address> path = {fixture.wrapped, fixture.token};
+      const uint256_t exactOut(1000);
+      const uint256_t requiredIn =
+        reserveOrderAmountIn(exactOut, uint256_t(10000), uint256_t(10000));
+      CHECK(requiredIn == uint256_t(1115));
+      const uint256_t callerBefore = sdk.getNativeBalance(fixture.owner);
+      const uint256_t recipientTokenBefore = sdk.callViewFunction(
+        fixture.token, &ERC20::balanceOf, recipient
+      );
+      const uint256_t wrappedPairBefore = sdk.callViewFunction(
+        fixture.wrapped, &ERC20::balanceOf, fixture.pair
+      );
+      // Attach exactly the required input. The whole budget is spent by this
+      // call, no refund is due, and the router retains nothing.
+      const Hash exactTx = sdk.callFunction(
+        fixture.router, requiredIn, &DEXV2Router02::swapNativeForExactTokens,
+        exactOut, uint256_t(10000), path, recipient, fixture.deadline
+      );
+      auto txInfo = sdk.getTx(exactTx);
+      auto tx = *txInfo.txBlockPtr;
+      auto txExtra = sdk.getStorage().getTxAdditionalData(exactTx);
+      const uint256_t gasCost = txExtra->gasUsed * tx.getMaxFeePerGas();
+
+      CHECK(sdk.callViewFunction(fixture.token, &ERC20::balanceOf, recipient)
+        == recipientTokenBefore + exactOut);
+      CHECK(sdk.callViewFunction(fixture.wrapped, &ERC20::balanceOf, fixture.pair)
+        == wrappedPairBefore + requiredIn);
+      CHECK(sdk.getNativeBalance(fixture.router) == uint256_t(0));
+      CHECK(sdk.getNativeBalance(fixture.owner)
+        == callerBefore - gasCost - requiredIn);
+    }
+
+    SECTION("swapNativeForExactTokens rejects one wei below the required value") {
+      SDKTestSuite sdk = SDKTestSuite::createNewEnvironment(
+        "testDEXV2NativeValueBudgetExactOutUnderpay"
+      );
+      CheckedSettlementNativeFixture fixture = deployCheckedSettlementNativeFixture(
+        sdk, "BudgetExactOutUnderpay", uint256_t(10000)
+      );
+      Address recipient = checkedSettlementRecipient();
+      std::vector<Address> path = {fixture.wrapped, fixture.token};
+      const uint256_t exactOut(1000);
+      const uint256_t requiredIn =
+        reserveOrderAmountIn(exactOut, uint256_t(10000), uint256_t(10000));
+      CHECK(requiredIn == uint256_t(1115));
+      const uint256_t recipientTokenBefore = sdk.callViewFunction(
+        fixture.token, &ERC20::balanceOf, recipient
+      );
+      const uint256_t wrappedPairBefore = sdk.callViewFunction(
+        fixture.wrapped, &ERC20::balanceOf, fixture.pair
+      );
+      // One wei short of the required input: the route must reject instead of
+      // topping the budget up from any other balance, and the rejected call
+      // must leave no state (including the attached value) behind.
+      bool rejected = false;
+      std::string message;
+      try {
+        sdk.callFunction(
+          fixture.router, requiredIn - uint256_t(1),
+          &DEXV2Router02::swapNativeForExactTokens,
+          exactOut, uint256_t(10000), path, recipient, fixture.deadline
+        );
+      } catch (const std::exception& error) {
+        rejected = true;
+        message = error.what();
+      }
+      CAPTURE(message);
+      CHECK(rejected);
+      CHECK(message.find("INSUFFICIENT_NATIVE_VALUE") != std::string::npos);
+      CHECK(sdk.getNativeBalance(fixture.router) == uint256_t(0));
+      CHECK(sdk.callViewFunction(fixture.token, &ERC20::balanceOf, recipient)
+        == recipientTokenBefore);
+      CHECK(sdk.callViewFunction(fixture.wrapped, &ERC20::balanceOf, fixture.pair)
+        == wrappedPairBefore);
+    }
+
+    SECTION("a later call cannot spend native left by an earlier caller") {
+      TestAccount second = TestAccount::newRandomAccount();
+      SDKTestSuite sdk = SDKTestSuite::createNewEnvironment(
+        "testDEXV2NativeValueBudgetPrefunded", {second}
+      );
+      CheckedSettlementNativeFixture fixture = deployCheckedSettlementNativeFixture(
+        sdk, "BudgetPrefunded", uint256_t(10000)
+      );
+      std::vector<Address> path = {fixture.wrapped, fixture.token};
+      // First caller overpays. On the fixed router the surplus is refunded
+      // immediately, so no value remains in the router afterwards.
+      sdk.callFunction(
+        fixture.router, uint256_t(10000), &DEXV2Router02::swapNativeForExactTokens,
+        uint256_t(1000), uint256_t(10000), path, checkedSettlementRecipient(),
+        fixture.deadline
+      );
+      CHECK(sdk.getNativeBalance(fixture.router) == uint256_t(0));
+
+      Address recipient = Address(
+        bytes::hex("0x00000000000000000000000000000000000000bb")
+      );
+      const uint256_t recipientBefore = sdk.callViewFunction(
+        fixture.token, &ERC20::balanceOf, recipient
+      );
+      const auto reservesBefore = sdk.callViewFunction(
+        fixture.pair, &DEXV2Pair::getReserves
+      );
+      // The second caller attaches no native value at all. It must be rejected
+      // for insufficient budget even though the first caller's value would have
+      // covered the input before the fix (the router balance would have held
+      // it). The same call also proves the failed route leaves no partial state.
+      bool rejected = false;
+      std::string message;
+      try {
+        sdk.callFunction(
+          fixture.router, uint256_t(0), second, uint64_t(0),
+          &DEXV2Router02::swapNativeForExactTokens,
+          uint256_t(1000), uint256_t(10000), path, recipient, fixture.deadline
+        );
+      } catch (const std::exception& error) {
+        rejected = true;
+        message = error.what();
+      }
+      CAPTURE(message);
+      CHECK(rejected);
+      CHECK(message.find("INSUFFICIENT_NATIVE_VALUE") != std::string::npos);
+      CHECK(sdk.getNativeBalance(fixture.router) == uint256_t(0));
+      CHECK(sdk.callViewFunction(fixture.token, &ERC20::balanceOf, recipient)
+        == recipientBefore);
+      const auto reservesAfter = sdk.callViewFunction(
+        fixture.pair, &DEXV2Pair::getReserves
+      );
+      CHECK(std::get<0>(reservesAfter) == std::get<0>(reservesBefore));
+      CHECK(std::get<1>(reservesAfter) == std::get<1>(reservesBefore));
+    }
+
+    SECTION("token-to-native routes reject attached native value") {
+      SDKTestSuite sdk = SDKTestSuite::createNewEnvironment(
+        "testDEXV2NativeValueBudgetInbound"
+      );
+      CheckedSettlementNativeFixture fixture = deployCheckedSettlementNativeFixture(
+        sdk, "BudgetInbound", uint256_t(10000)
+      );
+      std::vector<Address> path = {fixture.token, fixture.wrapped};
+      const uint256_t lp = sdk.callViewFunction(
+        fixture.pair, &ERC20::balanceOf, fixture.owner
+      );
+      CHECK(lp == uint256_t(9000));
+      sdk.callFunction(fixture.pair, &ERC20::approve, fixture.router, lp);
+      Address recipient = checkedSettlementRecipient();
+
+      // Exact-input token->native: native value is not an input for this route,
+      // so any attached value must be rejected rather than kept by the router.
+      requireCheckedSettlementRejection([&] {
+        sdk.callFunction(
+          fixture.router, uint256_t(5000), &DEXV2Router02::swapExactTokensForNative,
+          uint256_t(1000), uint256_t(0), path, recipient, fixture.deadline
+        );
+      }, "DEXV2Router02::swapExactTokensForNative: UNEXPECTED_NATIVE_VALUE");
+      CHECK(sdk.getNativeBalance(fixture.router) == uint256_t(0));
+
+      // Exact-output token->native: same rejection.
+      requireCheckedSettlementRejection([&] {
+        sdk.callFunction(
+          fixture.router, uint256_t(5000), &DEXV2Router02::swapTokensForExactNative,
+          uint256_t(1000), uint256_t(10000), path, recipient, fixture.deadline
+        );
+      }, "DEXV2Router02::swapTokensForExactNative: UNEXPECTED_NATIVE_VALUE");
+      CHECK(sdk.getNativeBalance(fixture.router) == uint256_t(0));
+
+      // removeLiquidityNative only returns the native leg; attached value is
+      // rejected and the LP position is untouched.
+      requireCheckedSettlementRejection([&] {
+        sdk.callFunction(
+          fixture.router, uint256_t(5000), &DEXV2Router02::removeLiquidityNative,
+          fixture.token, lp, uint256_t(0), uint256_t(0), recipient,
+          fixture.deadline
+        );
+      }, "DEXV2Router02::removeLiquidityNative: UNEXPECTED_NATIVE_VALUE");
+      CHECK(sdk.getNativeBalance(fixture.router) == uint256_t(0));
+      CHECK(sdk.callViewFunction(fixture.pair, &ERC20::balanceOf, fixture.owner)
+        == lp);
+      checkCheckedSettlementReserves(
+        sdk, fixture.pair, uint256_t(10000), uint256_t(10000)
+      );
+    }
+
+    SECTION("swapExactNativeForTokens spends exactly the attached value") {
+      SDKTestSuite sdk = SDKTestSuite::createNewEnvironment(
+        "testDEXV2NativeValueBudgetExactIn"
+      );
+      CheckedSettlementNativeFixture fixture = deployCheckedSettlementNativeFixture(
+        sdk, "BudgetExactIn", uint256_t(10000)
+      );
+      Address recipient = checkedSettlementRecipient();
+      std::vector<Address> path = {fixture.wrapped, fixture.token};
+      const uint256_t tokenBefore = sdk.callViewFunction(
+        fixture.token, &ERC20::balanceOf, recipient
+      );
+      sdk.callFunction(
+        fixture.router, uint256_t(1000), &DEXV2Router02::swapExactNativeForTokens,
+        uint256_t(0), path, recipient, fixture.deadline
+      );
+      CHECK(sdk.callViewFunction(fixture.token, &ERC20::balanceOf, recipient)
+        > tokenBefore);
+      CHECK(sdk.getNativeBalance(fixture.router) == uint256_t(0));
+      CHECK(sdk.callViewFunction(fixture.wrapped, &ERC20::balanceOf, fixture.pair)
+        == uint256_t(11000));
+    }
+
+    SECTION("addLiquidityNative refunds unspent native value") {
+      SDKTestSuite sdk = SDKTestSuite::createNewEnvironment(
+        "testDEXV2NativeValueBudgetAddLiquidity"
+      );
+      CheckedSettlementNativeFixture fixture = deployCheckedSettlementNativeFixture(
+        sdk, "BudgetAddLiquidity", uint256_t(10000)
+      );
+      const uint256_t ownerTokenBefore = sdk.callViewFunction(
+        fixture.token, &ERC20::balanceOf, fixture.owner
+      );
+      const uint256_t callerBefore = sdk.getNativeBalance(fixture.owner);
+      const Hash addTx = sdk.callFunction(
+        fixture.router, uint256_t(5000), &DEXV2Router02::addLiquidityNative,
+        fixture.token, uint256_t(1000), uint256_t(0), uint256_t(0),
+        fixture.owner, fixture.deadline
+      );
+      auto txInfo = sdk.getTx(addTx);
+      auto tx = *txInfo.txBlockPtr;
+      auto txExtra = sdk.getStorage().getTxAdditionalData(addTx);
+      const uint256_t gasCost = txExtra->gasUsed * tx.getMaxFeePerGas();
+      // 1:1 reserves mean the 1000 token desired consumes exactly 1000 native,
+      // so the remaining 4000 of attached value is returned in the same call.
+      CHECK(sdk.callViewFunction(fixture.token, &ERC20::balanceOf, fixture.owner)
+        == ownerTokenBefore - uint256_t(1000));
+      CHECK(sdk.callViewFunction(fixture.wrapped, &ERC20::balanceOf, fixture.pair)
+        == uint256_t(11000));
+      CHECK(sdk.getNativeBalance(fixture.router) == uint256_t(0));
+      CHECK(sdk.getNativeBalance(fixture.owner)
+        == callerBefore - gasCost - uint256_t(1000));
     }
   }
 }
