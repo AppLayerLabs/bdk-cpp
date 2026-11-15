@@ -176,6 +176,12 @@ private:
   std::unique_ptr<VMExecutionError> deepestError_;
   bool* staticViolation_ = nullptr;
   uint64_t nativeParticipation_ = 0;
+  // The pre-bump creator nonce captured by a host-reached CREATE/CREATE2 in
+  // call(). It is consumed by the immediately following execute() so CREATE
+  // derives its address from the pre-bump nonce while the bump itself has
+  // already been applied outside the child creation checkpoint.
+  uint64_t pendingCreateNonce_ = 0;
+  bool hasPendingCreateNonce_ = false;
   bool bodyAbort_ = false;
   Bytes executeEvmcMessage(evmc_vm* vm, const evmc_host_interface* host, evmc_host_context* context, const evmc_message& msg, Gas& gas, View<Bytes> code);
   void createContractImpl(auto& msg, ExecutionContext& context, View<Address> contractAddress, evmc_vm *vm, evmc::Host& host, uint64_t depth);

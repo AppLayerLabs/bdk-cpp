@@ -9,6 +9,11 @@
 #include "contract/costs.h"
 
 #include <algorithm>
+#include <exception>
+#include <limits>
+#include <new>
+#include <string>
+#include <utility>
 
 static_assert(static_cast<int>(ExecutionContext::StorageStatus::Assigned) == EVMC_STORAGE_ASSIGNED);
 static_assert(static_cast<int>(ExecutionContext::StorageStatus::Added) == EVMC_STORAGE_ADDED);
@@ -19,6 +24,24 @@ static_assert(static_cast<int>(ExecutionContext::StorageStatus::ModifiedDeleted)
 static_assert(static_cast<int>(ExecutionContext::StorageStatus::DeletedRestored) == EVMC_STORAGE_DELETED_RESTORED);
 static_assert(static_cast<int>(ExecutionContext::StorageStatus::AddedDeleted) == EVMC_STORAGE_ADDED_DELETED);
 static_assert(static_cast<int>(ExecutionContext::StorageStatus::ModifiedRestored) == EVMC_STORAGE_MODIFIED_RESTORED);
+
+namespace {
+// A runtime validation failure is not an ordinary EVM REVERT. It crosses the
+// noexcept EVMC callback as its exact selected status so an enclosing frame
+// cannot mistake it for catchable constructor failure.
+class ContractValidationFailure final : public std::exception {
+public:
+  const char* what() const noexcept override { return "EVM contract validation failure"; }
+};
+
+// A selected-profile creation destination collision executes like an invalid
+// first initcode opcode. Keep it distinct from an ordinary constructor revert
+// so a host-reached CREATE/CREATE2 reports the exceptional EVMC status.
+class ContractCollisionFailure final : public std::exception {
+public:
+  const char* what() const noexcept override { return "EVM creation destination collides with existing state"; }
+};
+}
 
 Bytes AccountCodeIdentity::nativeCode() const {
   std::string code(nativePrefix_);
@@ -225,20 +248,77 @@ Bytes EvmContractExecutor::executeEvmcMessage(evmc_vm* vm, const evmc_host_inter
 }
 
 void EvmContractExecutor::createContractImpl(auto& msg, ExecutionContext& context, View<Address> contractAddress, evmc_vm *vm, evmc::Host& host, uint64_t depth) {
+  // Ordered creation state machine. Admission was already performed without
+  // mutation by the caller. Everything below is journaled under this child
+  // checkpoint so a failed initcode, validation or deposit restores the
+  // destination, its endowment and any code-cache entry. The creator nonce
+  // transition is intentionally outside this checkpoint: a caught child
+  // failure consumes it, while an enclosing/root failure still removes it.
+  auto checkpoint = context.checkpoint();
+
+  const uint256_t value = messageValueOrZero(msg);
+
+  // Destination preparation before initcode: journaled presence, the selected
+  // initial nonce and the empty-runtime identity. EXTCODESIZE/EXTCODEHASH of
+  // the address under construction observe an empty account from here on.
+  {
+    auto account = context.createAccount(contractAddress);
+    account.setNonce(1);
+    // A prefunded but empty destination may carry a stale empty-code pointer
+    // or hash. It is admissible, yet the constructor and snapshot loader must
+    // see one canonical empty-runtime identity until nonempty code is stored.
+    account.setCode(nullptr, Hash{});
+    account.setContractType(ContractType::NOT_A_CONTRACT);
+  }
+
+  // Complete prefund-plus-endowment: debit the creator exactly once and credit
+  // the destination before the constructor runs, so initcode observes the
+  // credited balance and the creator cannot be charged twice.
+  context.transferBalance(msg.from(), contractAddress, value);
+
   Bytes code = executeEvmcMessage(vm, &evmc::Host::get_interface(), host.to_context(),
     makeEvmcMessage(msg, depth, contractAddress), msg.gas(), msg.code());
 
-  auto account = context.createAccount(contractAddress);
+  // Activated runtime rules, enforced after initcode but before publication.
+  if (code.size() > 24576) {
+    // EIP-170 classifies an oversized returned runtime as out of gas. The
+    // exceptional abort consumes the whole remaining creation gas for both a
+    // host-reached child and a signed top-level transaction.
+    msg.gas().use(static_cast<uint256_t>(msg.gas()));
+    throw OutOfGas{};
+  }
+  if (!code.empty() && code[0] == 0xef) {
+    // EIP-3541 keeps the selected EVMC validation status for a 0xEF prefix,
+    // but its exceptional abort still consumes every remaining gas unit.
+    msg.gas().use(static_cast<uint256_t>(msg.gas()));
+    throw ContractValidationFailure{};
+  }
+
+  // Checked proportional code-deposit gas (200 per deployed byte), distinct
+  // from and in addition to the fixed host creation surcharge.
+  msg.gas().use(uint256_t(code.size()) * uint256_t(200));
+
+  // A successful constructor may return no runtime bytes. The prepared
+  // nonce-1 account is still present and keeps its endowment, but publishing
+  // an EVM type with null/empty code would fail State's snapshot loader's
+  // account sanity check. Empty code has no cache entry or executable route.
+  if (code.empty()) {
+    checkpoint.commit();
+    return;
+  }
+
   auto codeHash = Utils::sha3(code);
-  auto contract = this->context_.checkEVMContract(codeHash, code);
+  auto contract = context.checkEVMContract(codeHash, code);
   if (contract == nullptr) {
     throw DynamicException("EVMContractExecutor: failed to store contract");
   }
-  account.setNonce(1);
+  auto account = context.createAccount(contractAddress);
+  // Preparation set nonce 1 before initcode. A constructor may CREATE a
+  // child and advance this account further; publication must preserve it.
   account.setCode(contract, codeHash);
   account.setContractType(ContractType::EVM);
-  account.setBalance(account.getBalance() + msg.value());
   context.notifyNewContract(contractAddress, nullptr);
+  checkpoint.commit();
 }
 
 Bytes EvmContractExecutor::execute(EncodedCallMessage& msg) {
@@ -311,16 +391,21 @@ Address EvmContractExecutor::execute(EncodedCreateMessage& msg) {
   context_.requireMutable();
   msg.gas().use(EVM_CONTRACT_CREATION_COST);
   auto depthGuard = transactional::copy(depth_);
-  auto account = context_.getAccount(msg.from());
-  const Address contractAddress = generateContractAddress(account.getNonce(), msg.from());
+  // A host-reached internal CREATE has already advanced the creator nonce in
+  // call(); derive the address from the pre-bump nonce it recorded. A direct
+  // top-level execution owns no such transition here: State settles the
+  // transaction sender separately, so the current nonce is the pre-bump one.
+  uint64_t creatorNonce = context_.getAccount(msg.from()).getNonce();
+  if (hasPendingCreateNonce_) {
+    creatorNonce = pendingCreateNonce_;
+    hasPendingCreateNonce_ = false;
+  }
+  const Address contractAddress = generateContractAddress(creatorNonce, msg.from());
   if (context_.inspectCreationDestination(contractAddress).collision()) {
-    throw DynamicException(
-      "EvmContractExecutor::execute(EncodedCreateMessage): creation destination collides with existing state");
+    msg.gas().use(static_cast<uint256_t>(msg.gas()));
+    throw ContractCollisionFailure{};
   }
   createContractImpl(msg, context_, contractAddress, vm_, *this, ++depth_);
-  if (account.getContractType() != ContractType::NOT_A_CONTRACT) {
-    context_.createAccount(msg.from()).setNonce(account.getNonce() + 1);
-  }
   return contractAddress;
 }
 
@@ -328,10 +413,14 @@ Address EvmContractExecutor::execute(EncodedSaltCreateMessage& msg) {
   context_.requireMutable();
   msg.gas().use(EVM_CONTRACT_CREATION_COST);
   auto depthGuard = transactional::copy(depth_);
+  // CREATE2 is nonce-independent for its address but still advances the
+  // creator exactly once; call() already performed that host-reached bump.
+  // A direct top-level execution must not double State's sender settlement.
+  hasPendingCreateNonce_ = false;
   const Address contractAddress = generateContractAddress(msg.from(), msg.salt(), msg.code());
   if (context_.inspectCreationDestination(contractAddress).collision()) {
-    throw DynamicException(
-      "EvmContractExecutor::execute(EncodedSaltCreateMessage): creation destination collides with existing state");
+    msg.gas().use(static_cast<uint256_t>(msg.gas()));
+    throw ContractCollisionFailure{};
   }
   createContractImpl(msg, context_, contractAddress, vm_, *this, ++depth_);
   return contractAddress;
@@ -523,6 +612,13 @@ evmc::Result EvmContractExecutor::call(const evmc_message& msg) noexcept {
       return evmc::Result(EVMC_FAILURE);
   }
 
+  // CREATE is prohibited in a static frame before any creator-nonce attempt.
+  // This is an ordinary EVM static-mode rejection, not a native journal fault
+  // that poisons the enclosing transaction body.
+  if ((msg.kind == EVMC_CREATE || msg.kind == EVMC_CREATE2) && context_.isReadOnly()) {
+    return evmc::Result(EVMC_STATIC_MODE_VIOLATION);
+  }
+
   Gas gas(msg.gas);
   const uint256_t value = EVMCConv::evmcUint256ToUint256(msg.value);
 
@@ -534,6 +630,35 @@ evmc::Result EvmContractExecutor::call(const evmc_message& msg) noexcept {
   // This boundary is required because a host may be driven without the
   // dispatcher (direct executor use), while production frames get the same
   // ordering through the nested dispatcher checkpoint.
+  // Host-reached CREATE/CREATE2 advance the contract creator exactly once
+  // before destination admission and initcode. This transition is outside the
+  // child frame checkpoint below, so a caught child failure consumes it, but
+  // it remains inside the enclosing journal so an enclosing/root failure
+  // removes it. Direct top-level execution never enters this path and must not
+  // double State's separate sender settlement.
+  if (msg.kind == EVMC_CREATE || msg.kind == EVMC_CREATE2) {
+    try {
+      const Address creator(msg.sender);
+      const uint64_t creatorNonce = context_.getAccount(creator).getNonce();
+      // A terminal nonce cannot be advanced. Reject it before creating an
+      // absent creator account or touching the destination.
+      if (creatorNonce == std::numeric_limits<uint64_t>::max()) {
+        return evmc::Result(EVMC_FAILURE);
+      }
+      // Keep the bump outside the child frame checkpoint, but make its own
+      // account insertion and nonce journal atomic if either step throws.
+      auto nonceCheckpoint = context_.checkpoint();
+      context_.createAccount(creator).setNonce(creatorNonce + 1);
+      nonceCheckpoint.commit();
+      pendingCreateNonce_ = creatorNonce;
+      hasPendingCreateNonce_ = true;
+    } catch (...) {
+      // Journal/allocation faults are native failures. The child result cannot
+      // throw through EVMC, but its enclosing body must not catch and commit.
+      latchBodyAbort();
+      return evmc::Result(EVMC_FAILURE);
+    }
+  }
   auto checkpoint = context_.checkpoint();
   // The account whose code this EVMC frame dispatches to. CALL/STATICCALL run
   // the recipient's code; DELEGATECALL/CALLCODE run codeAddress(). CREATE and
@@ -562,6 +687,17 @@ evmc::Result EvmContractExecutor::call(const evmc_message& msg) noexcept {
       } catch (const OutOfGas&) {
         // TODO: ExecutionReverted exception is important
         return evmc::Result(EVMC_OUT_OF_GAS);
+      } catch (const ContractValidationFailure&) {
+        return evmc::Result(EVMC_CONTRACT_VALIDATION_FAILURE);
+      } catch (const ContractCollisionFailure&) {
+        return evmc::Result(EVMC_INVALID_INSTRUCTION);
+      } catch (const std::bad_alloc&) {
+        // Allocation and journal failures are host faults, including during
+        // destination preparation. They cannot become a catchable EVM REVERT
+        // with remaining gas or let an enclosing body commit after the child
+        // checkpoint has rolled back.
+        latchBodyAbort();
+        return evmc::Result(EVMC_FAILURE);
       } catch (const VMExecutionError& err) {
         if (!deepestError_) {
           // Make sure that if C++ throws VMExecutionError, we store it so if there is another EVM on top of this call
@@ -625,10 +761,21 @@ evmc::Result EvmContractExecutor::call(const evmc_message& msg) noexcept {
   } else {
     checkpoint.revert();
   }
+  // The pre-bump address hint belongs to this one host callback. In
+  // particular, the fixed creation surcharge can run out of gas before
+  // execute() consumes it; a later direct top-level creation must not reuse it.
+  if (msg.kind == EVMC_CREATE || msg.kind == EVMC_CREATE2) {
+    hasPendingCreateNonce_ = false;
+  }
   return result;
   } catch (...) {
     // This EVMC callback is noexcept, including message construction and
-    // failure encoding paths. A failure status lets the VM unwind its frame.
+    // failure encoding paths. An unexpected native fault must poison the
+    // enclosing body, and no address hint may leak into a later creation.
+    if (msg.kind == EVMC_CREATE || msg.kind == EVMC_CREATE2) {
+      hasPendingCreateNonce_ = false;
+    }
+    latchBodyAbort();
     return evmc::Result(EVMC_FAILURE);
   }
 }

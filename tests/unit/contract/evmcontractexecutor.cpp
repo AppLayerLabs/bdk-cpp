@@ -10,6 +10,7 @@ See the LICENSE.txt file in the project root for more information.
 #include "evmone/evmone.h"
 
 #include "contract/evmcontractexecutor.h"
+#include "contract/common.h"
 #include "contract/precompiledcontractexecutor.h"
 
 #include "bytes/random.h"
@@ -2682,3 +2683,141 @@ TEST_CASE("EVM SSTORE mutable simulation discards canonical, journal and origina
 
 
 
+
+namespace TCreationBoundaryEdge {
+  const Address creator = bytes::hex("0x6b00000000000000000000000000000000000001");
+  const Hash salt(uint256_t(17));
+  // MSTORE8 touches one memory word in both programs. Only RETURN's length
+  // differs, so the one-byte program owes exactly 200 extra deposit gas.
+  const Bytes oneByteInit{0x60, 0xfe, 0x60, 0x00, 0x53, 0x60, 0x01, 0x60, 0x00, 0xf3};
+
+  evmc_message create2(const Bytes& initcode, int64_t gas, uint256_t value = 0) {
+    evmc_message msg{};
+    msg.kind = EVMC_CREATE2;
+    msg.gas = gas;
+    msg.sender = bytes::cast<evmc_address>(creator);
+    msg.create2_salt = bytes::cast<evmc_bytes32>(salt);
+    msg.input_data = initcode.data();
+    msg.input_size = initcode.size();
+    msg.value = EVMCConv::uint256ToEvmcUint256(value);
+    return msg;
+  }
+}
+
+TEST_CASE("CREATE2 deposit gas boundary rolls back a prefunded empty-code destination",
+          "[unit][contract][evm-creation-edge]") {
+  using namespace TCreationBoundaryEdge;
+  Bytes emptyInit = oneByteInit;
+  emptyInit[6] = 0x00;
+  MockedEnvironment reference;
+  reference.accounts.emplace(creator, Account(100, 4));
+  auto referenceMsg = create2(emptyInit, 1'000'000);
+  const auto referenceResult = reference.executor.call(referenceMsg);
+  REQUIRE(referenceResult.status_code == EVMC_SUCCESS);
+  const int64_t emptyCost = 1'000'000 - referenceResult.gas_left;
+  REQUIRE(emptyCost >= 100'000);
+  REQUIRE(referenceResult.gas_left > 0);
+
+  const Address destination = generateContractAddress(creator, salt, oneByteInit);
+  MockedEnvironment insufficient;
+  insufficient.accounts.emplace(creator, Account(100, 4));
+  insufficient.accounts.emplace(destination, Account(7, 0));
+  auto staleCode = std::make_shared<Bytes>();
+  const Hash staleHash(uint256_t(9));
+  insufficient.accounts.at(destination)->code = staleCode;
+  insufficient.accounts.at(destination)->codeHash = staleHash;
+  auto enclosing = insufficient.context.checkpoint();
+  auto tooLittle = create2(oneByteInit, emptyCost + 199, 11);
+  const auto failed = insufficient.executor.call(tooLittle);
+  CHECK(failed.status_code == EVMC_OUT_OF_GAS);
+  CHECK(failed.gas_left == 0);
+  CHECK(failed.output_size == 0);
+  CHECK(Address(failed.create_address) == Address{});
+  CHECK_FALSE(insufficient.executor.hasBodyAbort());
+  CHECK(insufficient.accounts.at(creator)->nonce == 5);
+  CHECK(insufficient.accounts.at(creator)->balance == uint256_t(100));
+  CHECK(insufficient.accounts.at(destination)->nonce == 0);
+  CHECK(insufficient.accounts.at(destination)->balance == uint256_t(7));
+  CHECK(insufficient.accounts.at(destination)->code == staleCode);
+  CHECK(insufficient.accounts.at(destination)->codeHash == staleHash);
+  CHECK(insufficient.accounts.at(destination)->contractType == ContractType::NOT_A_CONTRACT);
+  CHECK(insufficient.accounts.size() == 2);
+  CHECK(insufficient.evmContracts.empty());
+  CHECK(insufficient.storage.empty());
+  CHECK(insufficient.context.getEvents().empty());
+  enclosing.revert();
+  CHECK(insufficient.accounts.at(creator)->nonce == 4);
+
+  MockedEnvironment exact;
+  exact.accounts.emplace(creator, Account(100, 4));
+  exact.accounts.emplace(destination, Account(7, 0));
+  auto justEnough = create2(oneByteInit, emptyCost + 200, 11);
+  const auto succeeded = exact.executor.call(justEnough);
+  REQUIRE(succeeded.status_code == EVMC_SUCCESS);
+  CHECK(succeeded.gas_left == 0);
+  CHECK(exact.accounts.at(creator)->nonce == 5);
+  CHECK(exact.accounts.at(creator)->balance == uint256_t(89));
+  CHECK(exact.accounts.at(destination)->nonce == 1);
+  CHECK(exact.accounts.at(destination)->balance == uint256_t(18));
+  REQUIRE(exact.accounts.at(destination)->code != nullptr);
+  CHECK(*exact.accounts.at(destination)->code == Bytes{0xfe});
+}
+
+TEST_CASE("CREATE2 collision admission precedes initcode and endowment at distant storage and replay",
+          "[unit][contract][evm-creation-edge]") {
+  using namespace TCreationBoundaryEdge;
+  const Address destination = generateContractAddress(creator, salt, oneByteInit);
+
+  SECTION("nonzero storage at slot 256 collides without changing an eligible prefund") {
+    MockedEnvironment env;
+    env.accounts.emplace(creator, Account(100, 4));
+    env.accounts.emplace(destination, Account(7, 0));
+    const StorageKey key{destination, Hash(uint256_t(256))};
+    env.storage.emplace(key, Hash(uint256_t(33)));
+    auto msg = create2(oneByteInit, 1'000'000, 11);
+    const auto result = env.executor.call(msg);
+    CHECK(result.status_code == EVMC_INVALID_INSTRUCTION);
+    CHECK(result.gas_left == 0);
+    CHECK(result.output_size == 0);
+    CHECK(Address(result.create_address) == Address{});
+    CHECK_FALSE(env.executor.hasBodyAbort());
+    CHECK(env.accounts.at(creator)->nonce == 5);
+    CHECK(env.accounts.at(creator)->balance == uint256_t(100));
+    CHECK(env.accounts.at(destination)->nonce == 0);
+    CHECK(env.accounts.at(destination)->balance == uint256_t(7));
+    CHECK(env.accounts.at(destination)->code == nullptr);
+    CHECK(env.accounts.size() == 2);
+    REQUIRE(env.storage.size() == 1);
+    CHECK(env.storage.at(key) == Hash(uint256_t(33)));
+    CHECK(env.evmContracts.empty());
+    CHECK(env.context.getEvents().empty());
+  }
+
+  SECTION("identical second CREATE2 collides after a successful empty-runtime creation") {
+    MockedEnvironment env;
+    env.accounts.emplace(creator, Account(100, 4));
+    Bytes emptyInit = oneByteInit;
+    emptyInit[6] = 0x00;
+    const Address emptyDestination = generateContractAddress(creator, salt, emptyInit);
+    auto first = create2(emptyInit, 1'000'000, 11);
+    REQUIRE(env.executor.call(first).status_code == EVMC_SUCCESS);
+    REQUIRE(env.accounts.contains(emptyDestination));
+    CHECK(env.accounts.at(emptyDestination)->nonce == 1);
+    CHECK(env.accounts.at(emptyDestination)->code == nullptr);
+    auto second = create2(emptyInit, 1'000'000, 13);
+    const auto result = env.executor.call(second);
+    CHECK(result.status_code == EVMC_INVALID_INSTRUCTION);
+    CHECK(result.gas_left == 0);
+    CHECK(result.output_size == 0);
+    CHECK(Address(result.create_address) == Address{});
+    CHECK_FALSE(env.executor.hasBodyAbort());
+    CHECK(env.accounts.at(creator)->nonce == 6);
+    CHECK(env.accounts.at(creator)->balance == uint256_t(89));
+    CHECK(env.accounts.at(emptyDestination)->nonce == 1);
+    CHECK(env.accounts.at(emptyDestination)->balance == uint256_t(11));
+    CHECK(env.accounts.at(emptyDestination)->code == nullptr);
+    CHECK(env.accounts.size() == 2);
+    CHECK(env.evmContracts.empty());
+    CHECK(env.storage.empty());
+  }
+}
