@@ -3874,4 +3874,135 @@ TEST_CASE("ABI empty dynamic payloads emit minimal tails and event preimages",
   }
 }
 
+// Vector tail inside the head: literal-wire oracle for dynamic vector element
+// offsets. The frames below are hand-assembled words, not encoder output. Each
+// offset is relative to the element frame after the vector length word, so a
+// tail that lands inside the arrayLength*32 element head reinterprets a head
+// word as a payload length. The unpatched decoder accepts that reinterpretation
+// (the malformed sections fail behaviorally against it); the current decoder
+// must reject every such tail before decoding or copying any element.
+TEST_CASE("ABI vector dynamic element offsets cannot point inside the element head",
+          "[abi-vector-tail-in-head]") {
+  const auto word = [](uint64_t value) {
+    Bytes out(32);
+    for (size_t i = 0; i < 8; ++i) out[31 - i] = static_cast<uint8_t>(value >> (8 * i));
+    return out;
+  };
+  const auto payloadWord = [](std::initializer_list<uint8_t> payload) {
+    Bytes out(32);
+    size_t i = 0;
+    for (const uint8_t value : payload) out[i++] = value;
+    return out;
+  };
+  const auto concat = [](std::initializer_list<Bytes> parts) {
+    Bytes out;
+    for (const Bytes& part : parts) out.insert(out.end(), part.begin(), part.end());
+    return out;
+  };
+  using BytesVector = std::vector<Bytes>;
+
+  SECTION("literal head-tail overlap frame is rejected") {
+    const Bytes malformed =
+      concat({word(0x20), word(2), word(0x20), word(0x40), word(0x20), word(0)});
+    // Unpatched: the first offset 32 lands on its own head word and is read as
+    // a 32-byte payload length, so this decodes instead of throwing.
+    REQUIRE_THROWS_AS((ABI::Decoder::decodeData<BytesVector>(malformed)), std::length_error);
+  }
+
+  SECTION("second offset inside the head is rejected before any element") {
+    const Bytes malformed =
+      concat({word(0x20), word(2), word(0x40), word(0x20), word(0x20), word(0)});
+    REQUIRE_THROWS_AS((ABI::Decoder::decodeData<BytesVector>(malformed)), std::length_error);
+  }
+
+  SECTION("unaligned tail beyond the head is rejected") {
+    const Bytes malformed =
+      concat({word(0x20), word(2), word(0x50), word(0x60), word(0), word(0)});
+    REQUIRE_THROWS_AS((ABI::Decoder::decodeData<BytesVector>(malformed)), std::length_error);
+  }
+
+  SECTION("tail at the end of the element frame is rejected") {
+    const Bytes malformed = concat({word(0x20), word(1), word(0x80), word(0)});
+    REQUIRE_THROWS_AS((ABI::Decoder::decodeData<BytesVector>(malformed)), std::length_error);
+  }
+
+  SECTION("truncated head-tail frame is rejected") {
+    Bytes malformed =
+      concat({word(0x20), word(2), word(0x20), word(0x40), word(0x20), word(0)});
+    malformed.resize(5 * 32);
+    REQUIRE_THROWS_AS((ABI::Decoder::decodeData<BytesVector>(malformed)), std::length_error);
+  }
+
+  SECTION("full-width tail words are rejected") {
+    Bytes malformed =
+      concat({word(0x20), word(2), word(0x40), word(0x40), word(0x20), word(0)});
+    malformed[2 * 32 + 23] = 1; // Add 2^64 without changing the low 64 bits.
+    REQUIRE_THROWS_AS((ABI::Decoder::decodeData<BytesVector>(malformed)), std::length_error);
+  }
+
+  SECTION("literal alias control decodes two zero-filled payloads") {
+    const Bytes alias =
+      concat({word(0x20), word(2), word(0x40), word(0x40), word(0x20), word(0)});
+    const BytesVector decoded = std::get<0>(ABI::Decoder::decodeData<BytesVector>(alias));
+    REQUIRE(decoded.size() == 2);
+    REQUIRE(decoded[0] == Bytes(32, 0x00));
+    REQUIRE(decoded[1] == Bytes(32, 0x00));
+    REQUIRE(decoded[0] == decoded[1]);
+  }
+
+  SECTION("empty and single-element boundaries keep decoding") {
+    const Bytes empty = concat({word(0x20), word(0)});
+    REQUIRE(std::get<0>(ABI::Decoder::decodeData<BytesVector>(empty)).empty());
+
+    const Bytes one = concat({word(0x20), word(1), word(0x20), word(0)});
+    const BytesVector oneDecoded = std::get<0>(ABI::Decoder::decodeData<BytesVector>(one));
+    REQUIRE(oneDecoded == BytesVector{Bytes{}});
+  }
+
+  SECTION("distinct permuted tails decode independently") {
+    const BytesVector expected{Bytes{0x42, 0x43}, Bytes{0x41}};
+    // Encoder control: the canonical head for this value is [0x40, 0x80]
+    // relative to the element frame, so 0x40 and 0x80 are the only valid
+    // element offsets. The frame below swaps those two head words, which must
+    // make each element read from its own offset word instead of word 0.
+    const Bytes canonical = concat({word(0x20), word(2), word(0x40), word(0x80),
+      word(2), payloadWord({0x42, 0x43}), word(1), payloadWord({0x41})});
+    REQUIRE(ABI::Encoder::encodeData(expected) == canonical);
+    const Bytes distinct = concat({word(0x20), word(2), word(0x80), word(0x40),
+      word(1), payloadWord({0x41}), word(2), payloadWord({0x42, 0x43})});
+    const BytesVector decoded = std::get<0>(ABI::Decoder::decodeData<BytesVector>(distinct));
+    REQUIRE(decoded == expected);
+  }
+
+  SECTION("bounded shared tail remains valid") {
+    const Bytes shared = concat({word(0x20), word(2), word(0x40), word(0x40),
+      word(1), payloadWord({0x41})});
+    REQUIRE(std::get<0>(ABI::Decoder::decodeData<BytesVector>(shared)) ==
+      BytesVector{Bytes{0x41}, Bytes{0x41}});
+  }
+
+  SECTION("encoder wire and decode round trip are unchanged") {
+    const BytesVector input{Bytes{0x41}, Bytes{0x42}};
+    const Bytes expected = concat({word(0x20), word(2), word(0x40), word(0x80),
+      word(1), payloadWord({0x41}), word(1), payloadWord({0x42})});
+    REQUIRE(ABI::Encoder::encodeData(input) == expected);
+    REQUIRE(std::get<0>(ABI::Decoder::decodeData<BytesVector>(expected)) == input);
+  }
+
+  SECTION("nested vector of vectors keeps a valid literal counterpart") {
+    using Nested = std::vector<BytesVector>;
+    const Bytes valid = concat({word(0x20), word(1), word(0x20), word(2),
+      word(0x40), word(0x40), word(1), payloadWord({0x41})});
+    const Nested decoded = std::get<0>(ABI::Decoder::decodeData<Nested>(valid));
+    REQUIRE(decoded == Nested{BytesVector{Bytes{0x41}, Bytes{0x41}}});
+  }
+
+  SECTION("nested inner head-tail overlap is rejected") {
+    using Nested = std::vector<BytesVector>;
+    const Bytes malformed = concat({word(0x20), word(1), word(0x20), word(2),
+      word(0x20), word(0x40), word(0x20), word(0)});
+    REQUIRE_THROWS_AS((ABI::Decoder::decodeData<Nested>(malformed)), std::length_error);
+  }
+}
+
 } // namespace TABI

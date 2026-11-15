@@ -1377,6 +1377,18 @@ namespace ABI {
       uint64_t newIndex = 0;
       auto view = bytes.subspan(elementBase);
       requireRange(view, 0, checkedProduct(arrayLength, minimumHeadBytes<ElementType>()));
+      if constexpr (isDynamic<ElementType>()) {
+        // Each dynamic element head word is an offset into this vector's element
+        // frame. Reject offsets that are unaligned or that point inside the
+        // complete element head before decoding or copying any element.
+        const size_t offsetHead = checkedProduct(arrayLength, 32);
+        for (size_t i = 0; i < arrayLength; ++i) {
+          const size_t tail = readSizeWord(view, checkedProduct(i, 32), context);
+          if (tail % 32 != 0 || tail < offsetHead)
+            throw std::length_error("ABI vector element offset overlaps head or is unaligned");
+          requireRange(view, tail, 32);
+        }
+      }
       // Check the lower bound on work before constructing even an empty element.
       context.checkVisits(arrayLength);
       DecodeContext::requireCharge(context.work, arrayLength, context.workLimit);
