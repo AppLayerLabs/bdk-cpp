@@ -120,6 +120,10 @@ namespace ContractFactory {
                                                          const uint64_t& chainId,
                                                          ContractHost* host) {
       host->context().requireMutable();
+      if (host->context().inspectCreationDestination(derivedAddress).collision()) {
+        throw DynamicException(
+          "ContractFactory::createNewContract(): creation destination collides with existing state");
+      }
       using ConstructorArguments = typename TContract::ConstructorArguments;
       auto decodedData = setupNewContractArgs<TContract>(callInfo);
       if (!ContractReflectionInterface::isContractFunctionsRegistered<TContract>()) {

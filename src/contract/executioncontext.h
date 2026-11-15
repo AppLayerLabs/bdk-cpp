@@ -217,6 +217,24 @@ public:
 
   void addContract(View<Address> address, std::unique_ptr<BaseContract> contract);
 
+  // A read-only admission view. Account membership and balance are reported
+  // independently of occupancy: a prefunded empty destination is creatable.
+  struct CreationDestinationFacts {
+    bool present = false;
+    uint64_t nonce = 0;
+    bool codePresent = false;
+    ContractType contractType = ContractType::NOT_A_CONTRACT;
+    bool nativeObjectPresent = false;
+    bool storageOccupied = false;
+
+    bool collision() const {
+      return nonce != 0 || codePresent || contractType == ContractType::CPP ||
+             nativeObjectPresent || storageOccupied;
+    }
+  };
+
+  CreationDestinationFacts inspectCreationDestination(View<Address> accountAddress) const;
+
   void notifyNewContract(View<Address> address, BaseContract* contract);
 
   void transferBalance(View<Address> fromAddress, View<Address> toAddress, const uint256_t& amount);

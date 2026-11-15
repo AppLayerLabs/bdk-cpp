@@ -108,6 +108,32 @@ bool ExecutionContext::accountExists(View<Address> accountAddress) const {
   return accounts_.contains(accountAddress);
 }
 
+ExecutionContext::CreationDestinationFacts ExecutionContext::inspectCreationDestination(
+    View<Address> accountAddress) const {
+  CreationDestinationFacts facts;
+  const auto account = accounts_.find(accountAddress);
+  if (account != accounts_.end()) {
+    const Account& current = *account->second;
+    facts.present = true;
+    facts.nonce = current.nonce;
+    facts.codePresent = current.code != nullptr && !current.code->empty();
+    facts.contractType = current.contractType;
+  }
+  facts.nativeObjectPresent = contracts_.contains(accountAddress);
+
+  // State loads the complete persistent VM map from the snapshot, and frame
+  // writes/undo update this same map. Inspect actual full-width keys and
+  // current values; zero-valued rows and other accounts do not collide.
+  const Address address(accountAddress);
+  for (const auto& [key, value] : storage_) {
+    if (key.first == address && value != Hash{}) {
+      facts.storageOccupied = true;
+      break;
+    }
+  }
+  return facts;
+}
+
 void ExecutionContext::registerDestruction(View<Address> accountAddress) {
   requireMutable();
   const Address address(accountAddress);

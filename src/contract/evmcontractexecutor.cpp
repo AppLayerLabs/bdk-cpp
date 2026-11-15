@@ -313,6 +313,10 @@ Address EvmContractExecutor::execute(EncodedCreateMessage& msg) {
   auto depthGuard = transactional::copy(depth_);
   auto account = context_.getAccount(msg.from());
   const Address contractAddress = generateContractAddress(account.getNonce(), msg.from());
+  if (context_.inspectCreationDestination(contractAddress).collision()) {
+    throw DynamicException(
+      "EvmContractExecutor::execute(EncodedCreateMessage): creation destination collides with existing state");
+  }
   createContractImpl(msg, context_, contractAddress, vm_, *this, ++depth_);
   if (account.getContractType() != ContractType::NOT_A_CONTRACT) {
     context_.createAccount(msg.from()).setNonce(account.getNonce() + 1);
@@ -325,6 +329,10 @@ Address EvmContractExecutor::execute(EncodedSaltCreateMessage& msg) {
   msg.gas().use(EVM_CONTRACT_CREATION_COST);
   auto depthGuard = transactional::copy(depth_);
   const Address contractAddress = generateContractAddress(msg.from(), msg.salt(), msg.code());
+  if (context_.inspectCreationDestination(contractAddress).collision()) {
+    throw DynamicException(
+      "EvmContractExecutor::execute(EncodedSaltCreateMessage): creation destination collides with existing state");
+  }
   createContractImpl(msg, context_, contractAddress, vm_, *this, ++depth_);
   return contractAddress;
 }
