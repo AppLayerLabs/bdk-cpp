@@ -1063,6 +1063,53 @@ TEST_CASE("Restored sparse storage rejects a signed creation without prewarming"
   CHECK(apply(clearReload.state(), creatorKey, creator, std::nullopt, initcode, 0, 13));
   const auto evmAddresses = clearReload.state().getEvmContracts();
   CHECK(std::find(evmAddresses.begin(), evmAddresses.end(), destination) != evmAddresses.end());
+
+  // The manager is a native call recipient. Its dispatcher moves msg.value
+  // before ContractFactory checks the derived address, so a collision must
+  // undo that provisional transfer while retaining only the included fee.
+  const std::string nativeReloadRoot =
+    SDKTestSuite::createTestDumpPath("createExactStorageNativeValueReload");
+  Blockchain nativeReload(SDKTestSuite::getOptionsForTest(nativeReloadRoot), nativeReloadRoot);
+  nativeReload.state().loadSnapshot(snapshot, false);
+  const Address manager = ProtocolContractAddresses.at("ContractManager");
+  const uint256_t nativeCreatorBalanceBefore = nativeReload.state().getNativeBalance(creator);
+  const uint256_t managerBalanceBefore = nativeReload.state().getNativeBalance(manager);
+  const uint256_t destinationBalanceBefore = nativeReload.state().getNativeBalance(destination);
+  const uint64_t nativeCreatorNonceBefore = nativeReload.state().getNativeNonce(creator);
+  const unsigned constructorCountBefore = StorageSeedProbe::constructionCount;
+  REQUIRE(nativeCreatorNonceBefore == 0);
+  REQUIRE(destinationBalanceBefore == 0);
+  const auto snapshotAccounts = DB(snapshot).getBatch(DBPrefix::nativeAccounts);
+  REQUIRE(std::none_of(snapshotAccounts.begin(), snapshotAccounts.end(), [&](const DBEntry& row) {
+    return row.key == Utils::makeBytes(destination);
+  }));
+  const std::string nativeCreateSignature = "createNew" +
+    Utils::getRealTypeName<StorageSeedProbe>() + "Contract()";
+  const Hash nativeCreateHash = Utils::sha3(Utils::create_view_span(nativeCreateSignature));
+  const Bytes nativeCreateInput(nativeCreateHash.begin(), nativeCreateHash.begin() + 4);
+  CHECK_FALSE(apply(nativeReload.state(), creatorKey, creator, manager,
+    nativeCreateInput, 0, 12, 17));
+  CHECK(nativeReload.state().getNativeNonce(creator) == nativeCreatorNonceBefore + 1);
+  CHECK(lastGasUsed > 0);
+  CHECK(nativeReload.state().getNativeBalance(creator) + uint256_t(lastGasUsed) ==
+    nativeCreatorBalanceBefore);
+  CHECK(nativeReload.state().getNativeBalance(manager) == managerBalanceBefore);
+  CHECK(nativeReload.state().getNativeBalance(destination) == destinationBalanceBefore);
+  CHECK(StorageSeedProbe::constructionCount == constructorCountBefore);
+  const auto nativeAfterContracts = nativeReload.state().getCppContracts();
+  CHECK(std::none_of(nativeAfterContracts.begin(), nativeAfterContracts.end(),
+    [&](const auto& entry) { return entry.second == destination; }));
+  const std::string nativeAfter = nativeReloadRoot + "/after";
+  nativeReload.state().saveSnapshot(nativeAfter);
+  const auto nativeAfterAccounts = DB(nativeAfter).getBatch(DBPrefix::nativeAccounts);
+  CHECK(std::none_of(nativeAfterAccounts.begin(), nativeAfterAccounts.end(), [&](const DBEntry& row) {
+    return row.key == Utils::makeBytes(destination);
+  }));
+  const auto nativeAfterWords = DB(nativeAfter).getBatch(DBPrefix::vmStorage);
+  CHECK(std::any_of(nativeAfterWords.begin(), nativeAfterWords.end(), [&](const DBEntry& row) {
+    return row.key == Utils::makeBytes(bytes::join(destination, slot)) &&
+           row.value == Utils::makeBytes(value);
+  }));
 }
 
 TEST_CASE("Actual CREATE rejects every occupied destination combination before value publication",
