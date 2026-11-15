@@ -223,6 +223,50 @@ void seedAccounts(
 
 } // namespace
 
+TEST_CASE("Certified two-account signed nonce snapshot reloads and rejects row tampering atomically",
+          "[signed-outer-nonce-u64-max-two-row-edge]") {
+  const std::string path = SDKTestSuite::createTestDumpPath("nonceTwoRowEdge");
+  const Options options = SDKTestSuite::getOptionsForTest(path);
+  Blockchain blockchain(options, path);
+  State& state = blockchain.state();
+  const TestSigner terminal = accountFor(17);
+  const TestSigner control = accountFor(18);
+  const uint256_t terminalBalance = fundedBalance() + 100;
+  const uint256_t controlBalance = fundedBalance() + 200;
+  seedAccounts(state, path + "/genesis", {
+    {terminal.address, terminalBalance, kUint64Max},
+    {control.address, controlBalance, kUint64Max - 1},
+  });
+
+  const std::string certifiedPath = path + "/certified";
+  state.saveSnapshot(certifiedPath);
+  state.setBalance(terminal.address, terminalBalance + 1);
+  state.loadSnapshot(certifiedPath, false);
+  REQUIRE(state.getNativeNonce(terminal.address) == kUint64Max);
+  REQUIRE(state.getNativeBalance(terminal.address) == terminalBalance);
+  REQUIRE(state.getNativeNonce(control.address) == kUint64Max - 1);
+  REQUIRE(state.getNativeBalance(control.address) == controlBalance);
+
+  // A failed reload must preserve a live state distinct from the saved image.
+  state.setBalance(control.address, controlBalance + 1);
+  {
+    DB db(certifiedPath);
+    DBBatch tamper;
+    tamper.push_back(terminal.address,
+                     Account(terminalBalance, kUint64Max - 1).serialize(),
+                     DBPrefix::nativeAccounts);
+    db.putBatch(tamper);
+  }
+  REQUIRE_THROWS_WITH(state.loadSnapshot(certifiedPath, false),
+                      "Refusing to certify snapshot; logical row digest mismatch.");
+  REQUIRE(state.getHeight() == 9);
+  REQUIRE(state.getTimeMicros() == 1'700'000'000'000'000ULL);
+  REQUIRE(state.getNativeNonce(terminal.address) == kUint64Max);
+  REQUIRE(state.getNativeBalance(terminal.address) == terminalBalance);
+  REQUIRE(state.getNativeNonce(control.address) == kUint64Max - 1);
+  REQUIRE(state.getNativeBalance(control.address) == controlBalance + 1);
+}
+
 TEST_CASE("Certified signed nonce snapshot rejects a tampered account row",
           "[signed-outer-nonce-u64-max-snapshot-integrity]") {
   const std::string path = SDKTestSuite::createTestDumpPath("nonceCertifiedRowTamper");
