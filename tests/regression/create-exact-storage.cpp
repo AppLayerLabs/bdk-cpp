@@ -304,7 +304,9 @@ TEST_CASE("Restored sparse storage rejects a signed creation without prewarming"
     std::vector<CometValidatorUpdate> validatorUpdates;
     state.processBlock(block, succeeded, gasUsed, validatorUpdates);
     REQUIRE(succeeded.size() == 1);
-    return succeeded.front();
+    // vector<bool>::front() returns a proxy tied to the local vector.
+    // Materialize the receipt before the vector is destroyed.
+    return bool(succeeded.front());
   };
 
   {
