@@ -4200,4 +4200,72 @@ TEST_CASE("Legacy std::array empty dynamic padding follows the historical wire",
   }
 }
 
+TEST_CASE("Literal legacy array nested and cursor cases",
+          "[unit][contract][abi-legacy-array-padding-edge]") {
+  const auto word = [](uint64_t value) {
+    Bytes out(32, 0);
+    for (size_t i = 0; i < 8; ++i) out[31 - i] = static_cast<uint8_t>(value >> (8 * i));
+    return out;
+  };
+  const auto data = [](uint8_t value) {
+    Bytes out(32, 0);
+    out[0] = value;
+    return out;
+  };
+  const auto frame = [](std::initializer_list<Bytes> parts) {
+    Bytes out;
+    for (const Bytes& part : parts) out.insert(out.end(), part.begin(), part.end());
+    return out;
+  };
+
+  SECTION("Bytes last empty emits historical padding and decodes") {
+    const std::array<Bytes, 2> value{Bytes{0x42}, Bytes{}};
+    const Bytes expected = frame({word(2), word(0x40), word(0x80),
+                                  word(1), data(0x42), word(0), word(0)});
+    REQUIRE(ABI::Encoder::encodeData(value) == expected);
+    REQUIRE(std::get<0>(ABI::Decoder::decodeData<std::array<Bytes, 2>>(expected)) == value);
+  }
+
+  SECTION("legacy array inside tuple keeps padded tail before scalar sibling") {
+    using Inner = std::tuple<std::array<std::string, 1>, uint256_t>;
+    const Inner value{std::array<std::string, 1>{std::string{}}, uint256_t(7)};
+    // The historical std::array trait leaves the tuple inline. Its count,
+    // element offset, empty length and padded data word precede scalar seven.
+    const Bytes expected = frame({word(1), word(0x20), word(0), word(0), word(7)});
+    REQUIRE(ABI::Encoder::encodeData(value) == expected);
+    REQUIRE(std::get<0>(ABI::Decoder::decodeData<Inner>(expected)) == value);
+    const Bytes minimal = frame({word(1), word(0x20), word(0), word(7)});
+    REQUIRE(ABI::Encoder::encodeData(value) != minimal);
+  }
+
+  SECTION("nonzero candidate padding cannot consume one scalar and expose another") {
+    using Strings = std::array<std::string, 2>;
+    // Six-word minimal array: count, two offsets, A length/data, empty
+    // length. Two trailing scalar words make the byte count look sufficient
+    // for a historical empty data word followed by a sibling scalar.
+    // The first trailing seven is not zero padding and must be rejected.
+    const Bytes malformed = frame({word(2), word(0x40), word(0x80),
+                                   word(1), data(0x41), word(0), word(7), word(7)});
+    REQUIRE_THROWS((ABI::Decoder::decodeData<Strings, uint256_t>(malformed)));
+  }
+
+  SECTION("array of pairs preserves second pair position after empty padding") {
+    using Pair = std::pair<uint256_t, std::string>;
+    const std::array<Pair, 2> value{Pair{uint256_t(7), std::string{}},
+                                    Pair{uint256_t(8), std::string{"B"}}};
+    // Legacy pair bodies are inline inside the array. Each pair has two
+    // local head words; the first empty tail includes its historical zero
+    // data word before the second pair begins.
+    const Bytes expected = frame({word(2), word(7), word(0x40), word(0), word(0),
+                                  word(8), word(0x40), word(1), data(0x42)});
+    REQUIRE(ABI::Encoder::encodeData(value) == expected);
+  }
+
+  SECTION("ordinary dynamic vector remains minimal outside legacy array") {
+    const std::vector<std::string> ordinary{std::string{}};
+    const Bytes expected = frame({word(0x20), word(1), word(0x20), word(0)});
+    REQUIRE(ABI::Encoder::encodeData(ordinary) == expected);
+  }
+}
+
 } // namespace TABI

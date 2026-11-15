@@ -342,5 +342,40 @@ namespace TEvent {
       REQUIRE(event.getData() == concat({word(0x20), paddedTail(text)}));
     }
   }
+  TEST_CASE("Legacy indexed array hashes historical element preimage",
+            "[unit][contract][abi-legacy-array-padding-edge]") {
+    const auto word = [](uint64_t value) {
+      Bytes out(32, 0);
+      for (size_t i = 0; i < 8; ++i) out[31 - i] = static_cast<uint8_t>(value >> (8 * i));
+      return out;
+    };
+    const auto frame = [](std::initializer_list<Bytes> parts) {
+      Bytes out;
+      for (const Bytes& part : parts) out.insert(out.end(), part.begin(), part.end());
+      return out;
+    };
+    using Array = std::array<std::string, 2>;
+    const Array value{"A", ""};
+    Bytes letter(32, 0);
+    letter[0] = 0x41;
+    const Bytes preimage = frame({letter, word(0)});
+    const Hash expectedTopic = Utils::sha3(preimage);
+    REQUIRE(ABI::EventEncoder::TypeEncoder<Array>::encode(value) == preimage);
+    REQUIRE(ABI::EventEncoder::encodeTopicSignature(value) == expectedTopic);
+
+    const uint256_t scalar(7);
+    const Event indexed("Legacy", 0, Hash{}, 0, Hash{}, 0, Address{},
+                        std::make_tuple(EventParam<Array, true>(value),
+                                        EventParam<uint256_t, false>(scalar)), false);
+    REQUIRE(indexed.getTopics().size() == 2);
+    REQUIRE(indexed.getTopics()[1] == expectedTopic);
+    REQUIRE(indexed.getData() == word(7));
+
+    const Event nonindexed("Legacy", 0, Hash{}, 0, Hash{}, 0, Address{},
+                           std::make_tuple(EventParam<Array, false>(value)), false);
+    REQUIRE(nonindexed.getData() ==
+            frame({word(2), word(0x40), word(0x80),
+                   word(1), letter, word(0), word(0)}));
+  }
 }
 

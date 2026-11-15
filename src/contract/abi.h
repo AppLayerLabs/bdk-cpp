@@ -1039,6 +1039,7 @@ namespace ABI {
       size_t work = 0;
       size_t depth = 0;
       size_t peakDepth = 0;
+      size_t legacyArrayDepth = 0;
       size_t visitLimit;
       size_t byteLimit;
       size_t workLimit;
@@ -1101,6 +1102,18 @@ namespace ABI {
       ~DecodeVisit() { context.leave(); }
     };
 
+    // Existing std::array values carry a zero data word after every empty
+    // string/Bytes element, including elements nested through tuples/vectors.
+    // Keep this requirement scoped to array elements so ordinary standalone
+    // empty dynamic values can retain their minimal wire representation.
+    struct LegacyArrayDecodeScope {
+      DecodeContext& context;
+      explicit LegacyArrayDecodeScope(DecodeContext& context) : context(context) {
+        ++context.legacyArrayDepth;
+      }
+      ~LegacyArrayDecodeScope() { --context.legacyArrayDepth; }
+    };
+
     inline void requireRange(const View<Bytes>& bytes, uint64_t start, size_t length) {
       if (start > bytes.size() || length > bytes.size() - static_cast<size_t>(start))
         throw std::length_error("ABI data out of range");
@@ -1126,6 +1139,17 @@ namespace ABI {
       index = static_cast<uint64_t>(static_cast<size_t>(index) + 32);
       requireRange(bytes, offset, 0);
       return offset;
+    }
+
+    inline void requireLegacyEmptyPadding(const View<Bytes>& bytes, size_t dataStart,
+                                          DecodeContext& context) {
+      if (context.legacyArrayDepth == 0) return;
+      // readSizeWord verifies that the full historical data word exists,
+      // records its end for inline-array sibling cursors, and rejects any
+      // nonzero word instead of consuming a sibling scalar as padding.
+      if (readSizeWord(bytes, dataStart, context) != 0)
+        throw std::length_error("ABI legacy array empty payload has nonzero padding");
+      context.chargeBytes(32);
     }
 
     inline size_t checkedProduct(size_t count, size_t width) {
@@ -1238,6 +1262,7 @@ namespace ABI {
         const size_t bytesLength = readSizeWord(bytes, bytesStart, context);
         const size_t dataStart = bytesStart + 32;
         requireRange(bytes, dataStart, bytesLength);
+        if (bytesLength == 0) requireLegacyEmptyPadding(bytes, dataStart, context);
         context.noteEnd(bytes, checkedSum(dataStart, paddedDynamicBytes(bytesLength)));
         context.chargeBytes(bytesLength);
         context.chargeCopiedWords(bytesLength);
@@ -1272,6 +1297,7 @@ namespace ABI {
         const size_t bytesLength = readSizeWord(bytes, bytesStart, context);
         const size_t dataStart = bytesStart + 32;
         requireRange(bytes, dataStart, bytesLength);
+        if (bytesLength == 0) requireLegacyEmptyPadding(bytes, dataStart, context);
         context.noteEnd(bytes, checkedSum(dataStart, paddedDynamicBytes(bytesLength)));
         context.chargeBytes(bytesLength);
         context.chargeCopiedWords(bytesLength);
@@ -1543,6 +1569,7 @@ namespace ABI {
       }
       context.chargeBytes(checkedProduct(N, 32));
       std::array<ElementType, N> retArray{};
+      LegacyArrayDecodeScope legacyArrayScope(context);
       for (size_t i = 0; i < N; ++i) {
         retArray[i] = decodeValue<ElementType>(view, newIndex, context);
       }
