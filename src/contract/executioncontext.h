@@ -217,8 +217,8 @@ public:
 
   void addContract(View<Address> address, std::unique_ptr<BaseContract> contract);
 
-  // A read-only admission view. Account membership and balance are reported
-  // independently of occupancy: a prefunded empty destination is creatable.
+  // A read-only admission view. Account membership is reported independently
+  // of occupancy: a prefunded empty destination is creatable.
   struct CreationDestinationFacts {
     bool present = false;
     uint64_t nonce = 0;
