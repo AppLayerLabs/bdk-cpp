@@ -8,6 +8,7 @@ Distributed under the MIT License.
 #include "bytes/hex.h"
 #include "contract/common.h"
 #include "contract/encodedmessages.h"
+#include "contract/contracthost.h"
 #include "contract/trace/call.h"
 #include "core/blockchain.h"
 #include "core/comet.h"
@@ -17,6 +18,7 @@ Distributed under the MIT License.
 #include "utils/ecdsa.h"
 #include "utils/finalizedblock.h"
 #include "utils/tx.h"
+#include "evmone/evmone.h"
 
 #include "../sdktestsuite.hpp"
 
@@ -262,4 +264,95 @@ TEST_CASE("RPC_TRACE simulations preserve a sentinel and genuine included traces
       CHECK(sameRows(after.getBatch(DBPrefix::txToCallTrace), beforeRows));
     }
   }
+}
+
+// A synthetic request can carry a nonzero identity. Its value must not grant
+// permission to publish diagnostics; the execution mode controls that choice.
+TEST_CASE("Nonzero synthetic identities never publish simulated call traces",
+          "[simulation-calltrace-edge]") {
+  using namespace TSimulationCalltraceIsolation;
+  const std::string root = SDKTestSuite::createTestDumpPath("traceNonzeroSimulationEdge");
+  const Options options = SDKTestSuite::getOptionsForTest(root);
+  const Address sender = bytes::hex("0x6100000000000000000000000000000000000001");
+  const Address stop = bytes::hex("0x6100000000000000000000000000000000000002");
+  const Address revert = bytes::hex("0x6100000000000000000000000000000000000003");
+  const Hash syntheticSuccess(uint256_t(0x51));
+  const Hash syntheticFailure(uint256_t(0x52));
+  const Hash includedSuccess(uint256_t(0x53));
+  const Hash includedFailure(uint256_t(0x54));
+  std::vector<DBEntry> beforeRows;
+  Bytes sentinelBytes;
+  struct OfflineChain : Blockchain {
+    using Blockchain::Blockchain;
+    Storage& storage() { return storage_; }
+  };
+  {
+    OfflineChain chain(options, "traceNonzeroSimulationEdge");
+    REQUIRE(chain.storage().getIndexingMode() == IndexingMode::RPC_TRACE);
+    chain.storage().putCallTrace(syntheticSuccess, sentinelTrace());
+  }
+  {
+    const DB before(root + "/blocksDb/", DB::OpenMode::ReadOnly);
+    sentinelBytes = before.get(syntheticSuccess, DBPrefix::txToCallTrace);
+    REQUIRE_FALSE(sentinelBytes.empty());
+    beforeRows = before.getBatch(DBPrefix::txToCallTrace);
+  }
+  {
+    OfflineChain chain(options, "traceNonzeroSimulationEdge");
+    REQUIRE(chain.storage().getIndexingMode() == IndexingMode::RPC_TRACE);
+    std::unique_ptr<evmc_vm, void(*)(evmc_vm*)> vm(evmc_create_evmone(), evmc_destroy);
+    REQUIRE(vm != nullptr);
+    ExecutionContext::Storage slots;
+    ExecutionContext::Accounts accounts;
+    ExecutionContext::Contracts contracts;
+    ExecutionContext::EVMContracts code;
+    accounts.emplace(sender, NonNullUniquePtr<Account>(uint256_t(1'000'000), uint64_t(0)));
+    const auto addCode = [&](const Address& address, const Bytes& runtime) {
+      auto shared = std::make_shared<Bytes>(runtime);
+      auto account = NonNullUniquePtr<Account>(uint256_t(0), uint64_t(1));
+      account->contractType = ContractType::EVM;
+      account->code = shared;
+      account->codeHash = Utils::sha3(*shared);
+      accounts.emplace(address, std::move(account));
+      code.emplace(Utils::sha3(*shared), std::move(shared));
+    };
+    addCode(stop, Bytes{0x00});
+    addCode(revert, Bytes{0x60, 0x00, 0x60, 0x00, 0xfd});
+
+    const auto invoke = [&](const Hash& identity, const Address& target, bool simulated,
+                            bool shouldThrow) {
+      ExecutionContext context = ExecutionContext::Builder{}
+        .storage(slots).accounts(accounts).contracts(contracts).evmContracts(code)
+        .blockGasLimit(30'000'000).blockNumber(1).blockTimestamp(1).txIndex(0)
+        .blockCoinbase(Address{}).txOrigin(sender).blockHash(Hash{}).txHash(identity)
+        .chainId(uint256_t(1)).txGasPrice(uint256_t(0)).build();
+      Gas gas(1'000'000);
+      const Bytes input;
+      ContractHost host(vm.get(), chain.storage(), Hash{}, context);
+      EncodedCallMessage message(sender, target, gas, uint256_t(0), View<Bytes>(input));
+      if (simulated) {
+        if (shouldThrow) CHECK_THROWS(host.simulate(message));
+        else CHECK_NOTHROW(host.simulate(message));
+      } else {
+        if (shouldThrow) CHECK_THROWS(host.execute(message));
+        else CHECK_NOTHROW(host.execute(message));
+      }
+    };
+
+    invoke(syntheticSuccess, stop, true, false);
+    invoke(syntheticFailure, revert, true, true);
+    CHECK(chain.storage().getCallTrace(syntheticSuccess).has_value());
+    CHECK_FALSE(chain.storage().getCallTrace(syntheticFailure).has_value());
+
+    invoke(includedSuccess, stop, false, false);
+    invoke(includedFailure, revert, false, true);
+    CHECK(chain.storage().getCallTrace(includedSuccess).has_value());
+    CHECK(chain.storage().getCallTrace(includedFailure).has_value());
+  }
+  const DB reopened(root + "/blocksDb/", DB::OpenMode::ReadOnly);
+  CHECK(reopened.get(syntheticSuccess, DBPrefix::txToCallTrace) == sentinelBytes);
+  CHECK(reopened.get(syntheticFailure, DBPrefix::txToCallTrace).empty());
+  CHECK_FALSE(reopened.get(includedSuccess, DBPrefix::txToCallTrace).empty());
+  CHECK_FALSE(reopened.get(includedFailure, DBPrefix::txToCallTrace).empty());
+  CHECK(reopened.getBatch(DBPrefix::txToCallTrace).size() == beforeRows.size() + 2);
 }
