@@ -201,7 +201,7 @@ void seedAccounts(
     batch.push_back(StrConv::stringToBytes("__END__"), Bytes(), DBPrefix::snapshotMetadata);
 
     Bytes validators = validatorPub();
-    const Bytes power = IntConv::int64ToBytes(10);
+    const auto power = IntConv::int64ToBytes(10);
     validators.insert(validators.end(), power.begin(), power.end());
     batch.push_back(UintConv::uint64ToBytes(genesisHeight), validators, DBPrefix::validatorSets);
 
