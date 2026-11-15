@@ -686,7 +686,9 @@ namespace ABI {
     template <typename T, size_t N>
     Bytes TypeEncoder<std::array<T, N>>::encode(const std::array<T, N>& v) {
       Bytes result;
-      uint64_t nextOffset = 32 * v.size();  // First 32 bytes are the length of the dynamic array
+      if (v.size() > std::numeric_limits<uint64_t>::max() / 32)
+        throw std::length_error("ABI legacy array element head size overflow");
+      uint64_t nextOffset = static_cast<uint64_t>(v.size()) * 32;
       if constexpr (isDynamic<T>()) {
         // If the array is dynamic, we need to account the offsets of each tuple
         Bytes dynamicData;
@@ -1020,8 +1022,11 @@ namespace ABI {
   template <bool Event, typename T, typename U>
   struct LegacyArrayElementEncoder<Event, std::pair<T, U>> {
     static Bytes encode(const std::pair<T, U>& value) {
-      using Tuple = std::tuple<const T&, const U&>;
-      return LegacyArrayElementEncoder<Event, Tuple>::encode(Tuple(value.first, value.second));
+      // The existing pair codec uses a tuple of references, whose members
+      // occupy their inline historical positions. Keep that layout here.
+      Bytes result = LegacyArrayElementEncoder<Event, T>::encode(value.first);
+      append(result, LegacyArrayElementEncoder<Event, U>::encode(value.second));
+      return result;
     }
   };
 
