@@ -4710,6 +4710,10 @@ namespace TDEXV2 {
       const Address recipient = sdk.deployBytecode(
         checkedSettlementInitCode(checkedSettlementForwardingRecipientRuntime())
       );
+      const Address beneficiary(
+        bytes::hex("0x00000000000000000000000000000000000000bb")
+      );
+      const uint256_t beneficiaryNativeBefore = sdk.getNativeBalance(beneficiary);
       const uint256_t ownerTokenBefore = sdk.callViewFunction(
         fixture.token, &ERC20::balanceOf, fixture.owner
       );
@@ -4724,6 +4728,7 @@ namespace TDEXV2 {
         sdk, owner, fixture.router, uint256_t(0), exactInCallData
       );
       CHECK(exactIn.status == SDKTestSuite::AdvanceChainTxStatus::IncludedFailed);
+      CHECK(sdk.getNativeBalance(beneficiary) == beneficiaryNativeBefore);
       CHECK(sdk.getNativeBalance(fixture.router) == uint256_t(0));
       CHECK(sdk.callViewFunction(fixture.token, &ERC20::balanceOf, fixture.owner)
         == ownerTokenBefore);
@@ -4739,6 +4744,7 @@ namespace TDEXV2 {
         sdk, owner, fixture.router, uint256_t(0), exactOutCallData
       );
       CHECK(exactOut.status == SDKTestSuite::AdvanceChainTxStatus::IncludedFailed);
+      CHECK(sdk.getNativeBalance(beneficiary) == beneficiaryNativeBefore);
       CHECK(sdk.getNativeBalance(fixture.router) == uint256_t(0));
       CHECK(sdk.callViewFunction(fixture.token, &ERC20::balanceOf, fixture.owner)
         == ownerTokenBefore);
@@ -5125,6 +5131,137 @@ namespace TDEXV2 {
       checkCheckedSettlementReserves(
         sdk, fixture.pair, uint256_t(10000), uint256_t(10000)
       );
+    }
+
+    SECTION("included native-output guards preserve every value ledger") {
+      const std::vector<std::string> routes{
+        "removeLiquidityNative", "swapExactTokensForNative", "swapTokensForExactNative"
+      };
+      for (size_t route = 0; route < routes.size(); ++route) {
+        DYNAMIC_SECTION(routes[route]) {
+          SDKTestSuite sdk = SDKTestSuite::createNewEnvironment(
+            "testDEXV2NativeValueBudgetIncluded" + std::to_string(route)
+          );
+          CheckedSettlementNativeFixture fixture = deployCheckedSettlementNativeFixture(
+            sdk, "BudgetIncluded" + std::to_string(route), uint256_t(10000)
+          );
+          const TestAccount owner = sdk.getChainOwnerAccount();
+          const Address recipient = checkedSettlementRecipient();
+          const uint256_t prefund(8885);
+          sdk.getState().setBalance(fixture.router, prefund);
+          sdk.callFunction(fixture.pair, &ERC20::approve, fixture.router, uint256_t(9000));
+          const std::vector<Address> path{fixture.token, fixture.wrapped};
+          const Bytes callData = route == 0
+            ? checkedSettlementCalldata<
+                Address, uint256_t, uint256_t, uint256_t, Address, uint256_t
+              >(
+                routes[route], fixture.token, uint256_t(1000), uint256_t(0),
+                uint256_t(0), recipient, fixture.deadline
+              )
+            : checkedSettlementCalldata<
+                uint256_t, uint256_t, std::vector<Address>, Address, uint256_t
+              >(
+                routes[route], uint256_t(1000),
+                route == 1 ? uint256_t(0) : uint256_t(10000),
+                path, recipient, fixture.deadline
+              );
+
+          // Hand-derived controls from 10000/10000 reserves: burning 1000 LP
+          // pays 1000 of each leg; exact 1000 token input pays
+          // floor(9970000000 / 10997000) = 906 native; exact
+          // 1000 native output costs floor(10000000000 / 8973000) + 1 = 1115
+          // tokens. The same calldata must execute successfully with value 0
+          // before it can serve as an unexpected-value rejection oracle.
+          const uint256_t tokenSpent = route == 0 ? uint256_t(0)
+            : route == 1 ? uint256_t(1000) : uint256_t(1115);
+          const uint256_t nativePaid = route == 1 ? uint256_t(906) : uint256_t(1000);
+          const uint256_t tokenPaid = route == 0 ? uint256_t(1000) : uint256_t(0);
+          const auto control = runPinnedTx(sdk, owner, fixture.router, uint256_t(0), callData);
+          REQUIRE(control.status == SDKTestSuite::AdvanceChainTxStatus::IncludedSucceeded);
+          CHECK(control.code == 0);
+          CHECK_FALSE(sdk.getEvents(control.hash).empty());
+          CHECK(sdk.getNativeBalance(fixture.router) == prefund);
+          CHECK(sdk.getNativeBalance(recipient) == nativePaid);
+          CHECK(sdk.callViewFunction(fixture.token, &ERC20::balanceOf, recipient) == tokenPaid);
+          CHECK(sdk.callViewFunction(fixture.token, &ERC20::balanceOf, owner.address)
+            == uint256_t(990000) - tokenSpent);
+          CHECK(sdk.callViewFunction(fixture.token, &ERC20::allowance, owner.address, fixture.router)
+            == uint256_t(990000) - tokenSpent);
+          CHECK(sdk.callViewFunction(fixture.pair, &ERC20::balanceOf, owner.address)
+            == (route == 0 ? uint256_t(8000) : uint256_t(9000)));
+          CHECK(sdk.callViewFunction(fixture.pair, &ERC20::allowance, owner.address, fixture.router)
+            == (route == 0 ? uint256_t(8000) : uint256_t(9000)));
+          CHECK(sdk.callViewFunction(fixture.pair, &ERC20::totalSupply)
+            == (route == 0 ? uint256_t(9000) : uint256_t(10000)));
+          CHECK(sdk.callViewFunction(fixture.wrapped, &ERC20::totalSupply)
+            == uint256_t(10000) - nativePaid);
+          CHECK(sdk.getNativeBalance(fixture.wrapped) == uint256_t(10000) - nativePaid);
+          const uint256_t pairToken = uint256_t(10000) + tokenSpent - tokenPaid;
+          const uint256_t pairWrapped = uint256_t(10000) - nativePaid;
+          CHECK(sdk.callViewFunction(fixture.token, &ERC20::balanceOf, fixture.pair) == pairToken);
+          CHECK(sdk.callViewFunction(fixture.wrapped, &ERC20::balanceOf, fixture.pair) == pairWrapped);
+          const bool tokenFirst = sdk.callViewFunction(fixture.pair, &DEXV2Pair::token0) == fixture.token;
+          checkCheckedSettlementReserves(
+            sdk, fixture.pair, tokenFirst ? pairToken : pairWrapped,
+            tokenFirst ? pairWrapped : pairToken
+          );
+
+          // Snapshot caller/recipient/router/pair/wrapper native balances,
+          // every token and LP balance at those addresses, all three supplies,
+          // caller allowances, and the complete reserves tuple. Only the
+          // signer's outer fee and nonce may change on an included failure.
+          const std::vector<Address> accounts{
+            owner.address, recipient, fixture.router, fixture.pair, fixture.wrapped
+          };
+          const std::vector<Address> assets{fixture.token, fixture.wrapped, fixture.pair};
+          auto nativeLedger = [&]() {
+            std::vector<uint256_t> ledger;
+            for (const auto& account : accounts) ledger.push_back(sdk.getNativeBalance(account));
+            return ledger;
+          };
+          auto tokenLedger = [&]() {
+            std::vector<uint256_t> ledger;
+            for (const auto& asset : assets) {
+              ledger.push_back(sdk.callViewFunction(asset, &ERC20::totalSupply));
+              ledger.push_back(sdk.callViewFunction(
+                asset, &ERC20::allowance, owner.address, fixture.router
+              ));
+              for (const auto& account : accounts) {
+                ledger.push_back(sdk.callViewFunction(asset, &ERC20::balanceOf, account));
+              }
+            }
+            return ledger;
+          };
+          for (const uint256_t attached : {uint256_t(1), uint256_t(5000)}) {
+            CAPTURE(routes[route], attached);
+            auto expectedNative = nativeLedger();
+            const auto expectedTokens = tokenLedger();
+            const auto expectedReserves = sdk.callViewFunction(fixture.pair, &DEXV2Pair::getReserves);
+            const uint64_t nonceBefore = sdk.getNativeNonce(owner.address);
+            const auto result = runPinnedTx(sdk, owner, fixture.router, attached, callData);
+            REQUIRE(result.status != SDKTestSuite::AdvanceChainTxStatus::NotIncluded);
+            CHECK(result.status == SDKTestSuite::AdvanceChainTxStatus::IncludedFailed);
+            CHECK(result.code != 0);
+            REQUIRE(result.gasUsed > 0);
+            const auto txData = sdk.getStorage().getTxAdditionalData(result.hash);
+            REQUIRE(txData.has_value());
+            CHECK_FALSE(txData->succeeded);
+            CHECK(txData->gasUsed == static_cast<uint64_t>(result.gasUsed));
+            // runPinnedTx pins maxFeePerGas == maxPriorityFeePerGas == 1e9;
+            // BDK burns gasUsed * fixed price even when execution fails.
+            const uint256_t fee = uint256_t(result.gasUsed) * uint256_t(1000000000);
+            expectedNative.front() -= fee;
+            CHECK(nativeLedger() == expectedNative);
+            CHECK(sdk.getNativeNonce(owner.address) == nonceBefore + 1);
+            CHECK(tokenLedger() == expectedTokens);
+            const auto reserves = sdk.callViewFunction(fixture.pair, &DEXV2Pair::getReserves);
+            CHECK(std::get<0>(reserves) == std::get<0>(expectedReserves));
+            CHECK(std::get<1>(reserves) == std::get<1>(expectedReserves));
+            CHECK(std::get<2>(reserves) == std::get<2>(expectedReserves));
+            CHECK(sdk.getEvents(result.hash).empty());
+          }
+        }
+      }
     }
 
     SECTION("swapExactNativeForTokens spends exactly the attached value") {
