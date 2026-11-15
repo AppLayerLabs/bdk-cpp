@@ -4158,6 +4158,25 @@ TEST_CASE("Legacy std::array empty dynamic padding follows the historical wire",
     REQUIRE(std::get<0>(ABI::Decoder::decodeData<std::remove_cvref_t<decltype(value)>>(expected)) == value);
   }
 
+  SECTION("legacy array of pairs keeps its reference tuple offset and padding") {
+    using Pair = std::pair<std::string, uint256_t>;
+    const std::array<Pair, 1> empty{Pair{"", uint256_t(7)}};
+    const Bytes emptyExpected = frame({word(1), word(0x40), word(7), word(0), word(0)});
+    REQUIRE(ABI::Encoder::encodeData(empty) == emptyExpected);
+
+    const std::array<Pair, 1> nonempty{Pair{"A", uint256_t(7)}};
+    const Bytes nonemptyExpected = frame({word(1), word(0x40), word(7),
+                                          word(1), dataWord({0x41})});
+    REQUIRE(ABI::Encoder::encodeData(nonempty) == nonemptyExpected);
+  }
+
+  SECTION("legacy array of dynamic vectors carries padding through each element") {
+    const std::array<std::vector<std::string>, 1> nested{{std::vector<std::string>{"", "B"}}};
+    const Bytes expected = frame({word(1), word(0x20), word(2), word(0x40), word(0x80),
+                                  word(0), word(0), word(1), dataWord({0x42})});
+    REQUIRE(ABI::Encoder::encodeData(nested) == expected);
+  }
+
   SECTION("zero extent and one empty element have distinct legacy words") {
     REQUIRE(ABI::Encoder::encodeData(std::array<std::string, 0>{}) == word(0));
     const std::array<std::string, 1> one{std::string{}};

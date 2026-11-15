@@ -1022,11 +1022,8 @@ namespace ABI {
   template <bool Event, typename T, typename U>
   struct LegacyArrayElementEncoder<Event, std::pair<T, U>> {
     static Bytes encode(const std::pair<T, U>& value) {
-      // The existing pair codec uses a tuple of references, whose members
-      // occupy their inline historical positions. Keep that layout here.
-      Bytes result = LegacyArrayElementEncoder<Event, T>::encode(value.first);
-      append(result, LegacyArrayElementEncoder<Event, U>::encode(value.second));
-      return result;
+      using Tuple = std::tuple<const T&, const U&>;
+      return LegacyArrayElementEncoder<Event, Tuple>::encode(Tuple(value.first, value.second));
     }
   };
 
