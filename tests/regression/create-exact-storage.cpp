@@ -9,6 +9,7 @@ Distributed under the MIT License.
 #include "contract/common.h"
 #include "contract/evmcontractexecutor.h"
 #include "contract/contractfactory.h"
+#include "contract/dynamiccontract.h"
 #include "contract/templates/throwtestB.h"
 #include "bytes/hex.h"
 #include "bytes/cast.h"
@@ -18,13 +19,17 @@ Distributed under the MIT License.
 #include "utils/ecdsa.h"
 #include "utils/finalizedblock.h"
 #include "utils/tx.h"
+#include "utils/uintconv.h"
 
 #include "../sdktestsuite.hpp"
 
 #include <filesystem>
 #include <algorithm>
 #include <memory>
+#include <mutex>
 #include <optional>
+#include <tuple>
+#include <vector>
 
 namespace TCreateExactStorage {
 struct Fixture {
@@ -214,56 +219,134 @@ TEST_CASE("Native factory rejects sparse destination before construction",
   CHECK(fixture.context.getEvents().empty());
 }
 
+namespace TCreateExactStorage {
+// Test-target-only contract. It writes the future CREATE destination through
+// the real transaction context, so State's own snapshot writer certifies the
+// row and the fresh loader must restore it without a read or prewarm.
+class StorageSeedProbe final : public DynamicContract {
+public:
+  using ConstructorArguments = std::tuple<>;
+
+  StorageSeedProbe(const Address& self, const Address& creator, const uint64_t& chainId)
+    : DynamicContract("StorageSeedProbe", self, creator, chainId) { registerContractFunctions(); }
+  StorageSeedProbe(const Address& self, const DB& db)
+    : DynamicContract(self, db) { registerContractFunctions(); }
+
+  static void registerContract() {
+    static std::once_flag once;
+    std::call_once(once, [] {
+      DynamicContract::registerContractMethods<StorageSeedProbe>(
+        std::vector<std::string>{},
+        std::make_tuple("seed", &StorageSeedProbe::seed, FunctionTypes::NonPayable,
+          std::vector<std::string>{"destination", "slot", "value"}));
+    });
+  }
+
+  void seed(const Address& destination, const Hash& slot, const Hash& value) {
+    getHost()->context().store(destination, slot, value);
+  }
+
+  DBBatch dump() const override { return BaseContract::dump(); }
+
+protected:
+  void registerContractFunctions() override {
+    registerMemberFunctions(std::make_tuple("seed", &StorageSeedProbe::seed,
+      FunctionTypes::NonPayable, this));
+  }
+};
+
+void installStorageSeedProbe() {
+  StorageSeedProbe::registerContract();
+  State::installNativeContractFixture(NativeContractFixture{
+    Utils::getRealTypeName<StorageSeedProbe>(),
+    [] { StorageSeedProbe::registerContract(); },
+    [](CreateContractFuncsType& funcs) {
+      ContractFactory::addAllContractFuncs<std::tuple<StorageSeedProbe>>(funcs);
+    },
+    [](const Address& address, const DB& db) -> std::unique_ptr<BaseContract> {
+      return std::make_unique<StorageSeedProbe>(address, db);
+    }
+  });
+}
+}
+
 TEST_CASE("Restored sparse storage rejects a signed creation without prewarming",
           "[integration][contract][create-exact-storage-durable]") {
   using namespace TCreateExactStorage;
+  installStorageSeedProbe();
   const std::string root = SDKTestSuite::createTestDumpPath("createExactStorageDurable");
   const Options options = SDKTestSuite::getOptionsForTest(root);
   const std::string snapshot = root + "/snapshot";
-  const PrivKey privateKey = Hash(bytes::hex(
+  const PrivKey writerKey = Hash(bytes::hex(
     "0x0000000000000000000000000000000000000000000000000000000000000003"));
-  const Address sender = Secp256k1::toAddress(Secp256k1::toUPub(privateKey));
+  const PrivKey creatorKey = Hash(bytes::hex(
+    "0x0000000000000000000000000000000000000000000000000000000000000004"));
+  const Address writer = Secp256k1::toAddress(Secp256k1::toUPub(writerKey));
+  const Address creator = Secp256k1::toAddress(Secp256k1::toUPub(creatorKey));
   const Bytes validatorPub = Secp256k1::toPub(PrivKey(bytes::hex(
     "0x0000000000000000000000000000000000000000000000000000000000000002"))).asBytes();
-  const Address destination = generateContractAddress(uint64_t(0), sender);
+  const Address destination = generateContractAddress(uint64_t(0), creator);
   const Hash slot = bytes::hex("0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff");
   const Hash value(uint256_t(1));
+
+  const auto apply = [&](State& state, const PrivKey& key, const Address& from,
+                         std::optional<Address> to, const Bytes& input,
+                         uint64_t nonce, uint64_t height) {
+    TxBlock tx(to, from, input, options.getChainID(), uint256_t(nonce),
+      uint256_t(0), uint256_t(1), uint256_t(1), uint256_t(1'000'000), key, {});
+    std::vector<std::shared_ptr<TxBlock>> transactions;
+    transactions.push_back(std::make_shared<TxBlock>(tx.rlpSerialize(), options.getChainID()));
+    FinalizedBlock block(Address(Comet::getCometAddressFromPubKey(validatorPub)),
+      Hash{}, Hash{}, 1'700'000'000'000'001ULL + height, height,
+      std::move(transactions), Hash{}, Hash{});
+    std::vector<bool> succeeded;
+    std::vector<uint64_t> gasUsed;
+    std::vector<CometValidatorUpdate> validatorUpdates;
+    state.processBlock(block, succeeded, gasUsed, validatorUpdates);
+    REQUIRE(succeeded.size() == 1);
+    return succeeded.front();
+  };
 
   {
     Blockchain initial(options, root);
     initial.state().initChain(9, 1'700'000'000ULL, {{validatorPub, 10}});
-    initial.state().setBalance(sender, uint256_t(1'000'000'000'000'000'000ULL));
+    initial.state().setBalance(writer, uint256_t(1'000'000'000'000'000'000ULL));
+    initial.state().setBalance(creator, uint256_t(1'000'000'000'000'000'000ULL));
+
+    const auto createSelector = UintConv::uint32ToBytes(
+      ABI::FunctorEncoder::encode<>("createNewStorageSeedProbeContract()").value);
+    const Bytes createInput(createSelector.begin(), createSelector.end());
+    REQUIRE(apply(initial.state(), writerKey, writer,
+      ProtocolContractAddresses.at("ContractManager"), createInput, 0, 10));
+    const auto native = initial.state().getCppContracts();
+    const auto probe = std::find_if(native.begin(), native.end(), [](const auto& entry) {
+      return entry.first == "StorageSeedProbe";
+    });
+    REQUIRE(probe != native.end());
+
+    const auto seedSelector = UintConv::uint32ToBytes(
+      ABI::FunctorEncoder::encode<Address, Hash, Hash>("seed").value);
+    Bytes seedInput(seedSelector.begin(), seedSelector.end());
+    Utils::appendBytes(seedInput, ABI::Encoder::encodeData(destination, slot, value));
+    REQUIRE(apply(initial.state(), writerKey, writer, probe->second, seedInput, 1, 11));
     initial.state().saveSnapshot(snapshot);
   }
-  // Place an otherwise unread sparse word in the canonical VM-storage DB
-  // namespace. The fresh State below must load all rows before any SLOAD.
-  {
-    DB db(snapshot);
-    DBBatch batch;
-    batch.push_back(Utils::makeBytes(bytes::join(destination, slot)), value, DBPrefix::vmStorage);
-    db.putBatch(batch);
-  }
+
+  const auto rowsBefore = DB(snapshot).getBatch(DBPrefix::vmStorage);
+  REQUIRE(std::any_of(rowsBefore.begin(), rowsBefore.end(), [&](const DBEntry& row) {
+    return row.key == Utils::makeBytes(bytes::join(destination, slot)) &&
+           row.value == Utils::makeBytes(value);
+  }));
 
   const std::string reloadRoot = SDKTestSuite::createTestDumpPath("createExactStorageDurableReload");
   Blockchain restored(SDKTestSuite::getOptionsForTest(reloadRoot), reloadRoot);
   restored.state().loadSnapshot(snapshot, false);
-  CHECK(restored.state().getNativeNonce(sender) == 0);
+  CHECK(restored.state().getNativeNonce(creator) == 0);
   // Valid initcode returns a one-byte runtime. If admission is skipped, this
   // transaction succeeds and overwrites the storage-only destination.
   const Bytes initcode{0x60, 0x01, 0x60, 0x00, 0x53, 0x60, 0x01, 0x60, 0x00, 0xf3};
-  TxBlock tx(std::nullopt, sender, initcode, options.getChainID(), uint256_t(0),
-    uint256_t(0), uint256_t(1), uint256_t(1), uint256_t(1'000'000), privateKey, {});
-  std::vector<std::shared_ptr<TxBlock>> transactions;
-  transactions.push_back(std::make_shared<TxBlock>(tx.rlpSerialize(), options.getChainID()));
-  FinalizedBlock block(Address(Comet::getCometAddressFromPubKey(validatorPub)),
-    Hash{}, Hash{}, 1'700'000'000'000'001ULL, 10, std::move(transactions), Hash{}, Hash{});
-  std::vector<bool> succeeded;
-  std::vector<uint64_t> gasUsed;
-  std::vector<CometValidatorUpdate> validatorUpdates;
-  restored.state().processBlock(block, succeeded, gasUsed, validatorUpdates);
-  REQUIRE(succeeded.size() == 1);
-  CHECK_FALSE(succeeded.front());
-  CHECK(restored.state().getNativeNonce(sender) == 1);
+  CHECK_FALSE(apply(restored.state(), creatorKey, creator, std::nullopt, initcode, 0, 12));
+  CHECK(restored.state().getNativeNonce(creator) == 1);
   CHECK(restored.state().getNativeBalance(destination) == 0);
 
   const std::string after = reloadRoot + "/after";
