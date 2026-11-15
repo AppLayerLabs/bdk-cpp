@@ -27,11 +27,10 @@ See the LICENSE.txt file in the project root for more information.
 // Every transaction below is built through the real product `TxBlock` constructor
 // and serialized with `rlpSerialize()`; every decision is driven through the real
 // product entry points. Nonces near `UINT64_MAX` are materialized through the
-// public snapshot API (`State::saveSnapshot()` + a crafted account record +
-// `State::loadSnapshot()`), because no public API advances a nonce without
-// executing 2^64 transactions. The file is byte-identical in the unpatched
-// baseline workspace and must fail there because the baseline admits and executes
-// the `UINT64_MAX` transaction, wrapping the account nonce to zero.
+// public genesis snapshot API (`State::initChain(..., genesisSnapshot)`), because
+// no public API advances a nonce without executing 2^64 transactions. A separate
+// control below confirms that changing a certified post-init snapshot row is
+// rejected by the product loader.
 //
 // This file uses no network: the `Blockchain` objects are
 // constructed directly (without `start()`), so no socket, HTTP, P2P or CometBFT
@@ -182,32 +181,74 @@ struct AccountSeed {
   uint64_t nonce;
 };
 
-// Materialize accounts with exact canonical nonces through public product APIs
-// only: `initChain()` installs the SystemContract + validator schedule that
-// `loadSnapshot()` requires, `setBalance()` creates the accounts, `saveSnapshot()`
-// writes a complete loadable snapshot, the account records are rewritten with the
-// desired `uint64_t` nonces, and `loadSnapshot()` installs the fixture.
+// Genesis snapshots have no post-init SystemContract or certification digest.
+// Supply their complete metadata, validator schedule and account rows before
+// initChain() loads them and installs the SystemContract. Post-init snapshots
+// remain certified and must never have their rows rewritten for fixture setup.
 void seedAccounts(
   State& state, const std::string& snapshotDir, const std::vector<AccountSeed>& seeds
 ) {
-  state.initChain(9, 1'700'000'000ULL, {{validatorPub(), 10}});
-  for (const AccountSeed& seed : seeds) {
-    state.setBalance(seed.address, seed.balance);
-  }
-  state.saveSnapshot(snapshotDir);
+  constexpr uint64_t genesisHeight = 9;
+  constexpr uint64_t genesisTimeSeconds = 1'700'000'000ULL;
   {
     DB db(snapshotDir);
     DBBatch batch;
+    batch.push_back(StrConv::stringToBytes("height_"),
+                    UintConv::uint64ToBytes(genesisHeight), DBPrefix::snapshotMetadata);
+    batch.push_back(StrConv::stringToBytes("timeMicros_"),
+                    UintConv::uint64ToBytes(genesisTimeSeconds * 1'000'000ULL),
+                    DBPrefix::snapshotMetadata);
+    batch.push_back(StrConv::stringToBytes("__END__"), Bytes(), DBPrefix::snapshotMetadata);
+
+    Bytes validators = validatorPub();
+    const Bytes power = IntConv::int64ToBytes(10);
+    validators.insert(validators.end(), power.begin(), power.end());
+    batch.push_back(UintConv::uint64ToBytes(genesisHeight), validators, DBPrefix::validatorSets);
+
     for (const AccountSeed& seed : seeds) {
       Account crafted(seed.balance, seed.nonce);
       batch.push_back(seed.address, crafted.serialize(), DBPrefix::nativeAccounts);
     }
     db.putBatch(batch);
   }
-  state.loadSnapshot(snapshotDir, false);
+  state.initChain(genesisHeight, genesisTimeSeconds,
+                  {{validatorPub(), 10}}, snapshotDir);
+  REQUIRE(state.getHeight() == genesisHeight);
+  REQUIRE(state.getTimeMicros() == genesisTimeSeconds * 1'000'000ULL);
+  for (const AccountSeed& seed : seeds) {
+    REQUIRE(state.getNativeNonce(seed.address) == seed.nonce);
+    REQUIRE(state.getNativeBalance(seed.address) == seed.balance);
+  }
 }
 
 } // namespace
+
+TEST_CASE("Certified signed nonce snapshot rejects a tampered account row",
+          "[signed-outer-nonce-u64-max-snapshot-integrity]") {
+  const std::string path = SDKTestSuite::createTestDumpPath("nonceCertifiedRowTamper");
+  const Options options = SDKTestSuite::getOptionsForTest(path);
+  Blockchain blockchain(options, path);
+  State& state = blockchain.state();
+  const TestSigner sender = accountFor(16);
+  seedAccounts(state, path + "/genesis", {
+    {sender.address, fundedBalance(), kUint64Max - 1},
+  });
+
+  const std::string certifiedPath = path + "/certified";
+  state.saveSnapshot(certifiedPath);
+  {
+    DB db(certifiedPath);
+    DBBatch tamper;
+    tamper.push_back(sender.address, Account(fundedBalance(), kUint64Max).serialize(),
+                     DBPrefix::nativeAccounts);
+    db.putBatch(tamper);
+  }
+  REQUIRE_THROWS_WITH(state.loadSnapshot(certifiedPath, false),
+                      "Refusing to certify snapshot; logical row digest mismatch.");
+  REQUIRE(state.getHeight() == 9);
+  REQUIRE(state.getNativeNonce(sender.address) == kUint64Max - 1);
+  REQUIRE(state.getNativeBalance(sender.address) == fundedBalance());
+}
 
 // (a) CheckTx and recheck must reject a signed transaction whose nonce is
 // UINT64_MAX while the account nonce is UINT64_MAX, without touching the mirror
