@@ -920,6 +920,21 @@ TEST_CASE("Native destination gate runs before the constructor",
   CHECK_FALSE(fixture.accounts.contains(destination));
   CHECK(fixture.contracts.empty());
   CHECK(fixture.storage.at(StorageKeyView(destination, slot)) == Hash(uint256_t(1)));
+
+  // An existing native object is independently occupied even if its Account
+  // record is absent. Rejection must precede the test constructor.
+  fixture.storage.clear();
+  fixture.contracts.emplace(destination,
+    std::make_unique<BaseContract>("ExistingNative", destination, creator, uint64_t(8080)));
+  BaseContract* const occupant = fixture.contracts.at(destination).get();
+  CHECK_THROWS_WITH(ContractFactory::createNewContract<StorageSeedProbe>(
+      message, destination, fixture.contracts, uint64_t(8080), &host),
+    Catch::Matchers::ContainsSubstring("creation destination collides"));
+  CHECK(StorageSeedProbe::constructionCount == before);
+  CHECK_FALSE(fixture.accounts.contains(destination));
+  CHECK(fixture.contracts.size() == 1);
+  CHECK(fixture.contracts.at(destination).get() == occupant);
+  CHECK(fixture.storage.empty());
 }
 
 TEST_CASE("Restored sparse storage rejects a signed creation without prewarming",
@@ -945,9 +960,9 @@ TEST_CASE("Restored sparse storage rejects a signed creation without prewarming"
 
   const auto apply = [&](State& state, const PrivKey& key, const Address& from,
                          std::optional<Address> to, const Bytes& input,
-                         uint64_t nonce, uint64_t height) {
+                         uint64_t nonce, uint64_t height, uint256_t txValue = 0) {
     TxBlock tx(to, from, input, options.getChainID(), uint256_t(nonce),
-      uint256_t(0), uint256_t(1), uint256_t(1), uint256_t(1'000'000), key, {});
+      txValue, uint256_t(1), uint256_t(1), uint256_t(1'000'000), key, {});
     std::vector<std::shared_ptr<TxBlock>> transactions;
     transactions.push_back(std::make_shared<TxBlock>(tx.rlpSerialize(), options.getChainID()));
     FinalizedBlock block(Address(Comet::getCometAddressFromPubKey(validatorPub)),
@@ -1006,7 +1021,7 @@ TEST_CASE("Restored sparse storage rejects a signed creation without prewarming"
   // Valid initcode returns a one-byte runtime. If admission is skipped, this
   // transaction succeeds and overwrites the storage-only destination.
   const Bytes initcode{0x60, 0x01, 0x60, 0x00, 0x53, 0x60, 0x01, 0x60, 0x00, 0xf3};
-  CHECK_FALSE(apply(restored.state(), creatorKey, creator, std::nullopt, initcode, 0, 12));
+  CHECK_FALSE(apply(restored.state(), creatorKey, creator, std::nullopt, initcode, 0, 12, 17));
   CHECK(restored.state().getNativeNonce(creator) == 1);
   CHECK(lastGasUsed > 0);
   CHECK(restored.state().getNativeBalance(creator) + uint256_t(lastGasUsed) == creatorBalanceBefore);
@@ -1048,4 +1063,128 @@ TEST_CASE("Restored sparse storage rejects a signed creation without prewarming"
   CHECK(apply(clearReload.state(), creatorKey, creator, std::nullopt, initcode, 0, 13));
   const auto evmAddresses = clearReload.state().getEvmContracts();
   CHECK(std::find(evmAddresses.begin(), evmAddresses.end(), destination) != evmAddresses.end());
+}
+
+TEST_CASE("Actual CREATE rejects every occupied destination combination before value publication",
+          "[unit][contract][create-exact-matrix-edge]") {
+  using namespace TCreateExactStorageControls;
+  const Address creator = bytes::hex("0x5500000000000000000000000000000000000001");
+  const Address destination = generateContractAddress(uint64_t(7), creator);
+  const Hash slot = bytes::hex("0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff");
+  const Hash word = bytes::hex("0x8000000000000000000000000000000000000000000000000000000000000001");
+  const Bytes initcode{0x60, 0x01, 0x60, 0x00, 0x53, 0x60, 0x01, 0x60, 0x00, 0xf3};
+  unsigned combinations = 0;
+  for (unsigned mask = 0; mask < 32; ++mask) {
+    const bool present = mask & 1;
+    const bool nonce = mask & 2;
+    const bool code = mask & 4;
+    const bool storage = mask & 8;
+    const bool native = mask & 16;
+    if (!present && (nonce || code)) continue; // impossible account state
+    INFO("presence/nonce/code/storage/native mask " << mask);
+    Fixture fixture;
+    fixture.accounts.emplace(creator, Account(1000, 7));
+    if (present) {
+      fixture.accounts.emplace(destination, Account(23, nonce ? 1 : 0));
+      if (code) fixture.accounts.at(destination)->code = std::make_shared<Bytes>(Bytes{0x00});
+    }
+    if (storage) fixture.storage.emplace(StorageKeyView(destination, slot), word);
+    if (native) fixture.contracts.emplace(destination, nullptr);
+    const Bytes creatorBefore = fixture.accounts.at(creator)->serialize();
+    const Bytes destinationBefore = present ? fixture.accounts.at(destination)->serialize() : Bytes{};
+    Gas gas(1'000'000);
+    EncodedCreateMessage msg(creator, gas, uint256_t(17), initcode);
+    const bool occupied = nonce || code || storage || native;
+    if (occupied) {
+      CHECK_THROWS_WITH(fixture.executor.execute(msg),
+        Catch::Matchers::ContainsSubstring("creation destination collides"));
+      CHECK(fixture.accounts.contains(destination) == present);
+      if (present) CHECK(fixture.accounts.at(destination)->serialize() == destinationBefore);
+      CHECK(fixture.accounts.at(creator)->serialize() == creatorBefore);
+      CHECK(fixture.storage.size() == (storage ? 1 : 0));
+      if (storage) CHECK(fixture.storage.at(StorageKeyView(destination, slot)) == word);
+      CHECK(fixture.contracts.size() == (native ? 1 : 0));
+      CHECK(fixture.code.empty());
+      CHECK(fixture.context.getEvents().empty());
+    } else {
+      CHECK(fixture.executor.execute(msg) == destination);
+      REQUIRE(fixture.accounts.contains(destination));
+      CHECK(fixture.accounts.at(destination)->balance == uint256_t(17 + (present ? 23 : 0)));
+      CHECK(fixture.accounts.at(creator)->serialize() == creatorBefore);
+    }
+    ++combinations;
+  }
+  CHECK(combinations == 20);
+}
+
+TEST_CASE("Creation occupancy follows committed inner writes, partial clears and outer rollback",
+          "[unit][contract][create-exact-rollback-edge]") {
+  using namespace TCreateExactStorageControls;
+  Fixture fixture;
+  const Address creator = bytes::hex("0x5600000000000000000000000000000000000001");
+  fixture.accounts.emplace(creator, Account(1000, 7));
+  const Address destination = generateContractAddress(uint64_t(7), creator);
+  const Hash first(uint256_t(33));
+  const Hash second = bytes::hex("0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff");
+  const Bytes initcode{0x60, 0x01, 0x60, 0x00, 0x53, 0x60, 0x01, 0x60, 0x00, 0xf3};
+  const Bytes creatorBefore = fixture.accounts.at(creator)->serialize();
+  {
+    auto outer = fixture.context.checkpoint();
+    {
+      auto inner = fixture.context.checkpoint();
+      fixture.context.store(destination, first, Hash(uint256_t(1)));
+      fixture.context.store(destination, second, Hash(uint256_t(2)));
+      inner.commit();
+    }
+    Gas firstGas(1'000'000);
+    EncodedCreateMessage firstAttempt(creator, firstGas, uint256_t(0), initcode);
+    CHECK_THROWS(fixture.executor.execute(firstAttempt));
+    fixture.context.store(destination, first, Hash{});
+    Gas secondGas(1'000'000);
+    EncodedCreateMessage secondAttempt(creator, secondGas, uint256_t(0), initcode);
+    CHECK_THROWS(fixture.executor.execute(secondAttempt));
+    CHECK(fixture.storage.at(StorageKeyView(destination, second)) == Hash(uint256_t(2)));
+    CHECK_FALSE(fixture.accounts.contains(destination));
+    CHECK(fixture.accounts.at(creator)->serialize() == creatorBefore);
+    outer.revert();
+  }
+  CHECK(fixture.storage.empty());
+  CHECK_FALSE(fixture.accounts.contains(destination));
+  // EIP-1153 transient words do not make an otherwise empty destination occupied.
+  fixture.context.storeTransient(destination, second, Hash(uint256_t(9)));
+  CHECK(fixture.context.retrieveTransient(destination, second) == Hash(uint256_t(9)));
+  CHECK_FALSE(fixture.context.inspectCreationDestination(destination).collision());
+  Gas freshGas(1'000'000);
+  EncodedCreateMessage fresh(creator, freshGas, uint256_t(0), initcode);
+  CHECK(fixture.executor.execute(fresh) == destination);
+}
+
+TEST_CASE("Repeated value-bearing CREATE2 rejects a sparse destination among disjoint rows",
+          "[unit][contract][create-exact-sparse-create2-edge]") {
+  using namespace TCreateExactStorageControls;
+  Fixture fixture;
+  const Address creator = bytes::hex("0x5700000000000000000000000000000000000001");
+  const Address unrelated = bytes::hex("0x5700000000000000000000000000000000000002");
+  fixture.accounts.emplace(creator, Account(1000, 7));
+  const Hash salt(uint256_t(901));
+  const Bytes initcode{0x60, 0x01, 0x60, 0x00, 0x53, 0x60, 0x01, 0x60, 0x00, 0xf3};
+  const Address destination = generateContractAddress(creator, salt, initcode);
+  const Hash targetSlot = bytes::hex("0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff");
+  const Hash targetValue = bytes::hex("0x8000000000000000000000000000000000000000000000000000000000000001");
+  for (uint64_t i = 0; i < 4096; ++i)
+    fixture.storage.emplace(StorageKeyView(unrelated, Hash(uint256_t(i))), Hash(uint256_t(i + 1)));
+  fixture.storage.emplace(StorageKeyView(destination, targetSlot), targetValue);
+  const Bytes creatorBefore = fixture.accounts.at(creator)->serialize();
+  for (unsigned attempt = 0; attempt < 16; ++attempt) {
+    INFO("repeated actual CREATE2 attempt " << attempt);
+    Gas gas(1'000'000);
+    EncodedSaltCreateMessage msg(creator, gas, uint256_t(17), initcode, salt);
+    CHECK_THROWS_WITH(fixture.executor.execute(msg),
+      Catch::Matchers::ContainsSubstring("creation destination collides"));
+    CHECK_FALSE(fixture.accounts.contains(destination));
+    CHECK(fixture.accounts.at(creator)->serialize() == creatorBefore);
+    CHECK(fixture.storage.size() == 4097);
+    CHECK(fixture.storage.at(StorageKeyView(destination, targetSlot)) == targetValue);
+    CHECK(fixture.code.empty());
+  }
 }
