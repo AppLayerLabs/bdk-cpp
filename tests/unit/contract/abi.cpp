@@ -4070,4 +4070,114 @@ TEST_CASE("ABI vector decoding preserves reordered tails and rejects a late head
   }
 }
 
+TEST_CASE("Legacy std::array empty dynamic padding follows the historical wire",
+          "[unit][contract][abi-legacy-array-padding]") {
+  const auto word = [](uint64_t value) {
+    Bytes out(32, 0);
+    for (size_t i = 0; i < 8; ++i)
+      out[31 - i] = static_cast<uint8_t>(value >> (8 * i));
+    return out;
+  };
+  const auto dataWord = [](std::initializer_list<uint8_t> values) {
+    Bytes out(32, 0);
+    size_t at = 0;
+    for (uint8_t value : values) out[at++] = value;
+    return out;
+  };
+  const auto frame = [](std::initializer_list<Bytes> words) {
+    Bytes out;
+    for (const Bytes& item : words)
+      out.insert(out.end(), item.begin(), item.end());
+    return out;
+  };
+
+  using Strings = std::array<std::string, 2>;
+  const Strings lastEmpty{"A", ""};
+  const Bytes historicalLast = frame({word(2), word(0x40), word(0x80),
+                                      word(1), dataWord({0x41}), word(0), word(0)});
+  const Bytes minimalLast = frame({word(2), word(0x40), word(0x80),
+                                   word(1), dataWord({0x41}), word(0)});
+  const Bytes historicalFirst = frame({word(2), word(0x40), word(0x80),
+                                       word(0), word(0), word(1), dataWord({0x42})});
+
+  SECTION("legacy final empty string emits its historical data word") {
+    REQUIRE(ABI::Encoder::encodeData(lastEmpty) == historicalLast);
+    REQUIRE(std::get<0>(ABI::Decoder::decodeData<Strings>(historicalLast)) == lastEmpty);
+    REQUIRE(ABI::FunctorEncoder::listArgumentTypes<Strings>() == "string[]");
+  }
+
+  SECTION("legacy first empty string advances the second element offset") {
+    const Strings firstEmpty{"", "B"};
+    REQUIRE(ABI::Encoder::encodeData(firstEmpty) == historicalFirst);
+    REQUIRE(std::get<0>(ABI::Decoder::decodeData<Strings>(historicalFirst)) == firstEmpty);
+  }
+
+  SECTION("legacy empty Bytes uses the same padded element shape") {
+    const std::array<Bytes, 2> value{Bytes{}, Bytes{0x42}};
+    REQUIRE(ABI::Encoder::encodeData(value) == historicalFirst);
+    REQUIRE(std::get<0>(ABI::Decoder::decodeData<std::remove_cvref_t<decltype(value)>>(historicalFirst)) == value);
+  }
+
+  SECTION("historical padded array followed by scalar seven keeps its cursor") {
+    Bytes wire = historicalLast;
+    const Bytes seven = word(7);
+    wire.insert(wire.end(), seven.begin(), seven.end());
+    const auto decoded = ABI::Decoder::decodeData<Strings, uint256_t>(wire);
+    REQUIRE(std::get<0>(decoded) == lastEmpty);
+    REQUIRE(std::get<1>(decoded) == uint256_t(7));
+  }
+
+  SECTION("ambiguous minimal array followed by scalar cannot silently become seven") {
+    Bytes wire = minimalLast;
+    const Bytes seven = word(7);
+    wire.insert(wire.end(), seven.begin(), seven.end());
+    REQUIRE_THROWS_AS((ABI::Decoder::decodeData<Strings, uint256_t>(wire)), std::length_error);
+  }
+
+  SECTION("ordinary empty string and Bytes keep their minimal dynamic wire") {
+    const Bytes ordinary = frame({word(0x20), word(0)});
+    REQUIRE(ABI::Encoder::encodeData(std::string{}) == ordinary);
+    REQUIRE(ABI::Encoder::encodeData(Bytes{}) == ordinary);
+    REQUIRE(ABI::Encoder::TypeEncoder<std::string>::encode("") == word(0));
+    REQUIRE(ABI::Encoder::TypeEncoder<Bytes>::encode(Bytes{}) == word(0));
+  }
+
+  SECTION("nested legacy arrays retain padding inside both extents") {
+    const std::array<Strings, 1> nested{lastEmpty};
+    const Bytes expected = frame({word(1), historicalLast});
+    REQUIRE(ABI::Encoder::encodeData(nested) == expected);
+    REQUIRE(std::get<0>(ABI::Decoder::decodeData<std::remove_cvref_t<decltype(nested)>>(expected)) == nested);
+  }
+
+  SECTION("legacy array of tuples keeps an empty member padded") {
+    using Tuple = std::tuple<std::string, uint256_t>;
+    const std::array<Tuple, 1> value{Tuple{"", uint256_t(7)}};
+    const Bytes expected = frame({word(0x20), word(1), word(0x20),
+                                  word(0x40), word(7), word(0), word(0)});
+    REQUIRE(ABI::Encoder::encodeData(value) == expected);
+    REQUIRE(std::get<0>(ABI::Decoder::decodeData<std::remove_cvref_t<decltype(value)>>(expected)) == value);
+  }
+
+  SECTION("zero extent and one empty element have distinct legacy words") {
+    REQUIRE(ABI::Encoder::encodeData(std::array<std::string, 0>{}) == word(0));
+    const std::array<std::string, 1> one{std::string{}};
+    const Bytes expected = frame({word(1), word(0x20), word(0), word(0)});
+    REQUIRE(ABI::Encoder::encodeData(one) == expected);
+    REQUIRE(std::get<0>(ABI::Decoder::decodeData<std::remove_cvref_t<decltype(one)>>(expected)) == one);
+  }
+
+  SECTION("legacy indexed array preimage and event data keep the empty word") {
+    const std::array<std::string, 1> one{std::string{}};
+    REQUIRE(ABI::EventEncoder::TypeEncoder<std::remove_cvref_t<decltype(one)>>::encode(one) == word(0));
+    const std::tuple<EventParam<std::remove_cvref_t<decltype(one)>, false>> params{
+      EventParam<std::remove_cvref_t<decltype(one)>, false>(one)};
+    REQUIRE(ABI::EventEncoder::encodeEventData(params) ==
+            frame({word(1), word(0x20), word(0), word(0)}));
+    const std::tuple<EventParam<std::string, false>> ordinary{
+      EventParam<std::string, false>(std::string{})};
+    REQUIRE(ABI::EventEncoder::encodeEventData(ordinary) ==
+            frame({word(0x20), word(0)}));
+  }
+}
+
 } // namespace TABI
