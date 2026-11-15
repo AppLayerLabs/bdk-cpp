@@ -258,7 +258,7 @@ protected:
 void installStorageSeedProbe() {
   StorageSeedProbe::registerContract();
   State::installNativeContractFixture(NativeContractFixture{
-    Utils::getRealTypeName<StorageSeedProbe>(),
+    "StorageSeedProbe",
     [] { StorageSeedProbe::registerContract(); },
     [](CreateContractFuncsType& funcs) {
       ContractFactory::addAllContractFuncs<std::tuple<StorageSeedProbe>>(funcs);
