@@ -4,6 +4,7 @@
 #include "contract/evmcontractexecutor.h"
 #include "core/blockchain.h"
 #include "core/comet.h"
+#include "core/feeprofile.h"
 #include "evmone/evmone.h"
 #include "utils/db.h"
 #include "utils/ecdsa.h"
@@ -110,14 +111,14 @@ struct StateFixture {
   Chain chain{options, root};
   StateFixture() {
     chain.state().initChain(9, 1'700'000'000ULL, {{validator, 10}});
-    chain.state().setBalance(signer, uint256_t(1'000'000'000));
+    chain.state().setBalance(signer, uint256_t("1000000000000000000000"));
   }
   struct Outcome { Hash hash; uint64_t used; bool success; };
   Outcome apply(Chain& node, std::optional<Address> to, const Bytes& input,
                 uint64_t nonce, uint64_t height, bool expected = true) const {
     const auto before = node.state().getNativeBalance(signer);
     TxBlock tx(to, signer, input, options.getChainID(), uint256_t(nonce), uint256_t(0),
-      uint256_t(0), uint256_t(3), uint256_t(1'000'000), key, {});
+      uint256_t(0), FeeProfile::price, uint256_t(1'000'000), key, {});
     std::vector<std::shared_ptr<TxBlock>> txs;
     txs.push_back(std::make_shared<TxBlock>(tx.rlpSerialize(), options.getChainID()));
     auto block = std::make_shared<FinalizedBlock>(Address(Comet::getCometAddressFromPubKey(validator)),
@@ -132,11 +133,11 @@ struct StateFixture {
     REQUIRE(metadata.has_value());
     CHECK(metadata->gasUsed == used.front());
     CHECK(metadata->succeeded == expected);
-    CHECK(node.state().getNativeBalance(signer) == before - uint256_t(used.front()) * 3);
+    CHECK(node.state().getNativeBalance(signer) == before - uint256_t(used.front()) * 2'500'000'000ULL);
     const auto receipt = node.eth_getTransactionReceipt(json{{"params", json::array({tx.hash().hex(true).get()})}});
     REQUIRE(receipt.is_object());
     CHECK(std::stoull(receipt["gasUsed"].get<std::string>(), nullptr, 16) == used.front());
-    CHECK(receipt["effectiveGasPrice"] == "0x3");
+    CHECK(receipt["effectiveGasPrice"] == "0x9502f900");
     CHECK(receipt["status"] == (expected ? "0x1" : "0x0"));
     return {tx.hash(), used.front(), bool(success.front())};
   }
