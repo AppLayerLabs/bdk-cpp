@@ -226,6 +226,9 @@ void ExecutionContext::addContract(View<Address> address, std::unique_ptr<BaseCo
   iterator->second->bindExecutionCapability(capability_);
 
   auto account = createAccount(address);
+  // Admission allows an empty prefunded account with stale empty-code
+  // metadata. A published native identity must have no EVM code binding.
+  account.setCode(nullptr, Hash{});
   account.setNonce(1);
   account.setContractType(ContractType::CPP);
   checkpoint.commit();

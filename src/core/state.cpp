@@ -134,8 +134,7 @@ void validateExecutionIdentity(const Address& address, const Account& account, b
       valid = nativePresent && account.code == nullptr && account.codeHash == Hash{};
       break;
     case ContractType::EVM:
-      valid = !nativePresent && account.code != nullptr && !account.code->empty()
-        && account.codeHash == Utils::sha3(*account.code);
+      valid = !nativePresent && account.code != nullptr && !account.code->empty();
       break;
     case ContractType::NOT_A_CONTRACT:
       // Successful empty-runtime creation deliberately uses this representation
@@ -163,6 +162,14 @@ void validateSnapshotIdentities(const Accounts& accounts, const Code& code, cons
     // The protocol manager is implicit in the persisted native-object list and
     // is preserved/materialized separately by each loader's commit transition.
     validateExecutionIdentity(address, *account, address == manager || contracts.contains(address));
+    if (account->contractType == ContractType::EVM) {
+      // Each cache row was hashed once above. Shared runtimes need only a
+      // binding lookup per account, rather than repeated full-bytecode hashes.
+      const auto it = code.find(account->codeHash);
+      if (it == code.end() || it->second != account->code) {
+        throw DynamicException("Read corrupt snapshot; missing EVM code binding at " + address.hex().get());
+      }
+    }
   }
   for (const auto& [address, contract] : contracts) {
     if (address == manager) {
@@ -321,6 +328,12 @@ std::string State::getLogicalLocation() const { return blockchain_.getLogicalLoc
 void State::contractSanityCheck(const Address& addr, const Account& acc) {
   const auto it = contracts_.find(addr);
   validateExecutionIdentity(addr, acc, it != contracts_.end() && it->second != nullptr);
+  if (acc.contractType == ContractType::EVM) {
+    const auto code = evmContracts_.find(acc.codeHash);
+    if (code == evmContracts_.end() || code->second != acc.code) {
+      throw DynamicException("Missing EVM code binding at " + addr.hex().get());
+    }
+  }
 }
 
 size_t State::getUserContractsSize() {
