@@ -2044,37 +2044,63 @@ TEST_CASE("Caught packed constructor failure poisons the native root and earlier
           "[unit][contract][native-creation-mirror-guard][native-creation-caught-failure]") {
   using namespace TNativeCreationNonce;
   for (const bool nonstandard : {false, true}) {
-    DYNAMIC_SECTION("nonstandard constructor exception " << nonstandard) {
+    for (const bool viaEvm : {false, true}) {
+    DYNAMIC_SECTION("nonstandard constructor exception " << nonstandard << " via EVM " << viaEvm) {
       struct ResetExceptionMode { ~ResetExceptionMode() { ThrowingProbe::nonstandard = false; } } reset;
       ThrowingProbe::nonstandard = nonstandard;
-  ManagerPretransferFrame frame(SDKTestSuite::createTestDumpPath("nativeNonceCaughtConstructor"), false);
-  CatchingCreator::registerContract();
-  ThrowingProbe::registerContract();
-  ContractFactory::addAllContractFuncs<std::tuple<ThrowingProbe>>(frame.createFuncs);
-  frame.fixture.accounts.at(frame.creator)->contractType = ContractType::CPP;
-  frame.fixture.accounts.at(frame.creator)->nonce = 3;
-  frame.fixture.contracts.emplace(frame.creator,
-    std::make_unique<CatchingCreator>(frame.creator, frame.creator, uint64_t(1)));
-  const auto* creatorIdentity = frame.fixture.contracts.at(frame.creator).get();
-  const Bytes creatorBefore = frame.fixture.accounts.at(frame.creator)->serialize();
-  const auto first = generateContractAddress(uint64_t(3), frame.creator);
-  const auto second = generateContractAddress(uint64_t(4), frame.creator);
-  const unsigned attempts = ThrowingProbe::attempts;
-  const auto input = UintConv::uint32ToBytes(ABI::FunctorEncoder::encode<>("createThenCatch").value);
-  const Address external = bytes::hex("0x5900000000000000000000000000000000000002");
-  Gas gas(3'000'000);
-  EncodedCallMessage msg(external, frame.creator, gas, uint256_t(0), input);
-  CHECK_THROWS(frame.host->execute(msg));
-  CHECK(ThrowingProbe::attempts == attempts + 1);
-  frame.host.reset();
-  CHECK(frame.fixture.accounts.at(frame.creator)->serialize() == creatorBefore);
-  CHECK(frame.fixture.contracts.at(frame.creator).get() == creatorIdentity);
-  CHECK(frame.fixture.contracts.size() == 2); // manager and original creator
-  CHECK_FALSE(frame.fixture.contracts.contains(first));
-  CHECK_FALSE(frame.fixture.accounts.contains(first));
-  CHECK_FALSE(frame.fixture.contracts.contains(second));
-  CHECK_FALSE(frame.fixture.accounts.contains(second));
-  CHECK(frame.fixture.context.getEvents().empty());
+        ManagerPretransferFrame frame(SDKTestSuite::createTestDumpPath("nativeNonceCaughtConstructor"), false);
+        CatchingCreator::registerContract();
+        ThrowingProbe::registerContract();
+        ContractFactory::addAllContractFuncs<std::tuple<ThrowingProbe>>(frame.createFuncs);
+        frame.fixture.accounts.at(frame.creator)->contractType = ContractType::CPP;
+        frame.fixture.accounts.at(frame.creator)->nonce = 3;
+        frame.fixture.contracts.emplace(frame.creator,
+          std::make_unique<CatchingCreator>(frame.creator, frame.creator, uint64_t(1)));
+        const auto* creatorIdentity = frame.fixture.contracts.at(frame.creator).get();
+        const Bytes creatorBefore = frame.fixture.accounts.at(frame.creator)->serialize();
+        const auto first = generateContractAddress(uint64_t(3), frame.creator);
+        const auto second = generateContractAddress(uint64_t(4), frame.creator);
+        const unsigned attempts = ThrowingProbe::attempts;
+        const auto input = UintConv::uint32ToBytes(ABI::FunctorEncoder::encode<>("createThenCatch").value);
+        const Address external = bytes::hex("0x5900000000000000000000000000000000000002");
+        Gas gas(3'000'000);
+        const Address forwarder = bytes::hex("0x5900000000000000000000000000000000000003");
+        Address recipient = frame.creator;
+        if (viaEvm) {
+          // Forward calldata to the native creator, discard CALL's success bit and
+          // STOP successfully even when native execution failed. The runtime still aborts
+          // the whole root; an EVM catch cannot publish the earlier native child.
+          Bytes runtime{0x36,0x60,0x00,0x60,0x00,0x37,
+            0x60,0x00,0x60,0x00,0x36,0x60,0x00,0x60,0x00,0x73};
+          runtime.insert(runtime.end(), frame.creator.begin(), frame.creator.end());
+          runtime.insert(runtime.end(), {0x5a,0xf1,0x50,0x00}); // GAS CALL POP STOP
+          auto code = std::make_shared<Bytes>(std::move(runtime));
+          const auto hash = Utils::sha3(*code);
+          frame.fixture.accounts.emplace(forwarder, Account(0, 1));
+          auto& account = *frame.fixture.accounts.at(forwarder);
+          account.contractType = ContractType::EVM;
+          account.code = code;
+          account.codeHash = hash;
+          frame.fixture.code.emplace(hash, code);
+          recipient = forwarder;
+        }
+        const auto evmCodeCount = frame.fixture.code.size();
+        const auto* forwarderIdentity = viaEvm ? frame.fixture.accounts.at(forwarder).get() : nullptr;
+        EncodedCallMessage msg(external, recipient, gas, uint256_t(0), input);
+        CHECK_THROWS(frame.host->execute(msg));
+        CHECK(ThrowingProbe::attempts == attempts + 1);
+        frame.host.reset();
+        CHECK(frame.fixture.accounts.at(frame.creator)->serialize() == creatorBefore);
+        CHECK(frame.fixture.contracts.at(frame.creator).get() == creatorIdentity);
+        CHECK(frame.fixture.contracts.size() == 2); // manager and original creator
+        CHECK_FALSE(frame.fixture.contracts.contains(first));
+        CHECK_FALSE(frame.fixture.accounts.contains(first));
+        CHECK_FALSE(frame.fixture.contracts.contains(second));
+        CHECK_FALSE(frame.fixture.accounts.contains(second));
+        CHECK(frame.fixture.context.getEvents().empty());
+        CHECK(frame.fixture.code.size() == evmCodeCount);
+        if (viaEvm) CHECK(frame.fixture.accounts.at(forwarder).get() == forwarderIdentity);
+    }
     }
   }
 }
