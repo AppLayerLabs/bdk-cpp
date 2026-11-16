@@ -70,7 +70,9 @@ public:
   }
 
   Address dispatchMessage(concepts::CreateMessage auto&& msg) requires concepts::PackedMessage<decltype(msg)> {
-    return cppExecutor_.execute(std::forward<decltype(msg)>(msg));
+    // Constructor, collision and charging failures poison the native root,
+    // including when the calling native body catches the child exception.
+    return dispatchCppCall(std::forward<decltype(msg)>(msg));
   }
 
   decltype(auto) dispatchMessage(concepts::CallMessage auto&& msg) {
@@ -154,7 +156,7 @@ public:
   decltype(auto) dispatchCppCall(auto&& msg) {
     try {
       return cppExecutor_.execute(std::forward<decltype(msg)>(msg));
-    } catch (const std::exception&) {
+    } catch (...) {
       cppContractReverted_ = true;
       throw;
     }
