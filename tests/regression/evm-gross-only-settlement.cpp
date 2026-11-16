@@ -204,14 +204,64 @@ TEST_CASE("Real refundable SSTORE children stay gross through native success fai
           ContractHost dispatcher(host.vm, env.chain.storage(), Hash{}, host.context);
           EncodedCallMessage message(origin, bridge, gas, uint256_t(0), input);
           const auto run = [&] { return simulate ? dispatcher.simulate(message) : dispatcher.execute(message); };
-          if (fail) CHECK_THROWS_WITH(run(), "gross-gas late native failure");
-          else CHECK_NOTHROW(run());
+          if (fail) {
+            std::string error;
+            try { run(); } catch (const std::exception& exception) { error = exception.what(); }
+            CHECK(error.find("gross-gas late native failure") != std::string::npos);
+          } else CHECK_NOTHROW(run());
         }
         // Root 21000 + one native entry 1000 + two refundable children 20109.
         CHECK(uint256_t(1'000'000) - uint256_t(gas) == uint256_t(62'218));
         CHECK(host.context.retrieve(first, Hash{}) == Hash{});
         CHECK(host.context.retrieve(second, Hash{}) == Hash{});
       }
+    }
+  }
+}
+
+TEST_CASE("Pinned engine produces refunds while nested EVM host settlement remains gross",
+          "[regression][evm-gross-only]") {
+  using namespace TGrossGas;
+  {
+    Host host; host.install(first, clearDirty);
+    evmc_message message{};
+    message.kind = EVMC_CALL; message.gas = 1'000'000;
+    message.sender = bytes::cast<evmc_address>(origin);
+    message.recipient = message.code_address = bytes::cast<evmc_address>(first);
+    const evmc::Result raw(::evmc_execute(host.vm, &host.executor.get_interface(), host.executor.to_context(),
+      EVMC_PRAGUE, &message, clearDirty.data(), clearDirty.size()));
+    REQUIRE(raw.status_code == EVMC_SUCCESS);
+    CHECK(raw.gas_left == 1'000'000 - 20'109);
+    CHECK(raw.gas_refund == 19'900); // genuine engine counter, not a mock-only fixture
+    host.context.revert();
+  }
+  for (const bool fail : {false, true}) {
+    DYNAMIC_SECTION("enclosing revert=" << fail) {
+      StateFixture env;
+      Host host; host.install(first, clearDirty); host.install(second, clearDirty);
+      Bytes runtime;
+      for (const auto& child : {first, second}) {
+        const Bytes args{0x5f,0x5f,0x5f,0x5f,0x5f,0x73};
+        runtime.insert(runtime.end(), args.begin(), args.end());
+        runtime.insert(runtime.end(), child.begin(), child.end());
+        runtime.insert(runtime.end(), {0x5a,0xf1,0x50}); // GAS; CALL; POP
+      }
+      if (fail) runtime.insert(runtime.end(), {0x5f,0x5f,0xfd});
+      else runtime.push_back(0x00);
+      const Address parent = bytes::hex("0xa200000000000000000000000000000000000005");
+      host.install(parent, runtime);
+      Gas gas(1'000'000);
+      {
+        ContractHost dispatcher(host.vm, env.chain.storage(), Hash{}, host.context);
+        const Bytes input;
+        EncodedCallMessage message(origin, parent, gas, uint256_t(0), input);
+        if (fail) CHECK_THROWS(dispatcher.execute(message));
+        else CHECK_NOTHROW(dispatcher.execute(message));
+      }
+      // Each warm CALL site costs 5*PUSH0(2)+PUSH20(3)+GAS(2)+CALL(100)+POP(2)=117.
+      CHECK(uint256_t(1'000'000) - uint256_t(gas) == uint256_t(61'452 + (fail ? 4 : 0)));
+      CHECK(host.context.retrieve(first, Hash{}) == Hash{});
+      CHECK(host.context.retrieve(second, Hash{}) == Hash{});
     }
   }
 }
