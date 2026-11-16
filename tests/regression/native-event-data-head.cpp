@@ -26,14 +26,18 @@ TEST_CASE("Indexed event permutations preserve recursive static and dynamic surv
   // therefore the second tail starts224, independently of skipped fields.
   const Bytes expected = concat({fixed,word(7),negative,word(160),word(224),word(1),a,word(2),bc});
   REQUIRE(expected.size() == 288);
+  const std::string text = "A";
+  const Bytes content{'B','C'};
   const auto n = EventParam<Nested,false>(nested);
-  const auto s = EventParam<std::string,false>("A");
-  const auto b = EventParam<Bytes,false>(Bytes{'B','C'});
+  const auto s = EventParam<std::string,false>(text);
+  const auto b = EventParam<Bytes,false>(content);
   CHECK(ABI::EventEncoder::encodeEventData(std::make_tuple(n,s,b)) == expected);
   for (const size_t size : {size_t(0),size_t(1),size_t(31),size_t(32),size_t(33),size_t(257),size_t(4096)}) {
     CAPTURE(size);
-    const auto index = EventParam<std::string,true>(std::string(size,'I'));
-    const auto other = EventParam<Bytes,true>(Bytes(size,0xab));
+    const std::string skipped(size,'I');
+    const Bytes skippedBytes(size,0xab);
+    const auto index = EventParam<std::string,true>(skipped);
+    const auto other = EventParam<Bytes,true>(skippedBytes);
     CHECK(ABI::EventEncoder::encodeEventData(std::make_tuple(index,n,s,b)) == expected);
     const auto check = [&](const auto& params) {
       CHECK(ABI::EventEncoder::encodeEventData(params) == expected);
