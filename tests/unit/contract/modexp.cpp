@@ -366,3 +366,141 @@ TEST_CASE("MODEXP common semantics", "[modexp-common-semantics]") {
     REQUIRE(g_trackedBytes.load(std::memory_order_relaxed) < 4096);
   }
 }
+
+TEST_CASE("MODEXP checks literal truncation and fixed output independently",
+          "[modexp-common-edge]") {
+  // 2^9 mod 257 == 255, encoded 00ff. Prefix99 has modulus 0x0100,
+  // so it gives 0000. This distinguishes virtual padding and right alignment.
+  const Bytes full = makeInput(1,1,2,Bytes{2,9,1,1});
+  for (size_t length = 0; length <= full.size(); ++length) {
+    CAPTURE(length);
+    const Bytes prefix(full.begin(),full.begin()+length);
+    const Bytes expected = length < 96 ? Bytes{} :
+      (length == 100 ? Bytes{0,0xff} : Bytes{0,0});
+    for (const uint64_t budget : {199ULL,200ULL,201ULL}) {
+      CAPTURE(budget);
+      Gas gas(budget);
+      if (budget == 199) CHECK_THROWS_AS(precompiles::modexp(prefix,gas), OutOfGas);
+      else {
+        CHECK(precompiles::modexp(prefix,gas) == expected);
+        CHECK(gasLeft(gas) == budget-200);
+      }
+    }
+  }
+  Bytes trailer = full;
+  trailer.insert(trailer.end(), {0xde,0xad,0xbe,0xef});
+  Gas gas(200);
+  CHECK(precompiles::modexp(trailer,gas) == Bytes{0,0xff});
+  CHECK(gasLeft(gas) == 0);
+}
+
+TEST_CASE("MODEXP small arithmetic corpus uses repeated modular multiplication",
+          "[modexp-common-edge]") {
+  // Independent bounded integer oracle, with no multiprecision, import/export,
+  // or square-and-multiply helper shared with the production implementation.
+  for (uint64_t base = 0; base < 18; ++base) {
+    for (uint64_t exponent = 0; exponent < 10; ++exponent) {
+      for (const uint64_t modulus : {0ULL,1ULL,2ULL,5ULL,17ULL,257ULL}) {
+        CAPTURE(base,exponent,modulus);
+        uint64_t residue = modulus > 1 ? 1 : 0;
+        if (modulus > 1) {
+          for (uint64_t i = 0; i < exponent; ++i) residue = residue*base % modulus;
+        }
+        const Bytes expected{uint8_t(residue >> 8),uint8_t(residue)};
+        const Bytes input = makeInput(1,1,2,
+          Bytes{uint8_t(base),uint8_t(exponent),uint8_t(modulus >> 8),uint8_t(modulus)});
+        Gas gas(201);
+        CHECK(precompiles::modexp(input,gas) == expected);
+        CHECK(gasLeft(gas) == 1);
+      }
+    }
+  }
+}
+
+TEST_CASE("MODEXP unmasks exponent head tail and zero-head gas edges",
+          "[modexp-common-edge]") {
+  struct Vector { size_t exponentLength; size_t headPosition; uint8_t head; uint8_t tail; uint64_t cost; };
+  // maxlen129 -> ceil(129/8)^2 == 289. Independent adjusted counts:
+  // 255, 1, 256, 8, 256, 256, 263. None of the zero-head long cases
+  // hides a one-iteration error behind minimum200.
+  const Vector vectors[] = {
+    {32,0,0x80,0,24565}, {32,31,1,1,200},
+    {33,0,1,0x80,24661}, {33,0,0,0x80,770},
+    {64,0,0,0x80,24661}, {64,31,1,0x80,24661},
+    {33,0,0x80,1,25335}
+  };
+  for (const auto& v : vectors) {
+    CAPTURE(v.exponentLength,v.headPosition,v.head,v.tail,v.cost);
+    Bytes operands(129,0);
+    Bytes exponent(v.exponentLength,0);
+    exponent[v.headPosition] = v.head;
+    // For len32, the last byte belongs to the head; it is intentional here.
+    exponent.back() = v.tail;
+    operands.insert(operands.end(),exponent.begin(),exponent.end());
+    operands.insert(operands.end(),129,0);
+    operands.back() = 1; // unit modulus makes the mathematical output literal
+    const Bytes input = makeInput(129,v.exponentLength,129,operands);
+    Gas low(v.cost-1);
+    CHECK_THROWS_AS(precompiles::modexp(input,low), OutOfGas);
+    for (const uint64_t extra : {0ULL,1ULL}) {
+      Gas gas(v.cost+extra);
+      CHECK(precompiles::modexp(input,gas) == Bytes(129,0));
+      CHECK(gasLeft(gas) == extra);
+    }
+  }
+  // Only the first exponent byte is physically present, but its weight is
+  // still 2^248 in the virtual 32-byte head. modLen0 keeps output empty.
+  Bytes partial(129,0);
+  partial.push_back(1);
+  const Bytes input = makeInput(129,33,0,partial);
+  Gas low(24660);
+  CHECK_THROWS_AS(precompiles::modexp(input,low), OutOfGas);
+  Gas exact(24661);
+  CHECK(precompiles::modexp(input,exact).empty());
+  CHECK(gasLeft(exact) == 0);
+}
+
+TEST_CASE("MODEXP preserves full width cap checks in all three length fields",
+          "[modexp-common-edge]") {
+  for (const size_t field : {size_t(0),size_t(32),size_t(64)}) {
+    // Every byte above the retained uint16 domain must survive decoding.
+    for (size_t byte = 0; byte < 30; ++byte) {
+      CAPTURE(field,byte);
+      Bytes input(96,0);
+      input[field+byte] = 1;
+      Gas gas(201);
+      CHECK_THROWS_AS(precompiles::modexp(input,gas), std::invalid_argument);
+      CHECK(gasLeft(gas) == 201);
+      // Missing header bytes are right-zero padding, not left-zero padding.
+      input.resize(field+byte+1);
+      Gas partialGas(201);
+      CHECK_THROWS_AS(precompiles::modexp(input,partialGas), std::invalid_argument);
+    }
+  }
+}
+
+TEST_CASE("MODEXP rejects unpaid declared work before allocation",
+          "[modexp-common-edge]") {
+  // No huge physical operands. Declared base/modulus65535 has raw cost22369621.
+  // Count only the production call, with an exception-safe tracking lifetime.
+  const Bytes input = makeInput(65535,0,65535,Bytes{});
+  for (const uint64_t budget : {0ULL,22369620ULL}) {
+    CAPTURE(budget);
+    Gas gas(budget);
+    bool outOfGas = false;
+    struct Tracking {
+      Tracking() {
+        g_trackedBytes.store(0,std::memory_order_relaxed);
+        g_trackAllocations.store(true,std::memory_order_relaxed);
+      }
+      ~Tracking() { g_trackAllocations.store(false,std::memory_order_relaxed); }
+    };
+    {
+      Tracking tracking;
+      try { (void)precompiles::modexp(input,gas); }
+      catch (const OutOfGas&) { outOfGas = true; }
+    }
+    CHECK(outOfGas);
+    CHECK(g_trackedBytes.load(std::memory_order_relaxed) < 4096);
+  }
+}
