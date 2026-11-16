@@ -129,9 +129,11 @@ public:
     }
 
     if constexpr (concepts::EncodedMessage<decltype(msg)>) {
-      if (isPayment(msg)) {
-        return Bytes();
-      }
+      // Generic calls to code-less accounts succeed with empty returndata,
+      // independently of calldata. Value transfer and precompile/CPP/EVM
+      // routing have already run. Packed native calls retain their target
+      // checks below; inherited DELEGATECALL value is never transferred.
+      return Bytes();
     }
 
     if constexpr (concepts::DelegateCallMessage<decltype(msg)>) {
@@ -178,14 +180,6 @@ private:
     if (value > 0) {
       context_.transferBalance(msg.from(), msg.to(), value);
     }
-  }
-
-  bool isPayment(const concepts::EncodedMessage auto& msg) const {
-    return msg.input().size() == 0;
-  }
-
-  bool isPayment(const concepts::PackedMessage auto& msg) const {
-    return false;
   }
 
   void checkCppContractReverted() const {
