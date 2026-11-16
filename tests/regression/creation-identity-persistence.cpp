@@ -136,14 +136,21 @@ TEST_CASE("Successful empty-runtime creation preserves its identity through snap
       CHECK(env.chain.state().getNativeNonce(destination) == 1);
       CHECK(env.chain.state().getNativeBalance(destination) == 17);
       const auto before = env.chain.state().getEvmContracts();
-      REQUIRE(std::find(before.begin(), before.end(), destination) != before.end());
+      CHECK(std::find(before.begin(), before.end(), destination) == before.end());
+      CHECK(env.chain.state().getContractCode(destination).empty());
       const std::string image = env.root + "/empty-runtime";
       env.chain.state().saveSnapshot(image);
       const auto rows = DB(image).getBatch(DBPrefix::evmContracts);
-      REQUIRE(rows.size() == 1);
-      CHECK(rows.front().key == Hex::toBytes(
-        "c5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470"));
-      CHECK(rows.front().value.empty());
+      CHECK(rows.empty());
+      const auto accounts = DB(image).getBatch(DBPrefix::nativeAccounts);
+      const auto saved = std::find_if(accounts.begin(), accounts.end(), [&](const auto& row) {
+        return row.key == Utils::makeBytes(destination);
+      });
+      REQUIRE(saved != accounts.end());
+      const Account identity(saved->value);
+      CHECK(identity.contractType == ContractType::NOT_A_CONTRACT);
+      CHECK(identity.nonce == 1);
+      CHECK(identity.codeHash == Hash{});
       const auto restoredRoot = SDKTestSuite::createTestDumpPath("identityEmptyRestored");
       Blockchain restored(SDKTestSuite::getOptionsForTest(restoredRoot), restoredRoot);
       if (legacy) REQUIRE_NOTHROW(restored.state().loadOldSnapshot(image));
