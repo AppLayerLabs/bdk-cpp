@@ -270,3 +270,30 @@ TEST_CASE("Ignored native failure discards transient words from both runtimes",
   CHECK(host.context.getEvents().empty());
   CHECK_FALSE(host.context.hasTransientFault());
 }
+
+TEST_CASE("Ordinary ContractHost simulation permits TSTORE and discards it before reuse",
+          "[regression][transient-journal-edge]") {
+  using namespace TTransientEdge;
+  Chain env;
+  Host host;
+  // Return the incoming transient word, then replace it with calldata. Using
+  // the SAME recipient on both calls detects leaks that another address hides.
+  host.install(target, Bytes{0x5f,0x5c,0x5f,0x52,0x5f,0x35,0x5f,0x5d,0x60,0x20,0x5f,0xf3});
+  for (const bool simulate : {true, false}) {
+    DYNAMIC_SECTION("simulation=" << simulate) {
+      for (const uint8_t value : {7, 9}) {
+        {
+          ContractHost dispatcher(host.vm.get(), env.chain.storage(), Hash{}, host.context);
+          Gas gas(1'000'000);
+          const Bytes input = Utils::makeBytes(Hash(uint256_t(value)));
+          EncodedCallMessage message(sender, target, gas, uint256_t(0), input);
+          const auto result = simulate ? dispatcher.simulate(message) : dispatcher.execute(message);
+          REQUIRE(result == Bytes(32, 0));
+          CHECK(host.context.retrieveTransient(target, Hash{}) == Hash(uint256_t(value)));
+        }
+        CHECK(host.context.retrieveTransient(target, Hash{}) == Hash{});
+        CHECK(host.storage.empty());
+      }
+    }
+  }
+}
