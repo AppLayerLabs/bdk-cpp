@@ -433,7 +433,7 @@ struct PayoutImage {
     for (const auto& [address, object] : env.contracts) native.emplace(address, object.get());
     for (const auto& [hash, bytes] : env.evmContracts) code.emplace(hash, *bytes);
   }
-  void requireEqual(const PayoutFixture& env) const {
+  void requireEqual(PayoutFixture& env) const {
     const PayoutImage actual(env);
     CHECK(actual.accounts == accounts);
     CHECK(actual.words == words);
