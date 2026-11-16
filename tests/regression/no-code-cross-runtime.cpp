@@ -123,7 +123,7 @@ struct Fixture {
   }
   Address native() {
     const uint64_t nonce=chain->state().getNativeNonce(sender);
-    const auto hash=Utils::sha3(std::string("createNewNoCodePoisonProbeContract()"));
+    const auto hash=Utils::sha3(StrConv::stringToBytes("createNewNoCodePoisonProbeContract()"));
     const Bytes input(hash.begin(),hash.begin()+4);
     const auto block=body(ProtocolContractAddresses.at("ContractManager"),input);
     REQUIRE(execute(*chain,*block).success);
