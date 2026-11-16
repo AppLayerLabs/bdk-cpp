@@ -1,4 +1,5 @@
 #include "libs/catch2/catch_amalgamated.hpp"
+#include "libs/base64.hpp"
 #include "bytes/hex.h"
 #include "contract/common.h"
 #include "contract/evmcontractexecutor.h"
@@ -40,7 +41,8 @@ struct Chain : Blockchain {
       block["header"]["time"] = "2025-01-15T16:46:34Z";
       block["header"]["proposer_address"] = Hex::fromBytes(Comet::getCometAddressFromPubKey(validator)).get();
       block["header"]["last_block_id"]["hash"] = number > 1 ? oracle(number - 1).hex().get() : std::string();
-      block["data"]["txs"] = nullptr;
+      const Bytes randomness(32, 0x42);
+      block["data"]["txs"] = json::array({base64::encode_into<std::string>(randomness.begin(), randomness.end())});
       return true;
     };
   }
