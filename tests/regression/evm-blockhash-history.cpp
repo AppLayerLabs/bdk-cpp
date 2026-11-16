@@ -33,10 +33,10 @@ struct Chain : Blockchain {
   void cache(const std::shared_ptr<const FinalizedBlock>& block) { fbCache_.insert(block); }
 };
 struct Fixture {
-  const std::string root = SDKTestSuite::createTestDumpPath("blockhashHistory");
+  const std::string root;
   const Options options = SDKTestSuite::getOptionsForTest(root);
   Chain chain{options, root};
-  Fixture() {
+  explicit Fixture(const std::string& name) : root(SDKTestSuite::createTestDumpPath(name)) {
     chain.state().initChain(0, 1'700'000'000ULL, {{validator, 10}});
     chain.state().setBalance(signer, uint256_t("1000000000000000000000"));
   }
@@ -93,7 +93,7 @@ struct Fixture {
 TEST_CASE("BLOCKHASH opcode survives full-window finalization snapshot restart and replay",
           "[regression][blockhash-history]") {
   using namespace TBlockhash;
-  Fixture uninterrupted, replay, restarted;
+  Fixture uninterrupted("hashContinuous"), replay("hashReplay"), restarted("hashRestart");
   for (uint64_t height = 1; height <= 258; ++height) {
     CAPTURE(height);
     const auto block = uninterrupted.block(height);
@@ -129,7 +129,7 @@ TEST_CASE("BLOCKHASH opcode survives full-window finalization snapshot restart a
 TEST_CASE("BLOCKHASH snapshot rejects missing malformed and incomplete history without mutation",
           "[regression][blockhash-history]") {
   using namespace TBlockhash;
-  Fixture source, destination;
+  Fixture source("hashSource"), destination("hashDestination");
   for (uint64_t height = 1; height <= 3; ++height) Fixture::apply(source.chain, source.block(height));
   for (int fault = 0; fault < 4; ++fault) {
     DYNAMIC_SECTION("fault=" << fault) {
