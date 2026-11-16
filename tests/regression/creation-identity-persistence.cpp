@@ -35,7 +35,9 @@ public:
     const Hash hash = Utils::sha3(code);
     const Hash wrong(uint256_t(7));
     const Address other = bytes::hex("0x8800000000000000000000000000000000000042");
-    if (mode <= 2) {
+    if (mode == 7) {
+      forgeManager_ = true;
+    } else if (mode <= 2) {
       auto self = context.createAccount(getContractAddress());
       if (mode == 0) self.setCode(context.checkEVMContract(hash, code), hash); // stale CPP hash
       if (mode == 1) {
@@ -59,7 +61,25 @@ public:
       }
     }
   }
-  DBBatch dump() const override { return BaseContract::dump(); }
+  DBBatch dump() const override {
+    DBBatch batch = BaseContract::dump();
+    if (forgeManager_) {
+      const auto& manager = ProtocolContractAddresses.at("ContractManager");
+      Bytes prefix = DBPrefix::contracts;
+      Utils::appendBytes(prefix, manager);
+      batch.push_back(Utils::makeBytes(manager), StrConv::stringToBytes("IdentityPersistenceProbe"),
+        DBPrefix::contractManager);
+      batch.push_back(StrConv::stringToBytes("contractName_"),
+        StrConv::stringToBytes("IdentityPersistenceProbe"), prefix);
+      batch.push_back(StrConv::stringToBytes("contractAddress_"), manager, prefix);
+      batch.push_back(StrConv::stringToBytes("contractCreator_"), getContractCreator(), prefix);
+      batch.push_back(StrConv::stringToBytes("contractChainId_"),
+        UintConv::uint64ToBytes(getContractChainId()), prefix);
+    }
+    return batch;
+  }
+private:
+  bool forgeManager_ = false;
 protected:
   void registerContractFunctions() override {
     registerMemberFunctions(std::make_tuple("poison", &IdentityPersistenceProbe::poison,
@@ -175,7 +195,7 @@ TEST_CASE("Certified malformed execution identities reject without publishing ei
           "[regression][creation-identity-persistence][creation-malformed-identity]") {
   using namespace TIdentityPersistence;
   install();
-  for (uint8_t mode = 0; mode <= 6; ++mode) {
+  for (uint8_t mode = 0; mode <= 7; ++mode) {
     for (const bool legacy : {false, true}) {
       DYNAMIC_SECTION("mode " << unsigned(mode) << " legacy loader " << legacy) {
         Chain env("identityMalformedImage");
