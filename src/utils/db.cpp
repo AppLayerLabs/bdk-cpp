@@ -231,7 +231,10 @@ std::vector<DBEntry> DB::getBatch(
   std::lock_guard lock(this->batchLock_);
   std::vector<DBEntry> ret;
   std::unique_ptr<rocksdb::Iterator> it(this->db_->NewIterator(rocksdb::ReadOptions()));
-  rocksdb::Slice pfx(reinterpret_cast<const char*>(bytesPfx.data()), bytesPfx.size());
+  // An empty prefix selects every row. Keep its pointer nonnull because
+  // Slice::starts_with uses memcmp even when the comparison length is zero.
+  rocksdb::Slice pfx(bytesPfx.empty() ? "" : reinterpret_cast<const char*>(bytesPfx.data()),
+                     bytesPfx.size());
 
   // Search for all entries
   if (keys.empty()) {
