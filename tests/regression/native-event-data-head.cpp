@@ -16,9 +16,9 @@ Bytes concat(std::initializer_list<Bytes> pieces) {
 TEST_CASE("Indexed event permutations preserve recursive static and dynamic survivors",
           "[event-head-edge]") {
   using namespace TEventHead;
-  using Nested = std::tuple<std::tuple<Bytes4,uint256_t>,int24_t>;
-  const Nested nested{std::make_tuple(Bytes4(Bytes{0x11,0x22,0x33,0x44}),uint256_t(7)),int24_t(-2)};
-  Bytes fixed(32,0); fixed[0]=0x11; fixed[1]=0x22; fixed[2]=0x33; fixed[3]=0x44;
+  using Nested = std::tuple<std::tuple<uint256_t,uint256_t>,int24_t>;
+  const Nested nested{std::make_tuple(uint256_t(11),uint256_t(7)),int24_t(-2)};
+  const Bytes fixed = word(11);
   Bytes negative(32,0xff); negative.back()=0xfe;
   Bytes a(32,0); a.front()='A';
   Bytes bc(32,0); bc[0]='B'; bc[1]='C';
