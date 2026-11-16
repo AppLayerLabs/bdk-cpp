@@ -122,10 +122,9 @@ TEST_CASE("Controlled constructor registration distinguishes replacement from re
   ExecutionContext::Contracts dummy;
   map.at(Functor(0xb74e5ed5U))(evmc_message{}, Address{}, dummy, 1, nullptr);
   CHECK(map.size() == 2);
-  // Observation of the pre-guard implementation, not desired final behavior.
-  // A later change rejects the second registration and replaces these assertions.
-  CHECK_FALSE(rejected);
-  CHECK(selected == 2);
+  // The original callback stays selected and a replacement is rejected.
+  CHECK(rejected);
+  CHECK(selected == 1);
   selected = 0;
   map.at(Functor(0x97aa51a3U))(evmc_message{}, Address{}, dummy, 1, nullptr);
   CHECK(selected == 1);
