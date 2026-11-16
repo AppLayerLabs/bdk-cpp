@@ -1,4 +1,6 @@
 #include "libs/catch2/catch_amalgamated.hpp"
+#include "evmone/evmone.h"
+#include "bytes/cast.h"
 #include "contract/contractfactory.h"
 #include "contract/dynamiccontract.h"
 #include "core/blockchain.h"
@@ -230,5 +232,61 @@ TEST_CASE("Certified malformed execution identities reject without publishing ei
         sameRows(clean, retained);
       }
     }
+  }
+}
+
+TEST_CASE("Native publication normalizes admissible empty code metadata and journals its restoration",
+          "[regression][creation-identity-persistence][creation-native-metadata]") {
+  using namespace TIdentityPersistence;
+  install();
+  Chain env("identityNativeMetadata");
+  std::unique_ptr<evmc_vm, void(*)(evmc_vm*)> vm{evmc_create_evmone(), evmc_destroy};
+  ExecutionContext::Storage storage;
+  ExecutionContext::Accounts accounts;
+  ExecutionContext::Contracts contracts;
+  ExecutionContext::EVMContracts code;
+  const Address target = bytes::hex("0x8800000000000000000000000000000000000042");
+  const Hash oldHash(uint256_t(7));
+  auto oldCode = std::make_shared<Bytes>();
+  accounts.emplace(target, Account(17, 0));
+  accounts.at(target)->contractType = ContractType::EVM;
+  accounts.at(target)->codeHash = oldHash;
+  accounts.at(target)->code = oldCode;
+  ExecutionContext context = ExecutionContext::Builder()
+    .accounts(accounts).storage(storage).contracts(contracts).evmContracts(code)
+    .blockGasLimit(3'000'000).blockNumber(10).blockTimestamp(1'700'000'000'000'010ULL)
+    .txIndex(0).blockCoinbase(Address{}).txOrigin(env.sender).blockHash(Hash{}).txHash(Hash{})
+    .chainId(uint256_t(env.options.getChainID())).txGasPrice(uint256_t(0)).build();
+  ContractHost host(vm.get(), env.chain.storage(), Hash{}, context);
+  // The collision check tests actual bytes/nonce/storage, so an enum-only empty EVM marker is
+  // admissible. Its stale empty-code fields must not become native metadata.
+  REQUIRE_FALSE(context.inspectCreationDestination(target).collision());
+  const Bytes original = accounts.at(target)->serialize();
+  auto checkpoint = context.checkpoint();
+  const auto selector = Utils::sha3(Utils::create_view_span(
+    std::string("createNewIdentityPersistenceProbeContract()")));
+  const Bytes input(selector.begin(), selector.begin() + 4);
+  evmc_message message{};
+  message.sender = bytes::cast<evmc_address>(env.sender);
+  message.input_data = input.data();
+  message.input_size = input.size();
+  REQUIRE_NOTHROW(ContractFactory::createNewContract<IdentityPersistenceProbe>(
+    message, target, contracts, env.options.getChainID(), &host));
+  REQUIRE(contracts.contains(target));
+  CHECK(accounts.at(target)->balance == 17);
+  CHECK(accounts.at(target)->nonce == 1);
+  CHECK(accounts.at(target)->contractType == ContractType::CPP);
+  CHECK(accounts.at(target)->codeHash == Hash{});
+  CHECK(accounts.at(target)->code == nullptr);
+  SECTION("committed native identity is canonical") {
+    checkpoint.commit();
+    CHECK(context.inspectCreationDestination(target).collision());
+  }
+  SECTION("enclosing rollback restores the exact prefunded identity") {
+    checkpoint.revert();
+    CHECK(accounts.at(target)->serialize() == original);
+    CHECK(accounts.at(target)->code == oldCode);
+    CHECK_FALSE(contracts.contains(target));
+    CHECK_FALSE(context.inspectCreationDestination(target).collision());
   }
 }
