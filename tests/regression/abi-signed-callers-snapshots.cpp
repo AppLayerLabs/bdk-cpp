@@ -1,4 +1,5 @@
 #include "libs/catch2/catch_amalgamated.hpp"
+#include "bytes/hex.h"
 #include "contract/abi.h"
 #include "contract/common.h"
 #include "contract/event.h"
