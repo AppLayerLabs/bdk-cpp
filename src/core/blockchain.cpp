@@ -741,6 +741,11 @@ void Blockchain::incomingBlock(
         if (!admission.representable || admission.initcodeTooLarge || !admission.sufficient) {
           throw DynamicException("Incoming block transaction fails gas-domain/intrinsic preflight");
         }
+        // Fee-invalid bodies must fail before the factory evicts mirror entries
+        // or latest_/fbCache_ publish a block that State will reject.
+        if (!FeeProfile::checkAdmission(preflightTx)) {
+          throw DynamicException("Incoming block transaction fails fixed-price fee preflight");
+        }
         // Independently recompute the cumulative admitted gas of the decided body and reject
         // an impossible over-budget block before any mutation/publication below.
         if (!blockGasWithinBudget(
