@@ -2011,3 +2011,62 @@ TEST_CASE("Real EVM native creation preserves next addresses across snapshot res
   CHECK(restored.state().getCppContracts() == uninterrupted);
   CHECK(restored.state().getEvmContracts() == chain.state().getEvmContracts());
 }
+
+namespace TNativeCreationNonce {
+class CatchingCreator final : public DynamicContract {
+public:
+  CatchingCreator(const Address& self, const Address& creator, const uint64_t& chainId)
+    : DynamicContract("NativeNonceCatchingCreator", self, creator, chainId) {
+    registerContractFunctions();
+  }
+  static void registerContract() {
+    ContractReflectionInterface::registerContractMethods<CatchingCreator>(
+      std::vector<std::string>{},
+      std::make_tuple("createThenCatch", &CatchingCreator::createThenCatch,
+        FunctionTypes::NonPayable, std::vector<std::string>{}));
+  }
+  void createThenCatch() {
+    getHost()->createContract<StorageSeedProbe>(*this, uint256_t(0));
+    try { getHost()->createContract<ThrowingProbe>(*this, uint256_t(0)); }
+    catch (...) { /* The runtime must still reject the entire native transaction. */ }
+  }
+protected:
+  void registerContractFunctions() override {
+    registerMemberFunctions(std::make_tuple("createThenCatch",
+      &CatchingCreator::createThenCatch, FunctionTypes::NonPayable, this));
+  }
+};
+}
+
+TEST_CASE("Caught packed constructor failure poisons the native root and earlier creation",
+          "[unit][contract][native-creation-mirror-guard][native-creation-caught-failure]") {
+  using namespace TNativeCreationNonce;
+  ManagerPretransferFrame frame(SDKTestSuite::createTestDumpPath("nativeNonceCaughtConstructor"), false);
+  CatchingCreator::registerContract();
+  ThrowingProbe::registerContract();
+  ContractFactory::addAllContractFuncs<std::tuple<ThrowingProbe>>(frame.createFuncs);
+  frame.fixture.accounts.at(frame.creator)->contractType = ContractType::CPP;
+  frame.fixture.accounts.at(frame.creator)->nonce = 3;
+  frame.fixture.contracts.emplace(frame.creator,
+    std::make_unique<CatchingCreator>(frame.creator, frame.creator, uint64_t(1)));
+  const auto* creatorIdentity = frame.fixture.contracts.at(frame.creator).get();
+  const Bytes creatorBefore = frame.fixture.accounts.at(frame.creator)->serialize();
+  const auto first = generateContractAddress(uint64_t(3), frame.creator);
+  const auto second = generateContractAddress(uint64_t(4), frame.creator);
+  const unsigned attempts = ThrowingProbe::attempts;
+  const auto input = UintConv::uint32ToBytes(ABI::FunctorEncoder::encode<>("createThenCatch").value);
+  const Address external = bytes::hex("0x5900000000000000000000000000000000000002");
+  Gas gas(3'000'000);
+  EncodedCallMessage msg(external, frame.creator, gas, uint256_t(0), input);
+  CHECK_THROWS(frame.host->execute(msg));
+  CHECK(ThrowingProbe::attempts == attempts + 1);
+  frame.host.reset();
+  CHECK(frame.fixture.accounts.at(frame.creator)->serialize() == creatorBefore);
+  CHECK(frame.fixture.contracts.at(frame.creator).get() == creatorIdentity);
+  CHECK(frame.fixture.contracts.size() == 2); // manager and original creator
+  CHECK_FALSE(frame.fixture.contracts.contains(first));
+  CHECK_FALSE(frame.fixture.accounts.contains(first));
+  CHECK_FALSE(frame.fixture.contracts.contains(second));
+  CHECK_FALSE(frame.fixture.accounts.contains(second));
+  CHECK(frame.fixture.context.getEvents().empty());
+}
