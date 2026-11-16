@@ -21,6 +21,7 @@ See the LICENSE.txt file in the project root for more information.
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <map>
 #include <mutex>
 #include <string>
 #include <tuple>
@@ -153,7 +154,9 @@ class PayoutProbe final : public DynamicContract {
  private:
   void registerContractFunctions() override {
     this->registerMemberFunctions(
-      std::make_tuple("send", &PayoutProbe::send, FunctionTypes::NonPayable, this));
+      std::make_tuple("send", &PayoutProbe::send, FunctionTypes::NonPayable, this),
+      std::make_tuple("sendThenFail", &PayoutProbe::sendThenFail, FunctionTypes::NonPayable, this),
+      std::make_tuple("sendCatching", &PayoutProbe::sendCatching, FunctionTypes::NonPayable, this));
   }
 
  public:
@@ -167,6 +170,16 @@ class PayoutProbe final : public DynamicContract {
   void send(const Address& to, const uint256_t& amount) {
     this->sendTokens(to, amount);
   }
+
+  void sendThenFail(const Address& to, const uint256_t& amount) {
+    this->sendTokens(to, amount);
+    throw DynamicException("late payout parent failure");
+  }
+
+  void sendCatching(const Address& to, const uint256_t& amount) {
+    try { this->sendTokens(to, amount); }
+    catch (...) { /* A failed native descendant still poisons the root. */ }
+  }
 };
 
 struct OfflineChain final : Blockchain {
@@ -178,6 +191,7 @@ struct Outcome {
   bool succeeded = false;
   Bytes output;
   std::string error;
+  bool transientCleared = false;
 };
 
 class PayoutFixture {
@@ -229,7 +243,7 @@ class PayoutFixture {
     return it == accounts.end() ? uint256_t(0) : it->second->balance;
   }
 
-  Outcome send(const Address& to, const uint256_t& amount) {
+  Outcome send(const Address& to, const uint256_t& amount, const char* method = "send") {
     ExecutionContext context = ExecutionContext::Builder()
       .storage(slots).accounts(accounts).contracts(contracts).evmContracts(evmContracts)
       .blockGasLimit(30'000'000).blockNumber(1).blockTimestamp(1).txIndex(0)
@@ -241,7 +255,7 @@ class PayoutFixture {
       ContractHost host(vm.get(), chain.storage(), Hash{}, context);
       try {
         const Bytes input = selectorCalldata<Address, uint256_t>(
-          "send", ABI::Encoder::encodeData(to, amount));
+          method, ABI::Encoder::encodeData(to, amount));
         EncodedCallMessage msg(sender, probeAddress, gas, uint256_t(0), View<Bytes>(input));
         result.output = host.execute(msg);
         result.succeeded = true;
@@ -250,6 +264,7 @@ class PayoutFixture {
         result.error = err.what() != nullptr ? err.what() : "";
       }
     }
+    result.transientCleared = context.retrieveTransient(to, Hash{}) == Hash{};
     return result;
   }
 
@@ -378,5 +393,134 @@ TEST_CASE(
     CHECK(fixture.accounts.count(absent) == 0);
     CHECK(fixture.balanceOf(fixture.probeAddress) == probeBefore);
     CHECK(fixture.slots.empty());
+  }
+}
+
+namespace {
+// The receiver records entry before reentering the payer, ignores the nested
+// status, records completion, and emits one event. The nested transfer goes to
+// a distinct beneficiary: both payments are deliberate in the positive case.
+Code reenterPayer(const Address& payer, const Address& beneficiary, const uint256_t& amount) {
+  const Bytes input = selectorCalldata<Address, uint256_t>(
+    "send", ABI::Encoder::encodeData(beneficiary, amount));
+  Code code{0x60,0x01,0x5f,0x55,0x60,0x07,0x5f,0x5d}; // SSTORE(0,1); TSTORE(0,7)
+  push1(code, static_cast<uint8_t>(input.size()));
+  code.push_back(0x60);
+  const size_t dataOffset = code.size();
+  code.push_back(0);
+  code.push_back(0x5f); code.push_back(0x39); // CODECOPY
+  code.push_back(0x5f); code.push_back(0x5f); // return length/offset
+  push1(code, static_cast<uint8_t>(input.size()));
+  code.push_back(0x5f); code.push_back(0x5f); // input offset/value
+  push20(code, payer);
+  code.push_back(0x5a); code.push_back(0xf1); code.push_back(0x50); // GAS; CALL; POP
+  const Bytes tail{0x60,0x02,0x60,0x01,0x55,0x5f,0x5f,0xa0,0x00};
+  code.insert(code.end(), tail.begin(), tail.end());
+  REQUIRE(code.size() < 256);
+  code[dataOffset] = static_cast<uint8_t>(code.size());
+  code.insert(code.end(), input.begin(), input.end());
+  return code;
+}
+
+struct PayoutImage {
+  std::map<Address, Bytes> accounts;
+  std::map<StorageKey, Hash> words;
+  std::map<Address, const BaseContract*> native;
+  std::map<Hash, Bytes> code;
+  explicit PayoutImage(const PayoutFixture& env) {
+    for (const auto& [address, account] : env.accounts) accounts.emplace(address, account->serialize());
+    for (const auto& [key, value] : env.slots) words.emplace(key, value);
+    for (const auto& [address, object] : env.contracts) native.emplace(address, object.get());
+    for (const auto& [hash, bytes] : env.evmContracts) code.emplace(hash, *bytes);
+  }
+  void requireEqual(const PayoutFixture& env) const {
+    const PayoutImage actual(env);
+    CHECK(actual.accounts == accounts);
+    CHECK(actual.words == words);
+    CHECK(actual.native == native);
+    CHECK(actual.code == code);
+    CHECK(env.chain.storage().events().getEvents(EventsDB::Filters{}, 100).empty());
+  }
+};
+}
+
+TEST_CASE("Payout callback schedules conserve every account and discard masked native failures",
+          "[regression][native-payout-edge]") {
+  for (const uint8_t amount : {1, 7, 31}) {
+    for (const bool invalid : {false, true}) {
+      for (const bool catchInNative : {false, true}) {
+        DYNAMIC_SECTION("outer=" << unsigned(amount) << " invalid=" << invalid << " catch=" << catchInNative) {
+          PayoutFixture env(SDKTestSuite::createTestDumpPath("payoutReentry"));
+          const Address receiver = rawAddress(0xC2, 1), beneficiary = rawAddress(0xE2, 1);
+          const uint256_t nested = invalid ? uint256_t(1001) : uint256_t(5);
+          env.addEoa(beneficiary, uint256_t(23));
+          env.addEvm(receiver, reenterPayer(env.probeAddress, beneficiary, nested));
+          const PayoutImage before(env);
+          const Outcome result = env.send(receiver, uint256_t(amount), catchInNative ? "sendCatching" : "send");
+          CHECK(result.transientCleared);
+          if (invalid) {
+            REQUIRE_FALSE(result.succeeded);
+            REQUIRE_FALSE(result.error.empty());
+            before.requireEqual(env);
+          } else {
+            REQUIRE(result.succeeded);
+            CHECK(env.balanceOf(env.probeAddress) == uint256_t(1000 - amount - 5));
+            CHECK(env.balanceOf(receiver) == uint256_t(amount));
+            CHECK(env.balanceOf(beneficiary) == uint256_t(28));
+            CHECK(env.balanceOf(env.sender) == uint256_t(1'000'000));
+            uint256_t total = 0;
+            for (const auto& [address, account] : env.accounts) total += account->balance;
+            CHECK(total == uint256_t(1'001'023));
+            CHECK(env.accounts.size() == before.accounts.size());
+            for (const auto& [address, row] : before.accounts) {
+              const Account previous(row);
+              CHECK(env.accounts.at(address)->nonce == previous.nonce);
+              CHECK(env.accounts.at(address)->contractType == previous.contractType);
+              CHECK(env.accounts.at(address)->codeHash == previous.codeHash);
+            }
+            REQUIRE(env.slots.size() == 2);
+            CHECK(env.slots.at(StorageKey(receiver, Hash{})) == Hash(uint256_t(1)));
+            CHECK(env.slots.at(StorageKey(receiver, Hash(uint256_t(1)))) == Hash(uint256_t(2)));
+            CHECK(env.chain.storage().events().getEvents(EventsDB::Filters{}, 100).size() == 1);
+          }
+        }
+      }
+    }
+  }
+}
+
+TEST_CASE("Late native parent failure restores a successful reentrant payout and receiver effects",
+          "[regression][native-payout-edge]") {
+  PayoutFixture env(SDKTestSuite::createTestDumpPath("payoutLateParent"));
+  const Address receiver = rawAddress(0xC2, 2), beneficiary = rawAddress(0xE2, 2);
+  env.addEoa(beneficiary, uint256_t(23));
+  env.addEvm(receiver, reenterPayer(env.probeAddress, beneficiary, uint256_t(5)));
+  const PayoutImage before(env);
+  const Outcome result = env.send(receiver, uint256_t(7), "sendThenFail");
+  REQUIRE_FALSE(result.succeeded);
+  CHECK(result.error.find("late payout parent failure") != std::string::npos);
+  CHECK(result.transientCleared);
+  before.requireEqual(env);
+}
+
+TEST_CASE("Failed payout callbacks restore full maps after receiver writes and logs",
+          "[regression][native-payout-edge]") {
+  for (const bool exhaust : {false, true}) {
+    DYNAMIC_SECTION("out of gas=" << exhaust) {
+      PayoutFixture env(SDKTestSuite::createTestDumpPath("payoutFailureImage"));
+      const Address receiver = rawAddress(0xC2, 3);
+      Code runtime{0x60,0x01,0x5f,0x55,0x60,0x07,0x5f,0x5d,0x5f,0x5f,0xa0};
+      if (exhaust) {
+        const auto loop = uint8_t(runtime.size());
+        runtime.insert(runtime.end(), {0x5b,0x60,loop,0x56});
+      } else revert0(runtime);
+      env.addEvm(receiver, runtime);
+      const PayoutImage before(env);
+      const Outcome result = env.send(receiver, uint256_t(13));
+      REQUIRE_FALSE(result.succeeded);
+      CHECK_FALSE(result.error.empty());
+      CHECK(result.transientCleared);
+      before.requireEqual(env);
+    }
   }
 }
