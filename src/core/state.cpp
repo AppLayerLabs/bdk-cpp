@@ -126,6 +126,53 @@ State::State(Blockchain& blockchain) : blockchain_(blockchain), vm_(evmc_create_
 
 State::~State() { evmc_destroy(this->vm_); }
 
+namespace {
+void validateExecutionIdentity(const Address& address, const Account& account, bool nativePresent) {
+  bool valid = false;
+  switch (account.contractType) {
+    case ContractType::CPP:
+      valid = nativePresent && account.code == nullptr && account.codeHash == Hash{};
+      break;
+    case ContractType::EVM:
+      valid = !nativePresent && account.code != nullptr && !account.code->empty()
+        && account.codeHash == Utils::sha3(*account.code);
+      break;
+    case ContractType::NOT_A_CONTRACT:
+      // Successful empty-runtime creation deliberately uses this representation
+      // with nonce 1. It has neither an executable route nor a code-cache row.
+      valid = !nativePresent && account.code == nullptr && account.codeHash == Hash{};
+      break;
+    default:
+      break;
+  }
+  if (!valid) {
+    throw DynamicException("Read corrupt snapshot; incoherent execution identity at " + address.hex().get());
+  }
+}
+
+template<typename Accounts, typename Code, typename Contracts>
+void validateSnapshotIdentities(const Accounts& accounts, const Code& code, const Contracts& contracts) {
+  for (const auto& [hash, bytes] : code) {
+    // Validate even unreferenced cache rows: they can become bindings later.
+    if (bytes == nullptr || Utils::sha3(*bytes) != hash) {
+      throw DynamicException("Read corrupt snapshot; EVM code does not match its hash.");
+    }
+  }
+  const auto& manager = ProtocolContractAddresses.at("ContractManager");
+  for (const auto& [address, account] : accounts) {
+    // The protocol manager is implicit in the persisted native-object list and
+    // is preserved/materialized separately by each loader's commit transition.
+    validateExecutionIdentity(address, *account, address == manager || contracts.contains(address));
+  }
+  for (const auto& [address, contract] : contracts) {
+    const auto it = accounts.find(address);
+    if (contract == nullptr || it == accounts.end() || it->second->contractType != ContractType::CPP) {
+      throw DynamicException("Read corrupt snapshot; native object has no matching C++ account at " + address.hex().get());
+    }
+  }
+}
+}
+
 #if defined(BUILD_TESTS)
 bool State::debugStorageOccupancyMatchesMap() const {
   std::shared_lock lock(stateMutex_);
@@ -269,37 +316,8 @@ void State::getValidatorSet(std::vector<CometValidatorUpdate>& validatorSet, uin
 std::string State::getLogicalLocation() const { return blockchain_.getLogicalLocation(); }
 
 void State::contractSanityCheck(const Address& addr, const Account& acc) {
-  switch (acc.contractType) {
-    case ContractType::CPP: {
-      if (this->contracts_.find(addr) == this->contracts_.end()) {
-        LOGFATAL_THROW(
-          "Contract " + addr.hex().get() + " is marked as C++ contract but doesn't have code"
-        );
-      }
-      break;
-    }
-    case ContractType::EVM: {
-      if (acc.code == nullptr || acc.code->empty()) {
-        LOGFATAL_THROW(
-          "Contract " + addr.hex().get() + " is marked as EVM contract but doesn't have code"
-        );
-      }
-      break;
-    }
-    case ContractType::NOT_A_CONTRACT: {
-      if (acc.code != nullptr) {
-        LOGFATAL_THROW(
-          "Contract " + addr.hex().get() + " is marked as not a contract but has code"
-        );
-      }
-      break;
-    }
-    default:
-      // TODO: this is a placeholder, contract types should be revised.
-      // Also we can NOT remove NOT_A_CONTRACT for now because tests will complain about it.
-      LOGFATAL_THROW("Invalid contract type");
-      break;
-  }
+  const auto it = contracts_.find(addr);
+  validateExecutionIdentity(addr, acc, it != contracts_.end() && it->second != nullptr);
 }
 
 size_t State::getUserContractsSize() {
@@ -814,101 +832,90 @@ void State::writeSnapshotLocked(const std::string& where) {
 void State::loadOldSnapshot(const std::string& where) {
   LOGDEBUG("Found old snapshots directory, attempting to load genesis state from it: " + where);
   DB snapshotDb(where);
-  // This is a fresh lifetime load: discard any admission state derived from the
-  // accounts that are about to be replaced.
-  this->mempoolModel_.clear();
-  // Load accounts_
-  uint64_t accCount = 0;
-  auto accountsFromDB = snapshotDb.getBatch(DBPrefix::nativeAccounts);
-  for (const auto& dbEntry : accountsFromDB) {
-    if (accCount % 1000 == 0) {
-      LOGTRACE("Loading accounts from DB... " + std::to_string(accCount) + " loaded so far");
+  // Legacy input has no modern completeness certificate. Decode and validate
+  // all identity partitions locally before changing any live container.
+  decltype(accounts_) stagedAccounts;
+  for (const auto& entry : snapshotDb.getBatch(DBPrefix::nativeAccounts)) {
+    if (entry.key.size() != ADDRESS_SIZE) {
+      throw DynamicException("Read corrupt old snapshot; an account key has the wrong width.");
     }
-    this->accounts_.emplace(Address(dbEntry.key), dbEntry.value);
-    ++accCount;
+    stagedAccounts.emplace(Address(entry.key), entry.value);
   }
-  LOGDEBUG("Old Snapshot accounts size: " + std::to_string(accCount));
-
-  // Load all EVM contracts from the DB
-  uint64_t evmContractAccounts = 0;
-  for (const auto& dbEntry : snapshotDb.getBatch(DBPrefix::evmContracts)) {
-    if (evmContractAccounts % 1000 == 0) {
-      LOGTRACE("Loading EVM contracts from DB... " + std::to_string(evmContractAccounts) + " loaded so far");
+  decltype(evmContracts_) stagedEvmContracts;
+  for (const auto& entry : snapshotDb.getBatch(DBPrefix::evmContracts)) {
+    if (entry.key.size() != 32) {
+      throw DynamicException("Read corrupt old snapshot; an EVM code hash has the wrong width.");
     }
-    Hash codeHash(dbEntry.key);
-    this->evmContracts_[codeHash] = std::make_shared<Bytes>(dbEntry.value);
-    ++evmContractAccounts;
+    stagedEvmContracts.emplace(Hash(entry.key), std::make_shared<Bytes>(entry.value));
   }
-
-  evmContractAccounts = 0;
-  for (auto& [address, account] : this->accounts_) {
-    if (account->contractType == ContractType::EVM) {
-      if (evmContractAccounts % 1000 == 0) {
-        LOGTRACE("Linking EVM contracts to accounts... " + std::to_string(evmContractAccounts) + " linked so far");
-      }
-      ++evmContractAccounts;
-      auto it = this->evmContracts_.find(account->codeHash);
-      if (it != this->evmContracts_.end()) {
-        account->code = it->second;
-      } else {
-        LOGERROR("Account " + address.hex().get() + " is marked as EVM contract but code hash " + account->codeHash.hex().get() + " not found in DB");
-        throw DynamicException("Account " + address.hex().get() + " is marked as EVM contract but code hash " + account->codeHash.hex().get() + " not found in DB");
-      }
+  for (auto& [address, account] : stagedAccounts) {
+    if (account->contractType != ContractType::EVM) continue;
+    const auto it = stagedEvmContracts.find(account->codeHash);
+    if (it == stagedEvmContracts.end()) {
+      throw DynamicException("Read corrupt old snapshot; missing EVM code binding at " + address.hex().get());
     }
+    account->code = it->second;
   }
-  LOGDEBUG("Loaded " + std::to_string(evmContractAccounts) + " EVM Contract accounts from DB");
-
-  // Stage the full persistent map and its derived occupancy together. A
-  // decoding or later contract failure must not publish either half.
-  decltype(this->vmStorage_) stagedVmStorage;
-  uint64_t vmCount = 0;
-  for (const auto& dbEntry : snapshotDb.getBatch(DBPrefix::vmStorage)) {
-    if (vmCount % 1000 == 0) {
-      LOGTRACE("Loading vmStorage from DB... " + std::to_string(vmCount) + " loaded so far");
+  decltype(vmStorage_) stagedVmStorage;
+  for (const auto& entry : snapshotDb.getBatch(DBPrefix::vmStorage)) {
+    if (entry.key.size() != ADDRESS_SIZE + 32) {
+      throw DynamicException("Read corrupt old snapshot; a storage key has the wrong width.");
     }
-    Address addr(dbEntry.key | std::views::take(ADDRESS_SIZE));
-    Hash hash(dbEntry.key | std::views::drop(ADDRESS_SIZE));
-    stagedVmStorage.emplace(StorageKeyView(addr, hash), dbEntry.value);
-    ++vmCount;
+    Address address(entry.key | std::views::take(ADDRESS_SIZE));
+    Hash slot(entry.key | std::views::drop(ADDRESS_SIZE));
+    stagedVmStorage.emplace(StorageKeyView(address, slot), entry.value);
   }
-  LOGDEBUG("Old Snapshot vmStorage size: " + std::to_string(vmCount));
   auto stagedVmStorageOccupancy = ExecutionContext::buildStorageOccupancy(stagedVmStorage);
-
-  // Load contracts_
-  auto& baseContractPtr = this->contracts_[ProtocolContractAddresses.at("ContractManager")];
-  ContractManager* cmPtr = dynamic_cast<ContractManager*>(baseContractPtr.get());
-  uint64_t ctCount = 0;
-  for (const DBEntry& contract : snapshotDb.getBatch(DBPrefix::contractManager)) {
-    if (ctCount % 1000 == 0) {
-      LOGTRACE("Loading contracts from DB... " + std::to_string(ctCount) + " loaded so far");
+  ContractsContainerType stagedContracts;
+  CreateContractFuncsType stagedCreateFuncs;
+  ContractManager stagingManager(stagedContracts, stagedCreateFuncs, blockchain_.opt());
+  for (const auto& entry : snapshotDb.getBatch(DBPrefix::contractManager)) {
+    if (entry.key.size() != ADDRESS_SIZE) {
+      throw DynamicException("Read corrupt old snapshot; a contract address has the wrong width.");
     }
-    Address address(contract.key);
-    if (!cmPtr->loadFromDB<PersistedContractTypes>(contract, address, snapshotDb)) {
+    const Address address(entry.key);
+    if (!stagingManager.loadFromDB<PersistedContractTypes>(entry, address, snapshotDb)) {
       bool fixtureLoaded = false;
 #if defined(BUILD_TESTS)
-      std::unique_ptr<BaseContract> fixtureContract;
-      fixtureLoaded = loadInstalledNativeContractFixture(
-        contract, address, snapshotDb, fixtureContract
-      );
-      if (fixtureLoaded) {
-        this->contracts_.insert(std::make_pair(address, std::move(fixtureContract)));
-      }
+      std::unique_ptr<BaseContract> fixture;
+      fixtureLoaded = loadInstalledNativeContractFixture(entry, address, snapshotDb, fixture);
+      if (fixtureLoaded) stagedContracts.emplace(address, std::move(fixture));
 #endif
       if (!fixtureLoaded) {
-        throw DynamicException("Read corrupt snapshot; unknown contract: " + StrConv::bytesToString(contract.value));
+        throw DynamicException("Read corrupt old snapshot; unknown contract: " + StrConv::bytesToString(entry.value));
       }
     }
-    ++ctCount;
   }
-  LOGDEBUG("Old Snapshot contracts size: " + std::to_string(ctCount));
-  // State sanity check
-  // Check if all found contracts in the accounts_ map really have code or are C++ contracts
-  for (const auto& [addr, acc] : this->accounts_) {
-    contractSanityCheck(addr, *acc);
+  const auto& manager = ProtocolContractAddresses.at("ContractManager");
+  if (!stagedAccounts.contains(manager)) {
+    auto [it, inserted] = stagedAccounts.emplace(manager, NonNullUniquePtr<Account>());
+    it->second->nonce = 1;
+    it->second->contractType = ContractType::CPP;
   }
-  this->vmStorage_.swap(stagedVmStorage);
-  this->vmStorageOccupancy_.swap(stagedVmStorageOccupancy);
-  this->loadedOldSnapshot_ = true;
+  validateSnapshotIdentities(stagedAccounts, stagedEvmContracts, stagedContracts);
+  stagedContracts.reserve(stagedContracts.size() + 1);
+  stagedContracts.erase(manager);
+  std::unique_lock lock(stateMutex_);
+  const auto liveManager = contracts_.find(manager);
+  if (liveManager != contracts_.end() && liveManager->second != nullptr) {
+    stagedContracts.emplace(manager, std::unique_ptr<BaseContract>());
+  } else {
+    stagedContracts.emplace(manager,
+      std::make_unique<ContractManager>(contracts_, createContractFuncs_, blockchain_.opt()));
+  }
+  // Mirror the current loader's no-allocation publication. The preserved
+  // manager keeps references to this State's canonical containers/functions.
+  contracts_.swap(stagedContracts);
+  const auto oldManager = stagedContracts.find(manager);
+  if (oldManager != stagedContracts.end() && oldManager->second != nullptr) {
+    contracts_.find(manager)->second.swap(oldManager->second);
+  }
+  accounts_.swap(stagedAccounts);
+  evmContracts_.swap(stagedEvmContracts);
+  vmStorage_.swap(stagedVmStorage);
+  vmStorageOccupancy_.swap(stagedVmStorageOccupancy);
+  mempoolModel_.clear();
+  loadedOldSnapshot_ = true;
 }
 
 void State::loadSnapshot(
@@ -1165,31 +1172,9 @@ void State::loadSnapshot(
 
   const Address& contractManagerAddress = ProtocolContractAddresses.at("ContractManager");
 
-  // State sanity check on the candidate containers
-  // Check if all found contracts in the accounts_ map really have code or are C++ contracts
-  for (const auto& [addr, acc] : stagedAccounts) {
-    if (addr == contractManagerAddress) continue; // installed by the ownership transition below
-    switch (acc->contractType) {
-      case ContractType::CPP:
-        if (stagedContracts.find(addr) == stagedContracts.end()) {
-          LOGFATAL_THROW("Contract " + addr.hex().get() + " is marked as C++ contract but doesn't have code");
-        }
-        break;
-      case ContractType::EVM:
-        if (acc->code == nullptr || acc->code->empty()) {
-          LOGFATAL_THROW("Contract " + addr.hex().get() + " is marked as EVM contract but doesn't have code");
-        }
-        break;
-      case ContractType::NOT_A_CONTRACT:
-        if (acc->code != nullptr) {
-          LOGFATAL_THROW("Contract " + addr.hex().get() + " is marked as not a contract but has code");
-        }
-        break;
-      default:
-        LOGFATAL_THROW("Invalid contract type");
-        break;
-    }
-  }
+  // Both directions matter: a native object with an EVM/EOA account is as
+  // incoherent as a CPP account lacking an object. Check cache hashes too.
+  validateSnapshotIdentities(stagedAccounts, stagedEvmContracts, stagedContracts);
 
   // SystemContract must be present in non-genesis snapshots.
   // SystemContract must not be present in genesis snapshots.
