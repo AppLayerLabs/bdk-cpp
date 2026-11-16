@@ -126,6 +126,7 @@ ExecutionContext::CreationDestinationFacts ExecutionContext::inspectCreationDest
   // current values; zero-valued rows and other accounts do not collide.
   const Address address(accountAddress);
   for (const auto& [key, value] : storage_) {
+    ++creationStorageRowsExamined_;
     if (key.first == address && value != Hash{}) {
       facts.storageOccupied = true;
       break;

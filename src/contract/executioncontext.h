@@ -102,6 +102,10 @@ public:
 
   ExecutionContext& operator=(ExecutionContext&&) = delete;
 
+#if defined(BUILD_TESTS)
+  size_t debugCreationStorageRowsExamined() const noexcept { return creationStorageRowsExamined_; }
+#endif
+
   View<Hash> getBlockHash() const { return blockHash_; }
 
   View<Hash> getTxHash() const { return txHash_; }
@@ -268,6 +272,8 @@ private:
   Storage& storage_;
   Contracts& contracts_;
   EVMContracts& evmContracts_;
+  // Unconditional so the linked library and test object layouts agree.
+  mutable size_t creationStorageRowsExamined_ = 0;
   int64_t blockGasLimit_;
   int64_t blockNumber_;
   // Native BDK block time in microseconds since the Unix epoch (the same unit

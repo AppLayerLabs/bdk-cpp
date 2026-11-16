@@ -153,3 +153,100 @@ TEST_CASE("Recognized native creation collision precedes an unaffordable manager
   CHECK(fixture.context.getEvents().empty());
   CHECK(PretransferProbe::constructionCount == constructorBefore);
 }
+
+#include <chrono>
+#include <iostream>
+#include <sys/resource.h>
+
+// This case is byte-identical for the old code and the code with the storage index.
+// The feature marker selects the production index only when that API exists.
+TEST_CASE("Creation admission resource comparison on identical persistent rows",
+          "[unit][contract][create-storage-occupancy-resource]") {
+  using Storage = ExecutionContext::Storage;
+  constexpr uint64_t rows = 8192;
+  constexpr uint64_t attempts = 10000;
+  const Address target = bytes::hex("0x41000000000000000000000000000000000000aa");
+  const Address other = bytes::hex("0x31000000000000000000000000000000000000ab");
+  const Hash highSlot = bytes::hex("0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff");
+  const Hash word = bytes::hex("0x8000000000000000000000000000000000000000000000000000000000000001");
+  auto micros = [](const timeval& time) {
+    return int64_t(time.tv_sec) * 1000000 + time.tv_usec;
+  };
+
+  for (const bool occupied : {false, true}) {
+    Storage storage;
+    for (uint64_t i = 0; i < rows; ++i) {
+      storage.emplace(StorageKeyView(other, Hash(uint256_t(i + 1000))),
+        i % 2 == 0 ? word : Hash{});
+    }
+    storage.emplace(StorageKeyView(target, highSlot), occupied ? word : Hash{});
+#if defined(BDK_EXECUTIONCONTEXT_OCCUPANCY_INDEX)
+    auto occupancy = ExecutionContext::buildStorageOccupancy(storage);
+#endif
+    ExecutionContext::Accounts accounts;
+    ExecutionContext::Contracts contracts;
+    ExecutionContext::EVMContracts code;
+    auto builder = ExecutionContext::Builder()
+      .accounts(accounts).storage(storage).contracts(contracts).evmContracts(code)
+      .blockGasLimit(0).blockNumber(0).blockTimestamp(0).txIndex(0)
+      .blockCoinbase(Address{}).txOrigin(Address{})
+      .blockHash(Hash{}).txHash(Hash{}).chainId(uint256_t(0)).txGasPrice(uint256_t(0));
+#if defined(BDK_EXECUTIONCONTEXT_OCCUPANCY_INDEX)
+    builder.storageOccupancy(occupancy);
+#endif
+    ExecutionContext context = builder.build();
+    size_t oracle = 0;
+    for (const auto& [key, value] : storage) {
+      if (key.first == target && value != Hash{}) ++oracle;
+    }
+    REQUIRE((oracle != 0) == occupied);
+    for (unsigned repetition = 0; repetition < 3; ++repetition) {
+      rusage before{}, after{};
+      REQUIRE(getrusage(RUSAGE_SELF, &before) == 0);
+      const auto wallBefore = std::chrono::steady_clock::now();
+      uint64_t observed = 0;
+      for (uint64_t attempt = 0; attempt < attempts; ++attempt) {
+        observed += context.inspectCreationDestination(target).storageOccupied ? 1 : 0;
+      }
+      const auto wallAfter = std::chrono::steady_clock::now();
+      REQUIRE(getrusage(RUSAGE_SELF, &after) == 0);
+      CHECK(observed == (occupied ? attempts : 0));
+      std::cout << "OCCUPANCY_METRIC occupied=" << occupied
+                << " rows=" << rows + 1 << " attempts=" << attempts
+                << " repetition=" << repetition
+                << " wall_us=" << std::chrono::duration_cast<std::chrono::microseconds>(wallAfter - wallBefore).count()
+                << " cpu_us=" << micros(after.ru_utime) + micros(after.ru_stime)
+                                - micros(before.ru_utime) - micros(before.ru_stime)
+                << " peak_rss_kb=" << after.ru_maxrss << '\n';
+    }
+#if defined(BDK_EXECUTIONCONTEXT_OCCUPANCY_INDEX)
+    CHECK(context.debugCreationStorageRowsExamined() == 0);
+#endif
+  }
+}
+
+TEST_CASE("Creation occupancy lookup does not enumerate unrelated persistent rows",
+          "[unit][contract][create-storage-occupancy-bounded]") {
+  ExecutionContext::Storage storage;
+  const Address target = bytes::hex("0x41000000000000000000000000000000000000aa");
+  const Address other = bytes::hex("0x31000000000000000000000000000000000000ab");
+  for (uint64_t i = 0; i < 4096; ++i) {
+    storage.emplace(StorageKeyView(other, Hash(uint256_t(i))), Hash(uint256_t(i + 1)));
+  }
+  ExecutionContext::Accounts accounts;
+  ExecutionContext::Contracts contracts;
+  ExecutionContext::EVMContracts code;
+  auto builder = ExecutionContext::Builder()
+    .accounts(accounts).storage(storage).contracts(contracts).evmContracts(code)
+    .blockGasLimit(0).blockNumber(0).blockTimestamp(0).txIndex(0)
+    .blockCoinbase(Address{}).txOrigin(Address{})
+    .blockHash(Hash{}).txHash(Hash{}).chainId(uint256_t(0)).txGasPrice(uint256_t(0));
+#if defined(BDK_EXECUTIONCONTEXT_OCCUPANCY_INDEX)
+  auto occupancy = ExecutionContext::buildStorageOccupancy(storage);
+  builder.storageOccupancy(occupancy);
+#endif
+  auto context = builder.build();
+  CHECK_FALSE(context.inspectCreationDestination(target).storageOccupied);
+  // Observable row work, independent of machine speed or map iteration order.
+  CHECK(context.debugCreationStorageRowsExamined() == 0);
+}
