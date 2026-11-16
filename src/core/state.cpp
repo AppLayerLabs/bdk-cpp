@@ -165,6 +165,9 @@ void validateSnapshotIdentities(const Accounts& accounts, const Code& code, cons
     validateExecutionIdentity(address, *account, address == manager || contracts.contains(address));
   }
   for (const auto& [address, contract] : contracts) {
+    if (address == manager) {
+      throw DynamicException("Read corrupt snapshot; ContractManager must be implicit, not a persisted native object.");
+    }
     const auto it = accounts.find(address);
     if (contract == nullptr || it == accounts.end() || it->second->contractType != ContractType::CPP) {
       throw DynamicException("Read corrupt snapshot; native object has no matching C++ account at " + address.hex().get());
