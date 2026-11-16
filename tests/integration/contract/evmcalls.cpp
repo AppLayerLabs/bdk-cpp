@@ -988,6 +988,8 @@ TEST_CASE("FixedBytes malformed native arguments poison outer EVM effects before
         CHECK(spy->seenSuffix == Bytes4{});
         CHECK(fixture.slots.empty());
         CHECK(fixture.context.getEvents().empty());
+        CHECK(fixture.chain.testStorage().events().getEvents(
+          {.fromBlock = 1, .toBlock = 1}, 100).empty());
       } else {
         REQUIRE(result.succeeded);
         CHECK(spy->calls == 1);
@@ -995,7 +997,10 @@ TEST_CASE("FixedBytes malformed native arguments poison outer EVM effects before
         CHECK(spy->seenMiddle == uint256_t(77));
         CHECK(spy->seenSuffix == Bytes4(Bytes{0x55,0x66,0x77,0x88}));
         CHECK(fixture.slots.contains(StorageKey{caller,Hash{}}));
-        CHECK(fixture.context.getEvents().size() == 1);
+        // Host destruction commits events to the index and clears the context.
+        CHECK(fixture.context.getEvents().empty());
+        CHECK(fixture.chain.testStorage().events().getEvents(
+          {.fromBlock = 1, .toBlock = 1}, 100).size() == 1);
       }
     }
   }
