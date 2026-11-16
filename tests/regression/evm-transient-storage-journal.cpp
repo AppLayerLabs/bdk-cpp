@@ -32,7 +32,7 @@ struct Host {
     .blockGasLimit(30'000'000).blockNumber(10).blockTimestamp(1'700'000'000'000'010ULL)
     .txIndex(0).blockCoinbase(Address{}).txOrigin(sender).blockHash(Hash{}).txHash(Hash{})
     .chainId(uint256_t(1)).txGasPrice(uint256_t(0)).build();
-  EvmContractExecutor executor{context, vm.get(), IndexingMode::NONE};
+  EvmContractExecutor executor{context, vm.get(), IndexingMode::RPC_TRACE};
   void install(const Address& address, const Bytes& runtime) {
     auto account = context.createAccount(address);
     account.setContractType(ContractType::EVM);
