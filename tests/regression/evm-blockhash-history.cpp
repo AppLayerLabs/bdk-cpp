@@ -31,12 +31,26 @@ Bytes input(uint64_t number, const Hash& expected) {
 struct Chain : Blockchain {
   using Blockchain::Blockchain;
   void cache(const std::shared_ptr<const FinalizedBlock>& block) { fbCache_.insert(block); }
+  void installRpcFixture() {
+    getBlockRpcByHeightForTest_ = [](uint64_t number, json& response) {
+      response = json::object();
+      response["result"]["block_id"]["hash"] = oracle(number).hex().get();
+      auto& block = response["result"]["block"];
+      block["header"]["height"] = std::to_string(number);
+      block["header"]["time"] = "2025-01-15T16:46:34Z";
+      block["header"]["proposer_address"] = Hex::fromBytes(Comet::getCometAddressFromPubKey(validator)).get();
+      block["header"]["last_block_id"]["hash"] = number > 1 ? oracle(number - 1).hex().get() : std::string();
+      block["data"]["txs"] = nullptr;
+      return true;
+    };
+  }
 };
 struct Fixture {
   const std::string root;
   const Options options = SDKTestSuite::getOptionsForTest(root);
   Chain chain{options, root};
   explicit Fixture(const std::string& name) : root(SDKTestSuite::createTestDumpPath(name)) {
+    chain.installRpcFixture();
     chain.state().initChain(0, 1'700'000'000ULL, {{validator, 10}});
     chain.state().setBalance(signer, uint256_t("1000000000000000000000"));
   }
@@ -79,6 +93,13 @@ struct Fixture {
     const Hash expected = number > 0 && number < current && current - number <= 256
       ? oracle(number) : Hash{};
     const Bytes data = input(number, expected);
+    if (expected != Hash{}) {
+      json response;
+      const auto forced = chain.getBlock(number, &response); // Force the RPC fixture even on a cache hit.
+      REQUIRE(forced != nullptr);
+      CHECK(forced->getHash() == expected);
+      CHECK(FinalizedBlock::fromRPC(response).getHash() == expected);
+    }
     Gas callGas(100'000);
     EncodedStaticCallMessage message(signer, target, callGas, data);
     Bytes output;
@@ -124,6 +145,12 @@ TEST_CASE("BLOCKHASH opcode survives full-window finalization snapshot restart a
   Gas gas(100'000);
   CHECK_THROWS(uninterrupted.chain.state().estimateGas(
     EncodedCallMessage(signer, target, gas, uint256_t(0), bad)));
+  const auto snapshot = uninterrupted.root + "/full-window";
+  uninterrupted.chain.state().saveSnapshot(snapshot);
+  restarted.chain.state().loadSnapshot(snapshot, false);
+  Fixture::query(restarted.chain, 258, 2);
+  Fixture::query(restarted.chain, 258, 1);
+  Fixture::query(restarted.chain, 258, 257);
 }
 
 TEST_CASE("BLOCKHASH snapshot rejects missing malformed and incomplete history without mutation",
@@ -153,3 +180,61 @@ TEST_CASE("BLOCKHASH snapshot rejects missing malformed and incomplete history w
     }
   }
 }
+
+#ifdef BDK_EXECUTIONCONTEXT_BLOCKHASH_HISTORY
+TEST_CASE("BLOCKHASH validates height tags and handles signed host request boundaries",
+          "[regression][blockhash-history]") {
+  using namespace TBlockhash;
+  ExecutionContext::BlockHashHistory history;
+  for (uint64_t number = 44; number <= 300; ++number) history.blocks.emplace_back(number, oracle(number));
+  REQUIRE_NOTHROW(history.validate(300));
+  CHECK(history.ancestor(300, 44) == oracle(44));
+  CHECK(history.ancestor(300, 299) == oracle(299));
+  for (int64_t number : {std::numeric_limits<int64_t>::min(), int64_t(-1), int64_t(0),
+                         int64_t(43), int64_t(300), int64_t(301), std::numeric_limits<int64_t>::max()})
+    CHECK(history.ancestor(300, number) == Hash{});
+  CHECK_THROWS(history.validate(299));
+  CHECK_THROWS(history.validate(301));
+  auto damaged = history;
+  damaged.blocks.erase(damaged.blocks.begin() + 50);
+  CHECK_THROWS(damaged.validate(300));
+  damaged = history;
+  damaged.blocks[50].first = damaged.blocks[49].first;
+  CHECK_THROWS(damaged.validate(300));
+  damaged = history;
+  damaged.blocks[0].first = 0;
+  CHECK_THROWS(damaged.validate(300));
+  damaged = history;
+  damaged.baseHeight = 301;
+  CHECK_THROWS(damaged.validate(300));
+  ExecutionContext::BlockHashHistory explicitGenesis;
+  explicitGenesis.baseHeight = 9;
+  REQUIRE_NOTHROW(explicitGenesis.validate(9));
+  CHECK(explicitGenesis.ancestor(10, 9) == Hash{});
+}
+
+TEST_CASE("BLOCKHASH window rejects mismatched parents and rejected bodies before publication",
+          "[regression][blockhash-history]") {
+  using namespace TBlockhash;
+  Fixture env("hashRejectedBody");
+  Fixture::apply(env.chain, env.block(1));
+  auto makeBlock = [&](const Hash& parent, const uint256_t& cap) {
+    const TxBlock transaction(target, signer, input(1, oracle(1)), env.options.getChainID(),
+                              1, uint256_t(0), uint256_t(0), cap, 100'000, key, {});
+    return FinalizedBlock(Address(Comet::getCometAddressFromPubKey(validator)), Hash(parent), Hash{},
+      1'700'000'000'000'002ULL, 2, {std::make_shared<TxBlock>(transaction)}, Hash(oracle(2)), Hash{});
+  };
+  for (bool badParent : {false, true}) {
+    const auto block = makeBlock(badParent ? oracle(99) : oracle(1), badParent ? price : price - 1);
+    std::vector<bool> success;
+    std::vector<uint64_t> gas;
+    std::vector<CometValidatorUpdate> updates;
+    CHECK_THROWS(env.chain.state().processBlock(block, success, gas, updates));
+    CHECK(env.chain.state().getHeight() == 1);
+    CHECK(env.chain.state().getNativeNonce(signer) == 1);
+    CHECK(success.empty());
+  }
+  Fixture::apply(env.chain, env.block(2));
+  Fixture::query(env.chain, 2, 1);
+}
+#endif

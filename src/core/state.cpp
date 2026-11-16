@@ -1000,27 +1000,6 @@ void State::loadSnapshot(
     snapshotTimeMicros = fallbackTimeMicros;
   }
 
-  auto stagedHistory = std::make_shared<ExecutionContext::BlockHashHistory>();
-  if (in.has(kBlockHashHistoryKey, DBPrefix::snapshotMetadata)) {
-    const Bytes data = in.get(kBlockHashHistoryKey, DBPrefix::snapshotMetadata);
-    if (data.size() < 8 || data.size() > 8 + 257 * 40 || (data.size() - 8) % 40 != 0) {
-      throw DynamicException("Read corrupt snapshot; malformed BLOCKHASH history");
-    }
-    stagedHistory->baseHeight = UintConv::bytesToUint64(Bytes(data.begin(), data.begin() + 8));
-    for (size_t offset = 8; offset < data.size(); offset += 40) {
-      stagedHistory->blocks.emplace_back(
-        UintConv::bytesToUint64(Bytes(data.begin() + offset, data.begin() + offset + 8)),
-        Hash(Bytes(data.begin() + offset + 8, data.begin() + offset + 40)));
-    }
-  } else if (genesisSnapshot) {
-    // An explicit genesis import starts a new Comet history at the caller's
-    // genesis height. A recovery snapshot cannot make this assertion.
-    stagedHistory->baseHeight = snapshotHeight;
-  } else {
-    throw DynamicException("Read legacy snapshot; missing BLOCKHASH history, replay from genesis required");
-  }
-  stagedHistory->validate(snapshotHeight);
-
   // A numeric snapshot directory name must match the height embedded in the
   // generation, so a directory cannot silently claim a height it does not hold.
   if (hasHeight) {
@@ -1094,6 +1073,27 @@ void State::loadSnapshot(
       throw DynamicException("Refusing to certify snapshot; logical row digest mismatch.");
     }
   }
+
+  auto stagedHistory = std::make_shared<ExecutionContext::BlockHashHistory>();
+  if (in.has(kBlockHashHistoryKey, DBPrefix::snapshotMetadata)) {
+    const Bytes data = in.get(kBlockHashHistoryKey, DBPrefix::snapshotMetadata);
+    if (data.size() < 8 || data.size() > 8 + 257 * 40 || (data.size() - 8) % 40 != 0) {
+      throw DynamicException("Read corrupt snapshot; malformed BLOCKHASH history");
+    }
+    stagedHistory->baseHeight = UintConv::bytesToUint64(Bytes(data.begin(), data.begin() + 8));
+    for (size_t offset = 8; offset < data.size(); offset += 40) {
+      stagedHistory->blocks.emplace_back(
+        UintConv::bytesToUint64(Bytes(data.begin() + offset, data.begin() + offset + 8)),
+        Hash(Bytes(data.begin() + offset + 8, data.begin() + offset + 40)));
+    }
+  } else if (genesisSnapshot) {
+    // An explicit genesis import starts a new Comet history at the caller's
+    // genesis height. A recovery snapshot cannot make this assertion.
+    stagedHistory->baseHeight = snapshotHeight;
+  } else {
+    throw DynamicException("Read legacy snapshot; missing BLOCKHASH history, replay from genesis required");
+  }
+  stagedHistory->validate(snapshotHeight);
 
   // Decode the entire snapshot into candidate containers first. Nothing below this
   // point mutates live State members: a malformed or truncated snapshot throws with
