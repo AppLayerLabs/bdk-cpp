@@ -948,6 +948,101 @@ TEST_CASE("Typed EVM composite returndata crosses the real packed decoder bounda
   }
 }
 
+TEST_CASE("FixedBytes malformed native arguments poison outer EVM effects before invocation",
+          "[integration][contract][fixedbytes-callers]") {
+  using namespace TNativeValueEvmCall;
+  const Bytes canonical = mixedCalldata(
+    "1122334400000000000000000000000000000000000000000000000000000000",
+    "000000000000000000000000000000000000000000000000000000000000004d",
+    "5566778800000000000000000000000000000000000000000000000000000000");
+  for (const size_t dirty : {size_t(0),size_t(8),size_t(35),size_t(72),size_t(99)}) {
+    DYNAMIC_SECTION("dirty calldata byte " << dirty << " (zero is canonical control)") {
+      Fixture fixture;
+      auto owned = std::make_unique<MixedFixedBytesContract>();
+      auto* spy = owned.get();
+      fixture.addNative(mixedAddress, std::move(owned));
+      const Address caller = bytes::hex("0xa300000000000000000000000000000000000002");
+      // SSTORE + LOG0, copy calldata, CALL native, ignore the CALL result.
+      // The runtime must still roll back the outer frame on native decoding failure.
+      Bytes runtime{0x60,1,0x5f,0x55,0x5f,0x5f,0xa0,0x36,0x5f,0x5f,0x37,
+                    0x5f,0x5f,0x36,0x5f,0x5f,0x73};
+      runtime.insert(runtime.end(), mixedAddress.begin(), mixedAddress.end());
+      runtime.insert(runtime.end(), {0x5a,0xf1,0x50,0x00});
+      auto code = std::make_shared<Bytes>(runtime);
+      auto account = NonNullUniquePtr<Account>(uint256_t(0), uint64_t(1));
+      account->contractType = ContractType::EVM;
+      account->code = code; account->codeHash = Utils::sha3(runtime);
+      fixture.evmContracts.emplace(account->codeHash, code);
+      fixture.accounts.emplace(caller, std::move(account));
+      Bytes input = canonical;
+      if (dirty) input[dirty] = 1;
+      else input.insert(input.end(), {0xde,0xad}); // allowed trailing calldata
+      const auto balance = fixture.balance(sender);
+      const auto result = fixture.callNative(caller, uint256_t(0), input);
+      CHECK(fixture.balance(sender) == balance);
+      if (dirty) {
+        CHECK_FALSE(result.succeeded);
+        CHECK(spy->calls == 0);
+        CHECK(spy->seenPrefix == Bytes4{});
+        CHECK(spy->seenMiddle == uint256_t(0));
+        CHECK(spy->seenSuffix == Bytes4{});
+        CHECK(fixture.slots.empty());
+        CHECK(fixture.context.getEvents().empty());
+      } else {
+        REQUIRE(result.succeeded);
+        CHECK(spy->calls == 1);
+        CHECK(spy->seenPrefix == Bytes4(Bytes{0x11,0x22,0x33,0x44}));
+        CHECK(spy->seenMiddle == uint256_t(77));
+        CHECK(spy->seenSuffix == Bytes4(Bytes{0x55,0x66,0x77,0x88}));
+        CHECK(fixture.slots.contains(StorageKey{caller,Hash{}}));
+        CHECK(fixture.context.getEvents().size() == 1);
+      }
+    }
+  }
+}
+
+TEST_CASE("Typed EVM FixedBytes results enforce padding without rejecting trailing bytes",
+          "[integration][contract][fixedbytes-callers]") {
+  using namespace TNativeValueEvmCall;
+  MixedFixedBytesContract::registerContract();
+  for (const size_t dirty : {size_t(0),size_t(4),size_t(31),size_t(68),size_t(95)}) {
+    DYNAMIC_SECTION("dirty result byte " << dirty << " (zero is canonical control)") {
+      Fixture fixture;
+      Bytes returned = mixedReturndata(
+        "1122334400000000000000000000000000000000000000000000000000000000",
+        "000000000000000000000000000000000000000000000000000000000000004d",
+        "5566778800000000000000000000000000000000000000000000000000000000");
+      if (dirty) returned[dirty] = 1;
+      returned.insert(returned.end(), {0xde,0xad});
+      const Address target = bytes::hex("0xa300000000000000000000000000000000000003");
+      const auto count = uint8_t(returned.size());
+      Bytes runtime{0x60,count,0x60,0x0a,0x5f,0x39,0x60,count,0x5f,0xf3};
+      runtime.insert(runtime.end(), returned.begin(), returned.end());
+      auto code = std::make_shared<Bytes>(runtime);
+      auto account = NonNullUniquePtr<Account>(uint256_t(0), uint64_t(1));
+      account->contractType = ContractType::EVM;
+      account->code = code; account->codeHash = Utils::sha3(runtime);
+      fixture.evmContracts.emplace(account->codeHash, code);
+      fixture.accounts.emplace(target, std::move(account));
+      MixedFixedBytesContract caller;
+      Gas gas(1'000'000);
+      const Bytes4 prefix{}, suffix{};
+      const uint256_t middle = 0;
+      PackedCallMessage<decltype(&MixedFixedBytesContract::mixed), const Bytes4&, const uint256_t&, const Bytes4&> message(
+        sender,target,gas,uint256_t(0),caller,&MixedFixedBytesContract::mixed,prefix,middle,suffix);
+      ContractHost host(fixture.vm.get(), fixture.chain.testStorage(), Hash{}, fixture.context);
+      if (dirty) CHECK_THROWS_AS(host.execute(message), std::invalid_argument);
+      else {
+        const auto result = host.execute(message);
+        CHECK(std::get<0>(result) == Bytes4(Bytes{0x11,0x22,0x33,0x44}));
+        CHECK(std::get<1>(result) == uint256_t(77));
+        CHECK(std::get<2>(result) == Bytes4(Bytes{0x55,0x66,0x77,0x88}));
+      }
+      CHECK(caller.calls == 0);
+    }
+  }
+}
+
 TEST_CASE("EVM CALL to native functions enforces the forwarded value", "[native-value]") {
   using namespace TNativeValueEvmCall;
   // A high byte and distinct middle/low limbs expose width and byte-order drift.
