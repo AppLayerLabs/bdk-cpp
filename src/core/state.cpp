@@ -6,6 +6,7 @@ See the LICENSE.txt file in the project root for more information.
 */
 
 #include <evmone/evmone.h>
+#include "feeprofile.h"
 
 #include <fcntl.h>
 #include <unistd.h>
@@ -1312,7 +1313,7 @@ Bytes State::ethCall(EncodedStaticCallMessage& msg) {
       .blockNumber(ContractGlobals::getBlockHeight())
       .blockTimestamp(ContractGlobals::getBlockTimestamp())
       .blockGasLimit(COMETBFT_BLOCK_PARAM_MAX_GAS)
-      .txGasPrice(0)
+      .txGasPrice(FeeProfile::price)
       .chainId(blockchain_.opt().getChainID())
       .build();
       // As we are simulating, the randomSeed can be anything
@@ -1358,7 +1359,7 @@ int64_t State::estimateGas(EncodedMessageVariant msg) {
         .blockNumber((latestBlock != nullptr) ? latestBlock->getNHeight() : 0)
         .blockTimestamp((latestBlock != nullptr) ? latestBlock->getTimestamp() : 0)
         .blockGasLimit(COMETBFT_BLOCK_PARAM_MAX_GAS)
-        .txGasPrice(0)
+        .txGasPrice(FeeProfile::price)
         .chainId(blockchain_.opt().getChainID())
         .buildPtr();
     } else {
@@ -1380,7 +1381,7 @@ int64_t State::estimateGas(EncodedMessageVariant msg) {
         .blockNumber((latestBlock != nullptr) ? latestBlock->getNHeight() : 0)
         .blockTimestamp((latestBlock != nullptr) ? latestBlock->getTimestamp() : 0)
         .blockGasLimit(COMETBFT_BLOCK_PARAM_MAX_GAS)
-        .txGasPrice(0)
+        .txGasPrice(FeeProfile::price)
         .chainId(blockchain_.opt().getChainID())
         .buildPtr();
     }
@@ -1500,6 +1501,8 @@ void State::removeTxFromMempoolModel(const TxBlock& tx, MempoolModelIt& fromIt, 
 bool State::validateTransactionInternal(const TxBlock& tx, bool affectsMempool, MempoolModel *mm) {
   // NOTE: Caller must have stateMutex_ locked.
   // NOTE: Signature of the originating account and other constraints are checked in TxBlock().
+  const auto fee = FeeProfile::checkAdmission(tx);
+  if (!fee) return false;
 
   // Set mm to &mempoolModel_ if mm == nullptr, so the code can use mm below.
   // All mempool model operations will be using the mm pointer, except for removeTxFromMempoolModel()
@@ -1754,6 +1757,7 @@ bool State::validateTransactionInternal(const TxBlock& tx, bool affectsMempool, 
         return false;
       }
 
+      if (maxCostForNonce > accBalance - costOfAllPreviousTxs) return false;
       costOfAllPreviousTxs += maxCostForNonce;
     }
   }
@@ -1761,8 +1765,8 @@ bool State::validateTransactionInternal(const TxBlock& tx, bool affectsMempool, 
   // The transaction is invalid if the originator account cannot pay for the transaction
   // and all earlier transactions with earlier nonces for the same from account, if any.
   // (considering the worst case total cost at each nonce: value transferred + max fee).
-  const uint256_t txWithFees = tx.getValue() + (tx.getGasLimit() * tx.getMaxFeePerGas());
-  if ((txWithFees + costOfAllPreviousTxs) > accBalance) {
+  const uint256_t txWithFees = fee->totalCost;
+  if (txWithFees > accBalance - costOfAllPreviousTxs) {
     // LOGXTRACE(
     //   "Transaction sender: " + tx.getFrom().hex().get() +
     //   " doesn't have enough balance to send transaction. Required: " +
@@ -1814,6 +1818,8 @@ bool State::validateProposalTransaction(const TxBlock& tx, ProposalModel& model)
   // ejects from the real mempoolModel_, so PrepareProposal/RPC preflight and local
   // replacement/ejection policy cannot poison a later consensus decision.
   std::shared_lock<std::shared_mutex> lock(this->stateMutex_);
+  const auto fee = FeeProfile::checkAdmission(tx);
+  if (!fee) return false;
 
   // Pending proposal nonces are keyed by uint64_t, mirroring CheckTx. Reject an
   // unrepresentable nonce before consulting or mutating the proposal model.
@@ -1869,11 +1875,12 @@ bool State::validateProposalTransaction(const TxBlock& tx, ProposalModel& model)
     return false;
   }
 
-  const uint256_t txWithFees = tx.getValue() + (tx.getGasLimit() * tx.getMaxFeePerGas());
-  const uint256_t newReservedCost = (senderIt == model.senders.end() ? uint256_t(0) : senderIt->second.reservedCost) + txWithFees;
-  if (newReservedCost > accBalance) {
+  const uint256_t txWithFees = fee->totalCost;
+  const uint256_t priorCost = senderIt == model.senders.end() ? uint256_t(0) : senderIt->second.reservedCost;
+  if (priorCost > accBalance || txWithFees > accBalance - priorCost) {
     return false;
   }
+  const uint256_t newReservedCost = priorCost + txWithFees;
 
   // Accept: record the admission only after every check passed, so a rejected
   // transaction leaves both the canonical State and the proposal model untouched.
@@ -1921,6 +1928,9 @@ void State::processBlock(
   // body leaves the state completely unmutated instead of failing midway.
   uint64_t totalBlockGas = 0;
   for (const auto& txPtr : block.getTxs()) {
+    if (!FeeProfile::checkAdmission(*txPtr)) {
+      throw DynamicException("Block transaction fails fixed-price fee preflight");
+    }
     // Defensive nonce-domain preflight: the canonical account nonce is a uint64_t, so a
     // finalized transaction at (or above) UINT64_MAX can never be executed without
     // wrapping it to zero. Reject the whole body before any mutation or height advance.
@@ -2039,6 +2049,8 @@ void State::processTransaction(
   const TxBlock& tx, const uint64_t& txIndex, const Hash& blockHash, const Hash& randomnessHash,
   bool& succeeded, uint64_t& gasUsed
 ) {
+  const auto fee = FeeProfile::checkAdmission(tx);
+  if (!fee) throw DynamicException("Transaction fails fixed-price fee preflight");
   // Defensive FinalizeBlock/replay preflight: the same checked domain and
   // intrinsic rules must hold for a transaction taken from a finalized body
   // before any nonce, balance, contract, event, cache or durable mutation.
@@ -2064,7 +2076,7 @@ void State::processTransaction(
   Account& accountFrom = *accountIt->second;
   auto& fromNonce = accountFrom.nonce;
   auto& fromBalance = accountFrom.balance;
-  if (fromBalance < (tx.getValue() + tx.getGasLimit() * tx.getMaxFeePerGas())) {
+  if (fromBalance < fee->totalCost) {
     LOGERROR("Transaction sender: " + tx.getFrom().hex().get() + " doesn't have balance to send transaction");
     throw DynamicException("Transaction sender doesn't have balance to send transaction");
     return;
@@ -2079,6 +2091,9 @@ void State::processTransaction(
 
   Gas gas(uint64_t(tx.getGasLimit()));
   TxAdditionalData txData{.hash = tx.hash()};
+  // The body can spend only the unreserved balance. The reservation lives
+  // outside the body's journal, so failure restores body effects but not fees.
+  fromBalance -= fee->reservation;
 
   try {
     const Hash randomSeed(UintConv::uint256ToBytes((static_cast<uint256_t>(randomnessHash) + txIndex)));
@@ -2097,10 +2112,11 @@ void State::processTransaction(
       .blockNumber(ContractGlobals::getBlockHeight())
       .blockTimestamp(ContractGlobals::getBlockTimestamp())
       .blockGasLimit(COMETBFT_BLOCK_PARAM_MAX_GAS)
-      .txGasPrice(tx.getMaxFeePerGas())
+      .txGasPrice(FeeProfile::price)
       .chainId(blockchain_.opt().getChainID())
       .build();
 
+    context.setTxFeeReservation(fee->reservation);
     ContractHost host(
       this->vm_,
       blockchain_.storage(),
@@ -2131,11 +2147,13 @@ void State::processTransaction(
   succeeded = txData.succeeded;
   gasUsed = grossGasUsed;
 
+  // Return unused gas once; no EVMC refund counter participates. Incoming
+  // credits were bounded by ExecutionContext to retain room for this return.
+  fromBalance += fee->reservation - uint256_t(grossGasUsed) * FeeProfile::price;
+
   if (blockchain_.storage().getIndexingMode() != IndexingMode::DISABLED) {
     blockchain_.storage().putTxAdditionalData(txData);
   }
-
-  fromBalance -= (grossGasUsed * tx.getMaxFeePerGas());
 
   // Since we processed a transaction (that is in a finalized block, naturally), that means
   // this transaction is now gone from the mempool. Update the mempool model.
@@ -2175,7 +2193,7 @@ void State::benchCall(const TxBlock& tx) {
     .blockNumber(ContractGlobals::getBlockHeight())
     .blockTimestamp(ContractGlobals::getBlockTimestamp())
     .blockGasLimit(COMETBFT_BLOCK_PARAM_MAX_GAS)
-    .txGasPrice(tx.getMaxFeePerGas())
+    .txGasPrice(FeeProfile::price)
     .chainId(blockchain_.opt().getChainID())
     .build();
 

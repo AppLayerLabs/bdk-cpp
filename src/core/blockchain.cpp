@@ -6,6 +6,7 @@ See the LICENSE.txt file in the project root for more information.
 */
 
 #include "blockchain.h"
+#include "feeprofile.h"
 
 #include "../utils/logger.h"
 #include "../utils/evmcconv.h"
@@ -34,8 +35,9 @@ using namespace jsonrpc;
 // Size of block height to block hash cache
 #define BLOCK_HASH_CACHE_SIZE 10'000
 
-// Fixed to 2.5 GWei
-static inline constexpr std::string_view FIXED_BASE_FEE_PER_GAS = "0x9502f900";
+static std::string fixedPriceForRPC() {
+  return Hex::fromBytes(Utils::uintToBytes(FeeProfile::price), true).forRPC();
+}
 
 // ------------------------------------------------------------------
 // FinalizedBlockCache
@@ -865,7 +867,9 @@ void Blockchain::buildBlockProposal(
     const uint256_t& nonce = txBlock.getNonce();
     // We will compare how much transactions with the same nonce pay, ignoring the value transferred.
     // (the value transferred is checked by validateTransactionInternal())
-    const uint256_t maxFee = txBlock.getGasLimit() * txBlock.getMaxFeePerGas();
+    const auto fee = FeeProfile::checkAdmission(txBlock);
+    if (!fee) continue;
+    const uint256_t maxFee = fee->reservation;
     auto& nonceVec = accountToNonces[fromAddr][nonce];
     nonceVec.emplace_back(i, maxFee);
   }
@@ -1359,7 +1363,7 @@ json Blockchain::getEIP1559TransactionJson(const TxBlock& transaction, const Has
   ret["input"] = Hex::fromBytes(transaction.getData(), true);
   ret["maxPriorityFeePerGas"] = Hex::fromBytes(Utils::uintToBytes(transaction.getMaxPriorityFeePerGas()), true).forRPC();
   ret["maxFeePerGas"] = Hex::fromBytes(Utils::uintToBytes(transaction.getMaxFeePerGas()), true).forRPC();
-  ret["gasPrice"] = Hex::fromBytes(Utils::uintToBytes(transaction.getMaxFeePerGas()), true).forRPC(); // Technically deprecated but still used. bdk only cares for maxFeePerGas
+  ret["gasPrice"] = fixedPriceForRPC();
   // Emit the canonical access list that was parsed from the signed payload.
   // Entries are reported in payload order; storage keys are 32-byte values.
   json accessListJson = json::array();
@@ -1423,7 +1427,7 @@ json Blockchain::getBlockJson(const FinalizedBlock* block, bool includeTransacti
   ret["mixHash"] = Hash().hex(true); // No mixHash.
   ret["nonce"] = "0x0000000000000000";
   ret["totalDifficulty"] = "0x1";
-  ret["baseFeePerGas"] = FIXED_BASE_FEE_PER_GAS;
+  ret["baseFeePerGas"] = fixedPriceForRPC();
   ret["withdrawRoot"] = Hash().hex(true); // No withdrawRoot.
   ret["blobGasUsed"] = "0x0"; // No blobGasUsed.
   ret["excessBlobGas"] = "0x0"; // No excessBlobGas. there is no blobs in BDK (for the moment)
@@ -1600,7 +1604,7 @@ json Blockchain::eth_estimateGas(const json& request) {
 
 json Blockchain::eth_gasPrice(const json& request) {
   forbidParams(request);
-  return FIXED_BASE_FEE_PER_GAS;
+  return fixedPriceForRPC();
 }
 
 json Blockchain::eth_feeHistory(const json& request) {
@@ -1611,7 +1615,7 @@ json Blockchain::eth_feeHistory(const json& request) {
   // vector on the node, really, and we should just not do that.
   //
   // Interim compatibility contract: fee-history
-  // inputs (numeric fixed price, block gas budget and historical block metrics)
+  // inputs (block gas budget and historical block metrics)
   // remain unqualified, so returning an empty success result is an invalid public
   // response. Fail explicitly and deterministically before touching storage. The
   // stable public contract is JSON-RPC code -32601 with the exact message below
@@ -1854,7 +1858,7 @@ json Blockchain::eth_getTransactionReceipt(const json& request) {
     ret["logs"] = json::array();
     ret["logsBloom"] = Hash().hex(true); // TODO: Properly generate logsBloom (add to TxAdditionalData like with cumulativeGasUsed) values defined while processing tx/block
     ret["status"] = txAddData.succeeded ? "0x1" : "0x0";
-    ret["effectiveGasPrice"] = Hex::fromBytes(Utils::uintToBytes(tx->getMaxFeePerGas()),true).forRPC();
+    ret["effectiveGasPrice"] = fixedPriceForRPC();
     for (const Event& e : storage_.events().getEvents({ .fromBlock = blockHeight, .toBlock = blockHeight, .txIndex = txIndex }, options_.getEventLogCap())) {
       ret["logs"].push_back(e.serializeForRPC());
     }
@@ -1868,7 +1872,7 @@ json Blockchain::eth_getUncleByBlockHashAndIndex(const json& request) {
 }
 
 json Blockchain::eth_maxPriorityFeePerGas(const json &request) {
-  // Simply return "0x0" as the max priority fee per gas. maxPriorityFeePerGas must always be 0.
+  // No priority payment; envelope priority metadata never changes the price.
   forbidParams(request);
   return "0x0";
 }

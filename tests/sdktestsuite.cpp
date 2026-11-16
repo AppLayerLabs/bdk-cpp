@@ -10,6 +10,7 @@ See the LICENSE.txt file in the project root for more information.
 #include "utils/clargs.h" // ProcessOptions
 
 #include "core/comet.h"
+#include "core/feeprofile.h"
 
 #include "contract/contracthost.h" // ContractHost::deriveContractAddress()
 
@@ -475,8 +476,8 @@ TxBlock SDKTestSuite::createNewTx(
   return TxBlock(to, from.address, data, this->options_.getChainID(),
     this->state_.getNativeNonce(from.address),
     value,
-    1000000000,
-    1000000000,
+    0,
+    FeeProfile::price,
     gasUsed,
     from.privKey
   );

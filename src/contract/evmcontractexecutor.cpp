@@ -7,6 +7,7 @@
 #include "precompiledcontractexecutor.h"
 #include "utils/evmcconv.h"
 #include "contract/costs.h"
+#include "core/feeprofile.h"
 
 #include <algorithm>
 #include <exception>
@@ -517,7 +518,7 @@ evmc_tx_context EvmContractExecutor::get_tx_context() const noexcept {
     .block_gas_limit = context_.getBlockGasLimit(),
     .block_prev_randao = {},
     .chain_id = EVMCConv::uint256ToEvmcUint256(context_.getChainId()),
-    .block_base_fee = {},
+    .block_base_fee = EVMCConv::uint256ToEvmcUint256(FeeProfile::price),
     .blob_base_fee = {},
     .blob_hashes = nullptr,
     .blob_hashes_count = 0,

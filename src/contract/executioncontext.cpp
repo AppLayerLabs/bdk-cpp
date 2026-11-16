@@ -563,6 +563,13 @@ ContractType ExecutionContext::AccountPointer::getContractType() const {
 
 void ExecutionContext::AccountPointer::setBalance(const uint256_t& amount) {
   context_.requireMutable();
+  if (context_.txFeeReservation_ != 0) {
+    const auto origin = context_.accounts_.find(context_.txOrigin_);
+    if (origin != context_.accounts_.end() && origin->second.get() == &account_ &&
+        amount > std::numeric_limits<uint256_t>::max() - context_.txFeeReservation_) {
+      throw std::overflow_error("Origin balance exceeds range including reserved transaction fee");
+    }
+  }
   context_.transactions_.push(transactional::AnyTransactional(transactional::copy(account_.balance)));
   account_.balance = amount;
 }

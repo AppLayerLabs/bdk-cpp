@@ -132,6 +132,9 @@ public:
 
   const uint256_t& getTxGasPrice() const { return txGasPrice_; }
 
+  // Preserve room for the origin's locked fee when applying body credits.
+  void setTxFeeReservation(const uint256_t& amount) { txFeeReservation_ = amount; }
+
   const uint256_t& getChainId() const { return chainId_; }
 
   void addEvent(Event event);
@@ -306,6 +309,7 @@ private:
   Hash txHash_;
   uint256_t chainId_;
   uint256_t txGasPrice_;
+  uint256_t txFeeReservation_ = 0;
   size_t eventIndex_ = 0;
   std::vector<Event> events_;
   TransientStorage transientStorage_;
