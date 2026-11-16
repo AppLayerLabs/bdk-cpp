@@ -126,6 +126,31 @@ State::State(Blockchain& blockchain) : blockchain_(blockchain), vm_(evmc_create_
 
 State::~State() { evmc_destroy(this->vm_); }
 
+#if defined(BUILD_TESTS)
+bool State::debugStorageOccupancyMatchesMap() const {
+  std::shared_lock lock(stateMutex_);
+  decltype(vmStorageOccupancy_) full;
+  for (const auto& [key, value] : vmStorage_) {
+    if (value != Hash{}) ++full[key.first];
+  }
+  for (const auto& [address, count] : full) {
+    const auto it = vmStorageOccupancy_.find(address);
+    if (it == vmStorageOccupancy_.end() || it->second != count) return false;
+  }
+  for (const auto& [address, count] : vmStorageOccupancy_) {
+    const auto it = full.find(address);
+    if (count != (it == full.end() ? 0 : it->second)) return false;
+  }
+  return true;
+}
+
+size_t State::debugStorageOccupancyCount(const Address& address) const {
+  std::shared_lock lock(stateMutex_);
+  const auto it = vmStorageOccupancy_.find(address);
+  return it == vmStorageOccupancy_.end() ? 0 : it->second;
+}
+#endif
+
 void State::initChain(
   uint64_t initialHeight, uint64_t initialTimeEpochSeconds,
   const std::vector<CometValidatorUpdate>& initialValidators,
@@ -319,6 +344,7 @@ void State::resetState(uint64_t height, uint64_t timeMicros) {
   this->contracts_.clear();
   this->evmContracts_.clear();
   this->vmStorage_.clear();
+  this->vmStorageOccupancy_.clear();
   this->accounts_.clear();
   // Mempool admission state is derived from the canonical accounts; a lifetime reset
   // must not leave stale per-sender nonce, cost or eject entries behind.
@@ -832,7 +858,9 @@ void State::loadOldSnapshot(const std::string& where) {
   }
   LOGDEBUG("Loaded " + std::to_string(evmContractAccounts) + " EVM Contract accounts from DB");
 
-  // Load vmStorage_
+  // Stage the full persistent map and its derived occupancy together. A
+  // decoding or later contract failure must not publish either half.
+  decltype(this->vmStorage_) stagedVmStorage;
   uint64_t vmCount = 0;
   for (const auto& dbEntry : snapshotDb.getBatch(DBPrefix::vmStorage)) {
     if (vmCount % 1000 == 0) {
@@ -840,10 +868,11 @@ void State::loadOldSnapshot(const std::string& where) {
     }
     Address addr(dbEntry.key | std::views::take(ADDRESS_SIZE));
     Hash hash(dbEntry.key | std::views::drop(ADDRESS_SIZE));
-    this->vmStorage_.emplace(StorageKeyView(addr, hash), dbEntry.value);
+    stagedVmStorage.emplace(StorageKeyView(addr, hash), dbEntry.value);
     ++vmCount;
   }
   LOGDEBUG("Old Snapshot vmStorage size: " + std::to_string(vmCount));
+  auto stagedVmStorageOccupancy = ExecutionContext::buildStorageOccupancy(stagedVmStorage);
 
   // Load contracts_
   auto& baseContractPtr = this->contracts_[ProtocolContractAddresses.at("ContractManager")];
@@ -877,6 +906,8 @@ void State::loadOldSnapshot(const std::string& where) {
   for (const auto& [addr, acc] : this->accounts_) {
     contractSanityCheck(addr, *acc);
   }
+  this->vmStorage_.swap(stagedVmStorage);
+  this->vmStorageOccupancy_.swap(stagedVmStorageOccupancy);
   this->loadedOldSnapshot_ = true;
 }
 
@@ -1099,6 +1130,7 @@ void State::loadSnapshot(
     ++vmCount;
   }
   LOGXTRACE("Snapshot vmStorage size: " + std::to_string(vmCount));
+  auto stagedVmStorageOccupancy = ExecutionContext::buildStorageOccupancy(stagedVmStorage);
 
   // Load contracts_ into candidate containers through a candidate ContractManager.
   // The candidate manager references only the local containers below; the live
@@ -1232,6 +1264,7 @@ void State::loadSnapshot(
   this->mempoolModel_.clear();
   this->evmContracts_.swap(stagedEvmContracts);
   this->vmStorage_.swap(stagedVmStorage);
+  this->vmStorageOccupancy_.swap(stagedVmStorageOccupancy);
   this->validatorSets_.swap(stagedValidatorSets);
   this->currentValidatorSet_ = stagedCurrentValidatorSet;
   this->height_ = snapshotHeight;
@@ -1266,6 +1299,7 @@ Bytes State::ethCall(EncodedStaticCallMessage& msg) {
     if (acc->isContract()) {
       ExecutionContext context = ExecutionContext::Builder{}
       .storage(this->vmStorage_)
+      .storageOccupancy(this->vmStorageOccupancy_)
       .accounts(this->accounts_)
       .contracts(this->contracts_)
       .evmContracts(this->evmContracts_)
@@ -1311,6 +1345,7 @@ int64_t State::estimateGas(EncodedMessageVariant msg) {
     if (callMessage) {
       context = ExecutionContext::Builder{}
         .storage(this->vmStorage_)
+        .storageOccupancy(this->vmStorageOccupancy_)
         .accounts(this->accounts_)
         .contracts(this->contracts_)
         .evmContracts(this->evmContracts_)
@@ -1332,6 +1367,7 @@ int64_t State::estimateGas(EncodedMessageVariant msg) {
       }
       context = ExecutionContext::Builder{}
         .storage(this->vmStorage_)
+        .storageOccupancy(this->vmStorageOccupancy_)
         .accounts(this->accounts_)
         .contracts(this->contracts_)
         .evmContracts(this->evmContracts_)
@@ -2048,6 +2084,7 @@ void State::processTransaction(
 
     ExecutionContext context = ExecutionContext::Builder{}
       .storage(this->vmStorage_)
+      .storageOccupancy(this->vmStorageOccupancy_)
       .accounts(this->accounts_)
       .contracts(this->contracts_)
       .evmContracts(this->evmContracts_)
@@ -2121,6 +2158,7 @@ void State::benchCall(const TxBlock& tx) {
 
   ExecutionContext context = ExecutionContext::Builder{}
     .storage(this->vmStorage_)
+    .storageOccupancy(this->vmStorageOccupancy_)
     .accounts(this->accounts_)
     .contracts(this->contracts_)
     .evmContracts(this->evmContracts_)

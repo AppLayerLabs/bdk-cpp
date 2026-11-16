@@ -800,13 +800,18 @@ TEST_CASE("Creation inspection compares all slot, address and value bytes",
     fixture.storage.emplace(StorageKeyView(otherFirstByte, Hash(uint256_t(1000 + i))), Hash(uint256_t(i + 1)));
   }
   const size_t before = fixture.storage.size();
+  const size_t rowsBefore = fixture.context.debugCreationStorageRowsExamined();
   CHECK_FALSE(fixture.context.inspectCreationDestination(target).collision());
+  // This standalone context has no index. The counter increment must occur
+  // in the linked production implementation that actually scans the map.
+  CHECK(fixture.context.debugCreationStorageRowsExamined() - rowsBefore == before);
   CHECK(fixture.storage.size() == before);
   fixture.storage.emplace(StorageKeyView(target, highSlot), highValue);
   // Repeated lookups in a larger distractor state must have the same answer;
   // no latency or constant-time claim is inferred from this bounded test.
   for (unsigned attempt = 0; attempt < 32; ++attempt)
     CHECK(fixture.context.inspectCreationDestination(target).storageOccupied);
+  CHECK(fixture.context.debugCreationStorageRowsExamined() > rowsBefore + before);
   CHECK(fixture.storage.size() == before + 1);
   CHECK_FALSE(fixture.accounts.contains(target));
 }
@@ -1088,6 +1093,7 @@ TEST_CASE("Restored sparse storage rejects a signed creation without prewarming"
   const std::string root = SDKTestSuite::createTestDumpPath("createExactStorageDurable");
   const Options options = SDKTestSuite::getOptionsForTest(root);
   const std::string snapshot = root + "/snapshot";
+  const std::string stagedSnapshot = root + "/staged-zero-snapshot";
   const PrivKey writerKey = Hash(bytes::hex(
     "0x0000000000000000000000000000000000000000000000000000000000000003"));
   const PrivKey creatorKey = Hash(bytes::hex(
@@ -1148,7 +1154,18 @@ TEST_CASE("Restored sparse storage rejects a signed creation without prewarming"
     Bytes seedInput(seedSelector.begin(), seedSelector.end());
     Utils::appendBytes(seedInput, ABI::Encoder::encodeData(destination, slot, value));
     REQUIRE(apply(initial.state(), writerKey, writer, probe->second, seedInput, 1, 11));
+    CHECK(initial.state().debugStorageOccupancyMatchesMap());
+    CHECK(initial.state().debugStorageOccupancyCount(destination) == 1);
     initial.state().saveSnapshot(snapshot);
+
+    // Create a second valid, certified image through the ordinary State writer.
+    // Its target row is zero, so an accidental early map/index publication would
+    // change both the bytes and this address's collision decision.
+    Bytes clearInput(seedSelector.begin(), seedSelector.end());
+    Utils::appendBytes(clearInput, ABI::Encoder::encodeData(destination, slot, Hash{}));
+    REQUIRE(apply(initial.state(), writerKey, writer, probe->second, clearInput, 2, 12));
+    CHECK(initial.state().debugStorageOccupancyCount(destination) == 0);
+    initial.state().saveSnapshot(stagedSnapshot);
   }
 
   const auto rowsBefore = DB(snapshot).getBatch(DBPrefix::vmStorage);
@@ -1156,20 +1173,71 @@ TEST_CASE("Restored sparse storage rejects a signed creation without prewarming"
     return row.key == Utils::makeBytes(bytes::join(destination, slot)) &&
            row.value == Utils::makeBytes(value);
   }));
+  const auto stagedRows = DB(stagedSnapshot).getBatch(DBPrefix::vmStorage);
+  REQUIRE(std::any_of(stagedRows.begin(), stagedRows.end(), [&](const DBEntry& row) {
+    return row.key == Utils::makeBytes(bytes::join(destination, slot)) &&
+           row.value == Utils::makeBytes(Hash{});
+  }));
+  CHECK(std::none_of(stagedRows.begin(), stagedRows.end(), [&](const DBEntry& row) {
+    return row.key == Utils::makeBytes(bytes::join(destination, slot)) &&
+           row.value == Utils::makeBytes(value);
+  }));
+
+  // The historical loader publishes the same complete derived view, and a
+  // lifetime reset clears both halves. No current-snapshot schema is required
+  // for this deliberately old-format storage-only fixture.
+  const std::string oldRoot = SDKTestSuite::createTestDumpPath("createExactStorageOldLoad");
+  const std::string oldPath = oldRoot + "/old-snapshot";
+  {
+    DB oldDb(oldPath);
+    DBBatch oldWords;
+    oldWords.push_back(Utils::makeBytes(bytes::join(destination, slot)),
+      Utils::makeBytes(value), DBPrefix::vmStorage);
+    oldDb.putBatch(oldWords);
+  }
+  Blockchain oldChain(SDKTestSuite::getOptionsForTest(oldRoot), oldRoot);
+  oldChain.state().loadOldSnapshot(oldPath);
+  CHECK(oldChain.state().debugStorageOccupancyMatchesMap());
+  oldChain.state().resetState();
+  CHECK(oldChain.state().debugStorageOccupancyMatchesMap());
 
   const std::string reloadRoot = SDKTestSuite::createTestDumpPath("createExactStorageDurableReload");
   Blockchain restored(SDKTestSuite::getOptionsForTest(reloadRoot), reloadRoot);
   restored.state().loadSnapshot(snapshot, false);
+  CHECK(restored.state().debugStorageOccupancyMatchesMap());
+  CHECK(restored.state().debugStorageOccupancyCount(destination) == 1);
+  // The different valid image reaches staging and index construction, then
+  // genesis validation rejects its SystemContract. Preserve the occupied live
+  // image rather than publishing this candidate's zero target row.
+  CHECK_THROWS_WITH(restored.state().loadSnapshot(stagedSnapshot, true),
+    Catch::Matchers::ContainsSubstring("Invalid genesis snapshot"));
+  CHECK(restored.state().debugStorageOccupancyMatchesMap());
+  CHECK(restored.state().debugStorageOccupancyCount(destination) == 1);
+  const std::string retainedSnapshot = reloadRoot + "/retained-after-rejection";
+  restored.state().saveSnapshot(retainedSnapshot);
+  const auto retainedRows = DB(retainedSnapshot).getBatch(DBPrefix::vmStorage);
+  CHECK(std::equal(retainedRows.begin(), retainedRows.end(), rowsBefore.begin(), rowsBefore.end(),
+    [](const DBEntry& left, const DBEntry& right) {
+      return left.key == right.key && left.value == right.value;
+    }));
   CHECK(restored.state().getNativeNonce(creator) == 0);
   const uint256_t creatorBalanceBefore = restored.state().getNativeBalance(creator);
   // Valid initcode returns a one-byte runtime. If admission is skipped, this
   // transaction succeeds and overwrites the storage-only destination.
   const Bytes initcode{0x60, 0x01, 0x60, 0x00, 0x53, 0x60, 0x01, 0x60, 0x00, 0xf3};
   CHECK_FALSE(apply(restored.state(), creatorKey, creator, std::nullopt, initcode, 0, 12, 17));
+  CHECK(restored.state().debugStorageOccupancyMatchesMap());
   CHECK(restored.state().getNativeNonce(creator) == 1);
   CHECK(lastGasUsed > 0);
   CHECK(restored.state().getNativeBalance(creator) + uint256_t(lastGasUsed) == creatorBalanceBefore);
   CHECK(restored.state().getNativeBalance(destination) == 0);
+  CHECK(restored.state().debugStorageOccupancyCount(destination) == 1);
+
+  const std::string badSnapshot = reloadRoot + "/incomplete";
+  { DB badDb(badSnapshot); }
+  CHECK_THROWS(restored.state().loadSnapshot(badSnapshot, false));
+  CHECK(restored.state().debugStorageOccupancyMatchesMap());
+  CHECK(restored.state().debugStorageOccupancyCount(destination) == 1);
 
   const std::string after = reloadRoot + "/after";
   restored.state().saveSnapshot(after);
@@ -1189,11 +1257,13 @@ TEST_CASE("Restored sparse storage rejects a signed creation without prewarming"
   const std::string clearRoot = SDKTestSuite::createTestDumpPath("createExactStorageDurableClear");
   Blockchain clearChain(SDKTestSuite::getOptionsForTest(clearRoot), clearRoot);
   clearChain.state().loadSnapshot(snapshot, false);
+  CHECK(clearChain.state().debugStorageOccupancyMatchesMap());
   const auto seedSelector = UintConv::uint32ToBytes(
     ABI::FunctorEncoder::encode<Address, Hash, Hash>("seed").value);
   Bytes clearInput(seedSelector.begin(), seedSelector.end());
   Utils::appendBytes(clearInput, ABI::Encoder::encodeData(destination, slot, Hash{}));
   REQUIRE(apply(clearChain.state(), writerKey, writer, probeAddress, clearInput, 2, 12));
+  CHECK(clearChain.state().debugStorageOccupancyMatchesMap());
   const std::string clearSnapshot = clearRoot + "/cleared";
   clearChain.state().saveSnapshot(clearSnapshot);
   const auto zeroRows = DB(clearSnapshot).getBatch(DBPrefix::vmStorage);
@@ -1204,7 +1274,9 @@ TEST_CASE("Restored sparse storage rejects a signed creation without prewarming"
   const std::string clearReloadRoot = SDKTestSuite::createTestDumpPath("createExactStorageClearReload");
   Blockchain clearReload(SDKTestSuite::getOptionsForTest(clearReloadRoot), clearReloadRoot);
   clearReload.state().loadSnapshot(clearSnapshot, false);
+  CHECK(clearReload.state().debugStorageOccupancyMatchesMap());
   CHECK(apply(clearReload.state(), creatorKey, creator, std::nullopt, initcode, 0, 13));
+  CHECK(clearReload.state().debugStorageOccupancyMatchesMap());
   const auto evmAddresses = clearReload.state().getEvmContracts();
   CHECK(std::find(evmAddresses.begin(), evmAddresses.end(), destination) != evmAddresses.end());
 
@@ -1215,6 +1287,7 @@ TEST_CASE("Restored sparse storage rejects a signed creation without prewarming"
     SDKTestSuite::createTestDumpPath("createExactStorageNativeValueReload");
   Blockchain nativeReload(SDKTestSuite::getOptionsForTest(nativeReloadRoot), nativeReloadRoot);
   nativeReload.state().loadSnapshot(snapshot, false);
+  CHECK(nativeReload.state().debugStorageOccupancyMatchesMap());
   const Address manager = ProtocolContractAddresses.at("ContractManager");
   const uint256_t nativeCreatorBalanceBefore = nativeReload.state().getNativeBalance(creator);
   const uint256_t managerBalanceBefore = nativeReload.state().getNativeBalance(manager);

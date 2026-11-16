@@ -1,6 +1,21 @@
 #include "executioncontext.h"
 
 #include <new>
+#include <limits>
+#include <stdexcept>
+
+ExecutionContext::StorageOccupancy ExecutionContext::buildStorageOccupancy(const Storage& storage) {
+  StorageOccupancy result;
+  for (const auto& [key, value] : storage) {
+    if (value == Hash{}) continue;
+    auto [it, inserted] = result.try_emplace(key.first, 0);
+    if (it->second == std::numeric_limits<size_t>::max()) {
+      throw std::overflow_error("persistent storage occupancy overflow");
+    }
+    ++it->second;
+  }
+  return result;
+}
 
 void ExecutionContext::addEvent(Event event) {
   requireMutable();
@@ -121,15 +136,19 @@ ExecutionContext::CreationDestinationFacts ExecutionContext::inspectCreationDest
   }
   facts.nativeObjectPresent = contracts_.contains(accountAddress);
 
-  // State loads the complete persistent VM map from the snapshot, and frame
-  // writes/undo update this same map. Inspect actual full-width keys and
-  // current values; zero-valued rows and other accounts do not collide.
   const Address address(accountAddress);
-  for (const auto& [key, value] : storage_) {
-    ++creationStorageRowsExamined_;
-    if (key.first == address && value != Hash{}) {
-      facts.storageOccupied = true;
-      break;
+  if (storageOccupancy_ != nullptr) {
+    // Expected O(1) unordered lookup, with collision-dependent worst case.
+    const auto it = storageOccupancy_->find(address);
+    facts.storageOccupied = it != storageOccupancy_->end() && it->second != 0;
+  } else {
+    // Explicit exact O(global rows) fallback for standalone map callers.
+    for (const auto& [key, value] : storage_) {
+      ++creationStorageRowsExamined_;
+      if (key.first == address && value != Hash{}) {
+        facts.storageOccupied = true;
+        break;
+      }
     }
   }
   return facts;
@@ -278,11 +297,82 @@ ExecutionContext::StorageStatus classifyStorageStatus(const Hash& original, cons
 void ExecutionContext::store(View<Address> addr, View<Hash> slot, View<Hash> data) {
   requireMutable();
   const StorageKey key(addr, slot);
-  // Native writes share the canonical baseline with SSTORE. try_emplace never
-  // replaces an already captured original.
   originalStorage_.try_emplace(key, retrieve(addr, slot));
-  transactional::AnyTransactional transaction(transactional::emplaceOrAssign(storage_, StorageKeyView(addr, slot), data));
-  transactions_.push(std::move(transaction));
+  writePersistentStorage(key, Hash(data), false);
+}
+
+void ExecutionContext::writePersistentStorage(const StorageKey& key, const Hash& value, bool evmFault) {
+  const auto previousIt = storage_.find(key);
+  const bool existed = previousIt != storage_.end();
+  const Hash previous = existed ? previousIt->second : Hash{};
+  // Native writes historically materialize an absent zero row, which snapshot
+  // output retains. SSTORE's same-value path returns before this helper.
+  if (previous == value && (existed || evmFault)) return;
+
+  size_t previousCount = 0;
+  const bool transition = (previous == Hash{}) != (value == Hash{});
+  if (storageOccupancy_ != nullptr && transition) {
+    if (consumeStorageFault(StorageFaultPoint::IndexInsert)) {
+      throw std::bad_alloc();
+    }
+    // All allocations happen before the word or count is changed. The touched
+    // address is retained even if a later step fails; root cleanup is safe.
+    occupancyTouched_.push_back(key.first);
+    auto [it, inserted] = storageOccupancy_->try_emplace(key.first, 0);
+    previousCount = it->second;
+    if (previous == Hash{} && previousCount == std::numeric_limits<size_t>::max()) {
+      throw std::overflow_error("persistent storage occupancy overflow");
+    }
+    if (value == Hash{} && previousCount == 0) {
+      throw std::logic_error("persistent storage occupancy underflow");
+    }
+  }
+
+  // Undo is installed before either mutation. Its temporary may be destroyed
+  // if journal allocation fails; restoring the same previous value/count is
+  // harmless. Existing words are restored by assignment, new rows by erase.
+  auto undo = transactional::BasicTransactional(storage_,
+    [this, key, existed, previous, transition, previousCount](Storage& storage) noexcept {
+      if (existed) {
+        const auto it = storage.find(key);
+        if (it != storage.end()) it->second = previous;
+      } else {
+        storage.erase(key);
+      }
+      if (storageOccupancy_ != nullptr && transition) {
+        const auto it = storageOccupancy_->find(key.first);
+        if (it != storageOccupancy_->end()) it->second = previousCount;
+      }
+    });
+  if (!evmFault && consumeStorageFault(StorageFaultPoint::NativeJournalPush)) {
+    throw std::bad_alloc();
+  }
+  transactions_.push(transactional::AnyTransactional(std::move(undo)));
+
+  try {
+    if (evmFault && consumeStorageFault(StorageFaultPoint::MapAssign)) {
+      throw std::bad_alloc();
+    }
+    storage_.insert_or_assign(key, value);
+    if (storageOccupancy_ != nullptr && transition) {
+      const auto it = storageOccupancy_->find(key.first);
+      it->second = value == Hash{} ? previousCount - 1 : previousCount + 1;
+    }
+  } catch (...) {
+    transactions_.pop();
+    throw;
+  }
+}
+
+void ExecutionContext::pruneZeroOccupancy() noexcept {
+  if (storageOccupancy_ == nullptr) return;
+  for (const Address& address : occupancyTouched_) {
+    const auto it = storageOccupancy_->find(address);
+    if (it != storageOccupancy_->end() && it->second == 0) {
+      storageOccupancy_->erase(it);
+    }
+  }
+  occupancyTouched_.clear();
 }
 
 ExecutionContext::StorageStatus ExecutionContext::storeStorage(View<Address> addr, View<Hash> slot, View<Hash> data) {
@@ -307,31 +397,7 @@ ExecutionContext::StorageStatus ExecutionContext::storeStorage(View<Address> add
     throw std::bad_alloc();
   }
 
-  const auto iterator = storage_.find(key);
-  const bool existed = iterator != storage_.end();
-  const Hash previous = existed ? iterator->second : Hash();
-
-  // Install the undo record before mutating, exactly like transient storage:
-  // allocation/journal failure cannot leave a partial unjournaled word.
-  auto undo = transactional::BasicTransactional(storage_,
-    [key, existed, previous](Storage& storage) noexcept {
-      if (existed) {
-        storage.insert_or_assign(key, previous);
-      } else {
-        storage.erase(key);
-      }
-    });
-  transactions_.push(transactional::AnyTransactional(std::move(undo)));
-
-  try {
-    if (consumeStorageFault(StorageFaultPoint::MapAssign)) {
-      throw std::bad_alloc();
-    }
-    storage_.insert_or_assign(key, value);
-  } catch (...) {
-    transactions_.pop();
-    throw;
-  }
+  writePersistentStorage(key, value, true);
   return status;
 }
 
@@ -397,6 +463,7 @@ void ExecutionContext::commit() {
     transactions_.top().commit();
     transactions_.pop();
   }
+  pruneZeroOccupancy();
   events_.clear();
   // Root finalization: transient words must not survive into another
   // transaction or a reused execution context.
@@ -420,6 +487,7 @@ void ExecutionContext::revert() {
   while (!transactions_.empty()) {
     transactions_.pop(); // transactions revert on destructor (by default)
   }
+  pruneZeroOccupancy();
   events_.clear();
   // Even if a journal record was missing or the map was populated outside the
   // journal, a failed root finalization leaves no transient state behind.

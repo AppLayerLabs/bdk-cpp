@@ -170,6 +170,7 @@ class State : public Log::LogicalLocationProvider {
     ContractsContainerType contracts_; ///< Map with information about blockchain contracts (Address -> Contract).
     boost::unordered_flat_map<Hash, std::shared_ptr<Bytes>, SafeHash, SafeCompare> evmContracts_; ///< Map with EVM contract code (Code Hash -> Code).
     boost::unordered_flat_map<StorageKey, Hash, SafeHash, SafeCompare> vmStorage_; ///< Map with the storage of the EVM.
+    boost::unordered_flat_map<Address, size_t, SafeHash, SafeCompare> vmStorageOccupancy_; ///< Derived current nonzero-word count; never persisted.
     boost::unordered_flat_map<Address, NonNullUniquePtr<Account>, SafeHash, SafeCompare> accounts_; ///< Map with information about blockchain accounts (Address -> Account).
     int currentValidatorSet_ = -1; ///< Index in validatorSets_ of the currently active validator set, -1 means none.
     std::deque<ValidatorSet> validatorSets_; ///< More recent set in front, oldest in back.
@@ -301,6 +302,12 @@ class State : public Log::LogicalLocationProvider {
      * @param timeMicros Value to initialize timeMicros to (default: 0).
      */
     void resetState(uint64_t height = 0, uint64_t timeMicros = 0);
+
+#if defined(BUILD_TESTS)
+    // Independent full-map oracle for derived occupancy after load and replay.
+    bool debugStorageOccupancyMatchesMap() const;
+    size_t debugStorageOccupancyCount(const Address& address) const;
+#endif
 
     /**
      * Initializes the state to genesis state.

@@ -21,6 +21,143 @@ Distributed under the MIT License.
 #include <memory>
 #include <tuple>
 
+#if defined(BDK_EXECUTIONCONTEXT_OCCUPANCY_INDEX)
+namespace TCreateIndexedStorage {
+struct Fixture {
+  ExecutionContext::Storage storage;
+  ExecutionContext::StorageOccupancy occupancy;
+  ExecutionContext::Accounts accounts;
+  ExecutionContext::Contracts contracts;
+  ExecutionContext::EVMContracts code;
+  ExecutionContext context;
+
+  explicit Fixture(ExecutionContext::Storage initial = {})
+    : storage(std::move(initial)),
+      occupancy(ExecutionContext::buildStorageOccupancy(storage)),
+      context(ExecutionContext::Builder()
+        .accounts(accounts).storage(storage).storageOccupancy(occupancy)
+        .contracts(contracts).evmContracts(code)
+        .blockGasLimit(0).blockNumber(0).blockTimestamp(0).txIndex(0)
+        .blockCoinbase(Address{}).txOrigin(Address{})
+        .blockHash(Hash{}).txHash(Hash{}).chainId(uint256_t(0)).txGasPrice(uint256_t(0))
+        .build()) {}
+
+  void compareWithFullMap(const Address& address) const {
+    size_t fullCount = 0;
+    for (const auto& [key, value] : storage) {
+      if (key.first == address && value != Hash{}) ++fullCount;
+    }
+    const auto it = occupancy.find(address);
+    CHECK((it == occupancy.end() ? 0 : it->second) == fullCount);
+    CHECK(context.inspectCreationDestination(address).storageOccupied == (fullCount != 0));
+  }
+};
+}
+
+TEST_CASE("Indexed occupancy agrees with full-map oracle through nested storage journals",
+          "[unit][contract][create-storage-occupancy-journal]") {
+  using namespace TCreateIndexedStorage;
+  const Address target = bytes::hex("0x01000000000000000000000000000000000000aa");
+  const Address otherFirst = bytes::hex("0x02000000000000000000000000000000000000aa");
+  const Address otherLast = bytes::hex("0x01000000000000000000000000000000000000ab");
+  const Hash highSlot = bytes::hex("0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff");
+  const Hash highValue = bytes::hex("0x8000000000000000000000000000000000000000000000000000000000000001");
+  const Hash secondSlot(uint256_t(12345));
+  ExecutionContext::Storage initial;
+  initial.emplace(StorageKeyView(target, highSlot), Hash{});
+  initial.emplace(StorageKeyView(otherFirst, highSlot), highValue);
+  initial.emplace(StorageKeyView(otherLast, secondSlot), highValue);
+  for (uint64_t i = 0; i < 4096; ++i) {
+    initial.emplace(StorageKeyView(otherFirst, Hash(uint256_t(i + 1000))), Hash(uint256_t(i + 1)));
+  }
+  Fixture fixture(std::move(initial));
+  auto check = [&] {
+    fixture.compareWithFullMap(target);
+    fixture.compareWithFullMap(otherFirst);
+    fixture.compareWithFullMap(otherLast);
+    CHECK(fixture.context.debugCreationStorageRowsExamined() == 0);
+  };
+  check();
+  fixture.accounts.emplace(target, Account(100, 0));
+  CHECK_FALSE(fixture.context.inspectCreationDestination(target).collision());
+  fixture.context.store(target, highSlot, highValue);
+  check();
+  fixture.context.store(target, highSlot, Hash(uint256_t(7))); // nonzero overwrite
+  check();
+  {
+    auto outer = fixture.context.checkpoint();
+    fixture.context.storeStorage(target, secondSlot, highValue);
+    check();
+    {
+      auto inner = fixture.context.checkpoint();
+      fixture.context.store(target, highSlot, Hash{});
+      check();
+      fixture.context.storeStorage(target, secondSlot, Hash{});
+      check();
+      inner.revert();
+    }
+    check();
+    fixture.context.storeTransient(target, highSlot, highValue);
+    check();
+    outer.revert();
+  }
+  check();
+  // A committed child remains part of its enclosing journal. Reverting that
+  // parent must restore both words and the derived count without allocation.
+  const auto beforeNestedCommit = fixture.storage;
+  {
+    auto outer = fixture.context.checkpoint();
+    {
+      auto inner = fixture.context.checkpoint();
+      fixture.context.storeStorage(target, secondSlot, highValue);
+      check();
+      fixture.context.store(target, highSlot, Hash{});
+      check();
+      inner.commit();
+    }
+    check();
+    CHECK(fixture.context.retrieve(target, secondSlot) == highValue);
+    CHECK(fixture.context.retrieve(target, highSlot) == Hash{});
+    outer.revert();
+  }
+  check();
+  CHECK(fixture.storage == beforeNestedCommit);
+  // Both native and EVM same-value writes leave words and occupancy unchanged.
+  fixture.context.store(target, highSlot, Hash(uint256_t(7)));
+  check();
+  CHECK(fixture.storage == beforeNestedCommit);
+  fixture.context.storeStorage(target, highSlot, Hash(uint256_t(7)));
+  check();
+  CHECK(fixture.storage == beforeNestedCommit);
+  // The following hooks fail before their named operations. They do not
+  // establish behavior for a real allocator throw inside those operations.
+  fixture.context.armStorageFault(ExecutionContext::StorageFaultPoint::OriginalMap);
+  CHECK_THROWS_AS(fixture.context.storeStorage(target, secondSlot, highValue), std::bad_alloc);
+  check();
+  fixture.context.armStorageFault(ExecutionContext::StorageFaultPoint::JournalPush);
+  CHECK_THROWS_AS(fixture.context.storeStorage(target, secondSlot, highValue), std::bad_alloc);
+  check();
+  fixture.context.armStorageFault(ExecutionContext::StorageFaultPoint::IndexInsert);
+  CHECK_THROWS_AS(fixture.context.storeStorage(target, secondSlot, highValue), std::bad_alloc);
+  check();
+  fixture.context.armStorageFault(ExecutionContext::StorageFaultPoint::NativeJournalPush);
+  CHECK_THROWS_AS(fixture.context.store(target, secondSlot, highValue), std::bad_alloc);
+  check();
+  fixture.context.armStorageFault(ExecutionContext::StorageFaultPoint::MapAssign);
+  CHECK_THROWS_AS(fixture.context.storeStorage(target, secondSlot, highValue), std::bad_alloc);
+  check();
+  fixture.context.store(target, highSlot, Hash{});
+  check();
+  fixture.context.commit();
+  check();
+  CHECK_FALSE(fixture.context.inspectCreationDestination(target).collision());
+  fixture.context.storeStorage(target, highSlot, highValue);
+  check();
+  fixture.context.revert();
+  check();
+}
+#endif
+
 namespace TCreateExactStorage {
 struct Fixture {
   std::unique_ptr<evmc_vm, void(*)(evmc_vm*)> vm{evmc_create_evmone(), evmc_destroy};
@@ -154,6 +291,32 @@ TEST_CASE("Recognized native creation collision precedes an unaffordable manager
   CHECK(PretransferProbe::constructionCount == constructorBefore);
 }
 
+TEST_CASE("Creation occupancy lookup does not enumerate unrelated persistent rows",
+          "[unit][contract][create-storage-occupancy-bounded]") {
+  ExecutionContext::Storage storage;
+  const Address target = bytes::hex("0x41000000000000000000000000000000000000aa");
+  const Address other = bytes::hex("0x31000000000000000000000000000000000000ab");
+  for (uint64_t i = 0; i < 4096; ++i) {
+    storage.emplace(StorageKeyView(other, Hash(uint256_t(i))), Hash(uint256_t(i + 1)));
+  }
+  ExecutionContext::Accounts accounts;
+  ExecutionContext::Contracts contracts;
+  ExecutionContext::EVMContracts code;
+  auto builder = ExecutionContext::Builder()
+    .accounts(accounts).storage(storage).contracts(contracts).evmContracts(code)
+    .blockGasLimit(0).blockNumber(0).blockTimestamp(0).txIndex(0)
+    .blockCoinbase(Address{}).txOrigin(Address{})
+    .blockHash(Hash{}).txHash(Hash{}).chainId(uint256_t(0)).txGasPrice(uint256_t(0));
+#if defined(BDK_EXECUTIONCONTEXT_OCCUPANCY_INDEX)
+  auto occupancy = ExecutionContext::buildStorageOccupancy(storage);
+  builder.storageOccupancy(occupancy);
+#endif
+  auto context = builder.build();
+  CHECK_FALSE(context.inspectCreationDestination(target).storageOccupied);
+  // Observable row work, independent of machine speed or map iteration order.
+  CHECK(context.debugCreationStorageRowsExamined() == 0);
+}
+
 #include <chrono>
 #include <iostream>
 #include <sys/resource.h>
@@ -223,30 +386,4 @@ TEST_CASE("Creation admission resource comparison on identical persistent rows",
     CHECK(context.debugCreationStorageRowsExamined() == 0);
 #endif
   }
-}
-
-TEST_CASE("Creation occupancy lookup does not enumerate unrelated persistent rows",
-          "[unit][contract][create-storage-occupancy-bounded]") {
-  ExecutionContext::Storage storage;
-  const Address target = bytes::hex("0x41000000000000000000000000000000000000aa");
-  const Address other = bytes::hex("0x31000000000000000000000000000000000000ab");
-  for (uint64_t i = 0; i < 4096; ++i) {
-    storage.emplace(StorageKeyView(other, Hash(uint256_t(i))), Hash(uint256_t(i + 1)));
-  }
-  ExecutionContext::Accounts accounts;
-  ExecutionContext::Contracts contracts;
-  ExecutionContext::EVMContracts code;
-  auto builder = ExecutionContext::Builder()
-    .accounts(accounts).storage(storage).contracts(contracts).evmContracts(code)
-    .blockGasLimit(0).blockNumber(0).blockTimestamp(0).txIndex(0)
-    .blockCoinbase(Address{}).txOrigin(Address{})
-    .blockHash(Hash{}).txHash(Hash{}).chainId(uint256_t(0)).txGasPrice(uint256_t(0));
-#if defined(BDK_EXECUTIONCONTEXT_OCCUPANCY_INDEX)
-  auto occupancy = ExecutionContext::buildStorageOccupancy(storage);
-  builder.storageOccupancy(occupancy);
-#endif
-  auto context = builder.build();
-  CHECK_FALSE(context.inspectCreationDestination(target).storageOccupied);
-  // Observable row work, independent of machine speed or map iteration order.
-  CHECK(context.debugCreationStorageRowsExamined() == 0);
 }

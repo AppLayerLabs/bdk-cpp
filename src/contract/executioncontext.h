@@ -17,10 +17,15 @@
 // that provide the primitive, while the same bytes still build against the
 // unpatched baseline that predates it.
 #define BDK_EXECUTIONCONTEXT_DESTRUCTION_JOURNAL 1
+#define BDK_EXECUTIONCONTEXT_OCCUPANCY_INDEX 1
 
 class ExecutionContext {
 public:
   using Storage = boost::unordered_flat_map<StorageKey, Hash, SafeHash, SafeCompare>;
+  // Derived from current persistent words; zero counts may be retained until
+  // the owning context completes so journal undo never needs to allocate.
+  using StorageOccupancy = boost::unordered_flat_map<Address, size_t, SafeHash, SafeCompare>;
+  static StorageOccupancy buildStorageOccupancy(const Storage& storage);
   // EIP-1153 words are transaction-scoped: they live only in this context and
   // are never handed to State/Storage persistence. Mutations share the same
   // checkpoint journal as persistent storage so nested frames roll back in
@@ -86,8 +91,10 @@ public:
     Accounts& accounts, Storage& storage, Contracts& contracts, EVMContracts& evmContracts,
     int64_t blockGasLimit,  int64_t blockNumber, int64_t blockTimestamp, int64_t txIndex,
     View<Address> blockCoinbase, View<Address> txOrigin, View<Hash> blockHash, View<Hash> txHash,
-    const uint256_t& chainId, const uint256_t& txGasPrice) :
+    const uint256_t& chainId, const uint256_t& txGasPrice,
+    StorageOccupancy* storageOccupancy = nullptr) :
     accounts_(accounts), storage_(storage), contracts_(contracts), evmContracts_(evmContracts),
+    storageOccupancy_(storageOccupancy),
     blockGasLimit_(blockGasLimit), blockNumber_(blockNumber), blockTimestamp_(blockTimestamp), txIndex_(txIndex),
     blockCoinbase_(blockCoinbase), txOrigin_(txOrigin), blockHash_(blockHash), txHash_(txHash),
     chainId_(chainId), txGasPrice_(txGasPrice) {}
@@ -177,7 +184,12 @@ public:
 
   bool hasStorageFault() const noexcept { return storageFault_.load(std::memory_order_relaxed); }
 
-  enum class StorageFaultPoint { None = 0, OriginalMap = 1, JournalPush = 2, MapAssign = 3 };
+  enum class StorageFaultPoint {
+    // These deterministic seams throw before the named operation. They prove
+    // pre-operation cleanup, not allocator failure inside a container or journal.
+    None = 0, OriginalMap = 1, JournalPush = 2, MapAssign = 3,
+    IndexInsert = 4, NativeJournalPush = 5
+  };
 
   void armStorageFault(StorageFaultPoint point) const noexcept {
     storageFaultPoint_.store(static_cast<int>(point), std::memory_order_relaxed);
@@ -272,8 +284,15 @@ private:
   Storage& storage_;
   Contracts& contracts_;
   EVMContracts& evmContracts_;
-  // Unconditional so the linked library and test object layouts agree.
+  // Null is the explicitly selected exact full-map fallback for standalone
+  // callers. State always supplies its paired index.
+  StorageOccupancy* storageOccupancy_;
+  std::vector<Address> occupancyTouched_;
+  // Keep the production and test class layout identical: bdk_lib is linked
+  // into the BUILD_TESTS executable but is compiled without that definition.
   mutable size_t creationStorageRowsExamined_ = 0;
+  void writePersistentStorage(const StorageKey& key, const Hash& value, bool evmFault);
+  void pruneZeroOccupancy() noexcept;
   int64_t blockGasLimit_;
   int64_t blockNumber_;
   // Native BDK block time in microseconds since the Unix epoch (the same unit
@@ -392,6 +411,8 @@ public:
 
   Builder& storage(ExecutionContext::Storage& storage) { storage_ = &storage; hasStorage_ = true; return *this; }
 
+  Builder& storageOccupancy(ExecutionContext::StorageOccupancy& occupancy) { storageOccupancy_ = &occupancy; return *this; }
+
   Builder& accounts(ExecutionContext::Accounts& accounts) { accounts_ = &accounts; hasAccounts_ = true; return *this; }
 
   Builder& contracts(ExecutionContext::Contracts& contracts) { contracts_ = &contracts; hasContracts_ = true; return *this; }
@@ -422,14 +443,14 @@ public:
     validate();
     return ExecutionContext(
       *accounts_, *storage_, *contracts_, *evmContracts_, blockGasLimit_, blockNumber_, blockTimestamp_, txIndex_,
-      blockCoinbase_, txOrigin_, blockHash_, txHash_, chainId_, txGasPrice_);
+      blockCoinbase_, txOrigin_, blockHash_, txHash_, chainId_, txGasPrice_, storageOccupancy_);
   }
 
   std::unique_ptr<ExecutionContext> buildPtr() {
     validate();
     return std::make_unique<ExecutionContext>(
       *accounts_, *storage_, *contracts_, *evmContracts_, blockGasLimit_, blockNumber_, blockTimestamp_, txIndex_,
-      blockCoinbase_, txOrigin_, blockHash_, txHash_, chainId_, txGasPrice_);
+      blockCoinbase_, txOrigin_, blockHash_, txHash_, chainId_, txGasPrice_, storageOccupancy_);
   }
 
 private:
@@ -462,6 +483,7 @@ private:
 
   ExecutionContext::Accounts* accounts_ = nullptr;
   ExecutionContext::Storage* storage_ = nullptr;
+  ExecutionContext::StorageOccupancy* storageOccupancy_ = nullptr;
   ExecutionContext::Contracts* contracts_ = nullptr;
   ExecutionContext::EVMContracts* evmContracts_ = nullptr;
   int64_t blockGasLimit_ = 0;
