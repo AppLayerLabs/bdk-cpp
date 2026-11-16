@@ -8,6 +8,13 @@ See the LICENSE.txt file in the project root for more information.
 #ifndef ABI_H
 #define ABI_H
 
+/**
+ * Feature marker: the explicit Solidity fixed-size ABI array T[N]
+ * representation (ABI::FixedArray) is available in this header. Test oracles
+ * use it to distinguish a baseline that predates the explicit representation.
+ */
+#define BDK_ABI_HAS_EXPLICIT_FIXED_ARRAY 1
+
 #include "../utils/intconv.h"
 #include "../utils/uintconv.h"
 #include "../utils/strconv.h"
@@ -77,6 +84,64 @@ namespace ABI {
   template <typename T> struct isDecodedArray : std::false_type {};
   template <typename T, size_t N> struct isDecodedArray<std::array<T, N>> : std::true_type {};
 
+  /**
+   * Explicitly tagged Solidity fixed-size ABI array T[N].
+   *
+   * This is deliberately separate from the historical std::array<T, N>
+   * mapping, which keeps its dynamic T[] wire (length word and selector).
+   * A FixedArray has no array-length word: static elements are inline and
+   * dynamic elements are addressed by N offsets relative to the array body.
+   * @tparam T The element type.
+   * @tparam N The compile-time extent.
+   */
+  template <typename T, size_t N>
+  struct FixedArray {
+    std::array<T, N> values{}; ///< The fixed number of elements.
+
+    /// Default constructor, used by decoding and empty extents.
+    FixedArray() = default;
+
+    /**
+     * Construct from exactly N element values.
+     * @tparam Us The supplied element types.
+     */
+    template <typename... Us>
+    requires (sizeof...(Us) == N && sizeof...(Us) > 0 &&
+              (std::is_constructible_v<T, Us&&> && ...))
+    explicit FixedArray(Us&&... us) : values{static_cast<T>(std::forward<Us>(us))...} {}
+
+    /// Value equality, element by element.
+    bool operator==(const FixedArray&) const = default;
+  };
+
+  /// Type trait to check if T is an explicit ABI::FixedArray (defaults to false).
+  template <typename T> struct isFixedArray : std::false_type {};
+
+  /// Type trait to check if T is an explicit ABI::FixedArray (true with arguments).
+  template <typename T, size_t N> struct isFixedArray<FixedArray<T, N>> : std::true_type {};
+
+  /// Helper variable template for isFixedArray.
+  template <typename T> inline constexpr bool isFixedArrayV = isFixedArray<T>::value;
+
+  /// fixedArrayElementType trait to get the element type of an ABI::FixedArray.
+  template <typename T> struct fixedArrayElementType {};
+
+  /// Getter for the element type of an ABI::FixedArray.
+  template <typename T, size_t N> struct fixedArrayElementType<FixedArray<T, N>> {
+    using type = T; ///< The element type.
+  };
+
+  /// Helper alias template for fixedArrayElementType.
+  template <typename T> using fixedArrayElementTypeT = typename fixedArrayElementType<T>::type;
+
+  /// fixedArrayExtent trait to get the compile-time extent of an ABI::FixedArray.
+  template <typename T> struct fixedArrayExtent;
+
+  /// Getter for the extent of an ABI::FixedArray.
+  template <typename T, size_t N> struct fixedArrayExtent<FixedArray<T, N>> {
+    static constexpr size_t value = N; ///< The compile-time extent.
+  };
+
   /// vectorElementType trait to get the element type of a vector.
   template <typename T> struct vectorElementType {};
 
@@ -111,6 +176,89 @@ namespace ABI {
   /// Helper to check if a type is a EventParam (defaults to true for types with args).
   template<typename... Ts> struct isEventParam<EventParam<Ts...>> : std::true_type {};
 
+  namespace FixedArrayDetail {
+    // Distinct from vector<uint8_t> (the public Bytes alias), so uint8[]
+    // elements keep word encoding rather than becoming packed byte strings.
+    template <typename T, size_t N> struct DynamicArray : FixedArray<T, N> {};
+    template <typename T> struct isDynamicArray : std::false_type {};
+    template <typename T, size_t N>
+    struct isDynamicArray<DynamicArray<T, N>> : std::true_type {};
+
+    // Within the additive FixedArray path, legacy std::array's advertised T[]
+    // type needs canonical dynamic-array heads even though its historical
+    // top-level encoder stays inline. Normalize only this new element tree;
+    // the ordinary std::array traits and wire paths remain untouched.
+    template <typename T> struct CanonicalElement {
+      using Type = T;
+      static const T& normalize(const T& value) { return value; }
+      static T restore(T&& value) { return std::move(value); }
+    };
+
+    template <typename T, size_t N> struct CanonicalElement<std::array<T, N>> {
+      using Element = CanonicalElement<std::remove_cvref_t<T>>;
+      using Type = DynamicArray<typename Element::Type, N>;
+      static Type normalize(const std::array<T, N>& value) {
+        Type result;
+        for (size_t i = 0; i < N; ++i) result.values[i] = Element::normalize(value[i]);
+        return result;
+      }
+      static std::array<T, N> restore(Type&& value) {
+        std::array<T, N> result{};
+        for (size_t i = 0; i < N; ++i) result[i] = Element::restore(std::move(value.values[i]));
+        return result;
+      }
+    };
+
+    template <typename T> struct CanonicalElement<std::vector<T>> {
+      using Element = CanonicalElement<std::remove_cvref_t<T>>;
+      using Type = std::vector<typename Element::Type>;
+      static Type normalize(const std::vector<T>& value) {
+        Type result;
+        result.reserve(value.size());
+        for (const auto& item : value) result.emplace_back(Element::normalize(item));
+        return result;
+      }
+      static std::vector<T> restore(Type&& value) {
+        std::vector<T> result;
+        result.reserve(value.size());
+        for (auto&& item : value) result.emplace_back(Element::restore(std::move(item)));
+        return result;
+      }
+    };
+
+    template <typename... Ts> struct CanonicalElement<std::tuple<Ts...>> {
+      using Type = std::tuple<typename CanonicalElement<std::remove_cvref_t<Ts>>::Type...>;
+      static Type normalize(const std::tuple<Ts...>& value) {
+        return std::apply([](const auto&... items) {
+          return Type(CanonicalElement<std::remove_cvref_t<Ts>>::normalize(items)...);
+        }, value);
+      }
+      static std::tuple<Ts...> restore(Type&& value) {
+        return std::apply([](auto&&... items) {
+          return std::tuple<Ts...>(CanonicalElement<std::remove_cvref_t<Ts>>::restore(std::move(items))...);
+        }, std::move(value));
+      }
+    };
+
+    template <typename T, size_t N> struct CanonicalElement<FixedArray<T, N>> {
+      using Element = CanonicalElement<std::remove_cvref_t<T>>;
+      using Type = FixedArray<typename Element::Type, N>;
+      static Type normalize(const FixedArray<T, N>& value) {
+        Type result;
+        for (size_t i = 0; i < N; ++i) result.values[i] = Element::normalize(value.values[i]);
+        return result;
+      }
+      static FixedArray<T, N> restore(Type&& value) {
+        FixedArray<T, N> result;
+        for (size_t i = 0; i < N; ++i) result.values[i] = Element::restore(std::move(value.values[i]));
+        return result;
+      }
+    };
+
+    template <typename T>
+    using CanonicalType = typename CanonicalElement<std::remove_cvref_t<T>>::Type;
+  }
+
   /**
    * Check if a type is dynamic.
    * @tparam T Any supported ABI type.
@@ -121,7 +269,12 @@ namespace ABI {
       std::is_same_v<T, Bytes> || std::is_same_v<T, View<Bytes>> ||
       std::is_same_v<T, std::string> || std::is_same_v<T, std::string_view> || false
     ) return true;
-    if constexpr (isVectorV<T>) return true;
+    if constexpr (isVectorV<T> || FixedArrayDetail::isDynamicArray<T>::value) return true;
+    // ABI T[N] is dynamic whenever T is dynamic, including N == 0.
+    // Legacy arrays nested inside the new wrapper use their canonical T[]
+    // classification, without changing legacy arrays outside that wrapper.
+    if constexpr (isFixedArrayV<T>)
+      return isDynamic<FixedArrayDetail::CanonicalType<fixedArrayElementTypeT<T>>>();
     if constexpr(isArrayV<T>) return true;
     if constexpr (isTupleOfDynamicTypes<T>::value) return true;
     return false;
@@ -172,6 +325,15 @@ namespace ABI {
       return calculateOffsetForType<typename T::type>();
     }
     if constexpr (isDynamic<T>()) return 32;
+    if constexpr (isFixedArrayV<T>) {
+      // A static fixed array occupies its complete inline body in the head.
+      // Dynamic fixed arrays were handled by the isDynamic branch above.
+      constexpr uint64_t elementWidth = calculateOffsetForType<FixedArrayDetail::CanonicalType<fixedArrayElementTypeT<T>>>();
+      constexpr uint64_t extent = static_cast<uint64_t>(fixedArrayExtent<T>::value);
+      if (elementWidth != 0 && extent > std::numeric_limits<uint64_t>::max() / elementWidth)
+        throw std::length_error("ABI fixed array head size overflow");
+      return extent * elementWidth;
+    }
     if constexpr (isTuple<T>::value) {
       // A static tuple occupies its complete inline body in the head. Recurse
       // so a nested static tuple contributes every member word instead of its
@@ -381,6 +543,17 @@ namespace ABI {
     template<typename T, size_t N> struct TypeName<std::array<T, N>> {
       /// Get the type name.
       static std::string get() { return TypeName<T>::get() + "[]"; }
+    };
+
+    /**
+     * TypeName specialization for the explicit ABI::FixedArray.
+     * Emits the Solidity fixed-array spelling T[N], distinct from T[].
+     * @tparam T The element type.
+     * @tparam N The compile-time extent.
+     */
+    template<typename T, size_t N> struct TypeName<FixedArray<T, N>> {
+      /// Get the type name.
+      static std::string get() { return TypeName<T>::get() + "[" + std::to_string(N) + "]"; }
     };
 
     /**
@@ -618,6 +791,11 @@ namespace ABI {
       static Bytes encode(const std::array<T, N>& v);
     };
 
+    // Forward declaration of TypeEncoder<FixedArray<T, N>> for recursive use.
+    template <typename T, size_t N> struct TypeEncoder<FixedArray<T, N>> {
+      static Bytes encode(const FixedArray<T, N>& v);
+    };
+
     // Specialization for std::tuple<T>
     template <typename... Ts> struct TypeEncoder<std::tuple<Ts...>> {
       static Bytes encode(const std::tuple<Ts...>& t) {
@@ -715,6 +893,47 @@ namespace ABI {
       }
     };
 
+    // A legacy T[] element used inside the additive FixedArray tree. The
+    // runtime length and historical empty-element padding still belong to
+    // the std::array codec, even when an explicit outer array contains it.
+    template <typename T, size_t N>
+    struct TypeEncoder<FixedArrayDetail::DynamicArray<T, N>> {
+      static Bytes encode(const FixedArrayDetail::DynamicArray<T, N>& value) {
+        return TypeEncoder<std::array<T, N>>::encode(value.values);
+      }
+    };
+
+    // Specialization for the explicit ABI::FixedArray<T, N> (Solidity T[N]).
+    // There is no length word. Static elements are inline; dynamic elements
+    // occupy N head offsets relative to the start of this array body.
+    template <typename T, size_t N>
+    Bytes TypeEncoder<FixedArray<T, N>>::encode(const FixedArray<T, N>& v) {
+      using Element = FixedArrayDetail::CanonicalElement<std::remove_cvref_t<T>>;
+      using Canonical = typename Element::Type;
+      Bytes result;
+      if constexpr (isDynamic<Canonical>()) {
+        Bytes dynamicData;
+        Bytes dynamicOffsets;
+        if (N > std::numeric_limits<uint64_t>::max() / 32)
+          throw std::length_error("ABI fixed array head size overflow");
+        uint64_t nextOffset = static_cast<uint64_t>(N) * 32;
+        for (const T& item : v.values) {
+          append(dynamicOffsets, StrConv::padLeftBytes(Utils::uintToBytes(nextOffset), 32));
+          Bytes packed = TypeEncoder<Canonical>::encode(Element::normalize(item));
+          if (packed.size() > std::numeric_limits<uint64_t>::max() - nextOffset)
+            throw std::length_error("ABI fixed array tail size overflow");
+          nextOffset += packed.size();
+          dynamicData.insert(dynamicData.end(), packed.begin(), packed.end());
+        }
+        result.insert(result.end(), dynamicOffsets.begin(), dynamicOffsets.end());
+        result.insert(result.end(), dynamicData.begin(), dynamicData.end());
+      } else {
+        for (const T& item : v.values)
+          append(result, TypeEncoder<Canonical>::encode(Element::normalize(item)));
+      }
+      return result;
+    };
+
     ///@endcond
 
     /**
@@ -727,7 +946,9 @@ namespace ABI {
      */
     template<typename T, typename... Ts> Bytes encodeData(const T& first, const Ts&... rest) {
       Bytes result;
-      uint64_t nextOffset = calculateTotalOffset<T, Ts...>();
+      // Explicit template arguments from packed messages may be const references.
+      // Match encodeItem's value-type deduction when sizing the actual head.
+      uint64_t nextOffset = calculateTotalOffset<std::remove_cvref_t<T>, std::remove_cvref_t<Ts>...>();
       Bytes dynamicBytes;
       auto encodeItem = [&]<typename ItemType>(const ItemType& item) {
         if constexpr (isDynamic<ItemType>()) {
@@ -877,6 +1098,20 @@ namespace ABI {
       return result;
     };
 
+    // Indexed fixed arrays use the in-place event preimage: the concatenation
+    // of each element's in-place encoding, with no relative offsets and no
+    // array-length word. This mirrors the std::array/std::vector event
+    // encoders above and Solidity's indexed event encoding rules; it must not
+    // reuse Encoder::TypeEncoder<FixedArray>, which emits an offset head for
+    // dynamic elements.
+    template <typename T, size_t N> struct TypeEncoder<FixedArray<T,N>> {
+      static Bytes encode(const FixedArray<T,N>& v) {
+        Bytes result;
+        for (const T& item : v.values) append(result, TypeEncoder<T>::encode(item));
+        return result;
+      }
+    };
+
     ///@endcond
 
     /**
@@ -893,7 +1128,7 @@ namespace ABI {
         return Utils::sha3(Utils::create_view_span(item));
       }
       Bytes result = TypeEncoder<T>::encode(item);
-      if constexpr (isTuple<T>::value || isVector<T>::value || isArray<T>::value) {
+      if constexpr (isTuple<T>::value || isVector<T>::value || isArray<T>::value || isFixedArrayV<T>) {
         return Utils::sha3(result); // If it is a dynamic type, hash the encoded result.
       }
       return Hash(result);
@@ -1114,6 +1349,19 @@ namespace ABI {
       ~LegacyArrayDecodeScope() { --context.legacyArrayDepth; }
     };
 
+    // Entering an explicit FixedArray is a canonical type boundary. A legacy
+    // array around it cannot impose its empty-element padding on a new inner
+    // fixed array; any legacy element inside opens its own scope below.
+    struct ExplicitFixedArrayDecodeScope {
+      DecodeContext& context;
+      size_t savedDepth;
+      explicit ExplicitFixedArrayDecodeScope(DecodeContext& context)
+        : context(context), savedDepth(context.legacyArrayDepth) {
+        context.legacyArrayDepth = 0;
+      }
+      ~ExplicitFixedArrayDecodeScope() { context.legacyArrayDepth = savedDepth; }
+    };
+
     inline void requireRange(const View<Bytes>& bytes, uint64_t start, size_t length) {
       if (start > bytes.size() || length > bytes.size() - static_cast<size_t>(start))
         throw std::length_error("ABI data out of range");
@@ -1164,6 +1412,13 @@ namespace ABI {
       return std::max<size_t>(32, ((length + 31) / 32) * 32);
     }
 
+    inline size_t decodedDynamicDataBytes(size_t length, const DecodeContext& context) {
+      // Canonical empty tails end immediately after their length word. A
+      // historical array's empty element has one additional zero data word.
+      if (length == 0 && context.legacyArrayDepth == 0) return 0;
+      return paddedDynamicBytes(length);
+    }
+
     inline size_t checkedSum(size_t left, size_t right) {
       if (right > std::numeric_limits<size_t>::max() - left)
         throw std::length_error("ABI span size overflow");
@@ -1175,7 +1430,17 @@ namespace ABI {
       return (size_t(0) + ... + minimumHeadBytes<std::tuple_element_t<I, T>>());
     }
     template<typename T> constexpr size_t minimumHeadBytes() {
-      if constexpr (isTuple<T>::value && !isDynamic<T>())
+      if constexpr (isFixedArrayV<T>) {
+        if constexpr (isDynamic<T>()) return 32;
+        else {
+          constexpr size_t elementBytes = minimumHeadBytes<FixedArrayDetail::CanonicalType<fixedArrayElementTypeT<T>>>();
+          constexpr size_t extent = fixedArrayExtent<T>::value;
+          if (elementBytes != 0 && extent > std::numeric_limits<size_t>::max() / elementBytes)
+            throw std::length_error("ABI fixed array head size overflow");
+          return extent * elementBytes;
+        }
+      }
+      else if constexpr (isTuple<T>::value && !isDynamic<T>())
         return tupleMinimumHeadBytes<T>(std::make_index_sequence<std::tuple_size_v<T>>{});
       else return 32;
     }
@@ -1263,7 +1528,7 @@ namespace ABI {
         const size_t dataStart = bytesStart + 32;
         requireRange(bytes, dataStart, bytesLength);
         if (bytesLength == 0) requireLegacyEmptyPadding(bytes, dataStart, context);
-        context.noteEnd(bytes, checkedSum(dataStart, paddedDynamicBytes(bytesLength)));
+        context.noteEnd(bytes, checkedSum(dataStart, decodedDynamicDataBytes(bytesLength, context)));
         context.chargeBytes(bytesLength);
         context.chargeCopiedWords(bytesLength);
         return Bytes(bytes.begin() + dataStart, bytes.begin() + dataStart + bytesLength);
@@ -1298,7 +1563,7 @@ namespace ABI {
         const size_t dataStart = bytesStart + 32;
         requireRange(bytes, dataStart, bytesLength);
         if (bytesLength == 0) requireLegacyEmptyPadding(bytes, dataStart, context);
-        context.noteEnd(bytes, checkedSum(dataStart, paddedDynamicBytes(bytesLength)));
+        context.noteEnd(bytes, checkedSum(dataStart, decodedDynamicDataBytes(bytesLength, context)));
         context.chargeBytes(bytesLength);
         context.chargeCopiedWords(bytesLength);
         return std::string(bytes.begin() + dataStart, bytes.begin() + dataStart + bytesLength);
@@ -1428,6 +1693,17 @@ namespace ABI {
       static std::array<T, N> decode(const View<Bytes>& bytes, uint64_t& index, DecodeContext& context);
     };
 
+    template <typename T, size_t N>
+    struct TypeDecoder<FixedArrayDetail::DynamicArray<T, N>> {
+      static FixedArrayDetail::DynamicArray<T, N> decode(
+        const View<Bytes>& bytes, uint64_t& index, DecodeContext& context);
+    };
+
+    // Decoder for the explicit Solidity T[N] representation.
+    template <typename T, size_t N> struct TypeDecoder<FixedArray<T, N>> {
+      static FixedArray<T, N> decode(const View<Bytes>& bytes, uint64_t& index, DecodeContext& context);
+    };
+
     // The historical encoder puts an ordinary array body inline but counts it
     // as one head word. A dynamic sibling pointer into that body is ambiguous.
     // Collect both directions before accepting a complete argument frame.
@@ -1440,11 +1716,12 @@ namespace ABI {
         if constexpr (isDynamic<T>()) {
           const size_t target = readSizeWord(bytes, index, context);
           dynamicTargets.push_back(target);
-          if constexpr (isDecodedArray<T>::value) dynamicArrayTargets.push_back(target);
+          if constexpr (isDecodedArray<T>::value || isFixedArrayV<T> || FixedArrayDetail::isDynamicArray<T>::value)
+            dynamicArrayTargets.push_back(target);
         }
       }
       template<typename T> void after(size_t begin, uint64_t end) {
-        if constexpr (isDecodedArray<T>::value && !isDynamic<T>())
+        if constexpr ((isDecodedArray<T>::value || isFixedArrayV<T>) && !isDynamic<T>())
           inlineArrays.emplace_back(begin, static_cast<size_t>(end));
       }
       void validate(size_t headEnd) const {
@@ -1519,7 +1796,13 @@ namespace ABI {
           const size_t tail = readSizeWord(view, checkedProduct(i, 32), context);
           if (tail % 32 != 0 || tail < offsetHead)
             throw std::length_error("ABI vector element offset overlaps head or is unaligned");
-          requireRange(view, tail, 32);
+          const size_t minimumTail = [] {
+            if constexpr (isFixedArrayV<ElementType>) {
+              if constexpr (fixedArrayExtent<ElementType>::value == 0) return size_t(0);
+            }
+            return size_t(32);
+          }();
+          requireRange(view, tail, minimumTail);
         }
       }
       // Check the lower bound on work before constructing even an empty element.
@@ -1582,6 +1865,97 @@ namespace ABI {
         index = arrayStart + bodyBytes;
       }
       return retArray;
+    };
+
+    // Validate the declared legacy extent before decoding or constructing any
+    // element, then consume its dynamic-array body inside FixedArray.
+    template <typename T, size_t N>
+    FixedArrayDetail::DynamicArray<T, N>
+    TypeDecoder<FixedArrayDetail::DynamicArray<T, N>>::decode(
+        const View<Bytes>& bytes, uint64_t& index, DecodeContext& context) {
+      context.checkFrame(bytes);
+      const size_t start = readOffset(bytes, index, context);
+      if (start % 32 != 0 || start < 32)
+        throw std::length_error("ABI array body is unaligned or overlaps its head");
+      const size_t count = readSizeWord(bytes, start, context);
+      if (count != N) throw std::length_error("Array length does not match the expected size");
+      auto view = bytes.subspan(checkedSum(start, 32));
+      requireRange(view, 0, checkedProduct(N, minimumHeadBytes<T>()));
+      if constexpr (isDynamic<T>()) {
+        const size_t head = checkedProduct(N, 32);
+        for (size_t i = 0; i < N; ++i) {
+          const size_t tail = readSizeWord(view, checkedProduct(i, 32), context);
+          if (tail % 32 != 0 || tail < head)
+            throw std::length_error("ABI array element offset overlaps head or is unaligned");
+          const size_t minimumTail = [] {
+            if constexpr (isFixedArrayV<T>) return checkedProduct(fixedArrayExtent<T>::value, 32);
+            else return size_t(32);
+          }();
+          requireRange(view, tail, minimumTail);
+        }
+      }
+      context.checkVisits(N);
+      DecodeContext::requireCharge(context.work, N, context.workLimit);
+      context.chargeBytes(checkedProduct(N, 32));
+      FixedArrayDetail::DynamicArray<T, N> result;
+      uint64_t elementIndex = 0;
+      LegacyArrayDecodeScope legacyArrayScope(context);
+      for (size_t i = 0; i < N; ++i)
+        result.values[i] = decodeValue<T>(view, elementIndex, context);
+      return result;
+    }
+
+    /// Decoder for the explicit Solidity T[N] representation.
+    template <typename ElementType, size_t N>
+    FixedArray<ElementType, N> TypeDecoder<FixedArray<ElementType, N>>::decode(
+        const View<Bytes>& bytes, uint64_t& index, DecodeContext& context) {
+      context.checkFrame(bytes);
+      ExplicitFixedArrayDecodeScope explicitArrayScope(context);
+      using Element = FixedArrayDetail::CanonicalElement<std::remove_cvref_t<ElementType>>;
+      using Canonical = typename Element::Type;
+      FixedArray<ElementType, N> ret;
+      if constexpr (isDynamic<FixedArray<ElementType, N>>()) {
+        const size_t arrayStart = readOffset(bytes, index, context);
+        if (arrayStart % 32 != 0 || arrayStart < 32)
+          throw std::length_error("ABI fixed array body is unaligned or overlaps its head");
+        const size_t offsetHead = checkedProduct(N, 32);
+        requireRange(bytes, arrayStart, offsetHead);
+        auto view = bytes.subspan(arrayStart);
+        for (size_t i = 0; i < N; ++i) {
+          const size_t tail = readSizeWord(view, checkedProduct(i, 32), context);
+          if (tail % 32 != 0 || tail < offsetHead)
+            throw std::length_error("ABI fixed array element offset overlaps head or is unaligned");
+          // A dynamic fixed array of extent zero has an empty body. Its
+          // validated offset may coincide with the frame end or another tail.
+          const size_t minimumTail = [] {
+            if constexpr (isFixedArrayV<Canonical>)
+              return checkedProduct(fixedArrayExtent<Canonical>::value, 32);
+            else return size_t(32);
+          }();
+          requireRange(view, tail, minimumTail);
+        }
+        context.checkVisits(N);
+        DecodeContext::requireCharge(context.work, N, context.workLimit);
+        context.chargeBytes(offsetHead);
+        // The body is an N-word head of offsets relative to the body start.
+        // Consume each head word so the element decoder follows that element's
+        // own validated relative offset; the element body itself is not a
+        // pointer word. This also supports non-sequential tail order.
+        for (size_t i = 0; i < N; ++i) {
+          uint64_t elementIndex = checkedProduct(i, 32);
+          ret.values[i] = Element::restore(decodeValue<Canonical>(view, elementIndex, context));
+        }
+      } else {
+        requireRange(bytes, index, minimumHeadBytes<FixedArray<ElementType, N>>());
+        context.checkVisits(N);
+        DecodeContext::requireCharge(context.work, N, context.workLimit);
+        context.chargeBytes(checkedProduct(N, 32));
+        uint64_t newIndex = index;
+        for (size_t i = 0; i < N; ++i)
+          ret.values[i] = Element::restore(decodeValue<Canonical>(bytes, newIndex, context));
+        index = newIndex;
+      }
+      return ret;
     };
 
     template<typename T>

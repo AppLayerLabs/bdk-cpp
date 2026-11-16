@@ -7,39 +7,66 @@ See the LICENSE.txt file in the project root for more information.
 
 #include "jsonabi.h"
 
-bool JsonAbi::isTuple(const std::string& type) {
-  // Tuples are always as "(type1,type2,...)" (alternatively, "(type1,type2,...)[]").
-  // Check if first and last characters are "()" (not counting the "[]" at the end, if there are any).
-  // Every index access below is length-guarded so empty, one-character and malformed
-  // suffix strings are classified deterministically instead of reading out of bounds.
-  if (type.empty()) return false;
-  if (!JsonAbi::isArray(type)) {
-    return (type.size() >= 2 && type[0] == '(' && type[type.size() - 1] == ')');
+namespace {
+  /**
+   * Extract the array suffixes at the end of a type string, left-to-right.
+   * Both the historical dynamic "[]" spelling and the explicit fixed "T[N]"
+   * spelling are recognised, e.g. "(uint256,address)[][2]" -> {"[]", "[2]"}.
+   * An empty result means the type is not an array. A bracketed suffix that is
+   * neither empty nor an all-digit run (e.g. "[x]") is not an array suffix.
+   */
+  std::vector<std::string> trailingArraySuffixes(const std::string& type) {
+    std::vector<std::string> suffixes;
+    std::size_t end = type.size();
+    while (end > 0 && type[end - 1] == ']') {
+      const std::size_t open = type.rfind('[', end - 1);
+      if (open == std::string::npos || open + 1 > end - 1) break;
+      const std::string inner = type.substr(open + 1, end - open - 2);
+      if (!inner.empty() && inner.find_first_not_of("0123456789") != std::string::npos) break;
+      suffixes.insert(suffixes.begin(), type.substr(open, end - open));
+      end = open;
+    }
+    return suffixes;
   }
-  const uint64_t arrays = JsonAbi::countTupleArrays(type);
-  const std::size_t suffix = 2 * static_cast<std::size_t>(arrays);
-  // Need at least "(" at index 0 and ")" immediately before the array suffix.
-  if (suffix + 2 > type.size()) return false;
-  return (type[0] == '(' && type[type.size() - suffix - 1] == ')');
+
+  /// Only the new fixed-dimension tuple nodes add internalType metadata.
+  bool hasFixedArraySuffix(const std::string& type) {
+    for (const auto& suffix : trailingArraySuffixes(type))
+      if (suffix.size() > 2) return true;
+    return false;
+  }
+
+  /// Total length of the trailing array suffixes of a type string.
+  std::size_t trailingArraySuffixLength(const std::string& type) {
+    std::size_t length = 0;
+    for (const auto& suffix : trailingArraySuffixes(type)) length += suffix.size();
+    return length;
+  }
+}
+
+bool JsonAbi::isTuple(const std::string& type) {
+  // Tuples are always as "(type1,type2,...)" optionally followed by array
+  // suffixes: "(type1,type2,...)[]", "(type1,type2,...)[2]", "(type1,type2,...)[][2]", ...
+  const std::size_t suffixLength = trailingArraySuffixLength(type);
+  if (type.size() <= suffixLength + 1) return false;
+  return type[0] == '(' && type[type.size() - suffixLength - 1] == ')';
 }
 
 bool JsonAbi::isArray(const std::string& type) {
-  // Arrays are always as "type...[]" - check if the last two characters are "[]".
-  // Guard the length so "" and one-character strings cannot index below zero.
-  return (type.size() >= 2 && type[type.size() - 2] == '[' && type[type.size() - 1] == ']');
+  // Arrays are "type...[]" (dynamic) or "type...[N]" (explicit fixed size).
+  return !trailingArraySuffixes(type).empty();
 }
 
 uint64_t JsonAbi::countTupleArrays(const std::string& type) {
-  // Count how many "[]" there are at the end of string, after the tuple.
-  // Remember we need to skip anything inside "(...)".
-  // Array tuples are always as "(type1,type2,...)[]" // or "(type1,type2,...)[][]" or "(type1,type2,...)[][][]" etc.
-  // Walk the trailing suffix from the end, leaving room for at least the "()" tuple body
-  // so short/malformed strings such as "[]" or "][]" count zero instead of reading index -1.
+  // Count trailing dimensions while leaving room for the historical minimum
+  // two-character tuple body. Short malformed strings such as "][]" stay zero.
+  const auto suffixes = trailingArraySuffixes(type);
+  std::size_t remaining = type.size();
   uint64_t count = 0;
-  std::size_t i = type.size();
-  while (i >= 4 && type[i - 2] == '[' && type[i - 1] == ']') {
+  for (auto it = suffixes.rbegin(); it != suffixes.rend(); ++it) {
+    if (remaining - it->size() < 2) break;
+    remaining -= it->size();
     ++count;
-    i -= 2;
   }
   return count;
 }
@@ -52,12 +79,8 @@ std::vector<std::string> JsonAbi::getTupleTypes(const std::string& type) {
   // fabricating a single empty type string.
   if (type.size() < 2) return types;
   std::string tupleString = type.substr(1); // Skip "("
-  if (JsonAbi::isArray(type)) {
-    const std::size_t suffix = 2 * static_cast<std::size_t>(JsonAbi::countTupleArrays(type));
-    if (suffix + 1 >= tupleString.size()) return types; // No tuple body left before the array suffix.
-    tupleString = tupleString.substr(0, tupleString.size() - suffix); // If array, delete "[]"
-  }
-  if (tupleString.empty()) return types;
+  // If array, delete the trailing array suffixes ("[]", "[N]", "[][2]", ...).
+  tupleString = tupleString.substr(0, tupleString.size() - trailingArraySuffixLength(type));
   tupleString = tupleString.substr(0, tupleString.size() - 1); // Remove ")"
   if (tupleString.empty()) return types; // "()" -> zero components.
   std::string tmp;
@@ -90,6 +113,7 @@ json JsonAbi::handleTupleComponents(const std::vector<std::string>& tupleTypes) 
     }
     // Handle the tuple type.
     compObj["components"] = JsonAbi::handleTupleComponents(JsonAbi::getTupleTypes(type));
+    if (hasFixedArraySuffix(type)) compObj["internalType"] = type;
     if (!JsonAbi::isArray(type)) {
       // Type is not an array
       compObj["type"] = "tuple";
@@ -97,9 +121,8 @@ json JsonAbi::handleTupleComponents(const std::vector<std::string>& tupleTypes) 
       continue;
     }
     // Type is an array - check how many nested arrays we have (tuple[], tuple[][], tuple[][][], etc..)
-    auto count = JsonAbi::countTupleArrays(type);
     std::string arrayType = "tuple";
-    for (int i = 0; i < count; i++) arrayType += "[]";
+    for (const auto& suffix : trailingArraySuffixes(type)) arrayType += suffix;
     compObj["type"] = arrayType;
     obj.push_back(compObj);
   }
@@ -121,6 +144,7 @@ json JsonAbi::parseMethodInput(const std::vector<std::pair<std::string,std::stri
     }
     // Handle the tuple type.
     inObj["components"] = JsonAbi::handleTupleComponents(JsonAbi::getTupleTypes(type));
+    if (hasFixedArraySuffix(type)) inObj["internalType"] = type;
     inObj["name"] = name;
     if (!JsonAbi::isArray(type)) {
       // Type is not an array
@@ -129,9 +153,8 @@ json JsonAbi::parseMethodInput(const std::vector<std::pair<std::string,std::stri
       continue;
     }
     // Type is an array - check how many nested arrays we have (tuple[], tuple[][], tuple[][][], etc..)
-    auto count = JsonAbi::countTupleArrays(type);
     std::string arrayType = "tuple";
-    for (int i = 0; i < count; i++) arrayType += "[]";
+    for (const auto& suffix : trailingArraySuffixes(type)) arrayType += suffix;
     inObj["type"] = arrayType;
     obj.push_back(inObj);
   }
@@ -153,6 +176,7 @@ json JsonAbi::parseMethodOutput(const std::vector<std::string>& outputDesc) {
     }
     // Handle the tuple type.
     outObj["components"] = JsonAbi::handleTupleComponents(JsonAbi::getTupleTypes(output));
+    if (hasFixedArraySuffix(output)) outObj["internalType"] = output;
     if (!JsonAbi::isArray(output)) {
       // Type is not an array
       outObj["type"] = "tuple";
@@ -160,9 +184,8 @@ json JsonAbi::parseMethodOutput(const std::vector<std::string>& outputDesc) {
       continue;
     }
     // Type is an array - check how many nested arrays we have (tuple[], tuple[][], tuple[][][], etc..)
-    auto count = JsonAbi::countTupleArrays(output);
     std::string arrayType = "tuple";
-    for (int i = 0; i < count; i++) arrayType += "[]";
+    for (const auto& suffix : trailingArraySuffixes(output)) arrayType += suffix;
     outObj["type"] = arrayType;
     obj.push_back(outObj);
   }
@@ -186,6 +209,7 @@ json JsonAbi::parseEventArgs(const std::vector<std::tuple<std::string, std::stri
     // Handle the tuple type.
     inObj["components"] = JsonAbi::handleTupleComponents(JsonAbi::getTupleTypes(type));
     inObj["indexed"] = indexed;
+    if (hasFixedArraySuffix(type)) inObj["internalType"] = type;
     inObj["name"] = name;
     if (!JsonAbi::isArray(type)) {
       // Type is not an array
@@ -194,9 +218,8 @@ json JsonAbi::parseEventArgs(const std::vector<std::tuple<std::string, std::stri
       continue;
     }
     // Type is an array - check how many nested arrays we have (tuple[], tuple[][], tuple[][][], etc..)
-    auto count = JsonAbi::countTupleArrays(type);
     std::string arrayType = "tuple";
-    for (int i = 0; i < count; i++) arrayType += "[]";
+    for (const auto& suffix : trailingArraySuffixes(type)) arrayType += suffix;
     inObj["type"] = arrayType;
     obj.push_back(inObj);
   }

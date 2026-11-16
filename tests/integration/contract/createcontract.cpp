@@ -23,6 +23,8 @@ See the LICENSE.txt file in the project root for more information.
 #include "utils/tx.h"
 #include "utils/uintconv.h"
 #include <filesystem>
+#include <chrono>
+#include <functional>
 #include <algorithm>
 #include <memory>
 #include <mutex>
@@ -1378,4 +1380,305 @@ TEST_CASE("Repeated value-bearing CREATE2 rejects a sparse destination among dis
     CHECK(fixture.storage.at(StorageKeyView(destination, targetSlot)) == targetValue);
     CHECK(fixture.code.empty());
   }
+}
+
+#if defined(BDK_ABI_HAS_EXPLICIT_FIXED_ARRAY)
+TEST_CASE("Native constructor decodes explicit fixed arrays and rejects truncation", "[integration][contract][abi-fixed-array-constructor][abi-fixed-array-type]") {
+  using ABI::FixedArray;
+  struct ConstructorProbe {
+    using ConstructorArguments =
+      std::tuple<const FixedArray<uint256_t, 2>&, const FixedArray<std::string, 2>&>;
+    FixedArray<uint256_t, 2> staticValue;
+    FixedArray<std::string, 2> dynamicValue;
+    ConstructorProbe(const FixedArray<uint256_t, 2>& a,
+                     const FixedArray<std::string, 2>& b, unsigned& constructions)
+      : staticValue(a), dynamicValue(b) { ++constructions; }
+  };
+  const auto calldata = [](const Bytes& args) {
+    Bytes input{0, 0, 0, 0}; // EVMCConv strips the four-byte create selector.
+    input.insert(input.end(), args.begin(), args.end());
+    return input;
+  };
+  const auto decode = [](const Bytes& input) {
+    evmc_message message{};
+    message.input_data = input.data();
+    message.input_size = input.size();
+    return ContractFactory::setupNewContractArgs<ConstructorProbe>(message);
+  };
+  const FixedArray<uint256_t, 2> expectedStatic{1, 2};
+  const FixedArray<std::string, 2> expectedDynamic{"A", "BC"};
+  const Bytes emitted = ABI::Encoder::encodeData(expectedStatic, expectedDynamic);
+  REQUIRE(emitted.size() == 9 * 32);
+  unsigned constructions = 0;
+  SECTION("valid fixed arrays reach construction") {
+    const auto decoded = decode(calldata(emitted));
+    const auto created = std::apply(
+      [&](const auto& a, const auto& b) { return ConstructorProbe(a, b, constructions); },
+      decoded);
+    REQUIRE(created.staticValue == expectedStatic);
+    REQUIRE(created.dynamicValue == expectedDynamic);
+    REQUIRE(constructions == 1);
+  }
+  SECTION("truncated static fixed array prevents construction") {
+    Bytes malformed = emitted;
+    malformed.resize(32 + 1); // The two inline words of the first fixed array are truncated.
+    REQUIRE_THROWS_AS(decode(calldata(malformed)), std::length_error);
+    REQUIRE(constructions == 0);
+  }
+  SECTION("truncated nested dynamic fixed array prevents construction") {
+    Bytes malformed = emitted;
+    malformed.resize(4 * 32 + 1); // Pointer head intact; the dynamic fixed-array tail is cut.
+    REQUIRE_THROWS_AS(decode(calldata(malformed)), std::length_error);
+    REQUIRE(constructions == 0);
+  }
+  SECTION("invalid fixed-array offset prevents construction") {
+    Bytes malformed = emitted;
+    malformed[2 * 32 + 31] = 0x41; // Unaligned pointer to the dynamic fixed-array body.
+    REQUIRE_THROWS_AS(decode(calldata(malformed)), std::length_error);
+    REQUIRE(constructions == 0);
+  }
+}
+#else
+TEST_CASE("Native constructor decodes explicit fixed arrays and rejects truncation", "[integration][contract][abi-fixed-array-constructor][abi-fixed-array-type]") {
+  FAIL("ABI::FixedArray T[N] support is absent in this baseline");
+}
+#endif
+
+#if defined(BDK_ABI_HAS_EXPLICIT_FIXED_ARRAY)
+namespace TFixedArrayRegistered {
+  using Numbers = ABI::FixedArray<uint256_t, 2>;
+  using Strings = ABI::FixedArray<std::string, 2>;
+
+  // Test-local type: no change to ContractTypes or production registration.
+  class Probe : public DynamicContract {
+   public:
+    using ConstructorArguments = std::tuple<const Numbers&, const Strings&>;
+    static inline unsigned constructions = 0;
+    Numbers numbers;
+    Strings strings;
+    unsigned invocations = 0;
+
+    Probe(const Numbers& a, const Strings& b, const Address& address,
+          const Address& creator, const uint64_t& chainId)
+      : DynamicContract("FixedArrayRegisteredProbe", address, creator, chainId),
+        numbers(a), strings(b) {
+      registerContract();
+      registerContractFunctions();
+      ++constructions;
+    }
+
+    Numbers fixedRegistered(const Numbers& a, const Strings& b) {
+      ++invocations;
+      numbers = a;
+      strings = b;
+      FixedRegistered(EventParam<Numbers, true>(a), EventParam<Strings, false>(b));
+      return a;
+    }
+
+    void FixedRegistered(const EventParam<Numbers, true>& a,
+                         const EventParam<Strings, false>& b) {
+      emitEvent("FixedRegistered", std::make_tuple(a, b));
+    }
+
+    static void registerContract() {
+      ContractReflectionInterface::registerContractMethods<Probe>(
+        std::vector<std::string>{"numbers", "strings"},
+        std::make_tuple("fixedRegistered", &Probe::fixedRegistered,
+          FunctionTypes::NonPayable, std::vector<std::string>{"numbers", "strings"}));
+      ContractReflectionInterface::registerContractEvents<Probe>(
+        std::make_tuple("FixedRegistered", false, &Probe::FixedRegistered,
+          std::vector<std::string>{"numbers", "strings"}));
+    }
+
+   protected:
+    void registerContractFunctions() override {
+      registerMemberFunctions(std::make_tuple(
+        "fixedRegistered", &Probe::fixedRegistered, FunctionTypes::NonPayable, this));
+    }
+  };
+
+  struct TempRoot {
+    std::filesystem::path path = std::filesystem::temp_directory_path() /
+      ("bdk-fixed-array-registered-" +
+        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    TempRoot() { std::filesystem::create_directories(path); }
+    ~TempRoot() {
+      std::error_code error;
+      std::filesystem::remove_all(path, error);
+    }
+  };
+
+  Bytes literalArguments() {
+    // uint256[2]{1,2}, string[2]{"A","BC"}: three root head words,
+    // two array-relative offsets, then two length/content pairs. No encoder.
+    return Hex::toBytes(
+      "0000000000000000000000000000000000000000000000000000000000000001"
+      "0000000000000000000000000000000000000000000000000000000000000002"
+      "0000000000000000000000000000000000000000000000000000000000000060"
+      "0000000000000000000000000000000000000000000000000000000000000040"
+      "0000000000000000000000000000000000000000000000000000000000000080"
+      "0000000000000000000000000000000000000000000000000000000000000001"
+      "4100000000000000000000000000000000000000000000000000000000000000"
+      "0000000000000000000000000000000000000000000000000000000000000002"
+      "4243000000000000000000000000000000000000000000000000000000000000");
+  }
+
+  Bytes literalEventData() {
+    // Only string[2] is nonindexed: its root offset is 0x20, not 0x60.
+    return Hex::toBytes(
+      "0000000000000000000000000000000000000000000000000000000000000020"
+      "0000000000000000000000000000000000000000000000000000000000000040"
+      "0000000000000000000000000000000000000000000000000000000000000080"
+      "0000000000000000000000000000000000000000000000000000000000000001"
+      "4100000000000000000000000000000000000000000000000000000000000000"
+      "0000000000000000000000000000000000000000000000000000000000000002"
+      "4243000000000000000000000000000000000000000000000000000000000000");
+  }
+
+  void requireLiteralEvent(const Event& event, const Address& address) {
+    REQUIRE(event.getAddress() == address);
+    REQUIRE_FALSE(event.isAnonymous());
+    REQUIRE(event.getData() == literalEventData());
+    REQUIRE(event.getTopics().size() == 2);
+    // Independent Keccak literals: signature and W(1)||W(2) indexed preimage.
+    REQUIRE(event.getTopics()[0].asBytes() == Hex::toBytes(
+      "09bf389689c9981f8d78770d05c1659ee866a71483dd5d0784eaf16398aef16f"));
+    REQUIRE(event.getTopics()[1].asBytes() == Hex::toBytes(
+      "e90b7bceb6e7df5418fb78d8ee546e97c83a08bbccc01a0644d599ccd2a7c2e0"));
+  }
+}
+#endif
+
+TEST_CASE("Registered native fixed arrays construct dispatch return and emit literal events",
+          "[integration][contract][abi-fixed-array-type][abi-fixed-array-registered]") {
+#if defined(BDK_ABI_HAS_EXPLICIT_FIXED_ARRAY)
+  using namespace TFixedArrayRegistered;
+  Probe::constructions = 0;
+  Probe::registerContract();
+  const Numbers numbers{1, 2};
+  const Strings strings{"A", "BC"};
+  const Address owner = bytes::hex("0x000000000000000000000000000000000000fa01");
+  const Address target = bytes::hex("0x000000000000000000000000000000000000fa02");
+  TempRoot root;
+  // Construction only; start() is never called, so this uses real Storage and
+  // ContractHost without launching a chain or its companion processes.
+  Blockchain chain(SDKTestSuite::getOptionsForTest(root.path.string()), "fixed-array-registered");
+  ExecutionContext::Storage slots;
+  ExecutionContext::Accounts accounts;
+  ExecutionContext::Contracts contracts;
+  ExecutionContext::EVMContracts evmContracts;
+  accounts.emplace(owner, NonNullUniquePtr<Account>(uint256_t(1'000'000), uint64_t(0)));
+  ExecutionContext context = ExecutionContext::Builder()
+    .storage(slots).accounts(accounts).contracts(contracts).evmContracts(evmContracts)
+    .blockGasLimit(3'000'000).blockNumber(1).blockTimestamp(1).txIndex(0)
+    .blockCoinbase(Address{}).txOrigin(owner).blockHash(Hash{}).txHash(Hash{})
+    .chainId(uint256_t(1)).txGasPrice(uint256_t(0)).build();
+  std::unique_ptr<evmc_vm, void(*)(evmc_vm*)> vm{evmc_create_evmone(), evmc_destroy};
+  REQUIRE(vm != nullptr);
+  ContractHost host(vm.get(), chain.storage(), Hash{}, context);
+
+  using Factory = std::function<void(const evmc_message&, const Address&,
+    ExecutionContext::Contracts&, const uint64_t&, ContractHost*)>;
+  boost::unordered_flat_map<Functor, Factory, SafeHash> factories;
+  ContractFactory::addContractFuncs<Probe>(&ContractFactory::createNewContract<Probe>, factories);
+  REQUIRE(factories.size() == 1);
+  REQUIRE(ContractReflectionInterface::getConstructorArgumentTypesString<Probe>() ==
+    "uint256[2],string[2]");
+  const auto constructorSelector = UintConv::uint32ToBytes(factories.begin()->first.value);
+  const auto create = [&](const Bytes& arguments) {
+    Bytes input(constructorSelector.begin(), constructorSelector.end());
+    input.insert(input.end(), arguments.begin(), arguments.end());
+    evmc_message message{};
+    message.sender = bytes::cast<evmc_address>(owner);
+    message.input_data = input.data();
+    message.input_size = input.size();
+    factories.begin()->second(message, target, contracts, uint64_t(1), &host);
+  };
+
+  SECTION("registered factory encoded and packed calls return and emit literal words") {
+    create(literalArguments());
+    REQUIRE(Probe::constructions == 1);
+    REQUIRE(contracts.contains(target));
+    REQUIRE(context.getAccount(target).getContractType() == ContractType::CPP);
+    auto& probe = dynamic_cast<Probe&>(context.getContract(target));
+    REQUIRE(probe.numbers == numbers);
+    REQUIRE(probe.strings == strings);
+    REQUIRE(probe.invocations == 0);
+
+    // Keccak("fixedRegistered(uint256[2],string[2])") begins bccc2a0a.
+    Bytes input = Hex::toBytes("bccc2a0a");
+    const Bytes arguments = literalArguments();
+    input.insert(input.end(), arguments.begin(), arguments.end());
+    const Bytes expectedReturn = Hex::toBytes(
+      "0000000000000000000000000000000000000000000000000000000000000001"
+      "0000000000000000000000000000000000000000000000000000000000000002");
+    Gas encodedGas(1'000'000);
+    EncodedCallMessage encoded(owner, target, encodedGas, uint256_t(0), input);
+    REQUIRE(host.execute(encoded) == expectedReturn);
+    REQUIRE(probe.invocations == 1);
+    REQUIRE(probe.numbers == numbers);
+    REQUIRE(probe.strings == strings);
+    REQUIRE(context.getEvents().size() == 1);
+    requireLiteralEvent(context.getEvents()[0], target);
+
+    BaseContract caller("FixedArrayTestCaller", owner, owner, uint64_t(1));
+    Gas packedGas(1'000'000);
+    PackedCallMessage<decltype(&Probe::fixedRegistered), const Numbers&, const Strings&> packed(
+      owner, target, packedGas, uint256_t(0), caller, &Probe::fixedRegistered, numbers, strings);
+    REQUIRE(messageInputEncoded(packed) == input);
+    REQUIRE(host.execute(packed) == numbers);
+    REQUIRE(probe.invocations == 2);
+    REQUIRE(context.getEvents().size() == 2);
+    requireLiteralEvent(context.getEvents()[1], target);
+  }
+
+  SECTION("truncated fixed constructor rejects before construction or publication") {
+    Bytes malformed = literalArguments();
+    malformed.resize(33);
+    REQUIRE_THROWS_AS(create(malformed), std::length_error);
+    REQUIRE(Probe::constructions == 0);
+    REQUIRE_FALSE(contracts.contains(target));
+    REQUIRE_FALSE(context.accountExists(target));
+    REQUIRE(context.getEvents().empty());
+  }
+
+  SECTION("unaligned fixed constructor rejects before construction or publication") {
+    Bytes malformed = literalArguments();
+    malformed[2 * 32 + 31] = 0x61;
+    REQUIRE_THROWS_AS(create(malformed), std::length_error);
+    REQUIRE(Probe::constructions == 0);
+    REQUIRE_FALSE(contracts.contains(target));
+    REQUIRE_FALSE(context.accountExists(target));
+    REQUIRE(context.getEvents().empty());
+  }
+
+  SECTION("truncated registered method rejects before invocation or event") {
+    create(literalArguments());
+    auto& probe = dynamic_cast<Probe&>(context.getContract(target));
+    Bytes input = Hex::toBytes("bccc2a0a");
+    const Bytes arguments = literalArguments();
+    input.insert(input.end(), arguments.begin(), arguments.begin() + 33);
+    Gas gas(1'000'000);
+    EncodedCallMessage message(owner, target, gas, uint256_t(0), input);
+    REQUIRE_THROWS(host.execute(message));
+    REQUIRE(probe.invocations == 0);
+    REQUIRE(context.getEvents().empty());
+  }
+
+  SECTION("unaligned registered method rejects before invocation or event") {
+    create(literalArguments());
+    auto& probe = dynamic_cast<Probe&>(context.getContract(target));
+    Bytes input = Hex::toBytes("bccc2a0a");
+    Bytes arguments = literalArguments();
+    arguments[2 * 32 + 31] = 0x61;
+    input.insert(input.end(), arguments.begin(), arguments.end());
+    Gas gas(1'000'000);
+    EncodedCallMessage message(owner, target, gas, uint256_t(0), input);
+    REQUIRE_THROWS(host.execute(message));
+    REQUIRE(probe.invocations == 0);
+    REQUIRE(context.getEvents().empty());
+  }
+#else
+  FAIL("Registered native fixed-array fixture requires the additive ABI::FixedArray capability");
+#endif
 }

@@ -10,6 +10,7 @@ See the LICENSE.txt file in the project root for more information.
 #include "contract/abi.h" // utils.h -> strings.h, libs/json.hpp -> vector
 #include "contract/templates/snailtracer.h" // SnailTracer::Material domain oracle
 #include "utils/ecdsa.h" // PrivKey control for the FixedBytes cursor oracles
+#include "utils/jsonabi.h" // JSON ABI mapping for explicit fixed-array spelling
 
 #include <cerrno>
 #include <chrono>
@@ -4266,6 +4267,876 @@ TEST_CASE("Literal legacy array nested and cursor cases",
     const Bytes expected = frame({word(0x20), word(1), word(0x20), word(0)});
     REQUIRE(ABI::Encoder::encodeData(ordinary) == expected);
   }
+}
+
+TEST_CASE("Explicit fixed ABI arrays have distinct literal wire and preserve legacy arrays",
+          "[unit][contract][abi-fixedarray]") {
+  const auto word = [](uint64_t value) {
+    Bytes out(32, 0);
+    for (size_t i = 0; i < 8; ++i) out[31 - i] = static_cast<uint8_t>(value >> (8 * i));
+    return out;
+  };
+  const auto data = [](uint8_t value) {
+    Bytes out(32, 0);
+    out[0] = value;
+    return out;
+  };
+  const auto frame = [](std::initializer_list<Bytes> words) {
+    Bytes out;
+    for (const Bytes& item : words) out.insert(out.end(), item.begin(), item.end());
+    return out;
+  };
+
+  SECTION("historical std::array T[] retains its selector and padded empty tail") {
+    REQUIRE(ABI::FunctorEncoder::listArgumentTypes<std::array<uint256_t, 2>>() == "uint256[]");
+    REQUIRE(ABI::Encoder::encodeData(std::array<uint256_t, 2>{uint256_t(1), uint256_t(2)}) ==
+            frame({word(2), word(1), word(2)}));
+    const std::array<std::string, 2> legacy{"A", ""};
+    REQUIRE(ABI::Encoder::encodeData(legacy) ==
+            frame({word(2), word(0x40), word(0x80), word(1), data(0x41), word(0), word(0)}));
+  }
+
+  SECTION("available array representation must emit explicit T[2] words and name") {
+#if defined(BDK_ABI_HAS_EXPLICIT_FIXED_ARRAY)
+    using AvailableArray = ABI::FixedArray<uint256_t, 2>;
+#else
+    // The integrated base exposes only the historical std::array mapping.
+    // Its actual count-prefixed T[] wire is the regression check.
+    using AvailableArray = std::array<uint256_t, 2>;
+#endif
+    const AvailableArray value{uint256_t(1), uint256_t(2)};
+    REQUIRE(ABI::Encoder::encodeData(value) == frame({word(1), word(2)}));
+    REQUIRE(ABI::FunctorEncoder::listArgumentTypes<AvailableArray>() == "uint256[2]");
+  }
+
+#if defined(BDK_ABI_HAS_EXPLICIT_FIXED_ARRAY)
+  SECTION("static T[2] omits the legacy count and has a distinct selector") {
+    using Fixed = ABI::FixedArray<uint256_t, 2>;
+    const Fixed value{uint256_t(1), uint256_t(2)};
+    const Bytes expected = frame({word(1), word(2)});
+    REQUIRE(ABI::FunctorEncoder::listArgumentTypes<Fixed>() == "uint256[2]");
+    REQUIRE(ABI::Encoder::encodeData(value) == expected);
+    REQUIRE(std::get<0>(ABI::Decoder::decodeData<Fixed>(expected)) == value);
+  }
+
+  SECTION("nested static T[2][2] occupies four inline words") {
+    using Inner = ABI::FixedArray<uint256_t, 2>;
+    using Outer = ABI::FixedArray<Inner, 2>;
+    const Outer value{Inner{uint256_t(1), uint256_t(2)},
+                      Inner{uint256_t(3), uint256_t(4)}};
+    const Bytes expected = frame({word(1), word(2), word(3), word(4)});
+    REQUIRE(ABI::Encoder::encodeData(value) == expected);
+    REQUIRE(std::get<0>(ABI::Decoder::decodeData<Outer>(expected)) == value);
+  }
+
+  SECTION("dynamic string[2] uses local offsets and a minimal final empty tail") {
+    using Fixed = ABI::FixedArray<std::string, 2>;
+    const Fixed value{"A", ""};
+    const Bytes expected = frame({word(0x20), word(0x40), word(0x80),
+                                  word(1), data(0x41), word(0)});
+    REQUIRE(ABI::FunctorEncoder::listArgumentTypes<Fixed>() == "string[2]");
+    REQUIRE(ABI::Encoder::encodeData(value) == expected);
+    REQUIRE(std::get<0>(ABI::Decoder::decodeData<Fixed>(expected)) == value);
+  }
+#endif
+}
+
+#if defined(BDK_ABI_HAS_EXPLICIT_FIXED_ARRAY)
+TEST_CASE("ABI explicit fixed array T[N] wire and legacy std::array T[]", "[abi-fixed-array-type]") {
+  using ABI::FixedArray;
+
+  SECTION("type names and selectors are explicit and additive") {
+    REQUIRE(ABI::FunctorEncoder::listArgumentTypes<FixedArray<uint256_t, 2>>() == "uint256[2]");
+    REQUIRE(ABI::FunctorEncoder::listArgumentTypes<FixedArray<std::string, 2>>() == "string[2]");
+    REQUIRE(ABI::FunctorEncoder::listArgumentTypes<FixedArray<FixedArray<uint256_t, 2>, 2>>() ==
+            "uint256[2][2]");
+    REQUIRE(ABI::FunctorEncoder::listArgumentTypes<FixedArray<std::tuple<uint256_t, uint256_t>, 2>>() ==
+            "(uint256,uint256)[2]");
+    REQUIRE(ABI::FunctorEncoder::listArgumentTypes<std::array<uint256_t, 2>>() == "uint256[]");
+    REQUIRE(ABI::FunctorEncoder::encode<FixedArray<uint256_t, 2>>("fixedCase").value !=
+            ABI::FunctorEncoder::encode<std::array<uint256_t, 2>>("fixedCase").value);
+    REQUIRE(ABI::FunctorEncoder::encode<std::array<uint256_t, 2>>("fixedCase").value ==
+            ABI::FunctorEncoder::encode<std::vector<uint256_t>>("fixedCase").value);
+    REQUIRE(ABI::isDynamic<FixedArray<uint256_t, 2>>() == false);
+    REQUIRE(ABI::isDynamic<FixedArray<std::string, 2>>() == true);
+    REQUIRE(ABI::isDynamic<FixedArray<uint256_t, 0>>() == false);
+  }
+
+  SECTION("static fixed array is inline without a length word") {
+    const FixedArray<uint256_t, 2> value{1, 2};
+    const Bytes expected = Hex::toBytes(
+      "0000000000000000000000000000000000000000000000000000000000000001"
+      "0000000000000000000000000000000000000000000000000000000000000002");
+    REQUIRE(ABI::Encoder::encodeData(value) == expected);
+    REQUIRE(expected.size() == 2 * 32);
+    REQUIRE(std::get<0>(ABI::Decoder::decodeData<FixedArray<uint256_t, 2>>(expected)) == value);
+
+    // The historical std::array mapping is byte-identical to the dynamic T[]
+    // wire: a length word followed by the inline elements.
+    const std::array<uint256_t, 2> legacy{1, 2};
+    const Bytes legacyExpected = Hex::toBytes(
+      "0000000000000000000000000000000000000000000000000000000000000002"
+      "0000000000000000000000000000000000000000000000000000000000000001"
+      "0000000000000000000000000000000000000000000000000000000000000002");
+    REQUIRE(ABI::Encoder::encodeData(legacy) == legacyExpected);
+    REQUIRE(std::get<0>(ABI::Decoder::decodeData<std::array<uint256_t, 2>>(legacyExpected)) == legacy);
+  }
+
+  SECTION("dynamic elements use N relative offsets without a length word") {
+    const FixedArray<std::string, 2> value{"A", "BC"};
+    const Bytes expected = Hex::toBytes(
+      "0000000000000000000000000000000000000000000000000000000000000020"
+      "0000000000000000000000000000000000000000000000000000000000000040"
+      "0000000000000000000000000000000000000000000000000000000000000080"
+      "0000000000000000000000000000000000000000000000000000000000000001"
+      "4100000000000000000000000000000000000000000000000000000000000000"
+      "0000000000000000000000000000000000000000000000000000000000000002"
+      "4243000000000000000000000000000000000000000000000000000000000000");
+    REQUIRE(ABI::Encoder::encodeData(value) == expected);
+    REQUIRE(expected.size() == 7 * 32);
+    REQUIRE(std::get<0>(ABI::Decoder::decodeData<FixedArray<std::string, 2>>(expected)) == value);
+
+    const std::array<std::string, 2> legacy{"A", "BC"};
+    Bytes legacyExpected = expected;
+    legacyExpected[31] = 0x02; // The legacy top-level count word replaces the pointer.
+    REQUIRE(ABI::Encoder::encodeData(legacy) == legacyExpected);
+    REQUIRE(std::get<0>(ABI::Decoder::decodeData<std::array<std::string, 2>>(legacyExpected)) == legacy);
+  }
+
+  SECTION("nested static fixed arrays are fully inline") {
+    const FixedArray<uint256_t, 2> first{1, 2};
+    const FixedArray<uint256_t, 2> second{3, 4};
+    const FixedArray<FixedArray<uint256_t, 2>, 2> value{first, second};
+    const Bytes expected = Hex::toBytes(
+      "0000000000000000000000000000000000000000000000000000000000000001"
+      "0000000000000000000000000000000000000000000000000000000000000002"
+      "0000000000000000000000000000000000000000000000000000000000000003"
+      "0000000000000000000000000000000000000000000000000000000000000004");
+    REQUIRE(ABI::Encoder::encodeData(value) == expected);
+    REQUIRE(expected.size() == 4 * 32);
+    REQUIRE(std::get<0>(ABI::Decoder::decodeData<FixedArray<FixedArray<uint256_t, 2>, 2>>(expected)) == value);
+  }
+
+  SECTION("static fixed array followed by a dynamic sibling") {
+    const FixedArray<uint256_t, 2> value{1, 2};
+    const Bytes expected = Hex::toBytes(
+      "0000000000000000000000000000000000000000000000000000000000000001"
+      "0000000000000000000000000000000000000000000000000000000000000002"
+      "0000000000000000000000000000000000000000000000000000000000000060"
+      "0000000000000000000000000000000000000000000000000000000000000001"
+      "5a00000000000000000000000000000000000000000000000000000000000000");
+    REQUIRE(ABI::Encoder::encodeData(value, std::string("Z")) == expected);
+    const auto decoded = ABI::Decoder::decodeData<FixedArray<uint256_t, 2>, std::string>(expected);
+    REQUIRE(std::get<0>(decoded) == value);
+    REQUIRE(std::get<1>(decoded) == "Z");
+  }
+
+  SECTION("nested static fixed array followed by a dynamic sibling") {
+    const FixedArray<uint256_t, 2> first{1, 2};
+    const FixedArray<uint256_t, 2> second{3, 4};
+    const FixedArray<FixedArray<uint256_t, 2>, 2> value{first, second};
+    const Bytes expected = Hex::toBytes(
+      "0000000000000000000000000000000000000000000000000000000000000001"
+      "0000000000000000000000000000000000000000000000000000000000000002"
+      "0000000000000000000000000000000000000000000000000000000000000003"
+      "0000000000000000000000000000000000000000000000000000000000000004"
+      "00000000000000000000000000000000000000000000000000000000000000a0"
+      "0000000000000000000000000000000000000000000000000000000000000001"
+      "5a00000000000000000000000000000000000000000000000000000000000000");
+    REQUIRE(ABI::Encoder::encodeData(value, std::string("Z")) == expected);
+    const auto decoded = ABI::Decoder::decodeData<FixedArray<FixedArray<uint256_t, 2>, 2>, std::string>(expected);
+    REQUIRE(std::get<0>(decoded) == value);
+    REQUIRE(std::get<1>(decoded) == "Z");
+  }
+
+  SECTION("tuple elements are inline when the tuple is static") {
+    const std::tuple<uint256_t, uint256_t> first{uint256_t(1), uint256_t(2)};
+    const std::tuple<uint256_t, uint256_t> second{uint256_t(3), uint256_t(4)};
+    const FixedArray<std::tuple<uint256_t, uint256_t>, 2> value{first, second};
+    const Bytes expected = Hex::toBytes(
+      "0000000000000000000000000000000000000000000000000000000000000001"
+      "0000000000000000000000000000000000000000000000000000000000000002"
+      "0000000000000000000000000000000000000000000000000000000000000003"
+      "0000000000000000000000000000000000000000000000000000000000000004");
+    REQUIRE(ABI::Encoder::encodeData(value) == expected);
+    REQUIRE(std::get<0>(ABI::Decoder::decodeData<FixedArray<std::tuple<uint256_t, uint256_t>, 2>>(expected)) ==
+            value);
+  }
+
+  SECTION("tuple containing a static fixed array keeps the inline head") {
+    const auto value = std::make_tuple(FixedArray<uint256_t, 2>(1, 2), uint256_t(7));
+    const Bytes expected = Hex::toBytes(
+      "0000000000000000000000000000000000000000000000000000000000000001"
+      "0000000000000000000000000000000000000000000000000000000000000002"
+      "0000000000000000000000000000000000000000000000000000000000000007");
+    REQUIRE(ABI::Encoder::encodeData(value) == expected);
+    REQUIRE(std::get<0>(ABI::Decoder::decodeData<std::tuple<FixedArray<uint256_t, 2>, uint256_t>>(expected)) ==
+            value);
+  }
+
+  SECTION("dynamic fixed array rejects malformed offsets and truncation") {
+    const Bytes valid = ABI::Encoder::encodeData(FixedArray<std::string, 2>{"A", "BC"});
+    REQUIRE(valid.size() == 7 * 32);
+    {
+      Bytes malformed = valid;
+      malformed[31] = 0x1f; // Unaligned top-level body pointer.
+      REQUIRE_THROWS_AS((ABI::Decoder::decodeData<FixedArray<std::string, 2>>(malformed)), std::length_error);
+    }
+    {
+      Bytes malformed = valid;
+      malformed[32 + 31] = 0x20; // First element offset overlaps the offset head.
+      REQUIRE_THROWS_AS((ABI::Decoder::decodeData<FixedArray<std::string, 2>>(malformed)), std::length_error);
+    }
+    {
+      Bytes malformed = valid;
+      malformed[32 + 31] = 0x41; // Unaligned first element offset.
+      REQUIRE_THROWS_AS((ABI::Decoder::decodeData<FixedArray<std::string, 2>>(malformed)), std::length_error);
+    }
+    {
+      Bytes malformed = valid;
+      malformed.resize(5 * 32 + 1); // Truncated dynamic tail.
+      REQUIRE_THROWS_AS((ABI::Decoder::decodeData<FixedArray<std::string, 2>>(malformed)), std::length_error);
+    }
+  }
+
+  SECTION("event signature uses the fixed-array spelling") {
+    const Hash fixedSignature = ABI::EventEncoder::encodeSignature<FixedArray<uint256_t, 2>>("Fixed");
+    const Hash legacySignature = ABI::EventEncoder::encodeSignature<std::array<uint256_t, 2>>("Fixed");
+    const Hash literalSignature = Utils::sha3(Utils::create_view_span(std::string("Fixed(uint256[2])")));
+    REQUIRE(fixedSignature.asBytes() == literalSignature.asBytes());
+    REQUIRE(fixedSignature.asBytes() != legacySignature.asBytes());
+  }
+
+  SECTION("indexed dynamic fixed array hashes the in-place preimage") {
+    const FixedArray<std::string, 2> value{"A", "BC"};
+    // Solidity indexed encoding concatenates each element's in-place encoding.
+    // There are no relative offsets and no array-length word.
+    const Bytes inPlace = Hex::toBytes(
+      "4100000000000000000000000000000000000000000000000000000000000000"
+      "4243000000000000000000000000000000000000000000000000000000000000");
+    REQUIRE(inPlace.size() == 2 * 32);
+    const Hash topic = ABI::EventEncoder::encodeTopicSignature(value);
+    REQUIRE(topic.asBytes() == Utils::sha3(Utils::create_view_span(inPlace)).asBytes());
+    // The general ABI encoder instead emits the outer offset, two head offsets
+    // and two tails.
+    const Bytes general = ABI::Encoder::encodeData(value);
+    REQUIRE(general.size() == 7 * 32);
+    REQUIRE(general != inPlace);
+    REQUIRE(topic.asBytes() != Utils::sha3(Utils::create_view_span(general)).asBytes());
+  }
+
+  SECTION("indexed static fixed array hashes its inline words") {
+    const FixedArray<uint256_t, 2> value{1, 2};
+    const Bytes inPlace = Hex::toBytes(
+      "0000000000000000000000000000000000000000000000000000000000000001"
+      "0000000000000000000000000000000000000000000000000000000000000002");
+    const Hash topic = ABI::EventEncoder::encodeTopicSignature(value);
+    REQUIRE(topic.asBytes() == Utils::sha3(Utils::create_view_span(inPlace)).asBytes());
+  }
+
+  SECTION("nonindexed dynamic fixed array keeps offsets relative to its head") {
+    const FixedArray<std::string, 2> value{"A", "BC"};
+    const Bytes expected = Hex::toBytes(
+      "0000000000000000000000000000000000000000000000000000000000000020"
+      "0000000000000000000000000000000000000000000000000000000000000040"
+      "0000000000000000000000000000000000000000000000000000000000000080"
+      "0000000000000000000000000000000000000000000000000000000000000001"
+      "4100000000000000000000000000000000000000000000000000000000000000"
+      "0000000000000000000000000000000000000000000000000000000000000002"
+      "4243000000000000000000000000000000000000000000000000000000000000");
+    const auto params = std::make_tuple(EventParam<FixedArray<std::string, 2>, false>(value));
+    REQUIRE(ABI::EventEncoder::encodeEventData(params) == expected);
+    REQUIRE(ABI::EventEncoder::encodeEventData(params) == ABI::Encoder::encodeData(value));
+  }
+
+  SECTION("packed-call functor and body encode fixed arrays") {
+    const FixedArray<uint256_t, 2> staticValue{1, 2};
+    const FixedArray<std::string, 2> dynamicValue{"A", "BC"};
+    const auto functor =
+      ABI::FunctorEncoder::encode<FixedArray<uint256_t, 2>, FixedArray<std::string, 2>>("packedCase");
+    const Hash signature =
+      Utils::sha3(Utils::create_view_span(std::string("packedCase(uint256[2],string[2])")));
+    REQUIRE(functor.value == UintConv::bytesToUint32(signature.view(0, 4)));
+    // Mirrors concepts::PackedMessage -> messageInputEncoded: functor followed
+    // by ABI::Encoder::encodeData for the decoded argument list.
+    const Bytes body = ABI::Encoder::encodeData(staticValue, dynamicValue);
+    const Bytes expected = Hex::toBytes(
+      "0000000000000000000000000000000000000000000000000000000000000001"
+      "0000000000000000000000000000000000000000000000000000000000000002"
+      "0000000000000000000000000000000000000000000000000000000000000060"
+      "0000000000000000000000000000000000000000000000000000000000000040"
+      "0000000000000000000000000000000000000000000000000000000000000080"
+      "0000000000000000000000000000000000000000000000000000000000000001"
+      "4100000000000000000000000000000000000000000000000000000000000000"
+      "0000000000000000000000000000000000000000000000000000000000000002"
+      "4243000000000000000000000000000000000000000000000000000000000000");
+    REQUIRE(body == expected);
+    const auto decoded =
+      ABI::Decoder::decodeData<FixedArray<uint256_t, 2>, FixedArray<std::string, 2>>(body);
+    REQUIRE(std::get<0>(decoded) == staticValue);
+    REQUIRE(std::get<1>(decoded) == dynamicValue);
+  }
+
+  SECTION("return frame decodes fixed arrays and rejects malformed frames") {
+    const FixedArray<uint256_t, 2> expectedStatic{1, 2};
+    const FixedArray<std::string, 2> expectedDynamic{"A", "BC"};
+    // The EVM return path calls ABI::Decoder::decodeData on returndata; a fixed
+    // array nested in a return tuple must keep the same pointer base.
+    const Bytes valid = Hex::toBytes(
+      "0000000000000000000000000000000000000000000000000000000000000001"
+      "0000000000000000000000000000000000000000000000000000000000000002"
+      "0000000000000000000000000000000000000000000000000000000000000060"
+      "0000000000000000000000000000000000000000000000000000000000000001"
+      "4100000000000000000000000000000000000000000000000000000000000000");
+    const auto decoded = ABI::Decoder::decodeData<FixedArray<uint256_t, 2>, std::string>(valid);
+    REQUIRE(std::get<0>(decoded) == expectedStatic);
+    REQUIRE(std::get<1>(decoded) == "A");
+    {
+      Bytes malformed = valid;
+      malformed[2 * 32 + 31] = 0x41; // Unaligned pointer to the return string tail.
+      REQUIRE_THROWS_AS(
+        (ABI::Decoder::decodeData<FixedArray<uint256_t, 2>, std::string>(malformed)),
+        std::length_error);
+    }
+    const Bytes nested = ABI::Encoder::encodeData(expectedDynamic);
+    REQUIRE(std::get<0>(ABI::Decoder::decodeData<FixedArray<std::string, 2>>(nested)) ==
+            expectedDynamic);
+    {
+      Bytes malformed = nested;
+      malformed.resize(5 * 32 + 1); // Truncated dynamic fixed-array return tail.
+      REQUIRE_THROWS_AS(
+        (ABI::Decoder::decodeData<FixedArray<std::string, 2>>(malformed)), std::length_error);
+    }
+  }
+}
+#else
+TEST_CASE("ABI explicit fixed array T[N] wire and legacy std::array T[]", "[abi-fixed-array-type]") {
+  FAIL("ABI::FixedArray T[N] support is absent in this baseline");
+}
+#endif
+
+TEST_CASE("ABI explicit fixed array T[N] JSON mapping", "[abi-fixed-array-type]") {
+  SECTION("array and tuple detection recognises fixed-size suffixes") {
+    REQUIRE(JsonAbi::isArray("uint256[2]") == true);
+    REQUIRE(JsonAbi::isArray("uint256[]") == true);
+    REQUIRE(JsonAbi::isArray("uint256[x]") == false);
+    REQUIRE(JsonAbi::isArray("uint256") == false);
+    REQUIRE(JsonAbi::isTuple("(uint256,address)[2]") == true);
+    REQUIRE(JsonAbi::isTuple("(uint256,address)[]") == true);
+    REQUIRE(JsonAbi::isTuple("(uint256,address)[][2]") == true);
+    REQUIRE(JsonAbi::isTuple("(uint256,address)") == true);
+    REQUIRE(JsonAbi::isTuple("uint256[2]") == false);
+  }
+
+  SECTION("tuple array suffix counting includes explicit extents") {
+    REQUIRE(JsonAbi::countTupleArrays("(uint256,address)[]") == 1);
+    REQUIRE(JsonAbi::countTupleArrays("(uint256,address)[][2]") == 2);
+    REQUIRE(JsonAbi::countTupleArrays("(uint256,address)[2][]") == 2);
+    REQUIRE(JsonAbi::countTupleArrays("(uint256,address)") == 0);
+  }
+
+  SECTION("method output maps tuple[N] to tuple[N] with components") {
+    const auto fixed = JsonAbi::parseMethodOutput({"(bytes,string)[2]"});
+    REQUIRE(fixed.size() == 1);
+    REQUIRE(fixed[0]["type"] == "tuple[2]");
+    REQUIRE(fixed[0]["internalType"] == "(bytes,string)[2]");
+    REQUIRE(fixed[0]["components"].size() == 2);
+    REQUIRE(fixed[0]["components"][0]["type"] == "bytes");
+    REQUIRE(fixed[0]["components"][1]["type"] == "string");
+
+    const auto nested = JsonAbi::parseMethodOutput({"(uint256,address)[][2]"});
+    REQUIRE(nested[0]["type"] == "tuple[][2]");
+    REQUIRE(nested[0]["components"].size() == 2);
+    REQUIRE(nested[0]["components"][0]["type"] == "uint256");
+    REQUIRE(nested[0]["components"][1]["type"] == "address");
+
+    const auto inner = JsonAbi::parseMethodOutput({"(uint256,(bool,address)[2])"});
+    REQUIRE(inner[0]["type"] == "tuple");
+    REQUIRE(inner[0]["components"].size() == 2);
+    REQUIRE(inner[0]["components"][1]["type"] == "tuple[2]");
+    REQUIRE(inner[0]["components"][1]["components"].size() == 2);
+    REQUIRE(inner[0]["components"][1]["components"][0]["type"] == "bool");
+  }
+
+  SECTION("method input and event args map tuple[N]") {
+    const auto inputs = JsonAbi::parseMethodInput({{"(uint256,address)[2]", "pairs"}});
+    REQUIRE(inputs[0]["name"] == "pairs");
+    REQUIRE(inputs[0]["type"] == "tuple[2]");
+    REQUIRE(inputs[0]["components"].size() == 2);
+
+    const auto args = JsonAbi::parseEventArgs({{"(uint256,bool)[2]", "flags", true}});
+    REQUIRE(args[0]["name"] == "flags");
+    REQUIRE(args[0]["indexed"] == true);
+    REQUIRE(args[0]["type"] == "tuple[2]");
+    REQUIRE(args[0]["components"].size() == 2);
+    REQUIRE(args[0]["components"][1]["type"] == "bool");
+  }
+
+  SECTION("plain fixed-size and dynamic arrays are unchanged") {
+    const auto fixed = JsonAbi::parseMethodOutput({"uint256[2]"});
+    REQUIRE(fixed[0]["type"] == "uint256[2]");
+    REQUIRE(fixed[0]["internalType"] == "uint256[2]");
+    REQUIRE(fixed[0].count("components") == 0);
+
+    const auto dynamic = JsonAbi::parseMethodOutput({"uint256[]"});
+    REQUIRE(dynamic[0]["type"] == "uint256[]");
+    REQUIRE(dynamic[0]["internalType"] == "uint256[]");
+    REQUIRE(dynamic[0].count("components") == 0);
+  }
+}
+
+TEST_CASE("Independent fixed-array nested frames and boundary cases", "[abi-fixed-array-type-edge]") {
+  // Hand-derived ABI words: these helpers never invoke an ABI encoder to
+  // construct the expected frame or a malformed decoder input.
+  const auto word = [](uint8_t value) {
+    Bytes out(32, 0);
+    out[31] = value;
+    return out;
+  };
+  const auto concat = [](std::initializer_list<Bytes> parts) {
+    Bytes out;
+    for (const Bytes& part : parts) out.insert(out.end(), part.begin(), part.end());
+    return out;
+  };
+  const Bytes a = Hex::toBytes("4100000000000000000000000000000000000000000000000000000000000000");
+  const Bytes bc = Hex::toBytes("4243000000000000000000000000000000000000000000000000000000000000");
+
+#if defined(BDK_ABI_HAS_EXPLICIT_FIXED_ARRAY)
+  using ABI::FixedArray;
+
+  SECTION("dynamic tuple element offsets have three distinct frame bases") {
+    using Pair = std::tuple<uint256_t, std::string>;
+    const FixedArray<Pair, 2> value{Pair{uint256_t(7), "A"}, Pair{uint256_t(8), "BC"}};
+    // Root -> array at 0x20. Array -> tuples at 0x40/0xc0.
+    // Each tuple -> its string length at 0x40 within that tuple.
+    const Bytes expected = concat({word(0x20), word(0x40), word(0xc0),
+      word(7), word(0x40), word(1), a, word(8), word(0x40), word(2), bc});
+    REQUIRE(ABI::Encoder::encodeData(value) == expected);
+    REQUIRE(std::get<0>(ABI::Decoder::decodeData<FixedArray<Pair, 2>>(expected)) == value);
+  }
+
+  SECTION("vector elements retain the full static fixed-array width") {
+    const std::vector<FixedArray<uint256_t, 2>> value{
+      FixedArray<uint256_t, 2>{1, 2}, FixedArray<uint256_t, 2>{3, 4}};
+    const Bytes expected = concat({word(0x20), word(2), word(1), word(2), word(3), word(4)});
+    REQUIRE(ABI::Encoder::encodeData(value) == expected);
+    REQUIRE(std::get<0>(ABI::Decoder::decodeData<std::vector<FixedArray<uint256_t, 2>>>(expected)) == value);
+    Bytes truncated = expected;
+    truncated.resize(5 * 32);
+    REQUIRE_THROWS_AS(
+      (ABI::Decoder::decodeData<std::vector<FixedArray<uint256_t, 2>>>(truncated)), std::length_error);
+  }
+
+  SECTION("fixed array vector tails use the fixed body rather than the root base") {
+    const FixedArray<std::vector<uint256_t>, 2> value{
+      std::vector<uint256_t>{1, 2}, std::vector<uint256_t>{3}};
+    const Bytes expected = concat({word(0x20), word(0x40), word(0xa0),
+      word(2), word(1), word(2), word(1), word(3)});
+    REQUIRE(ABI::Encoder::encodeData(value) == expected);
+    REQUIRE(std::get<0>(ABI::Decoder::decodeData<FixedArray<std::vector<uint256_t>, 2>>(expected)) == value);
+  }
+
+  SECTION("nested fixed arrays preserve minimal empty-string tails") {
+    using Strings = FixedArray<std::string, 2>;
+    const FixedArray<Strings, 2> value{Strings{"", "A"}, Strings{"BC", ""}};
+    // Each inner body has two heads and three tail words, hence 0xa0 bytes.
+    const Bytes expected = concat({word(0x20), word(0x40), word(0xe0),
+      word(0x40), word(0x60), word(0), word(1), a,
+      word(0x40), word(0x80), word(2), bc, word(0)});
+    REQUIRE(ABI::Encoder::encodeData(value) == expected);
+    REQUIRE(std::get<0>(ABI::Decoder::decodeData<FixedArray<Strings, 2>>(expected)) == value);
+  }
+
+  SECTION("full-width and past-frame offsets are rejected without allocating tails") {
+    const Bytes valid = concat({word(0x20), word(0x40), word(0x80), word(1), a, word(2), bc});
+    Bytes malformed = valid;
+    malformed[0] = 1; // A structural value above the 64-bit host range.
+    REQUIRE_THROWS_AS((ABI::Decoder::decodeData<FixedArray<std::string, 2>>(malformed)), std::length_error);
+    malformed = valid;
+    malformed[32] = 1; // The first element offset also needs full-word checks.
+    REQUIRE_THROWS_AS((ABI::Decoder::decodeData<FixedArray<std::string, 2>>(malformed)), std::length_error);
+    malformed = valid;
+    malformed[2 * 32 + 31] = 0xc0; // Exactly at the end of the fixed body: no length word remains.
+    REQUIRE_THROWS_AS((ABI::Decoder::decodeData<FixedArray<std::string, 2>>(malformed)), std::length_error);
+    malformed = valid;
+    malformed[2 * 32 + 31] = 0xe0; // Aligned but beyond the body.
+    REQUIRE_THROWS_AS((ABI::Decoder::decodeData<FixedArray<std::string, 2>>(malformed)), std::length_error);
+  }
+
+  SECTION("nonsequential and aliased valid tails remain bounded and use their own heads") {
+    // The decoder deliberately supports nonsequential tails; decode offsets,
+    // rather than consuming tails in the order in which they are stored.
+    const Bytes reversed = concat({word(0x20), word(0x80), word(0x40), word(1), a, word(2), bc});
+    const FixedArray<std::string, 2> reversedValue{"BC", "A"};
+    REQUIRE(std::get<0>(ABI::Decoder::decodeData<FixedArray<std::string, 2>>(reversed)) == reversedValue);
+    const Bytes aliased = concat({word(0x20), word(0x40), word(0x40), word(1), a});
+    const FixedArray<std::string, 2> aliasedValue{"A", "A"};
+    REQUIRE(std::get<0>(ABI::Decoder::decodeData<FixedArray<std::string, 2>>(aliased)) == aliasedValue);
+  }
+
+  SECTION("indexed nested fixed tuples omit empty-member words and all offset heads") {
+    using Pair = std::tuple<std::string, uint256_t>;
+    const FixedArray<Pair, 2> value{Pair{"", uint256_t(7)}, Pair{"A", uint256_t(8)}};
+    const Bytes inPlace = concat({word(7), a, word(8)});
+    REQUIRE(ABI::EventEncoder::TypeEncoder<FixedArray<Pair, 2>>::encode(value) == inPlace);
+    REQUIRE(ABI::EventEncoder::encodeTopicSignature(value) == Utils::sha3(inPlace));
+    REQUIRE(ABI::EventEncoder::encodeTopicSignature(value) !=
+      Utils::sha3(concat({word(0), word(7), a, word(8)})));
+  }
+#else
+  FAIL("This test requires the additive ABI::FixedArray capability");
+#endif
+}
+
+TEST_CASE("Independent legacy final empty string padding case", "[abi-fixed-array-type-edge]") {
+  // The legacy layout keeps the historical empty data word on the default std::array path.
+  const std::array<std::string, 2> value{"A", ""};
+  const Bytes historical = Hex::toBytes(
+    "0000000000000000000000000000000000000000000000000000000000000002"
+    "0000000000000000000000000000000000000000000000000000000000000040"
+    "0000000000000000000000000000000000000000000000000000000000000080"
+    "0000000000000000000000000000000000000000000000000000000000000001"
+    "4100000000000000000000000000000000000000000000000000000000000000"
+    "0000000000000000000000000000000000000000000000000000000000000000"
+    "0000000000000000000000000000000000000000000000000000000000000000");
+  REQUIRE(ABI::Encoder::encodeData(value) == historical);
+  REQUIRE(std::get<0>(ABI::Decoder::decodeData<std::array<std::string, 2>>(historical)) == value);
+  Bytes paddedAndSibling = historical;
+  paddedAndSibling.insert(paddedAndSibling.end(), 31, uint8_t{0});
+  paddedAndSibling.push_back(7);
+  const auto decoded = ABI::Decoder::decodeData<std::array<std::string, 2>, uint256_t>(paddedAndSibling);
+  REQUIRE(std::get<0>(decoded) == value);
+  REQUIRE(std::get<1>(decoded) == uint256_t(7));
+  Bytes minimalAndTwoSiblings(historical.begin(), historical.end() - 32);
+  minimalAndTwoSiblings.insert(minimalAndTwoSiblings.end(), 31, uint8_t{0});
+  minimalAndTwoSiblings.push_back(7);
+  minimalAndTwoSiblings.insert(minimalAndTwoSiblings.end(), 31, uint8_t{0});
+  minimalAndTwoSiblings.push_back(7);
+  REQUIRE_THROWS((ABI::Decoder::decodeData<std::array<std::string, 2>, uint256_t>(minimalAndTwoSiblings)));
+}
+
+TEST_CASE("Independent fixed-array mixed JSON dimension case", "[abi-fixed-array-type-edge]") {
+  const auto output = JsonAbi::parseMethodOutput({"((uint256,string)[2][],bytes32)[3][]"});
+  REQUIRE(output.size() == 1);
+  REQUIRE(output[0]["type"] == "tuple[3][]");
+  REQUIRE(output[0]["components"].size() == 2);
+  REQUIRE(output[0]["components"][0]["type"] == "tuple[2][]");
+  REQUIRE(output[0]["components"][0]["components"].size() == 2);
+  REQUIRE(output[0]["components"][0]["components"][0]["type"] == "uint256");
+  REQUIRE(output[0]["components"][0]["components"][1]["type"] == "string");
+  REQUIRE(output[0]["components"][1]["type"] == "bytes32");
+}
+
+
+namespace TFixedArrayCanonicalComposition {
+  // Independent structural words: no ABI encoder/decoder constructs fixtures.
+  Bytes word(uint64_t value) {
+    Bytes result(32, 0);
+    for (size_t i = 0; i < 8; ++i)
+      result[31 - i] = static_cast<uint8_t>(value >> (8 * i));
+    return result;
+  }
+  Bytes concat(std::initializer_list<Bytes> words) {
+    Bytes result;
+    for (const Bytes& part : words) result.insert(result.end(), part.begin(), part.end());
+    return result;
+  }
+  Bytes zWord() {
+    return Hex::toBytes("5a00000000000000000000000000000000000000000000000000000000000000");
+  }
+}
+
+TEST_CASE("Explicit fixed arrays compose canonical legacy dynamic elements",
+          "[abi-fixed-array-type][abi-fixed-array-mixed-legacy]") {
+  using namespace TFixedArrayCanonicalComposition;
+  using Legacy = std::array<uint256_t, 2>;
+  const Legacy first{uint256_t(1), uint256_t(2)};
+  const Legacy second{uint256_t(3), uint256_t(4)};
+  // These top-level historical bytes stay unchanged on both source trees.
+  REQUIRE(ABI::Encoder::encodeData(first) == concat({word(2), word(1), word(2)}));
+  REQUIRE(ABI::Encoder::encodeData(second) == concat({word(2), word(3), word(4)}));
+#if defined(BDK_ABI_HAS_EXPLICIT_FIXED_ARRAY)
+  using Mixed = ABI::FixedArray<Legacy, 2>;
+  const Mixed value{first, second};
+  const Bytes expected = concat({
+    word(0x40), word(0x140), // Root heads: fixed body and string tail.
+    word(0x40), word(0xa0), // The two T[] elements are dynamic inside T[][2].
+    word(2), word(1), word(2), word(2), word(3), word(4),
+    word(1), zWord()});
+
+  SECTION("mixed fixed and legacy arrays use canonical heads before a dynamic sibling") {
+    REQUIRE(ABI::FunctorEncoder::listArgumentTypes<Mixed>() == "uint256[][2]");
+    REQUIRE(ABI::isDynamic<Mixed>());
+    REQUIRE(ABI::calculateOffsetForType<Mixed>() == 32);
+    REQUIRE(ABI::Encoder::encodeData(value, std::string("Z")) == expected);
+    const auto decoded = ABI::Decoder::decodeData<Mixed, std::string>(expected);
+    REQUIRE(std::get<0>(decoded) == value);
+    REQUIRE(std::get<1>(decoded) == "Z");
+  }
+
+  SECTION("tuple and vector parents preserve normalized fixed-array element frames") {
+    using Tuple = std::tuple<Mixed, std::string>;
+    const Tuple tuple{value, std::string("Z")};
+    Bytes tupleExpected = word(0x20);
+    tupleExpected.insert(tupleExpected.end(), expected.begin(), expected.end());
+    REQUIRE(ABI::Encoder::encodeData(tuple) == tupleExpected);
+    REQUIRE(std::get<0>(ABI::Decoder::decodeData<Tuple>(tupleExpected)) == tuple);
+
+    const std::vector<Mixed> vector{value};
+    const Bytes vectorExpected = concat({word(0x20), word(1), word(0x20),
+      word(0x40), word(0xa0), word(2), word(1), word(2), word(2), word(3), word(4)});
+    REQUIRE(ABI::Encoder::encodeData(vector) == vectorExpected);
+    REQUIRE(std::get<0>(ABI::Decoder::decodeData<std::vector<Mixed>>(vectorExpected)) == vector);
+  }
+
+  SECTION("legacy arrays inside fixed tuple elements retain dynamic T[] identity") {
+    using Tuple = std::tuple<Legacy, uint256_t>;
+    using Value = ABI::FixedArray<Tuple, 1>;
+    const Value tupleValue{Tuple{first, uint256_t(7)}};
+    const Bytes literal = concat({word(0x40), word(0x100), word(0x20),
+      word(0x40), word(7), word(2), word(1), word(2), word(1), zWord()});
+    REQUIRE(ABI::FunctorEncoder::listArgumentTypes<Value>() == "(uint256[],uint256)[1]");
+    REQUIRE(ABI::Encoder::encodeData(tupleValue, std::string("Z")) == literal);
+    const auto decoded = ABI::Decoder::decodeData<Value, std::string>(literal);
+    REQUIRE(std::get<0>(decoded) == tupleValue);
+    REQUIRE(std::get<1>(decoded) == "Z");
+  }
+
+  SECTION("legacy arrays inside fixed vector elements retain nested count and offset bases") {
+    using Value = ABI::FixedArray<std::vector<Legacy>, 1>;
+    const Value vectorValue{std::vector<Legacy>{first, second}};
+    const Bytes literal = concat({word(0x20), word(0x20), word(2),
+      word(0x40), word(0xa0), word(2), word(1), word(2), word(2), word(3), word(4)});
+    REQUIRE(ABI::FunctorEncoder::listArgumentTypes<Value>() == "uint256[][][1]");
+    REQUIRE(ABI::Encoder::encodeData(vectorValue) == literal);
+    REQUIRE(std::get<0>(ABI::Decoder::decodeData<Value>(literal)) == vectorValue);
+  }
+
+  SECTION("uint8 legacy arrays stay word arrays rather than the Bytes alias") {
+    using LegacyBytes = std::array<uint8_t, 2>;
+    using Value = ABI::FixedArray<LegacyBytes, 1>;
+    const Value bytesValue{LegacyBytes{1, 2}};
+    const Bytes literal = concat({word(0x20), word(0x20), word(2), word(1), word(2)});
+    REQUIRE(ABI::FunctorEncoder::listArgumentTypes<Value>() == "uint8[][1]");
+    REQUIRE(ABI::Encoder::encodeData(bytesValue) == literal);
+    REQUIRE(std::get<0>(ABI::Decoder::decodeData<Value>(literal)) == bytesValue);
+    REQUIRE(ABI::Encoder::encodeData(LegacyBytes{1, 2}) == concat({word(2), word(1), word(2)}));
+  }
+
+  SECTION("mixed element extents offsets and structural words remain checked") {
+    Bytes malformed = expected;
+    malformed[4 * 32 + 31] = 1; // First legacy array's runtime count must still be two.
+    REQUIRE_THROWS_AS((ABI::Decoder::decodeData<Mixed, std::string>(malformed)), std::length_error);
+    malformed = expected;
+    malformed[2 * 32 + 31] = 0x20; // Element tail overlaps the fixed offset head.
+    REQUIRE_THROWS_AS((ABI::Decoder::decodeData<Mixed, std::string>(malformed)), std::length_error);
+    malformed = expected;
+    malformed[2 * 32] = 1; // Nonzero high structural byte cannot truncate to a machine offset.
+    REQUIRE_THROWS_AS((ABI::Decoder::decodeData<Mixed, std::string>(malformed)), std::length_error);
+    malformed = expected;
+    malformed[31] = 0x20; // Fixed array body may not overlap the two root heads.
+    REQUIRE_THROWS_AS((ABI::Decoder::decodeData<Mixed, std::string>(malformed)), std::length_error);
+    malformed = concat({word(0x20), word(0x40), word(0xa0),
+      word(2), word(1), word(2), word(2), word(3), word(4)});
+    malformed.pop_back(); // Last inner array word is truly truncated.
+    REQUIRE_THROWS_AS((ABI::Decoder::decodeData<Mixed>(malformed)), std::length_error);
+  }
+#else
+  FAIL("Canonical mixed fixed-array composition requires the additive ABI::FixedArray capability");
+#endif
+}
+
+TEST_CASE("Zero-extent fixed arrays preserve dynamic heads and empty-tail boundaries",
+          "[abi-fixed-array-type][abi-fixed-array-zero-extent]") {
+#if defined(BDK_ABI_HAS_EXPLICIT_FIXED_ARRAY)
+  using namespace TFixedArrayCanonicalComposition;
+  using Empty = ABI::FixedArray<std::string, 0>;
+  using StaticEmpty = ABI::FixedArray<uint256_t, 0>;
+  const Empty empty;
+
+  SECTION("a zero-extent dynamic array emits and consumes an offset-only root") {
+    const Bytes literal = word(0x20);
+    REQUIRE(ABI::isDynamic<Empty>());
+    REQUIRE(ABI::FunctorEncoder::listArgumentTypes<Empty>() == "string[0]");
+    REQUIRE(ABI::Encoder::encodeData(empty) == literal);
+    REQUIRE(std::get<0>(ABI::Decoder::decodeData<Empty>(literal)) == empty);
+    REQUIRE_THROWS_AS((ABI::Decoder::decodeData<Empty>(Bytes{})), std::length_error);
+    REQUIRE_THROWS_AS((ABI::Decoder::decodeData<Empty>(word(0x40))), std::length_error);
+    REQUIRE_THROWS_AS((ABI::Decoder::decodeData<Empty>(word(0))), std::length_error);
+  }
+
+  SECTION("static zero extents remain zero-width before dynamic siblings") {
+    const StaticEmpty staticEmpty;
+    REQUIRE_FALSE(ABI::isDynamic<StaticEmpty>());
+    REQUIRE(ABI::Encoder::encodeData(staticEmpty).empty());
+    REQUIRE(std::get<0>(ABI::Decoder::decodeData<StaticEmpty>(Bytes{})) == staticEmpty);
+    const Bytes literal = concat({word(0x20), word(1), zWord()});
+    REQUIRE(ABI::Encoder::encodeData(staticEmpty, std::string("Z")) == literal);
+    const auto decoded = ABI::Decoder::decodeData<StaticEmpty, std::string>(literal);
+    REQUIRE(std::get<0>(decoded) == staticEmpty);
+    REQUIRE(std::get<1>(decoded) == "Z");
+  }
+
+  SECTION("empty dynamic tail leaves static and tuple sibling head positions intact") {
+    const Bytes literal = concat({word(0x40), word(7)});
+    REQUIRE(ABI::Encoder::encodeData(empty, uint256_t(7)) == literal);
+    const auto decoded = ABI::Decoder::decodeData<Empty, uint256_t>(literal);
+    REQUIRE(std::get<0>(decoded) == empty);
+    REQUIRE(std::get<1>(decoded) == uint256_t(7));
+    using Tuple = std::tuple<Empty, uint256_t>;
+    const Tuple tuple{empty, uint256_t(7)};
+    const Bytes tupleLiteral = concat({word(0x20), word(0x40), word(7)});
+    REQUIRE(ABI::Encoder::encodeData(tuple) == tupleLiteral);
+    REQUIRE(std::get<0>(ABI::Decoder::decodeData<Tuple>(tupleLiteral)) == tuple);
+  }
+
+  SECTION("zero-byte tails may share a dynamic sibling boundary but not its root head") {
+    const Bytes literal = concat({word(0x40), word(0x40), word(1), zWord()});
+    REQUIRE(ABI::Encoder::encodeData(empty, std::string("Z")) == literal);
+    const auto decoded = ABI::Decoder::decodeData<Empty, std::string>(literal);
+    REQUIRE(std::get<0>(decoded) == empty);
+    REQUIRE(std::get<1>(decoded) == "Z");
+    const Bytes reversed = concat({word(0x40), word(0x80), word(1), zWord()});
+    REQUIRE(ABI::Encoder::encodeData(std::string("Z"), empty) == reversed);
+    const auto decodedReversed = ABI::Decoder::decodeData<std::string, Empty>(reversed);
+    REQUIRE(std::get<0>(decodedReversed) == "Z");
+    REQUIRE(std::get<1>(decodedReversed) == empty);
+    Bytes overlap = literal;
+    overlap[31] = 0x20;
+    REQUIRE_THROWS_AS((ABI::Decoder::decodeData<Empty, std::string>(overlap)), std::length_error);
+  }
+
+  SECTION("nested fixed and vector elements may point to their shared empty frame end") {
+    using Nested = ABI::FixedArray<Empty, 2>;
+    const Nested nested{empty, empty};
+    const Bytes literal = concat({word(0x20), word(0x40), word(0x40)});
+    REQUIRE(ABI::Encoder::encodeData(nested) == literal);
+    REQUIRE(std::get<0>(ABI::Decoder::decodeData<Nested>(literal)) == nested);
+    const std::vector<Empty> vector{empty, empty};
+    const Bytes vectorLiteral = concat({word(0x20), word(2), word(0x40), word(0x40)});
+    REQUIRE(ABI::Encoder::encodeData(vector) == vectorLiteral);
+    REQUIRE(std::get<0>(ABI::Decoder::decodeData<std::vector<Empty>>(vectorLiteral)) == vector);
+    const Bytes pairLiteral = concat({word(0x40), word(0x40)});
+    REQUIRE(ABI::Encoder::encodeData(empty, empty) == pairLiteral);
+    const auto pair = ABI::Decoder::decodeData<Empty, Empty>(pairLiteral);
+    REQUIRE(std::get<0>(pair) == empty);
+    REQUIRE(std::get<1>(pair) == empty);
+    const Bytes headOverlap = concat({word(0x20), word(2), word(0x20), word(0x40)});
+    REQUIRE_THROWS_AS((ABI::Decoder::decodeData<std::vector<Empty>>(headOverlap)), std::length_error);
+    const Bytes unaligned = concat({word(0x20), word(2), word(0x41), word(0x40)});
+    REQUIRE_THROWS_AS((ABI::Decoder::decodeData<std::vector<Empty>>(unaligned)), std::length_error);
+    const Bytes pastFrame = concat({word(0x20), word(2), word(0x60), word(0x40)});
+    REQUIRE_THROWS_AS((ABI::Decoder::decodeData<std::vector<Empty>>(pastFrame)), std::length_error);
+    const Bytes shortBytesTail = concat({word(0x20), word(1), word(0x20)});
+    REQUIRE_THROWS_AS((ABI::Decoder::decodeData<std::vector<Bytes>>(shortBytesTail)), std::length_error);
+    using NestedVector = ABI::FixedArray<std::vector<Empty>, 1>;
+    const NestedVector nestedVector{vector};
+    const Bytes nestedVectorLiteral = concat({word(0x20), word(0x20), word(2), word(0x40), word(0x40)});
+    REQUIRE(ABI::Encoder::encodeData(nestedVector) == nestedVectorLiteral);
+    REQUIRE(std::get<0>(ABI::Decoder::decodeData<NestedVector>(nestedVectorLiteral)) == nestedVector);
+  }
+#else
+  FAIL("Zero-extent fixed-array semantics require the additive ABI::FixedArray capability");
+#endif
+}
+
+TEST_CASE("Nested legacy empty string keeps its padding inside explicit fixed arrays",
+          "[abi-legacy-inner-padding-edge]") {
+  using namespace TFixedArrayCanonicalComposition;
+  using Legacy = std::array<std::string, 2>;
+  const Legacy legacy{"A", ""};
+  Bytes aWord(32, 0);
+  aWord[0] = 0x41;
+  const Bytes historical = concat({word(2), word(0x40), word(0x80),
+                                   word(1), aWord, word(0), word(0)});
+  REQUIRE(ABI::Encoder::encodeData(legacy) == historical);
+  REQUIRE(std::get<0>(ABI::Decoder::decodeData<Legacy>(historical)) == legacy);
+
+#if defined(BDK_ABI_HAS_EXPLICIT_FIXED_ARRAY)
+  // Only the outer array is the new type. The inner std::array codec remains
+  // historical, including the empty string's extra padded data word.
+  using Mixed = ABI::FixedArray<Legacy, 1>;
+  const Mixed mixed{legacy};
+  const Bytes nestedHistorical = concat({word(0x40), word(7), word(0x20),
+                                         word(2), word(0x40), word(0x80),
+                                         word(1), aWord, word(0), word(0)});
+  SECTION("inner legacy encoder retains the historical padded empty word") {
+    REQUIRE(ABI::FunctorEncoder::listArgumentTypes<Mixed>() == "string[][1]");
+    REQUIRE(ABI::Encoder::encodeData(mixed, uint256_t(7)) == nestedHistorical);
+  }
+  SECTION("inner legacy decoder preserves the historical frame and sibling") {
+    const auto decoded = ABI::Decoder::decodeData<Mixed, uint256_t>(nestedHistorical);
+    REQUIRE(std::get<0>(decoded) == mixed);
+    REQUIRE(std::get<1>(decoded) == uint256_t(7));
+  }
+  SECTION("inner legacy decoder rejects a missing final empty data word") {
+    Bytes truncated = nestedHistorical;
+    truncated.resize(truncated.size() - 32);
+    REQUIRE_THROWS((ABI::Decoder::decodeData<Mixed, uint256_t>(truncated)));
+  }
+
+  // An explicitly fixed inner array is the distinct canonical API: no inner
+  // length word and no historical padding after the final empty string.
+  using ExplicitInner = ABI::FixedArray<std::string, 2>;
+  using ExplicitBoth = ABI::FixedArray<ExplicitInner, 1>;
+  const ExplicitBoth explicitBoth{ExplicitInner{"A", ""}};
+  const Bytes canonical = concat({word(0x40), word(7), word(0x20),
+                                  word(0x40), word(0x80), word(1), aWord, word(0)});
+  SECTION("fully explicit nesting uses canonical minimal empty data") {
+    REQUIRE(ABI::FunctorEncoder::listArgumentTypes<ExplicitBoth>() == "string[2][1]");
+    REQUIRE(ABI::Encoder::encodeData(explicitBoth, uint256_t(7)) == canonical);
+    const auto decodedCanonical = ABI::Decoder::decodeData<ExplicitBoth, uint256_t>(canonical);
+    REQUIRE(std::get<0>(decodedCanonical) == explicitBoth);
+    REQUIRE(std::get<1>(decodedCanonical) == uint256_t(7));
+  }
+  SECTION("legacy outer array preserves an explicitly canonical inner array") {
+    using LegacyOuter = std::array<ExplicitInner, 1>;
+    const LegacyOuter value{ExplicitInner{"A", ""}};
+    const Bytes literal = concat({word(1), word(0x20), word(0x40),
+                                  word(0x80), word(1), aWord, word(0)});
+    REQUIRE(ABI::FunctorEncoder::listArgumentTypes<LegacyOuter>() == "string[2][]");
+    REQUIRE(ABI::Encoder::encodeData(value) == literal);
+    REQUIRE(std::get<0>(ABI::Decoder::decodeData<LegacyOuter>(literal)) == value);
+  }
+  SECTION("legacy outer array accepts an explicitly canonical empty bytes tail") {
+    using ExplicitBytes = ABI::FixedArray<Bytes, 2>;
+    using LegacyOuter = std::array<ExplicitBytes, 1>;
+    const LegacyOuter value{ExplicitBytes{Bytes{'A'}, Bytes{}}};
+    const Bytes literal = concat({word(1), word(0x20), word(0x40),
+                                  word(0x80), word(1), aWord, word(0)});
+    REQUIRE(ABI::FunctorEncoder::listArgumentTypes<LegacyOuter>() == "bytes[2][]");
+    REQUIRE(ABI::Encoder::encodeData(value) == literal);
+    REQUIRE(std::get<0>(ABI::Decoder::decodeData<LegacyOuter>(literal)) == value);
+  }
+#else
+  FAIL("Explicit fixed-array capability is required for the nested legacy case");
+#endif
+}
+
+TEST_CASE("Legacy outer explicit inner preserves following scalar cursor",
+          "[abi-inverse-sibling-edge]") {
+#if defined(BDK_ABI_HAS_EXPLICIT_FIXED_ARRAY)
+  using namespace TFixedArrayCanonicalComposition;
+  using ExplicitInner = ABI::FixedArray<std::string, 2>;
+  using LegacyOuter = std::array<ExplicitInner, 1>;
+  const LegacyOuter value{ExplicitInner{"A", ""}};
+  Bytes aWord(32, 0);
+  aWord[0] = 0x41;
+  // The outer std::array retains its historical inline body, followed by the
+  // scalar word. Only the explicit inner FixedArray uses canonical tails.
+  const Bytes literal = concat({word(1), word(0x20), word(0x40), word(0x80),
+                                word(1), aWord, word(0), word(7)});
+  REQUIRE(ABI::Encoder::encodeData(value, uint256_t(7)) == literal);
+  const auto decoded = ABI::Decoder::decodeData<LegacyOuter, uint256_t>(literal);
+  REQUIRE(std::get<0>(decoded) == value);
+  REQUIRE(std::get<1>(decoded) == uint256_t(7));
+  Bytes missingFinalLength = literal;
+  missingFinalLength.erase(missingFinalLength.end() - 64,
+                           missingFinalLength.end() - 32);
+  REQUIRE_THROWS((ABI::Decoder::decodeData<LegacyOuter, uint256_t>(missingFinalLength)));
+#else
+  FAIL("Explicit fixed-array capability is required for this inverse nesting case");
+#endif
 }
 
 } // namespace TABI
