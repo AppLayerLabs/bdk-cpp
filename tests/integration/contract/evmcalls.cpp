@@ -657,7 +657,7 @@ namespace TNativeValueEvmCall {
       registerContractFunctions();
     }
 
-    std::tuple<Bytes4, uint256_t, Bytes4> mixed(Bytes4 prefix, uint256_t middle, Bytes4 suffix) {
+    std::tuple<Bytes4, uint256_t, Bytes4> mixed(const Bytes4& prefix, const uint256_t& middle, const Bytes4& suffix) {
       ++calls;
       seenPrefix = prefix;
       seenMiddle = middle;
@@ -930,9 +930,11 @@ TEST_CASE("Typed EVM composite returndata crosses the real packed decoder bounda
       fixture.accounts.emplace(target, std::move(account));
       MixedFixedBytesContract caller;
       Gas gas(1'000'000);
-      PackedCallMessage<decltype(&MixedFixedBytesContract::mixed), Bytes4, uint256_t, Bytes4> message(
+      const Bytes4 prefix{}, suffix{};
+      const uint256_t middle = 0;
+      PackedCallMessage<decltype(&MixedFixedBytesContract::mixed), const Bytes4&, const uint256_t&, const Bytes4&> message(
         sender, target, gas, uint256_t(0), caller, &MixedFixedBytesContract::mixed,
-        Bytes4{}, uint256_t(0), Bytes4{});
+        prefix, middle, suffix);
       ContractHost host(fixture.vm.get(), fixture.chain.testStorage(), Hash{}, fixture.context);
       if (shortWord) CHECK_THROWS(host.execute(message));
       else {
