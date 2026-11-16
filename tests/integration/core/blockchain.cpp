@@ -3330,12 +3330,14 @@ TEST_CASE("Rejected snapshot candidates leave the live State untouched [snapshot
     State& state = blockchain.state();
     stmInitChain(blockchain, options, 1, 1);
 
-    const Bytes codeHashA(32, 0x11);
-    const Bytes codeHashB(32, 0x22);
+    const Bytes codeA{0x60, 0x00, 0x00};
+    const Bytes codeB{0x60, 0x01, 0x00};
+    const Bytes codeHashA = Utils::makeBytes(Utils::sha3(codeA));
+    const Bytes codeHashB = Utils::makeBytes(Utils::sha3(codeB));
     const std::string snapshotA = path + "/candidate-a";
     const std::string snapshotB = path + "/candidate-b";
-    stlWriteGenesisSnapshot(snapshotA, codeHashA, Bytes{0x60, 0x00, 0x00}, 5, 5'000'000ULL);
-    stlWriteGenesisSnapshot(snapshotB, codeHashB, Bytes{0x60, 0x01, 0x00}, 7, 7'000'000ULL);
+    stlWriteGenesisSnapshot(snapshotA, codeHashA, codeA, 5, 5'000'000ULL);
+    stlWriteGenesisSnapshot(snapshotB, codeHashB, codeB, 7, 7'000'000ULL);
 
     state.loadSnapshot(snapshotA, true, 0, 0);
     REQUIRE(state.getHeight() == 5);
@@ -3467,9 +3469,10 @@ TEST_CASE("Rejected snapshot candidates leave the live State untouched [snapshot
     State& state = blockchain.state();
     stmInitChain(blockchain, options, 1, 1);
 
-    const Bytes acceptedHash(32, 0x33);
+    const Bytes acceptedCode{0x60, 0x04, 0x00};
+    const Bytes acceptedHash = Utils::makeBytes(Utils::sha3(acceptedCode));
     const std::string acceptedPath = path + "/accepted-candidate";
-    stlWriteGenesisSnapshot(acceptedPath, acceptedHash, Bytes{0x60, 0x04, 0x00}, 5, 5'000'000ULL);
+    stlWriteGenesisSnapshot(acceptedPath, acceptedHash, acceptedCode, 5, 5'000'000ULL);
     state.loadSnapshot(acceptedPath, true, 0, 0);
     REQUIRE(state.getHeight() == 5);
     REQUIRE(state.getTimeMicros() == 5'000'000ULL);
@@ -3518,14 +3521,15 @@ TEST_CASE("Rejected snapshot candidates leave the live State untouched [snapshot
     State& state = blockchain.state();
     stmInitChain(blockchain, options, 1, 1);
 
-    const Bytes codeHash(32, 0x55);
+    const Bytes code{0x60, 0x05, 0x00};
+    const Bytes codeHash = Utils::makeBytes(Utils::sha3(code));
     const std::string genesisPath = path + "/legacy-genesis";
     {
       DB db(genesisPath);
       // Legacy genesis snapshots may omit height_/timeMicros_ entirely.
       stlWriteMetadata(db, false, 0, 0);
       stlWriteValidatorSet(db, stmSerializedValidatorSet(10));
-      stlWriteEvmCode(db, codeHash, Bytes{0x60, 0x05, 0x00});
+      stlWriteEvmCode(db, codeHash, code);
     }
     state.loadSnapshot(genesisPath, true, 3, 3'000'000ULL);
     CHECK(state.getHeight() == 3);
@@ -3857,8 +3861,8 @@ TEST_CASE("All rejected snapshot candidates fail before block lookup [snapshot-t
   // Publish a real live candidate first: a well-formed genesis snapshot installs
   // an EVM code entry and restores the block globals. That published state is
   // what every subsequent rejected candidate must leave untouched.
-  const Bytes liveCodeHash(32, 0x66);
   const Bytes liveCode{0x60, 0x06, 0x00};
+  const Bytes liveCodeHash = Utils::makeBytes(Utils::sha3(liveCode));
   const std::string livePath = path + "/live-candidate";
   stlWriteGenesisSnapshot(livePath, liveCodeHash, liveCode, 10, 1'000'000'000ULL);
   state.loadSnapshot(livePath, true, 0, 0);
