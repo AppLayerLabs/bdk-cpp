@@ -162,11 +162,11 @@ TEST_CASE("Zero address follows ordinary no-code routing in the normal host",
         const auto control = run(sdk, vm.get(), adjacent, isStatic, input, value);
         const auto actual = run(sdk, vm.get(), zero, isStatic, input, value);
         CAPTURE(isStatic, input, value);
-        REQUIRE(control.succeeded == !input);
+        REQUIRE(control.succeeded);
         REQUIRE(control.output.empty());
         REQUIRE(control.gasLeft == 1'000'000 - 21'000);
-        REQUIRE(control.senderBalance == uint256_t(100 - (input ? 0 : value)));
-        REQUIRE(control.targetBalance == uint256_t(input ? 0 : value));
+        REQUIRE(control.senderBalance == uint256_t(100 - value));
+        REQUIRE(control.targetBalance == uint256_t(value));
         REQUIRE(control.senderNonce == 3);
         REQUIRE(control.events == 0);
         REQUIRE(actual.succeeded == control.succeeded);
@@ -196,7 +196,7 @@ TEST_CASE("Nested EVM zero calls match ordinary no-code calls",
         REQUIRE(control.succeeded);
         REQUIRE(actual.succeeded);
         REQUIRE(control.output.size() == 32);
-        REQUIRE(control.output.back() == Byte(!input));
+        REQUIRE(control.output.back() == Byte(1));
         REQUIRE(actual.output == control.output);
         REQUIRE(actual.gasLeft == control.gasLeft);
         REQUIRE(actual.senderBalance == control.senderBalance);
@@ -204,8 +204,8 @@ TEST_CASE("Nested EVM zero calls match ordinary no-code calls",
         REQUIRE(actual.callerBalance == control.callerBalance);
         REQUIRE(actual.senderNonce == control.senderNonce);
         REQUIRE(actual.events == control.events);
-        REQUIRE(actual.targetBalance == uint256_t(input ? 0 : value));
-        REQUIRE(actual.callerBalance == uint256_t(100 - (input ? 0 : value)));
+        REQUIRE(actual.targetBalance == uint256_t(value));
+        REQUIRE(actual.callerBalance == uint256_t(100 - value));
         REQUIRE(actual.senderNonce == 3);
         REQUIRE(actual.events == 0);
       }
