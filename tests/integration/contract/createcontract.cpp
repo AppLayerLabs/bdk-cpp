@@ -1795,9 +1795,11 @@ class ThrowingProbe final : public BaseContract {
 public:
   using ConstructorArguments = std::tuple<>;
   inline static unsigned attempts = 0;
+  inline static bool nonstandard = false;
   ThrowingProbe(const Address& self, const Address& creator, const uint64_t& chainId)
     : BaseContract("NativeNonceThrowingProbe", self, creator, chainId) {
     ++attempts;
+    if (nonstandard) throw uint32_t(7);
     throw DynamicException("nonce constructor failure");
   }
   static void registerContract() {
@@ -2041,6 +2043,10 @@ protected:
 TEST_CASE("Caught packed constructor failure poisons the native root and earlier creation",
           "[unit][contract][native-creation-mirror-guard][native-creation-caught-failure]") {
   using namespace TNativeCreationNonce;
+  for (const bool nonstandard : {false, true}) {
+    DYNAMIC_SECTION("nonstandard constructor exception " << nonstandard) {
+      struct ResetExceptionMode { ~ResetExceptionMode() { ThrowingProbe::nonstandard = false; } } reset;
+      ThrowingProbe::nonstandard = nonstandard;
   ManagerPretransferFrame frame(SDKTestSuite::createTestDumpPath("nativeNonceCaughtConstructor"), false);
   CatchingCreator::registerContract();
   ThrowingProbe::registerContract();
@@ -2069,4 +2075,6 @@ TEST_CASE("Caught packed constructor failure poisons the native root and earlier
   CHECK_FALSE(frame.fixture.contracts.contains(second));
   CHECK_FALSE(frame.fixture.accounts.contains(second));
   CHECK(frame.fixture.context.getEvents().empty());
+    }
+  }
 }
