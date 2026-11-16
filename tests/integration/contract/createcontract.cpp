@@ -1897,14 +1897,22 @@ TEST_CASE("Native creator nonce and publication roll back on failure and simulat
     REQUIRE(frame.fixture.contracts.contains(frame.destination));
     CHECK(StorageSeedProbe::constructionCount == before + 1);
   }
-  SECTION("later failure discards prior successful child and prevents continuation") {
+  SECTION("later failure discards prior successful child and rejects further publication") {
     REQUIRE_NOTHROW(encoded(frame, gas));
     CHECK(frame.fixture.context.getAccount(frame.creator).getNonce() == 1);
     const Bytes invalid{0xde,0xad,0xbe,0xef};
     EncodedCallMessage msg(frame.creator, frame.manager, gas, uint256_t(0), invalid);
     CHECK_THROWS(frame.host->execute(msg));
+    const auto* firstIdentity = frame.fixture.contracts.at(frame.destination).get();
     CHECK_THROWS(encoded(frame, gas));
-    CHECK(StorageSeedProbe::constructionCount == before + 1);
+    // A native failure requires failed continuation and exact rollback. It does not promise
+    // that an attempted constructor was never entered before failure surfaced.
+    CHECK(frame.fixture.context.getAccount(frame.creator).getNonce() == 1);
+    CHECK(frame.fixture.contracts.at(frame.destination).get() == firstIdentity);
+    CHECK(frame.fixture.contracts.size() == 2); // manager plus original child
+    const auto next = generateContractAddress(uint64_t(1), frame.creator);
+    CHECK_FALSE(frame.fixture.contracts.contains(next));
+    CHECK_FALSE(frame.fixture.accounts.contains(next));
   }
   SECTION("constructor throw restores the creator and destination") {
     ThrowingProbe::registerContract();

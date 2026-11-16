@@ -180,7 +180,10 @@ private:
         (e.what() ? ABI::Encoder::encodeError(e.what()) : Bytes())
       });
     }
-    // ContractManager owns the internal creator nonce for both adapters.
+    if (account.getContractType() != ContractType::NOT_A_CONTRACT) {
+      context_.createAccount(msg.from()).setNonce(account.getNonce() + 1);
+    }
+
     return contractAddress;
   }
 
