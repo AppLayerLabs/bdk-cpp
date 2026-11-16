@@ -648,6 +648,7 @@ namespace TNativeValueEvmCall {
   // Dispatch and returndata fixture for adjacent FixedBytes words. The three
   // arguments are deliberately different so a stale cursor is observable.
   struct MixedFixedBytesContract : DynamicContract {
+    unsigned calls = 0; // deliberate nonjournaled invocation spy
     Bytes4 seenPrefix{};
     uint256_t seenMiddle = 0;
     Bytes4 seenSuffix{};
@@ -657,10 +658,17 @@ namespace TNativeValueEvmCall {
     }
 
     std::tuple<Bytes4, uint256_t, Bytes4> mixed(Bytes4 prefix, uint256_t middle, Bytes4 suffix) {
+      ++calls;
       seenPrefix = prefix;
       seenMiddle = middle;
       seenSuffix = suffix;
       return std::make_tuple(prefix, middle, suffix);
+    }
+
+    static void registerContract() {
+      ContractReflectionInterface::registerContractMethods<MixedFixedBytesContract>(std::vector<std::string>{},
+        std::make_tuple("mixed", &MixedFixedBytesContract::mixed, FunctionTypes::NonPayable,
+          std::vector<std::string>{"prefix", "middle", "suffix"}));
     }
 
   protected:
@@ -866,6 +874,76 @@ TEST_CASE("Native composite returndata keeps every FixedBytes element distinct",
     "0x01ffc9a700000000000000000000000000000000000000000000000000000000");
   CHECK(std::get<0>(ABI::Decoder::decodeData<Bytes4>(single)).asBytes() ==
         Hex::toBytes("0x01ffc9a7"));
+}
+
+TEST_CASE("Short FixedBytes composite calldata is rejected before native method invocation",
+          "[integration][contract][fixedbytes-cursor-edge]") {
+  using namespace TNativeValueEvmCall;
+  Fixture fixture;
+  auto owned = std::make_unique<MixedFixedBytesContract>();
+  auto* spy = owned.get(); fixture.addNative(mixedAddress, std::move(owned));
+  const Bytes input = mixedCalldata(
+    "1122334400000000000000000000000000000000000000000000000000000000",
+    "000000000000000000000000000000000000000000000000000000000000004d",
+    "5566778800000000000000000000000000000000000000000000000000000000");
+  for (const size_t length : {4,35,36,67,68,99}) {
+    CAPTURE(length);
+    REQUIRE_FALSE(fixture.callNative(mixedAddress, uint256_t(0), Bytes(input.begin(), input.begin()+length)).succeeded);
+    CHECK(spy->calls == 0);
+    CHECK(spy->seenPrefix == Bytes4{});
+    CHECK(spy->seenMiddle == uint256_t(0));
+    CHECK(spy->seenSuffix == Bytes4{});
+  }
+  REQUIRE(fixture.callNative(mixedAddress, uint256_t(0), input).succeeded);
+  CHECK(spy->calls == 1);
+  CHECK(spy->seenPrefix == Bytes4(Bytes{0x11,0x22,0x33,0x44}));
+  CHECK(spy->seenMiddle == uint256_t(77));
+  CHECK(spy->seenSuffix == Bytes4(Bytes{0x55,0x66,0x77,0x88}));
+  // Real DynamicContract ERC165 dispatch, a current single-Bytes4 control.
+  const Bytes supports = Hex::toBytes(
+    "01ffc9a701ffc9a700000000000000000000000000000000000000000000000000000000");
+  const auto control = fixture.callNative(mixedAddress, uint256_t(0), supports);
+  REQUIRE(control.succeeded);
+  CHECK(std::get<0>(ABI::Decoder::decodeData<bool>(control.output)));
+}
+
+TEST_CASE("Typed EVM composite returndata crosses the real packed decoder boundary",
+          "[integration][contract][fixedbytes-cursor-edge]") {
+  using namespace TNativeValueEvmCall;
+  MixedFixedBytesContract::registerContract();
+  const Bytes returned = mixedReturndata(
+    "1122334400000000000000000000000000000000000000000000000000000000",
+    "000000000000000000000000000000000000000000000000000000000000004d",
+    "5566778800000000000000000000000000000000000000000000000000000000");
+  for (const bool shortWord : {false, true}) {
+    DYNAMIC_SECTION("short final word=" << shortWord) {
+      Fixture fixture;
+      const Address target = bytes::hex("0xa300000000000000000000000000000000000001");
+      const uint8_t count = shortWord ? 95 : 96;
+      Bytes runtime{0x60,count,0x60,0x0a,0x5f,0x39,0x60,count,0x5f,0xf3};
+      runtime.insert(runtime.end(), returned.begin(), returned.begin()+count);
+      auto bytes = std::make_shared<Bytes>(runtime);
+      auto account = NonNullUniquePtr<Account>(uint256_t(0), uint64_t(1));
+      account->contractType = ContractType::EVM;
+      account->code = bytes; account->codeHash = Utils::sha3(runtime);
+      fixture.evmContracts.emplace(account->codeHash, bytes);
+      fixture.accounts.emplace(target, std::move(account));
+      MixedFixedBytesContract caller;
+      Gas gas(1'000'000);
+      PackedCallMessage<decltype(&MixedFixedBytesContract::mixed), Bytes4, uint256_t, Bytes4> message(
+        sender, target, gas, uint256_t(0), caller, &MixedFixedBytesContract::mixed,
+        Bytes4{}, uint256_t(0), Bytes4{});
+      ContractHost host(fixture.vm.get(), fixture.chain.testStorage(), Hash{}, fixture.context);
+      if (shortWord) CHECK_THROWS(host.execute(message));
+      else {
+        const auto result = host.execute(message);
+        CHECK(std::get<0>(result) == Bytes4(Bytes{0x11,0x22,0x33,0x44}));
+        CHECK(std::get<1>(result) == uint256_t(77));
+        CHECK(std::get<2>(result) == Bytes4(Bytes{0x55,0x66,0x77,0x88}));
+      }
+      CHECK(caller.calls == 0); // EVM target was used; no native stand-in ran.
+    }
+  }
 }
 
 TEST_CASE("EVM CALL to native functions enforces the forwarded value", "[native-value]") {
