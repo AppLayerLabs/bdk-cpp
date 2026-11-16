@@ -2026,8 +2026,8 @@ public:
         FunctionTypes::NonPayable, std::vector<std::string>{}));
   }
   void createThenCatch() {
-    getHost()->createContract<StorageSeedProbe>(*this, uint256_t(0));
-    try { getHost()->createContract<ThrowingProbe>(*this, uint256_t(0)); }
+    getHost()->callCreateContract<StorageSeedProbe>(*this);
+    try { getHost()->callCreateContract<ThrowingProbe>(*this); }
     catch (...) { /* The runtime must still reject the entire native transaction. */ }
   }
 protected:
