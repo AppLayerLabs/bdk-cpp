@@ -1755,3 +1755,251 @@ TEST_CASE("Registered native fixed arrays construct dispatch return and emit lit
   FAIL("Registered native fixed-array fixture requires the additive ABI::FixedArray capability");
 #endif
 }
+
+namespace TNativeCreationNonce {
+using namespace TCreateExactStorageControls;
+
+// Two ordinary EVM CALLs to the native manager. Both consume the identical
+// calldata selector; a failed child explicitly reverts the outer EVM frame.
+Bytes twice(const Address& manager) {
+  Bytes code{0x36, 0x60, 0x00, 0x60, 0x00, 0x37}; // copy calldata to memory
+  std::vector<size_t> failureOffsets;
+  for (unsigned i = 0; i < 2; ++i) {
+    const Bytes args{0x60,0x00,0x60,0x00,0x36,0x60,0x00,0x60,0x00,0x73};
+    code.insert(code.end(), args.begin(), args.end());
+    code.insert(code.end(), manager.begin(), manager.end());
+    code.insert(code.end(), {0x5a,0xf1,0x15,0x60}); // GAS CALL ISZERO PUSH1
+    failureOffsets.push_back(code.size());
+    code.insert(code.end(), {0x00,0x57}); // patched label, JUMPI
+  }
+  code.push_back(0x00); // STOP
+  const auto failure = static_cast<uint8_t>(code.size());
+  code.insert(code.end(), {0x5b,0x60,0x00,0x60,0x00,0xfd});
+  for (const auto offset : failureOffsets) code[offset] = failure;
+  return code;
+}
+
+Address packed(ManagerPretransferFrame& frame, Gas& gas) {
+  BaseContract caller("NonceCaller", frame.creator, frame.creator, uint64_t(1));
+  PackedCreateMessage<StorageSeedProbe> msg(frame.creator, gas, uint256_t(0), caller);
+  return frame.host->execute(msg);
+}
+
+void encoded(ManagerPretransferFrame& frame, Gas& gas) {
+  const Bytes input = frame.creationInput();
+  EncodedCallMessage msg(frame.creator, frame.manager, gas, uint256_t(0), input);
+  frame.host->execute(msg);
+}
+
+class ThrowingProbe final : public BaseContract {
+public:
+  using ConstructorArguments = std::tuple<>;
+  inline static unsigned attempts = 0;
+  ThrowingProbe(const Address& self, const Address& creator, const uint64_t& chainId)
+    : BaseContract("NativeNonceThrowingProbe", self, creator, chainId) {
+    ++attempts;
+    throw DynamicException("nonce constructor failure");
+  }
+  static void registerContract() {
+    ContractReflectionInterface::registerContractMethods<ThrowingProbe>({});
+  }
+};
+}
+
+TEST_CASE("Internal native creation advances one nonce across encoded and packed routes",
+          "[unit][contract][native-creation-mirror-guard]") {
+  using namespace TNativeCreationNonce;
+  for (const auto type : {ContractType::CPP, ContractType::EVM}) {
+    for (const bool packedFirst : {false, true}) {
+      DYNAMIC_SECTION("creator type " << int(type) << " packed first " << packedFirst) {
+        ManagerPretransferFrame frame(SDKTestSuite::createTestDumpPath("nativeNonceRoutes"), false);
+        frame.fixture.accounts.at(frame.creator)->contractType = type;
+        frame.fixture.accounts.at(frame.creator)->nonce = 7;
+        const auto first = generateContractAddress(uint64_t(7), frame.creator);
+        const auto second = generateContractAddress(uint64_t(8), frame.creator);
+        Gas gas(3'000'000);
+        const unsigned before = StorageSeedProbe::constructionCount;
+        if (packedFirst) CHECK(packed(frame, gas) == first);
+        else REQUIRE_NOTHROW(encoded(frame, gas));
+        CHECK(frame.fixture.context.getAccount(frame.creator).getNonce() == 8);
+        REQUIRE(frame.fixture.contracts.contains(first));
+        const auto* identity = frame.fixture.contracts.at(first).get();
+        if (packedFirst) REQUIRE_NOTHROW(encoded(frame, gas));
+        else CHECK(packed(frame, gas) == second);
+        CHECK(frame.fixture.context.getAccount(frame.creator).getNonce() == 9);
+        CHECK(frame.fixture.contracts.contains(second));
+        CHECK(frame.fixture.contracts.at(first).get() == identity);
+        CHECK(StorageSeedProbe::constructionCount == before + 2);
+        frame.host.reset(); // successful root commits both creations
+        CHECK(frame.fixture.context.getAccount(frame.creator).getNonce() == 9);
+        CHECK(frame.fixture.contracts.contains(first));
+        CHECK(frame.fixture.contracts.contains(second));
+      }
+    }
+  }
+}
+
+TEST_CASE("Native internal creator overflow rejects before construction and never wraps",
+          "[unit][contract][native-creation-mirror-guard]") {
+  using namespace TNativeCreationNonce;
+  const uint64_t maximum = std::numeric_limits<uint64_t>::max();
+  for (const auto type : {ContractType::CPP, ContractType::EVM}) {
+    for (const bool usePacked : {false, true}) {
+      DYNAMIC_SECTION("creator type " << int(type) << " packed " << usePacked) {
+        ManagerPretransferFrame frame(SDKTestSuite::createTestDumpPath("nativeNonceOverflow"), false);
+        frame.fixture.accounts.at(frame.creator)->contractType = type;
+        frame.fixture.accounts.at(frame.creator)->nonce = maximum;
+        const unsigned before = StorageSeedProbe::constructionCount;
+        const Bytes accountBefore = frame.fixture.accounts.at(frame.creator)->serialize();
+        Gas gas(3'000'000);
+        if (usePacked) CHECK_THROWS(packed(frame, gas));
+        else CHECK_THROWS(encoded(frame, gas));
+        CHECK(StorageSeedProbe::constructionCount == before);
+        CHECK(frame.fixture.accounts.at(frame.creator)->serialize() == accountBefore);
+        CHECK(frame.fixture.contracts.size() == 1);
+        CHECK_FALSE(frame.fixture.accounts.contains(generateContractAddress(maximum, frame.creator)));
+        CHECK_FALSE(frame.fixture.accounts.contains(generateContractAddress(uint64_t(0), frame.creator)));
+        frame.host.reset();
+        CHECK(frame.fixture.accounts.at(frame.creator)->serialize() == accountBefore);
+      }
+    }
+  }
+  SECTION("MAX-1 succeeds once; a later native failure aborts that entire root") {
+    ManagerPretransferFrame frame(SDKTestSuite::createTestDumpPath("nativeNonceMaxMinusOne"), false);
+    frame.fixture.accounts.at(frame.creator)->contractType = ContractType::CPP;
+    frame.fixture.accounts.at(frame.creator)->nonce = maximum - 1;
+    Gas gas(3'000'000);
+    const auto destination = generateContractAddress(maximum - 1, frame.creator);
+    REQUIRE_NOTHROW(encoded(frame, gas));
+    CHECK(frame.fixture.context.getAccount(frame.creator).getNonce() == maximum);
+    REQUIRE(frame.fixture.contracts.contains(destination));
+    CHECK_THROWS(packed(frame, gas));
+    frame.host.reset();
+    CHECK(frame.fixture.context.getAccount(frame.creator).getNonce() == maximum - 1);
+    CHECK_FALSE(frame.fixture.contracts.contains(destination));
+    CHECK_FALSE(frame.fixture.accounts.contains(destination));
+    CHECK(frame.fixture.context.getEvents().empty());
+  }
+}
+
+TEST_CASE("Native creator nonce and publication roll back on failure and simulation",
+          "[unit][contract][native-creation-mirror-guard]") {
+  using namespace TNativeCreationNonce;
+  ManagerPretransferFrame frame(SDKTestSuite::createTestDumpPath("nativeNonceRollback"), false);
+  frame.fixture.accounts.at(frame.creator)->contractType = ContractType::EVM;
+  const unsigned before = StorageSeedProbe::constructionCount;
+  Gas gas(3'000'000);
+  SECTION("ordinary nonstatic simulation discards a successful native creation") {
+    const Bytes input = frame.creationInput();
+    EncodedCallMessage msg(frame.creator, frame.manager, gas, uint256_t(0), input);
+    REQUIRE_NOTHROW(frame.host->simulate(msg));
+    CHECK(frame.fixture.context.getAccount(frame.creator).getNonce() == 1);
+    REQUIRE(frame.fixture.contracts.contains(frame.destination));
+    CHECK(StorageSeedProbe::constructionCount == before + 1);
+  }
+  SECTION("later failure discards prior successful child and prevents continuation") {
+    REQUIRE_NOTHROW(encoded(frame, gas));
+    CHECK(frame.fixture.context.getAccount(frame.creator).getNonce() == 1);
+    const Bytes invalid{0xde,0xad,0xbe,0xef};
+    EncodedCallMessage msg(frame.creator, frame.manager, gas, uint256_t(0), invalid);
+    CHECK_THROWS(frame.host->execute(msg));
+    CHECK_THROWS(encoded(frame, gas));
+    CHECK(StorageSeedProbe::constructionCount == before + 1);
+  }
+  SECTION("constructor throw restores the creator and destination") {
+    ThrowingProbe::registerContract();
+    ContractFactory::addAllContractFuncs<std::tuple<ThrowingProbe>>(frame.createFuncs);
+    const std::string signature = "createNew" + Utils::getRealTypeName<ThrowingProbe>() + "Contract()";
+    const auto hash = Utils::sha3(Utils::create_view_span(signature));
+    const Bytes input(hash.begin(), hash.begin() + 4);
+    EncodedCallMessage msg(frame.creator, frame.manager, gas, uint256_t(0), input);
+    const unsigned attempts = ThrowingProbe::attempts;
+    CHECK_THROWS(frame.host->execute(msg));
+    CHECK(ThrowingProbe::attempts == attempts + 1);
+  }
+  SECTION("gas exhaustion cannot run a constructor") {
+    Gas tiny(1);
+    CHECK_THROWS(encoded(frame, tiny));
+    CHECK(StorageSeedProbe::constructionCount == before);
+  }
+  SECTION("nonzero storage collision cannot run a constructor") {
+    frame.fixture.storage.emplace(StorageKeyView(frame.destination, frame.slot), frame.word);
+    CHECK_THROWS(encoded(frame, gas));
+    CHECK(StorageSeedProbe::constructionCount == before);
+    CHECK(frame.fixture.storage.at(StorageKeyView(frame.destination, frame.slot)) == frame.word);
+  }
+  frame.host.reset();
+  CHECK(frame.fixture.context.getAccount(frame.creator).getNonce() == 0);
+  CHECK_FALSE(frame.fixture.contracts.contains(frame.destination));
+  CHECK_FALSE(frame.fixture.accounts.contains(frame.destination));
+  CHECK(frame.fixture.context.getEvents().empty());
+}
+
+TEST_CASE("Real EVM native creation preserves next addresses across snapshot restart",
+          "[integration][contract][native-creation-mirror-guard]") {
+  using namespace TNativeCreationNonce;
+  installStorageSeedProbe();
+  const auto root = SDKTestSuite::createTestDumpPath("nativeNonceReplay");
+  const Options options = SDKTestSuite::getOptionsForTest(root);
+  const PrivKey key = Hash(bytes::hex("0x0000000000000000000000000000000000000000000000000000000000000004"));
+  const Address sender = Secp256k1::toAddress(Secp256k1::toUPub(key));
+  const Bytes validator = Secp256k1::toPub(PrivKey(bytes::hex(
+    "0x0000000000000000000000000000000000000000000000000000000000000002"))).asBytes();
+  const Address manager = ProtocolContractAddresses.at("ContractManager");
+  const std::string signature = "createNew" + Utils::getRealTypeName<StorageSeedProbe>() + "Contract()";
+  const auto hash = Utils::sha3(Utils::create_view_span(signature));
+  const Bytes input(hash.begin(), hash.begin() + 4);
+  const auto apply = [&](State& state, std::optional<Address> to, const Bytes& data,
+                         uint64_t nonce, uint64_t height) {
+    TxBlock tx(to, sender, data, options.getChainID(), uint256_t(nonce), uint256_t(0),
+      uint256_t(1), uint256_t(1), uint256_t(3'000'000), key, {});
+    std::vector<std::shared_ptr<TxBlock>> txs;
+    txs.push_back(std::make_shared<TxBlock>(tx.rlpSerialize(), options.getChainID()));
+    FinalizedBlock block(Address(Comet::getCometAddressFromPubKey(validator)), Hash{}, Hash{},
+      1'700'000'000'000'000ULL + height, height, std::move(txs), Hash{}, Hash{});
+    std::vector<bool> success; std::vector<uint64_t> used;
+    std::vector<CometValidatorUpdate> updates;
+    state.processBlock(block, success, used, updates);
+    REQUIRE(success.size() == 1);
+    REQUIRE(used.size() == 1);
+    CHECK(used.front() > 0);
+    return bool(success.front());
+  };
+  Blockchain chain(options, root);
+  chain.state().initChain(9, 1'700'000'000ULL, {{validator, 10}});
+  chain.state().setBalance(sender, uint256_t(1'000'000'000'000'000'000ULL));
+  REQUIRE(apply(chain.state(), manager, input, 0, 10)); // State owns EOA increment
+  CHECK(chain.state().getNativeNonce(sender) == 1);
+  const Address native = generateContractAddress(uint64_t(0), sender);
+  const auto deployedNative = chain.state().getCppContracts();
+  CHECK(std::any_of(deployedNative.begin(), deployedNative.end(), [&](const auto& c) { return c.second == native; }));
+  const Bytes runtime = twice(manager);
+  REQUIRE(runtime.size() < 256);
+  Bytes init{0x60,static_cast<uint8_t>(runtime.size()),0x60,0x0c,0x60,0x00,0x39,
+             0x60,static_cast<uint8_t>(runtime.size()),0x60,0x00,0xf3};
+  init.insert(init.end(), runtime.begin(), runtime.end());
+  REQUIRE(apply(chain.state(), std::nullopt, init, 1, 11));
+  const Address evm = generateContractAddress(uint64_t(1), sender);
+  CHECK(chain.state().getNativeNonce(evm) == 1);
+  REQUIRE(apply(chain.state(), evm, input, 2, 12));
+  CHECK(chain.state().getNativeNonce(sender) == 3);
+  CHECK(chain.state().getNativeNonce(evm) == 3);
+  const std::string snapshot = root + "/snapshot";
+  chain.state().saveSnapshot(snapshot);
+  REQUIRE(apply(chain.state(), evm, input, 3, 13));
+  const auto uninterrupted = chain.state().getCppContracts();
+  for (uint64_t nonce = 1; nonce <= 4; ++nonce) {
+    const Address expected = generateContractAddress(nonce, evm);
+    CHECK(std::any_of(uninterrupted.begin(), uninterrupted.end(), [&](const auto& c) { return c.second == expected; }));
+  }
+  const auto replayRoot = SDKTestSuite::createTestDumpPath("nativeNonceReplayRestored");
+  Blockchain restored(SDKTestSuite::getOptionsForTest(replayRoot), replayRoot);
+  restored.state().loadSnapshot(snapshot, false);
+  CHECK(restored.state().getNativeNonce(evm) == 3);
+  REQUIRE(apply(restored.state(), evm, input, 3, 13));
+  CHECK(restored.state().getNativeNonce(sender) == 4);
+  CHECK(restored.state().getNativeNonce(evm) == 5);
+  CHECK(chain.state().getNativeNonce(evm) == 5);
+  CHECK(restored.state().getCppContracts() == uninterrupted);
+  CHECK(restored.state().getEvmContracts() == chain.state().getEvmContracts());
+}
