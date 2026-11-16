@@ -42,7 +42,7 @@ TEST_CASE("Fixed-price inbound credits retain room for unused fee reservation",
         return std::pair{bool(success.front()),used.front()};
       };
       // Send SELFBALANCE to ORIGIN using a real EVM CALL; POP its status.
-      const Bytes init=bytes::hex("600a600a5f39600a5ff35f5f5f5f47325af15000");
+      const Bytes init=Hex::toBytes("600a600a5f39600a5ff35f5f5f5f47325af15000");
       REQUIRE(apply(std::nullopt,init,0,1'000'000).first);
       const Address payer=generateContractAddress(uint64_t(0),sender);
       const uint256_t before=std::numeric_limits<uint256_t>::max()-1-(nearLimit?uint256_t(0):reservation);
