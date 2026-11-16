@@ -2,6 +2,16 @@ set(TESTS_HEADERS "")
 set(TESTS_SOURCES "")
 
 if(BUILD_TESTS)
+  # Instrumented ABI/host test translation units can each use several GiB.
+  # Share one bounded compile pool with the parent targets so a high --parallel
+  # setting remains within the same memory budget, including cold builds.
+  if(CMAKE_GENERATOR MATCHES "^Ninja" AND CMAKE_CXX_FLAGS MATCHES "-fsanitize")
+    set_property(GLOBAL APPEND PROPERTY JOB_POOLS bdk_sanitizer_compile=2)
+    set(CMAKE_JOB_POOL_COMPILE bdk_sanitizer_compile)
+    set(CMAKE_JOB_POOL_COMPILE bdk_sanitizer_compile PARENT_SCOPE)
+    message(STATUS "Sanitizer compile pool: 2 jobs")
+  endif()
+
   list(APPEND TESTS_HEADERS
     ${CMAKE_SOURCE_DIR}/tests/sdktestsuite.hpp
   )
