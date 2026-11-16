@@ -1,4 +1,6 @@
 #include "libs/catch2/catch_amalgamated.hpp"
+#include "bytes/hex.h"
+#include "contract/common.h"
 #include "core/blockchain.h"
 #include "core/comet.h"
 #include "utils/db.h"
