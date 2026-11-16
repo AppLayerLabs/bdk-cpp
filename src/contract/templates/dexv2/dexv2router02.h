@@ -67,9 +67,9 @@ class DEXV2Router02 : public DynamicContract {
 
     /**
      * As there is no equivalent to the Solidity Modifier in C++ we have to implement the modifier logic somehow.
-     * The ensure modifier only checks if a timestamp is higher than current block timestamp.
+     * The ensure modifier compares epoch microseconds and accepts equality.
      * ensure() doesn't have to execute the anything after the function call, so we can make it a bool function.
-     * @param deadline The timestamp to check against, in seconds.
+     * @param deadline The deadline in epoch microseconds; equality is accepted.
      * @return `true` if deadline has not expired yet.
      * @throw DynamicException if deadline has expired.
      */
@@ -152,7 +152,7 @@ class DEXV2Router02 : public DynamicContract {
      * @param amountAMin The minimum amount of tokenA to add to the pool.
      * @param amountBMin The minimum amount of tokenB to add to the pool.
      * @param to The address that receives the liquidity tokens.
-     * @param deadline The timestamp to check against, in seconds.
+     * @param deadline The deadline in epoch microseconds; equality is accepted.
      * @returns amountA The amount of tokenA that was added to the pool.
      * @returns amountB The amount of tokenB that was added to the pool.
      * @returns liquidity The amount of liquidity tokens minted.
@@ -176,7 +176,7 @@ class DEXV2Router02 : public DynamicContract {
      * @param amountTokenMin The minimum amount of token to add to the pool.
      * @param amountNativeMin The minimum amount of native to add to the pool.
      * @param to The address that receives the liquidity tokens.
-     * @param deadline The timestamp to check against, in seconds.
+     * @param deadline The deadline in epoch microseconds; equality is accepted.
      * @returns amountToken The amount of tokenA that was added to the pool.
      * @returns amountNative The amount of native tokens that was added to the pool.
      * @returns liquidity The amount of liquidity tokens minted.
@@ -199,7 +199,7 @@ class DEXV2Router02 : public DynamicContract {
      * @param amountAMin The minimum amount of tokenA to remove from the pool.
      * @param amountBMin The minimum amount of tokenB to remove from the pool.
      * @param to The address that receives the tokens.
-     * @param deadline The timestamp to check against, in seconds.
+     * @param deadline The deadline in epoch microseconds; equality is accepted.
      * @returns amountA The amount of tokenA that was removed from the pool.
      * @returns amountB The amount of tokenB that was removed from the pool.
      */
@@ -221,7 +221,7 @@ class DEXV2Router02 : public DynamicContract {
      * @param amountTokenMin The minimum amount of token to remove from the pool.
      * @param amountNativeMin The minimum amount of native to remove from the pool.
      * @param to The address that receives the tokens.
-     * @param deadline The timestamp to check against, in seconds.
+     * @param deadline The deadline in epoch microseconds; equality is accepted.
      * @returns amountToken The amount of token that was removed from the pool.
      * @returns amountNative The amount of native tokens that was removed from the pool.
      */
@@ -241,7 +241,7 @@ class DEXV2Router02 : public DynamicContract {
      * @param amountOutMin The minimum amount of token to receive.
      * @param path The path of the tokens to swap.
      * @param to The address that receives the tokens.
-     * @param deadline The timestamp to check against, in seconds.
+     * @param deadline The deadline in epoch microseconds; equality is accepted.
      * @returns amounts The amount of tokens that was swapped.
      */
     std::vector<uint256_t> swapExactTokensForTokens(
@@ -259,7 +259,7 @@ class DEXV2Router02 : public DynamicContract {
      * @param amountInMax The maximum amount of token to swap.
      * @param path The path of the tokens to swap.
      * @param to The address that receives the tokens.
-     * @param deadline The timestamp to check against, in seconds.
+     * @param deadline The deadline in epoch microseconds; equality is accepted.
      * @returns amounts The amount of tokens that was swapped.
      */
     std::vector<uint256_t> swapTokensForExactTokens(
@@ -276,7 +276,7 @@ class DEXV2Router02 : public DynamicContract {
      * @param amountOutMin The minimum amount of token to receive.
      * @param path The path of the tokens to swap.
      * @param to The address that receives the tokens.
-     * @param deadline The timestamp to check against, in seconds.
+     * @param deadline The deadline in epoch microseconds; equality is accepted.
      * @returns amounts The amount of tokens that was swapped.
      */
     std::vector<uint256_t> swapExactNativeForTokens(
@@ -293,7 +293,7 @@ class DEXV2Router02 : public DynamicContract {
      * @param amountInMax The maximum amount of token to swap.
      * @param path The path of the tokens to swap.
      * @param to The address that receives the tokens.
-     * @param deadline The timestamp to check against, in seconds.
+     * @param deadline The deadline in epoch microseconds; equality is accepted.
      * @returns amounts The amount of tokens that was swapped.
      */
     std::vector<uint256_t> swapTokensForExactNative(
@@ -311,7 +311,7 @@ class DEXV2Router02 : public DynamicContract {
      * @param amountOutMin The minimum amount of native to receive.
      * @param path The path of the tokens to swap.
      * @param to The address that receives the tokens.
-     * @param deadline The timestamp to check against, in seconds.
+     * @param deadline The deadline in epoch microseconds; equality is accepted.
      * @returns amounts The amount of tokens that was swapped.
      */
     std::vector<uint256_t> swapExactTokensForNative(
@@ -329,7 +329,7 @@ class DEXV2Router02 : public DynamicContract {
      * @param amountInMax The maximum amount of native to swap.
      * @param path The path of the tokens to swap.
      * @param to The address that receives the tokens.
-     * @param deadline The timestamp to check against, in seconds.
+     * @param deadline The deadline in epoch microseconds; equality is accepted.
      * @returns amounts The amount of tokens that was swapped.
      */
     std::vector<uint256_t> swapNativeForExactTokens(
