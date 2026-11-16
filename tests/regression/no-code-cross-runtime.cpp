@@ -12,6 +12,8 @@
 #include "utils/tx.h"
 #include "../sdktestsuite.hpp"
 #include <algorithm>
+#include <fstream>
+#include <iterator>
 #include <memory>
 #include <optional>
 #include <tuple>
@@ -74,6 +76,13 @@ bool equalRows(const std::vector<DBEntry>& a,const std::vector<DBEntry>& b) {
 }
 bool equalSnapshots(const std::string& a,const std::string& b) {
   return equalRows(DB(a).getBatch(Bytes{}),DB(b).getBatch(Bytes{}));
+}
+Bytes durableEvents(const std::string& root) {
+  // EventsDB is SQLite, while Storage's general-purpose rows use RocksDB.
+  // Read the complete SQLite image only after its owning chain has closed it.
+  std::ifstream stream(root+"/newEventsDb/events.db3",std::ios::binary);
+  REQUIRE(stream.is_open());
+  return Bytes(std::istreambuf_iterator<char>(stream),std::istreambuf_iterator<char>());
 }
 void install() {
   NoCodePoisonProbe::registerContract();
@@ -216,7 +225,7 @@ TEST_CASE("No-code RPC simulations leave complete canonical and durable index ro
       const auto evmContracts=env.chain->state().getEvmContracts();
       env.chain.reset();
       const auto blockRows=DB(env.root+"/blocksDb/",DB::OpenMode::ReadOnly).getBatch(Bytes{});
-      const auto eventRows=DB(env.root+"/newEventsDb/",DB::OpenMode::ReadOnly).getBatch(Bytes{});
+      const auto eventImage=durableEvents(env.root);
       env.open();env.chain->state().loadSnapshot(before,false);
       const auto input=selector("caught");Gas estimated(1'000'000);
       const EncodedCallMessage message(env.sender,caller,estimated,uint256_t(0),input);
@@ -236,7 +245,7 @@ TEST_CASE("No-code RPC simulations leave complete canonical and durable index ro
       CHECK(env.chain->storage().events().getEvents({.fromBlock=0,.toBlock=1000},1000).empty());
       env.chain.reset();
       CHECK(equalRows(blockRows,DB(env.root+"/blocksDb/",DB::OpenMode::ReadOnly).getBatch(Bytes{})));
-      CHECK(equalRows(eventRows,DB(env.root+"/newEventsDb/",DB::OpenMode::ReadOnly).getBatch(Bytes{})));
+      CHECK(durableEvents(env.root)==eventImage);
     }
   }
 }
