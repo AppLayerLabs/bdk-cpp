@@ -47,7 +47,7 @@ const std::array<std::string,10> signatures{{
 template<class... Args> Bytes input(const std::string& name,const Args&... args) {
   const auto functor=ABI::FunctorEncoder::encode<Args...>(name);
   Bytes data=Utils::makeBytes(UintConv::uint32ToBytes(functor.value));
-  Utils::appendBytes(data,ABI::Encoder::encodeData(args...));
+  if constexpr(sizeof...(Args)>0) Utils::appendBytes(data,ABI::Encoder::encodeData(args...));
   return data;
 }
 bool equalSnapshots(const std::string& a,const std::string& b) {
