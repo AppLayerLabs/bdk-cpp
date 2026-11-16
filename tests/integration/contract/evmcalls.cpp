@@ -4,6 +4,8 @@
 #include "../../src/contract/templates/mintableerc20.h" // mintableerc20.h
 #include "../../sdktestsuite.hpp"
 #include "contract/templates/simplecontract.h"
+#include "contract/templates/snailtracer.h"
+#include "contract/templates/snailtraceroptimized.h"
 #include "contract/variables/safeuint.h"
 #include "contract/variables/safevector.h"
 #include "core/blockchain.h"
@@ -678,6 +680,31 @@ namespace TNativeValueEvmCall {
     }
   };
 
+  struct SignedRangeProbe : DynamicContract {
+    SafeUint256_t counter_{this};
+    unsigned entered = 0;
+    SignedRangeProbe() : DynamicContract("SignedRangeProbe",mixedAddress,sender,1) {
+      counter_.commit(); counter_.enableRegister(); registerContractFunctions();
+    }
+    uint256_t counter() const { return counter_.get(); }
+    int136_t badReturn() {
+      ++entered; counter_ += 1;
+      emitEvent("BeforeSignedFailure",std::make_tuple(EventParam<uint256_t,false>(uint256_t(1))));
+      return int136_t(1)<<135;
+    }
+    void badEvent() {
+      ++entered; counter_ += 1;
+      emitEvent("BeforeSignedFailure",std::make_tuple(EventParam<uint256_t,false>(uint256_t(1))));
+      emitEvent("SignedFailure",std::make_tuple(EventParam<int136_t,false>(int136_t(1)<<135)));
+    }
+  protected:
+    void registerContractFunctions() override {
+      registerMemberFunctions(
+        std::make_tuple("badReturn",&SignedRangeProbe::badReturn,FunctionTypes::NonPayable,this),
+        std::make_tuple("badEvent",&SignedRangeProbe::badEvent,FunctionTypes::NonPayable,this));
+    }
+  };
+
   struct TempRoot {
     std::filesystem::path path = std::filesystem::temp_directory_path() /
       ("bdk-native-value-evm-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
@@ -799,6 +826,21 @@ namespace TNativeValueEvmCall {
 
     uint256_t balance(const Address& address) const { return accounts.at(address)->balance; }
   };
+
+  void addSignedForwarder(Fixture& fixture, const Address& caller, const Address& target) {
+    // Earlier SSTORE/LOG0 must roll back even when the EVM ignores CALL failure.
+    // Forward all literal input, returning the first96 native result bytes.
+    Bytes runtime{0x60,1,0x5f,0x55,0x5f,0x5f,0xa0,0x36,0x5f,0x5f,0x37,
+                  0x60,0x60,0x5f,0x36,0x5f,0x5f,0x73};
+    runtime.insert(runtime.end(),target.begin(),target.end());
+    runtime.insert(runtime.end(),{0x5a,0xf1,0x50,0x60,0x60,0x5f,0xf3});
+    auto code = std::make_shared<Bytes>(runtime);
+    auto account = NonNullUniquePtr<Account>(uint256_t(0),uint64_t(1));
+    account->contractType = ContractType::EVM;
+    account->code = code; account->codeHash = Utils::sha3(runtime);
+    fixture.evmContracts.emplace(account->codeHash,code);
+    fixture.accounts.emplace(caller,std::move(account));
+  }
 
   // The dispatcher keys the selector on the full signature, so the argument
   // types are part of it. Argument and returndata words are hand-assembled.
@@ -1044,6 +1086,86 @@ TEST_CASE("Typed EVM FixedBytes results enforce padding without rejecting traili
         CHECK(std::get<2>(result) == Bytes4(Bytes{0x55,0x66,0x77,0x88}));
       }
       CHECK(caller.calls == 0);
+    }
+  }
+}
+
+TEST_CASE("Real Snail subtraction returns canonical signed words and rejects schema overflow",
+          "[integration][signed-abi-host-range]") {
+  using namespace TNativeValueEvmCall;
+  for (const bool optimized : {false,true}) {
+    for (const bool throughEvm : {false,true}) {
+      for (const bool overflow : {false,true}) {
+        DYNAMIC_SECTION("optimized=" << optimized << ", EVM=" << throughEvm << ", overflow=" << overflow) {
+          Fixture fixture;
+          if (optimized) fixture.addNative(mixedAddress,
+            std::make_unique<SnailTracerOptimized>(int136_t(2),int136_t(2),mixedAddress,sender,uint64_t(1)));
+          else fixture.addNative(mixedAddress,
+            std::make_unique<SnailTracer>(int256_t(2),int256_t(2),mixedAddress,sender,uint64_t(1)));
+          using Vec256 = std::tuple<int256_t,int256_t,int256_t>;
+          using Vec136 = std::tuple<int136_t,int136_t,int136_t>;
+          const auto selector = optimized
+            ? ABI::FunctorEncoder::encode<Vec136,Vec136>("sub")
+            : ABI::FunctorEncoder::encode<Vec256,Vec256>("sub");
+          const auto selectorBytes = UintConv::uint32ToBytes(selector.value);
+          Bytes input(selectorBytes.begin(),selectorBytes.end());
+          for (const uint8_t value : {1,2,3,2,4,6}) {
+            input.insert(input.end(),31,0); input.push_back(value);
+          }
+          if (overflow) {
+            // Both arguments satisfy intM; max - min exceeds only the result
+            // schema, while fitting the custom C++ magnitude representation.
+            const size_t width = optimized ? 17 : 32;
+            Bytes maximum(32,0), minimum(32,0xff);
+            std::fill(maximum.end()-width,maximum.end(),0xff);
+            maximum[32-width] = 0x7f;
+            std::fill(minimum.end()-width,minimum.end(),0);
+            minimum[32-width] = 0x80;
+            std::copy(maximum.begin(),maximum.end(),input.begin()+4);
+            std::copy(minimum.begin(),minimum.end(),input.begin()+4+96);
+          }
+          const Address caller = bytes::hex("0xa300000000000000000000000000000000000004");
+          if (throughEvm) addSignedForwarder(fixture,caller,mixedAddress);
+          const auto balance = fixture.balance(sender);
+          const auto result = fixture.callNative(throughEvm ? caller : mixedAddress,uint256_t(0),input);
+          CHECK(fixture.balance(sender) == balance);
+          if (overflow) {
+            CHECK_FALSE(result.succeeded);
+            CHECK(fixture.slots.empty());
+            CHECK(fixture.context.getEvents().empty());
+            CHECK(fixture.chain.testStorage().events().getEvents(
+              {.fromBlock=1,.toBlock=1},100).empty());
+          } else {
+            REQUIRE(result.succeeded);
+            Bytes expected(96,0xff); expected[63] = 0xfe; expected[95] = 0xfd;
+            CHECK(result.output == expected); // literal96-byte(-1,-2,-3)
+            if (throughEvm) CHECK(fixture.slots.contains(StorageKey{caller,Hash{}}));
+          }
+        }
+      }
+    }
+  }
+}
+
+TEST_CASE("Signed return and event range failures undo enrolled native and outer EVM effects",
+          "[integration][signed-abi-host-range]") {
+  using namespace TNativeValueEvmCall;
+  for (const char* method : {"badReturn","badEvent"}) {
+    DYNAMIC_SECTION(method) {
+      Fixture fixture;
+      auto owned = std::make_unique<SignedRangeProbe>();
+      auto* spy = owned.get(); fixture.addNative(mixedAddress,std::move(owned));
+      const Address caller = bytes::hex("0xa300000000000000000000000000000000000005");
+      addSignedForwarder(fixture,caller,mixedAddress);
+      const auto encoded = UintConv::uint32ToBytes(ABI::FunctorEncoder::encode<>(method).value);
+      const Bytes input(encoded.begin(),encoded.end());
+      CHECK_FALSE(fixture.callNative(caller,uint256_t(0),input).succeeded);
+      CHECK(spy->entered == 1); // guard is reached after actual body work
+      CHECK(spy->counter() == 0);
+      CHECK(fixture.slots.empty());
+      CHECK(fixture.context.getEvents().empty());
+      CHECK(fixture.chain.testStorage().events().getEvents(
+        {.fromBlock=1,.toBlock=1},100).empty());
     }
   }
 }

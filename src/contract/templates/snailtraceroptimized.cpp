@@ -10,6 +10,29 @@ See the LICENSE.txt file in the project root for more information.
 #include "../../utils/intconv.h"
 #include "../../utils/strconv.h"
 
+namespace {
+// Scene storage predates public ABI intM range guards. Keep its existing
+// 32-byte word layout and wider C++ magnitude domain locally. This does not
+// change the raw dimension helpers or recover historically lost sign bits.
+template<typename T> auto sceneStorageValue(const T& value) {
+  if constexpr (std::is_same_v<T,int256_t> || std::is_same_v<T,int136_t>) {
+    return Bytes32(IntConv::int256ToBytes(int256_t(value)));
+  } else if constexpr (ABI::isTuple<T>::value) {
+    return std::apply([](const auto&... items) {
+      return std::make_tuple(sceneStorageValue(items)...);
+    },value);
+  } else if constexpr (ABI::isVectorV<T>) {
+    using Item = decltype(sceneStorageValue(std::declval<const typename T::value_type&>()));
+    std::vector<Item> result;
+    result.reserve(value.size());
+    for (const auto& item : value) result.push_back(sceneStorageValue(item));
+    return result;
+  } else {
+    return value;
+  }
+}
+}
+
 SnailTracerOptimized::SnailTracerOptimized(
   int136_t w, int136_t h, const Address& address, const Address& creator, const uint64_t& chainId
 ) : DynamicContract("SnailTracerOptimized", address, creator, chainId), width_(w), height_(h) {
@@ -546,11 +569,11 @@ DBBatch SnailTracerOptimized::dump() const {
 
   dbBatch.push_back(StrConv::stringToBytes("width_"), IntConv::int136ToBytes(width_.get()), this->getDBPrefix());
   dbBatch.push_back(StrConv::stringToBytes("height_"), IntConv::int136ToBytes(height_.get()), this->getDBPrefix());
-  dbBatch.push_back(StrConv::stringToBytes("camera_"), ABI::Encoder::encodeData<Ray>(camera_.raw()), this->getDBPrefix());
-  dbBatch.push_back(StrConv::stringToBytes("deltaX_"), ABI::Encoder::encodeData<Vector>(deltaX_.raw()), this->getDBPrefix());
-  dbBatch.push_back(StrConv::stringToBytes("deltaY_"), ABI::Encoder::encodeData<Vector>(deltaY_.raw()), this->getDBPrefix());
-  dbBatch.push_back(StrConv::stringToBytes("spheres_"), ABI::Encoder::encodeData<std::vector<Sphere>>(spheres_.get()), this->getDBPrefix());
-  dbBatch.push_back(StrConv::stringToBytes("triangles_"), ABI::Encoder::encodeData<std::vector<Triangle>>(triangles_.get()), this->getDBPrefix());
+  dbBatch.push_back(StrConv::stringToBytes("camera_"), ABI::Encoder::encodeData(sceneStorageValue(camera_.raw())), this->getDBPrefix());
+  dbBatch.push_back(StrConv::stringToBytes("deltaX_"), ABI::Encoder::encodeData(sceneStorageValue(deltaX_.raw())), this->getDBPrefix());
+  dbBatch.push_back(StrConv::stringToBytes("deltaY_"), ABI::Encoder::encodeData(sceneStorageValue(deltaY_.raw())), this->getDBPrefix());
+  dbBatch.push_back(StrConv::stringToBytes("spheres_"), ABI::Encoder::encodeData(sceneStorageValue(spheres_.get())), this->getDBPrefix());
+  dbBatch.push_back(StrConv::stringToBytes("triangles_"), ABI::Encoder::encodeData(sceneStorageValue(triangles_.get())), this->getDBPrefix());
 
   return dbBatch;
 }

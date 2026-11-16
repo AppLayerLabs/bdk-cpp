@@ -673,6 +673,19 @@ namespace ABI {
      */
     Bytes encodeInt(const int256_t& num);
 
+    // The fixed Boost aliases have M magnitude bits plus a sign; native
+    // signed integers have M-1 value bits. Both advertise the ABI intM domain.
+    template<typename T> void requireIntRange(const T& num) {
+      constexpr unsigned width = std::numeric_limits<T>::digits +
+        (std::is_integral_v<T> ? 1 : 0);
+      static_assert(width >= 8 && width <= 256 && width % 8 == 0);
+      const int256_t limit = int256_t(1) << (width-1);
+      const int256_t value(num);
+      if (value < -limit || value >= limit) {
+        throw std::out_of_range("ABI: signed value outside declared int range");
+      }
+    }
+
     ///@cond
     // General template for encoding type to bytes
     template<typename T, typename Enable = void>
@@ -748,6 +761,7 @@ namespace ABI {
       std::is_same_v<T, int248_t> || std::is_same_v<T, int256_t>
     struct TypeEncoder<T> {
       static Bytes encode(const T& i) {
+        requireIntRange(i);
         return encodeInt(i);
       }
     };
@@ -1032,6 +1046,7 @@ namespace ABI {
       std::is_same_v<T, int248_t> || std::is_same_v<T, int256_t>
     struct TypeEncoder<T> {
       static Bytes encode(const T& i) {
+        ABI::Encoder::requireIntRange(i);
         return ABI::Encoder::encodeInt(i);
       }
     };

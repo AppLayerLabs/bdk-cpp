@@ -17,16 +17,20 @@ Bytes ABI::Encoder::encodeUint(const uint256_t& num) {
 }
 
 Bytes ABI::Encoder::encodeInt(const int256_t& num) {
-  Bytes ret(32, num < 0 ? 0xff : 0x00);
-  int256_t valueToEncode = num;
+  requireIntRange(num);
+  Bytes ret(32, 0);
+  // Work in the numeric domain, independent of Boost's object/limb layout.
+  // Range validation also makes the magnitude and the final carry fit uint256.
+  const uint256_t magnitude = num < 0
+    ? uint256_t(-(num + 1)) + 1 : uint256_t(num);
+  Bytes exported;
+  boost::multiprecision::export_bits(magnitude, std::back_inserter(exported), 8);
+  std::copy(exported.rbegin(), exported.rend(), ret.rbegin());
   if (num < 0) {
-    valueToEncode = -num;
-    for (int i = 0; i < 32; i++) ret[31 - i] = ~((unsigned char*)&valueToEncode)[i];
-    for (int i = 31; i >= 0; i--) { if (ret[i] != 0xff) { ret[i]++; break; } else ret[i] = 0x00; }
-  } else {
-    Bytes tempBytes;
-    boost::multiprecision::export_bits(valueToEncode, std::back_inserter(tempBytes), 8);
-    std::copy(tempBytes.rbegin(), tempBytes.rend(), ret.rbegin());
+    for (auto& byte : ret) byte = uint8_t(~byte);
+    for (size_t i = ret.size(); i > 0; --i) {
+      if (++ret[i-1] != 0) break;
+    }
   }
   return ret;
 }
