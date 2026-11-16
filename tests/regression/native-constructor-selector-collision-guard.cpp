@@ -1,5 +1,7 @@
 #include "libs/catch2/catch_amalgamated.hpp"
 #include "contract/contractfactory.h"
+#include "contract/templates/erc20wrapper.h"
+#include "contract/templates/nativewrapper.h"
 #include "core/blockchain.h"
 #include "core/comet.h"
 #include "utils/ecdsa.h"
