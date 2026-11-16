@@ -24,7 +24,7 @@ Hash oracle(uint64_t height) {
   return Utils::sha3(StrConv::stringToBytes("comet-block-id-fixture/" + std::to_string(height)));
 }
 Bytes input(uint64_t number, const Hash& expected) {
-  Bytes data = UintConv::uint256ToBytes(uint256_t(number));
+  Bytes data = Utils::makeBytes(UintConv::uint256ToBytes(uint256_t(number)));
   Utils::appendBytes(data, expected);
   return data;
 }
