@@ -1407,17 +1407,21 @@ json Blockchain::getBlockJson(const FinalizedBlock* block, bool includeTransacti
   // The block gas-used value is the checked sum of the accounted execution gas of every
   // transaction actually included in this block. The per-transaction value is the same
   // gasUsed reported through ABCI tx results and stored in TxAdditionalData; it is never a
-  // hardcoded sentinel and, for an admitted block, can never exceed the activation-bound
-  // gas limit published above. The accumulation is saturating so even corrupt or foreign
-  // block data keeps the gasUsed <= gasLimit invariant of this RPC surface.
+  // hardcoded sentinel and, for an admitted block, can never exceed the same budget
+  // used by proposal admission and the EVMC execution context. Missing or impossible
+  // accounting must fail the request: skipping or clamping would publish a false sum.
   const uint64_t blockGasBudget = static_cast<uint64_t>(COMETBFT_BLOCK_PARAM_MAX_GAS);
   uint64_t blockGasUsed = 0;
   for (const auto& tx : block->getTxs()) {
     const std::optional<TxAdditionalData> txAddData = storage_.getTxAdditionalData(tx->hash());
-    if (!txAddData) continue;
+    if (!txAddData) {
+      throw DynamicException("Block transaction gas accounting is missing");
+    }
+    if (uint256_t(txAddData->gasUsed) > tx->getGasLimit()) {
+      throw DynamicException("Block transaction gas accounting exceeds its gas limit");
+    }
     if (txAddData->gasUsed > blockGasBudget - blockGasUsed) {
-      blockGasUsed = blockGasBudget;
-      break;
+      throw DynamicException("Block gas accounting exceeds the block budget");
     }
     blockGasUsed += txAddData->gasUsed;
   }
