@@ -126,11 +126,10 @@ void requireCallbackLog(
   const Address& expectedFrom, uint64_t expectedTokenId, const Bytes& expectedData
 ) {
   const Bytes& data = event.getData();
-  // ABI::Encoder::TypeEncoder<Bytes> emits the 32-byte length word followed by
-  // at least one 32-byte padded data word, so an empty payload still occupies
-  // 32 bytes of padding after the length word.
-  const std::size_t padded =
-    std::max<std::size_t>(32, ((expectedData.size() + 31) / 32) * 32);
+  // Ordinary bytes uses canonical minimal padding: empty callback data has
+  // only its length word. Legacy std::array element padding is a separate
+  // compatibility path and does not apply to this callback argument.
+  const std::size_t padded = ((expectedData.size() + 31) / 32) * 32;
   REQUIRE(data.size() == 32 + 4 + 128 + 32 + padded);
 
   // CALLER word is left-padded to 32 bytes; the token contract is the caller.
