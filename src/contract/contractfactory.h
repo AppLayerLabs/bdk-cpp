@@ -31,6 +31,20 @@ See the LICENSE.txt file in the project root for more information.
  *     > createContractFuncs_;
  */
 namespace ContractFactory {
+    // Keep diagnostic provenance inside the existing std::function value. The
+    // public callback map and every constructor's wire identity stay the same.
+    struct RegisteredCreationCallback {
+      std::string signature;
+      std::function<void(const evmc_message&, const Address&,
+        boost::unordered_flat_map<Address, std::unique_ptr<BaseContract>, SafeHash, SafeCompare>&,
+        const uint64_t&, ContractHost*)> callback;
+
+      void operator()(const evmc_message& message, const Address& address,
+        boost::unordered_flat_map<Address, std::unique_ptr<BaseContract>, SafeHash, SafeCompare>& contracts,
+        const uint64_t& chainId, ContractHost* host) const {
+        callback(message, address, contracts, chainId, host);
+      }
+    };
     /**
      * Helper function to create a new contract from a given call info.
      * @tparam TContract The contract type to create.
@@ -164,7 +178,16 @@ namespace ContractFactory {
       auto hash = Utils::sha3(Utils::create_view_span(createSignature));
       Functor functor;
       functor.value = UintConv::bytesToUint32(hash.view(0,4));
-      createContractFuncs[functor] = createFunc;
+      const auto existing = createContractFuncs.find(functor);
+      if (existing != createContractFuncs.end()) {
+        const auto* previous = existing->second.target<RegisteredCreationCallback>();
+        const std::string priorSignature = previous ? previous->signature : "<unidentified pre-registered callback>";
+        throw DynamicException("Constructor selector collision " + functor.hex().get() +
+          " between " + priorSignature + " and " + createSignature);
+      }
+      // Build the complete value before publication. A throwing callback copy
+      // must not leave the empty entry that operator[] would have installed.
+      createContractFuncs.emplace(functor, RegisteredCreationCallback{createSignature, createFunc});
     }
 
     /**
