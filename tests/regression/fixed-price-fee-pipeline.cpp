@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <limits>
 #include <memory>
+#include <shared_mutex>
 
 namespace TFixedFee {
 // Literal consensus price from genesis. Do not obtain
@@ -19,6 +20,13 @@ const uint256_t P = 2'500'000'000ULL;
 const Address recipient = bytes::hex("0xa700000000000000000000000000000000000001");
 struct Chain : Blockchain {
   using Blockchain::Blockchain;
+  size_t pending() {
+    std::shared_lock lock(mempoolMutex_);
+    return mempool_.size();
+  }
+  bool cachedBlock(uint64_t height) { return fbCache_.getByHeight(height)!=nullptr; }
+  bool cachedBlock(const Hash& hash) { return fbCache_.getByHash(hash)!=nullptr; }
+  bool cachedTx(const Hash& hash) const { return txCache_.get(hash).has_value(); }
   void cache(const std::shared_ptr<const FinalizedBlock>& block) {
     fbCache_.insert(block);
     blockHeightToHashCache_.put(block->getNHeight(), block->getHash());
@@ -156,6 +164,91 @@ TEST_CASE("Fixed-price finalization rejects fee-invalid bodies before changing s
   env.chain.state().saveSnapshot(after);
   CHECK(equalSnapshots(before,after));
   CHECK_FALSE(env.chain.storage().getTxAdditionalData(invalid.hash()).has_value());
+}
+
+TEST_CASE("Fee-invalid finalized ingress retains publication caches and admitted prefix",
+          "[regression][fixed-price-fee-ingress]") {
+  using namespace TFixedFee;
+  for (const bool overflow:{false,true}) {
+    DYNAMIC_SECTION("overflow instead of low cap="<<overflow) {
+      Fixture env;
+      const auto prefix=env.tx(recipient,P,7);
+      const auto suffix=env.tx(recipient,overflow?P:P-1,
+        overflow?std::numeric_limits<uint256_t>::max():uint256_t(7),{},100'000,1);
+      const auto validNext=env.tx(recipient,P,7,{},100'000,1);
+      int64_t wanted=0;bool admitted=false;
+      env.chain.checkTx(prefix.rlpSerialize(),false,wanted,admitted);
+      REQUIRE(admitted);REQUIRE(env.chain.pending()==1);
+      const auto pending=env.chain.getUnconfirmedTx(prefix.hash());
+      REQUIRE(pending!=nullptr);
+      const auto latest=env.chain.latest();
+      const auto balance=env.chain.state().getNativeBalance(env.signer);
+      const auto inventory=env.chain.state().getEvmContracts();
+      const Hash rejectedHash(uint256_t(0x1717));
+      const auto makeBody=[&](const TxBlock& tail,const Hash& hash) {
+        auto comet=std::make_unique<CometBlock>();
+        comet->height=10;comet->timeNanos=1'700'000'000'000'001'000ULL;
+        comet->proposerAddr=Comet::getCometAddressFromPubKey(env.validator);
+        comet->hash=hash.asBytes();
+        comet->txs={prefix.rlpSerialize(),tail.rlpSerialize(),Bytes(32,0x42)};
+        return comet;
+      };
+      REQUIRE_FALSE(env.chain.cachedBlock(uint64_t(10)));
+      REQUIRE_FALSE(env.chain.cachedBlock(rejectedHash));
+      const auto before=env.root+"/ingress-before";
+      env.chain.state().saveSnapshot(before);
+      for (unsigned attempt=0;attempt<2;++attempt) {
+        CAPTURE(attempt);
+        Bytes appHash;
+        std::vector<CometExecTxResult> results;
+        std::vector<CometValidatorUpdate> updates;
+        std::string error;
+        try { env.chain.incomingBlock(makeBody(suffix,rejectedHash),appHash,results,updates); }
+        catch (const DynamicException& e) { error=e.what(); }
+        CHECK(error.find("fixed-price fee preflight")!=std::string::npos);
+        CHECK(appHash.empty());CHECK(results.empty());CHECK(updates.empty());
+        CHECK(env.chain.latest()==latest);
+        CHECK_FALSE(env.chain.cachedBlock(uint64_t(10)));
+        CHECK_FALSE(env.chain.cachedBlock(rejectedHash));
+        CHECK_FALSE(env.chain.cachedTx(prefix.hash()));
+        CHECK_FALSE(env.chain.cachedTx(suffix.hash()));
+        CHECK(env.chain.pending()==1);
+        CHECK(env.chain.getUnconfirmedTx(prefix.hash())==pending);
+        CHECK(env.chain.getUnconfirmedTx(suffix.hash())==nullptr);
+        CHECK(env.chain.state().getHeight()==9);
+        CHECK(env.chain.state().getNativeNonce(env.signer)==0);
+        CHECK(env.chain.state().getNativeBalance(env.signer)==balance);
+        CHECK(env.chain.state().getNativeBalance(recipient)==0);
+        CHECK(env.chain.state().getEvmContracts()==inventory);
+        // A dry nonce-1 admission needs the retained nonce-0 State model entry.
+        CHECK(env.chain.state().validateTransaction(validNext,false));
+        for (const auto* tx:{&prefix,&suffix}) {
+          CHECK_FALSE(env.chain.storage().getTxAdditionalData(tx->hash()).has_value());
+          CHECK_FALSE(env.chain.storage().getCallTrace(tx->hash()).has_value());
+        }
+        CHECK(env.chain.storage().events().getEvents({.fromBlock=0,.toBlock=1000},1000).empty());
+        const auto after=env.root+"/ingress-after"+std::to_string(attempt);
+        env.chain.state().saveSnapshot(after);
+        CHECK(equalSnapshots(before,after));
+      }
+      // The same ingress still accepts an otherwise identical valid body.
+      Bytes appHash;
+      std::vector<CometExecTxResult> results;
+      std::vector<CometValidatorUpdate> updates;
+      const Hash acceptedHash(uint256_t(0x1718));
+      REQUIRE_NOTHROW(env.chain.incomingBlock(makeBody(validNext,acceptedHash),appHash,results,updates));
+      REQUIRE(results.size()==3);
+      CHECK(results[0].code==0);CHECK(results[1].code==0);
+      CHECK(results[0].gasUsed==21'000);CHECK(results[1].gasUsed==21'000);
+      CHECK(env.chain.state().getHeight()==10);
+      CHECK(env.chain.state().getNativeNonce(env.signer)==2);
+      CHECK(env.chain.state().getNativeBalance(recipient)==14);
+      CHECK(env.chain.pending()==0);
+      REQUIRE(env.chain.latest()!=nullptr);
+      CHECK(env.chain.latest()->getHash()==acceptedHash);
+      CHECK(env.chain.cachedBlock(acceptedHash));
+    }
+  }
 }
 
 TEST_CASE("Fixed-price transfers burn gross fees once and report cap separately from payment",

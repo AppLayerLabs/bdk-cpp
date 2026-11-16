@@ -55,7 +55,14 @@ TEST_CASE("Fixed-price inbound credits retain room for unused fee reservation",
       CHECK(chain.state().getNativeBalance(sender)==before+credit-price*result.second);
       CHECK(chain.state().getNativeBalance(payer)==reservation-credit);
       CHECK(chain.state().getNativeNonce(sender)==2);
-      if (!nearLimit) CHECK(result.first);
+      CHECK(result.first); // Pure-EVM child rejection must remain catchable.
+      const TxBlock call(payer,sender,Bytes{},options.getChainID(),1,0,0,price*2,100'000,key,{});
+      const auto stored=chain.storage().getCallTrace(call.hash());
+      REQUIRE(stored.has_value());
+      CHECK(stored->status==trace::CallStatus::SUCCEEDED);
+      REQUIRE(stored->calls.size()==1);
+      CHECK(stored->calls.front().status==(nearLimit?
+        trace::CallStatus::EXECUTION_REVERTED:trace::CallStatus::SUCCEEDED));
     }
   }
 }
