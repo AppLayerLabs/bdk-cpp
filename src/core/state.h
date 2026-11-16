@@ -12,6 +12,7 @@ See the LICENSE.txt file in the project root for more information.
 #include <boost/unordered/unordered_flat_map.hpp>
 
 #include "../contract/contract.h"
+#include "../contract/executioncontext.h"
 
 #include "../utils/logger.h"
 #include "../utils/safehash.h"
@@ -172,6 +173,8 @@ class State : public Log::LogicalLocationProvider {
     boost::unordered_flat_map<StorageKey, Hash, SafeHash, SafeCompare> vmStorage_; ///< Map with the storage of the EVM.
     boost::unordered_flat_map<Address, size_t, SafeHash, SafeCompare> vmStorageOccupancy_; ///< Derived current nonzero-word count; never persisted.
     boost::unordered_flat_map<Address, NonNullUniquePtr<Account>, SafeHash, SafeCompare> accounts_; ///< Map with information about blockchain accounts (Address -> Account).
+    std::shared_ptr<const ExecutionContext::BlockHashHistory> blockHashHistory_ =
+      std::make_shared<const ExecutionContext::BlockHashHistory>();
     int currentValidatorSet_ = -1; ///< Index in validatorSets_ of the currently active validator set, -1 means none.
     std::deque<ValidatorSet> validatorSets_; ///< More recent set in front, oldest in back.
     bool loadedOldSnapshot_ = false; ///< Whether we have loaded a old blockchain snapshot, used to know if initChain should reset the state or not.
@@ -182,7 +185,8 @@ class State : public Log::LogicalLocationProvider {
      * genesis state, the genesis validator set that becomes the first validator set (instantly active at
      * starting height).
      */
-    void setValidators(const std::vector<CometValidatorUpdate>& newValidatorSet);
+    void setValidators(const std::vector<CometValidatorUpdate>& newValidatorSet,
+                       std::optional<uint64_t> processedHeight = std::nullopt);
 
     /**
      * Helper for static contract registration step.

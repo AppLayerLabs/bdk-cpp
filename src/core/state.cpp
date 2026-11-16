@@ -233,8 +233,12 @@ void State::initChain(
     // vmStorage_ and contracts_. Only install the caller-supplied height/time
     // pair here; resetting would discard the migrated containers.
     std::unique_lock lock(stateMutex_);
+    auto history = std::make_shared<ExecutionContext::BlockHashHistory>();
+    history->baseHeight = initialHeight;
+    history->validate(initialHeight);
     height_ = initialHeight;
     timeMicros_ = initialTimeMicros;
+    blockHashHistory_ = std::move(history);
   }
   // If the genesis snapshot file param is set, load it.
   if (genesisSnapshot != "") {
@@ -282,16 +286,17 @@ void State::initChain(
   setValidators(initialValidators);
 }
 
-void State::setValidators(const std::vector<CometValidatorUpdate>& newValidatorSet) {
+void State::setValidators(const std::vector<CometValidatorUpdate>& newValidatorSet,
+                          std::optional<uint64_t> processedHeight) {
   // NOTE: stateMutex_ should already be locked by caller, if necessary
 
   // Normally, a validator set that is chosen in block H becomes active in H+2.
   // However, if we have no validator sets, that means we are getting the genesis validator set
   //   which is automatically active at the current State height.
-  uint64_t activationHeight = height_;
+  uint64_t activationHeight = processedHeight.value_or(height_);
   if (currentValidatorSet_ >= 0) {
     // The set we are pushing at the front will be the currentValidatorSet two blocks from now.
-    activationHeight = height_ + 2;
+    activationHeight += 2;
     // Since we pushed a new element, the current set is deeper in the deque now.
     ++currentValidatorSet_;
   } else {
@@ -369,11 +374,15 @@ SystemContract* State::getSystemContractInternal() {
 
 void State::resetState(uint64_t height, uint64_t timeMicros) {
   std::unique_lock<std::shared_mutex> lock(stateMutex_);
+  auto history = std::make_shared<ExecutionContext::BlockHashHistory>();
+  history->baseHeight = height;
+  history->validate(height);
   LOGTRACE("State::resetState(): Height (BDK, -1) = " + std::to_string(height));
 
   // Init state metadata
   height_ = height;
   timeMicros_ = timeMicros;
+  blockHashHistory_ = std::move(history);
 
   // Ensure all machine state is wiped out
   this->contracts_.clear();
@@ -414,6 +423,7 @@ namespace {
 /// Publication schema/provenance written by this checked writer.
 const char* const kSnapshotSchema = "bdk-snapshot-v2";
 const char* const kSnapshotActivation = "native-snapshot-v2";
+const std::string kBlockHashHistoryKey = "blockHashHistory_v1_";
 
 /// Core relational prefixes whose rows the loader can reconstruct independently.
 ///
@@ -428,7 +438,8 @@ const std::vector<Bytes>& snapshotCertifiedPrefixes() {
     DBPrefix::evmContracts,
     DBPrefix::vmStorage,
     DBPrefix::contractManager,
-    DBPrefix::contracts
+    DBPrefix::contracts,
+    Utils::makeBytes(bytes::join(DBPrefix::snapshotMetadata, StrConv::stringToBytes(kBlockHashHistoryKey)))
   };
   return prefixes;
 }
@@ -594,6 +605,7 @@ uint64_t State::saveSnapshotForCurrentHeight(
 }
 
 void State::writeSnapshotLocked(const std::string& where) {
+  blockHashHistory_->validate(height_);
   // Publish through a unique, nonnumeric staging directory in the same parent as
   // the final numeric snapshot directory. The final name therefore only ever
   // appears via one atomic rename after every batch has been written, synced and
@@ -608,6 +620,16 @@ void State::writeSnapshotLocked(const std::string& where) {
   DB out(stagingPath);
 
   std::vector<std::unique_ptr<DBBatch>> dataBatches;
+  // Certify the complete bounded history with the same row digest and counts
+  // as the rest of the generation; metadata is not exempt from corruption checks.
+  Bytes historyData = Utils::makeBytes(UintConv::uint64ToBytes(blockHashHistory_->baseHeight));
+  for (const auto& [height, hash] : blockHashHistory_->blocks) {
+    Utils::appendBytes(historyData, UintConv::uint64ToBytes(height));
+    Utils::appendBytes(historyData, hash);
+  }
+  auto historyBatch = std::make_unique<DBBatch>();
+  historyBatch->push_back(StrConv::stringToBytes(kBlockHashHistoryKey), historyData, DBPrefix::snapshotMetadata);
+  dataBatches.push_back(std::move(historyBatch));
   std::map<Bytes, uint64_t> prefixCounts;
   std::map<Bytes, Bytes> digestRows;
 
@@ -978,6 +1000,27 @@ void State::loadSnapshot(
     snapshotTimeMicros = fallbackTimeMicros;
   }
 
+  auto stagedHistory = std::make_shared<ExecutionContext::BlockHashHistory>();
+  if (in.has(kBlockHashHistoryKey, DBPrefix::snapshotMetadata)) {
+    const Bytes data = in.get(kBlockHashHistoryKey, DBPrefix::snapshotMetadata);
+    if (data.size() < 8 || data.size() > 8 + 257 * 40 || (data.size() - 8) % 40 != 0) {
+      throw DynamicException("Read corrupt snapshot; malformed BLOCKHASH history");
+    }
+    stagedHistory->baseHeight = UintConv::bytesToUint64(Bytes(data.begin(), data.begin() + 8));
+    for (size_t offset = 8; offset < data.size(); offset += 40) {
+      stagedHistory->blocks.emplace_back(
+        UintConv::bytesToUint64(Bytes(data.begin() + offset, data.begin() + offset + 8)),
+        Hash(Bytes(data.begin() + offset + 8, data.begin() + offset + 40)));
+    }
+  } else if (genesisSnapshot) {
+    // An explicit genesis import starts a new Comet history at the caller's
+    // genesis height. A recovery snapshot cannot make this assertion.
+    stagedHistory->baseHeight = snapshotHeight;
+  } else {
+    throw DynamicException("Read legacy snapshot; missing BLOCKHASH history, replay from genesis required");
+  }
+  stagedHistory->validate(snapshotHeight);
+
   // A numeric snapshot directory name must match the height embedded in the
   // generation, so a directory cannot silently claim a height it does not hold.
   if (hasHeight) {
@@ -1271,6 +1314,7 @@ void State::loadSnapshot(
   this->currentValidatorSet_ = stagedCurrentValidatorSet;
   this->height_ = snapshotHeight;
   this->timeMicros_ = snapshotTimeMicros;
+  this->blockHashHistory_ = std::move(stagedHistory);
 
   // The block context globals are part of the same metadata pair. Restoring them
   // here keeps EVM replay on the loaded height/timestamp instead of the reset zeros.
@@ -1292,6 +1336,7 @@ Bytes State::ethCall(EncodedStaticCallMessage& msg) {
   // We actually need to lock uniquely here
   // As the contract host will modify (reverting in the end) the state.
   std::unique_lock lock(this->stateMutex_);
+  blockHashHistory_->validate(height_);
   const auto& accIt = this->accounts_.find(msg.to());
   if (accIt == this->accounts_.end()) {
     return {};
@@ -1306,11 +1351,12 @@ Bytes State::ethCall(EncodedStaticCallMessage& msg) {
       .contracts(this->contracts_)
       .evmContracts(this->evmContracts_)
       .blockHash(Hash())
+      .blockHashHistory(blockHashHistory_)
       .txHash(Hash())
       .txOrigin(msg.from())
       .blockCoinbase(ContractGlobals::getCoinbase())
       .txIndex(0)
-      .blockNumber(ContractGlobals::getBlockHeight())
+      .blockNumber(static_cast<int64_t>(height_))
       .blockTimestamp(ContractGlobals::getBlockTimestamp())
       .blockGasLimit(COMETBFT_BLOCK_PARAM_MAX_GAS)
       .txGasPrice(FeeProfile::price)
@@ -1338,6 +1384,7 @@ Bytes State::ethCall(EncodedStaticCallMessage& msg) {
 
 int64_t State::estimateGas(EncodedMessageVariant msg) {
   std::unique_lock lock(this->stateMutex_);
+  blockHashHistory_->validate(height_);
   auto latestBlock = this->blockchain_.latest();
   try {
     std::unique_ptr<ExecutionContext> context;
@@ -1352,11 +1399,12 @@ int64_t State::estimateGas(EncodedMessageVariant msg) {
         .contracts(this->contracts_)
         .evmContracts(this->evmContracts_)
         .blockHash((latestBlock != nullptr) ? latestBlock->getHash() : Hash())
+        .blockHashHistory(blockHashHistory_)
         .txHash(Hash())
         .txOrigin(callMessage->from())
         .blockCoinbase((latestBlock != nullptr) ? latestBlock->getProposerAddr() : Address())
         .txIndex(0)
-        .blockNumber((latestBlock != nullptr) ? latestBlock->getNHeight() : 0)
+        .blockNumber(static_cast<int64_t>(height_))
         .blockTimestamp((latestBlock != nullptr) ? latestBlock->getTimestamp() : 0)
         .blockGasLimit(COMETBFT_BLOCK_PARAM_MAX_GAS)
         .txGasPrice(FeeProfile::price)
@@ -1374,11 +1422,12 @@ int64_t State::estimateGas(EncodedMessageVariant msg) {
         .contracts(this->contracts_)
         .evmContracts(this->evmContracts_)
         .blockHash((latestBlock != nullptr) ? latestBlock->getHash() : Hash())
+        .blockHashHistory(blockHashHistory_)
         .txHash(Hash())
         .txOrigin(createMessage->from())
         .blockCoinbase((latestBlock != nullptr) ? latestBlock->getProposerAddr() : Address())
         .txIndex(0)
-        .blockNumber((latestBlock != nullptr) ? latestBlock->getNHeight() : 0)
+        .blockNumber(static_cast<int64_t>(height_))
         .blockTimestamp((latestBlock != nullptr) ? latestBlock->getTimestamp() : 0)
         .blockGasLimit(COMETBFT_BLOCK_PARAM_MAX_GAS)
         .txGasPrice(FeeProfile::price)
@@ -1919,6 +1968,17 @@ void State::processBlock(
       std::to_string(block.getNHeight())
     );
   }
+  blockHashHistory_->validate(height_);
+  if (!blockHashHistory_->blocks.empty() && block.getPrevBlockHash() != Hash{} &&
+      block.getPrevBlockHash() != blockHashHistory_->blocks.back().second) {
+    throw DynamicException("State::processBlock(): BLOCKHASH parent identity mismatch");
+  }
+  // Allocate and validate the next window before touching execution state.
+  // Publish it with height/time only after all block work has completed.
+  auto nextHistory = std::make_shared<ExecutionContext::BlockHashHistory>(*blockHashHistory_);
+  nextHistory->blocks.emplace_back(block.getNHeight(), block.getHash());
+  if (nextHistory->blocks.size() > 257) nextHistory->blocks.erase(nextHistory->blocks.begin());
+  nextHistory->validate(block.getNHeight());
 
   // Deterministic FinalizeBlock/replay preflight: every transaction in the
   // finalized body must pass the same checked gas-domain/intrinsic gate before
@@ -1976,12 +2036,6 @@ void State::processBlock(
     txIndex++;
   }
 
-  // Update the state height/time pair after processing. Both advance at the same
-  // transition boundary, even when an individual transaction was poisoned.
-  // FinalizedBlock timestamps are already native microseconds; no unit conversion.
-  height_ = block.getNHeight();
-  timeMicros_ = block.getTimestamp();
-
   // Check if SystemContract has validator set updates for this block
   std::vector<std::pair<PubKey, uint64_t>> validatorDeltas;
   SystemContract* systemContractPtr = getSystemContractInternal();
@@ -1997,7 +2051,7 @@ void State::processBlock(
       Utils::appendBytes(validatorDbLog, validatorUpdate.publicKey);
       Utils::appendBytes(validatorDbLog, IntConv::int64ToBytes(validatorUpdate.power));
     }
-    blockchain_.storage().putValidatorUpdates(height_, validatorDbLog); // ...store all validator set changes into the local DB...
+    blockchain_.storage().putValidatorUpdates(blockHeight, validatorDbLog); // ...store all validator set changes into the local DB...
 
     // Update Blockchain's validator set view to match exactly whatever the SystemContract has
     // NOTE: Blockchain::setValidators() gets the given newValidatorSet below, and it understands that it is
@@ -2021,7 +2075,7 @@ void State::processBlock(
         }
       );
     }
-    setValidators(newValidatorSet);
+    setValidators(newValidatorSet, blockHeight);
   }
 
   // Since we have advanced the simulation height, we may need to prune validatorSets_
@@ -2031,7 +2085,7 @@ void State::processBlock(
   // Example: [pending pending active active active] should prune the last 2.
   int pruneCount = -1; // Start at -1 so the last active is preserved.
   for (auto it = validatorSets_.rbegin(); it != validatorSets_.rend(); ++it) {
-    if (it->getHeight() > height_) {
+    if (it->getHeight() > blockHeight) {
       break; // found first pending validator set, so stop
     }
     ++pruneCount;
@@ -2043,6 +2097,11 @@ void State::processBlock(
 
   // After pruning validatorSets_, the currentValidatorSet_ is simply the last one.
   currentValidatorSet_ = validatorSets_.size() - 1;
+  // Publish the completed block and its metadata together under stateMutex_.
+  // A throwing finishBlock/storage update cannot advance the ancestor window.
+  blockHashHistory_ = std::move(nextHistory);
+  height_ = blockHeight;
+  timeMicros_ = block.getTimestamp();
 }
 
 void State::processTransaction(
@@ -2105,6 +2164,7 @@ void State::processTransaction(
       .contracts(this->contracts_)
       .evmContracts(this->evmContracts_)
       .blockHash(blockHash)
+      .blockHashHistory(blockHashHistory_)
       .txHash(tx.hash())
       .txOrigin(tx.getFrom())
       .blockCoinbase(ContractGlobals::getCoinbase())

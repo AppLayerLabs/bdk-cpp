@@ -616,3 +616,24 @@ void ExecutionContext::Checkpoint::revert() {
 
   transactions_ = nullptr;
 }
+
+void ExecutionContext::BlockHashHistory::validate(uint64_t height) const {
+  if (height > uint64_t(std::numeric_limits<int64_t>::max()) || baseHeight > height ||
+      blocks.size() != std::min<uint64_t>(height - baseHeight, 257)) {
+    throw DynamicException("Incomplete BLOCKHASH history");
+  }
+  uint64_t expected = height - blocks.size();
+  for (const auto& [number, hash] : blocks) {
+    if (number == 0 || number != ++expected) {
+      throw DynamicException("Invalid or discontinuous BLOCKHASH history");
+    }
+  }
+}
+
+Hash ExecutionContext::BlockHashHistory::ancestor(int64_t current, int64_t requested) const noexcept {
+  if (requested <= 0 || current <= requested || current - requested > 256 ||
+      uint64_t(requested) <= baseHeight || blocks.empty()) return Hash{};
+  const uint64_t number = uint64_t(requested);
+  if (number < blocks.front().first || number > blocks.back().first) return Hash{};
+  return blocks[size_t(number - blocks.front().first)].second;
+}

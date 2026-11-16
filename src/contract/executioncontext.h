@@ -18,9 +18,21 @@
 // unpatched baseline that predates it.
 #define BDK_EXECUTIONCONTEXT_DESTRUCTION_JOURNAL 1
 #define BDK_EXECUTIONCONTEXT_OCCUPANCY_INDEX 1
+#define BDK_EXECUTIONCONTEXT_BLOCKHASH_HISTORY 1
 
 class ExecutionContext {
 public:
+  // Captured before VM entry. Contains only executed Comet block_id values,
+  // including the tip for latest-state simulation. Height zero is not a block.
+  // baseHeight is the explicit genesis starting height, not a missing-history
+  // fallback. A chain whose initial Comet height is 10 has no blocks 1..9.
+  struct BlockHashHistory {
+    uint64_t baseHeight = 0;
+    std::vector<std::pair<uint64_t, Hash>> blocks;
+    uint64_t tip() const noexcept { return blocks.empty() ? baseHeight : blocks.back().first; }
+    void validate(uint64_t height) const;
+    Hash ancestor(int64_t current, int64_t requested) const noexcept;
+  };
   using Storage = boost::unordered_flat_map<StorageKey, Hash, SafeHash, SafeCompare>;
   // Derived from current persistent words; zero counts may be retained until
   // the owning context completes so journal undo never needs to allocate.
@@ -92,12 +104,13 @@ public:
     int64_t blockGasLimit,  int64_t blockNumber, int64_t blockTimestamp, int64_t txIndex,
     View<Address> blockCoinbase, View<Address> txOrigin, View<Hash> blockHash, View<Hash> txHash,
     const uint256_t& chainId, const uint256_t& txGasPrice,
-    StorageOccupancy* storageOccupancy = nullptr) :
+    StorageOccupancy* storageOccupancy = nullptr,
+    std::shared_ptr<const BlockHashHistory> blockHashHistory = nullptr) :
     accounts_(accounts), storage_(storage), contracts_(contracts), evmContracts_(evmContracts),
     storageOccupancy_(storageOccupancy),
     blockGasLimit_(blockGasLimit), blockNumber_(blockNumber), blockTimestamp_(blockTimestamp), txIndex_(txIndex),
     blockCoinbase_(blockCoinbase), txOrigin_(txOrigin), blockHash_(blockHash), txHash_(txHash),
-    chainId_(chainId), txGasPrice_(txGasPrice) {}
+    chainId_(chainId), txGasPrice_(txGasPrice), blockHashHistory_(std::move(blockHashHistory)) {}
 
   ~ExecutionContext() { revert(); }
 
@@ -114,6 +127,10 @@ public:
 #endif
 
   View<Hash> getBlockHash() const { return blockHash_; }
+
+  Hash getAncestorBlockHash(int64_t number) const noexcept {
+    return blockHashHistory_ ? blockHashHistory_->ancestor(blockNumber_, number) : Hash{};
+  }
 
   View<Hash> getTxHash() const { return txHash_; }
 
@@ -309,6 +326,7 @@ private:
   Hash txHash_;
   uint256_t chainId_;
   uint256_t txGasPrice_;
+  std::shared_ptr<const BlockHashHistory> blockHashHistory_;
   uint256_t txFeeReservation_ = 0;
   size_t eventIndex_ = 0;
   std::vector<Event> events_;
@@ -425,6 +443,10 @@ public:
 
   Builder& blockHash(View<Hash> blockHash) { blockHash_ = Hash(blockHash); hasBlockHash_ = true; return *this; }
 
+  Builder& blockHashHistory(std::shared_ptr<const BlockHashHistory> history) {
+    blockHashHistory_ = std::move(history); return *this;
+  }
+
   Builder& txHash(View<Hash> txHash) { txHash_ = Hash(txHash); hasTxHash_ = true; return *this; }
 
   Builder& txOrigin(View<Address> txOrigin) { txOrigin_ = Address(txOrigin); hasTxOrigin_ = true; return *this; }
@@ -447,14 +469,14 @@ public:
     validate();
     return ExecutionContext(
       *accounts_, *storage_, *contracts_, *evmContracts_, blockGasLimit_, blockNumber_, blockTimestamp_, txIndex_,
-      blockCoinbase_, txOrigin_, blockHash_, txHash_, chainId_, txGasPrice_, storageOccupancy_);
+      blockCoinbase_, txOrigin_, blockHash_, txHash_, chainId_, txGasPrice_, storageOccupancy_, blockHashHistory_);
   }
 
   std::unique_ptr<ExecutionContext> buildPtr() {
     validate();
     return std::make_unique<ExecutionContext>(
       *accounts_, *storage_, *contracts_, *evmContracts_, blockGasLimit_, blockNumber_, blockTimestamp_, txIndex_,
-      blockCoinbase_, txOrigin_, blockHash_, txHash_, chainId_, txGasPrice_, storageOccupancy_);
+      blockCoinbase_, txOrigin_, blockHash_, txHash_, chainId_, txGasPrice_, storageOccupancy_, blockHashHistory_);
   }
 
 private:
@@ -477,6 +499,13 @@ private:
     requirePresent(hasTxHash_, "txHash");
     requirePresent(hasChainId_, "chainId");
     requirePresent(hasTxGasPrice_, "txGasPrice");
+    if (blockHashHistory_) {
+      const auto tip = blockHashHistory_->tip();
+      blockHashHistory_->validate(tip);
+      if (blockNumber_ < 0 || (uint64_t(blockNumber_) != tip && uint64_t(blockNumber_) != tip + 1)) {
+        throw DynamicException("ExecutionContext::Builder: BLOCKHASH history does not match execution height");
+      }
+    }
   }
 
   static void requirePresent(bool present, const char* field) {
@@ -500,6 +529,7 @@ private:
   Hash txHash_;
   uint256_t chainId_;
   uint256_t txGasPrice_;
+  std::shared_ptr<const BlockHashHistory> blockHashHistory_;
   bool hasAccounts_ = false;
   bool hasStorage_ = false;
   bool hasContracts_ = false;
