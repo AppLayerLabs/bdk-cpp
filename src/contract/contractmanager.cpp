@@ -10,6 +10,7 @@ See the LICENSE.txt file in the project root for more information.
 #include "customcontracts.h"
 
 #include <algorithm>
+#include <limits>
 
 namespace {
   // Public total order for contract enumeration: ascending lexicographic raw
@@ -180,11 +181,23 @@ void ContractManager::ethCall(const evmc_message& callInfo, ContractHost* host) 
   if ((callInfo.flags & EVMC_STATIC) != 0 || host_->context().isReadOnly()) {
     throw DynamicException("ContractManager: Static calls trying to create a contract?!");
   }
+  auto& context = host_->context();
+  const auto creator = context.getAccount(caller);
+  const uint64_t nonce = creator.getNonce();
+  // State owns the top-level EOA envelope nonce. Both internal native creation
+  // adapters reach this operation, which owns contract-creator increments.
+  const bool internalCreator = creator.getContractType() != ContractType::NOT_A_CONTRACT;
+  if (internalCreator && nonce == std::numeric_limits<uint64_t>::max()) {
+    throw DynamicException("ContractManager: creator nonce exhausted");
+  }
   it->second(callInfo,
-             generateContractAddress(this->host_->context().getAccount(caller).getNonce(), caller),
+             generateContractAddress(nonce, caller),
              this->contracts_,
              this->getContractChainId(),
              this->host_);
+  // The dispatcher's frame journal covers both publication and this update;
+  // allocation failure, an enclosing revert or simulation undoes them together.
+  if (internalCreator) context.createAccount(caller).setNonce(nonce + 1);
 }
 
 Bytes ContractManager::evmEthCall(const evmc_message& callInfo, ContractHost* host) {
