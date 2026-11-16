@@ -1,0 +1,257 @@
+#include "libs/catch2/catch_amalgamated.hpp"
+#include "contract/contractfactory.h"
+#include "contract/dynamiccontract.h"
+#include "core/blockchain.h"
+#include "core/comet.h"
+#include "utils/db.h"
+#include "utils/finalizedblock.h"
+#include "../sdktestsuite.hpp"
+#include <atomic>
+#include <barrier>
+#include <thread>
+
+class SimulationContextProbe : public DynamicContract {
+public:
+  using ConstructorArguments = std::tuple<>;
+  SimulationContextProbe(const Address& self, const Address& creator, const uint64_t& chain)
+    : DynamicContract("SimulationContextProbe", self, creator, chain) { registerContractFunctions(); }
+  SimulationContextProbe(const Address& self, const DB& db) : DynamicContract(self, db) { registerContractFunctions(); }
+  static void registerContract() {
+    static std::once_flag once;
+    std::call_once(once, [] {
+      DynamicContract::registerContractMethods<SimulationContextProbe>(std::vector<std::string>{},
+        std::make_tuple("check", &SimulationContextProbe::check, FunctionTypes::View, std::vector<std::string>{"expected"}));
+    });
+  }
+  Bytes check(const Bytes& expected) const {
+    Bytes actual = Utils::makeBytes(UintConv::uint256ToBytes(uint256_t(getBlockHeight())));
+    Utils::appendBytes(actual, UintConv::uint256ToBytes(uint256_t(getBlockTimestamp())));
+    Utils::appendBytes(actual, Bytes(12, 0));
+    Utils::appendBytes(actual, getCoinbase());
+    Utils::appendBytes(actual, getBlockHash());
+    if (actual != expected) throw DynamicException("native block context mismatch");
+    return actual;
+  }
+protected:
+  void registerContractFunctions() override {
+    registerMemberFunctions(std::make_tuple("check", &SimulationContextProbe::check, FunctionTypes::View, this));
+  }
+};
+
+namespace TSimulation {
+const uint256_t price = 2'500'000'000ULL;
+const PrivKey signerKey(bytes::hex("0x0000000000000000000000000000000000000000000000000000000000000004"));
+const Address signer = Secp256k1::toAddress(Secp256k1::toUPub(signerKey));
+Hash blockId(uint64_t height, uint64_t identity) {
+  return Utils::sha3(StrConv::stringToBytes("context-block/" + std::to_string(identity) + "/" + std::to_string(height)));
+}
+Bytes selector(const std::string& signature) {
+  Bytes result = Utils::makeBytes(Utils::sha3(StrConv::stringToBytes(signature)));
+  result.resize(4);
+  return result;
+}
+void word(Bytes& data, uint64_t number) { Utils::appendBytes(data, UintConv::uint256ToBytes(uint256_t(number))); }
+Bytes runtime() {
+  // Independently verify each environmental word against calldata before
+  // returning it. The same code executes as an included tx and in both RPCs.
+  Bytes code;
+  std::vector<size_t> jumps;
+  for (size_t index = 0; index < 6; ++index) {
+    if (index < 5) code.push_back(std::array<uint8_t,5>{0x43,0x42,0x41,0x44,0x48}[index]);
+    else Utils::appendBytes(code, Bytes{0x5f,0x35,0x40});
+    Utils::appendBytes(code, Bytes{0x80,0x60,uint8_t(index*32),0x52,0x60,uint8_t(index*32+32),0x35,0x14,0x15,0x61});
+    jumps.push_back(code.size());
+    Utils::appendBytes(code, Bytes{0,0,0x57});
+  }
+  Utils::appendBytes(code, Bytes{0x60,0xc0,0x5f,0xf3});
+  const size_t failure = code.size();
+  Utils::appendBytes(code, Bytes{0x5b,0x5f,0x5f,0xfd});
+  for (size_t jump : jumps) { code[jump] = uint8_t(failure >> 8); code[jump+1] = uint8_t(failure); }
+  return code;
+}
+void installFixture() {
+  State::installNativeContractFixture(NativeContractFixture{
+    Utils::getRealTypeName<SimulationContextProbe>(),
+    [] { SimulationContextProbe::registerContract(); },
+    [](CreateContractFuncsType& funcs) { ContractFactory::addAllContractFuncs<std::tuple<SimulationContextProbe>>(funcs); },
+    [](const Address& address, const DB& db) -> std::unique_ptr<BaseContract> {
+      return std::make_unique<SimulationContextProbe>(address, db);
+    }});
+}
+struct Chain : Blockchain {
+  using Blockchain::Blockchain;
+  bool cached(const Hash& hash) { return fbCache_.getByHash(hash) != nullptr; }
+};
+struct Fixture {
+  const std::string root;
+  const uint64_t identity;
+  const uint64_t timeBase;
+  const Options options = (installFixture(), SDKTestSuite::getOptionsForTest(root));
+  const PrivKey validatorKey;
+  const Bytes validator = Secp256k1::toPub(validatorKey).asBytes();
+  const Address coinbase = Secp256k1::toAddress(Secp256k1::toUPub(validatorKey));
+  Chain chain{options,root};
+  Address native, evm;
+  Fixture(const std::string& name, uint8_t id)
+    : root(SDKTestSuite::createTestDumpPath(name)), identity(id),
+      timeBase(1'700'000'000'000'000ULL + uint64_t(id)*10'000'000),
+      validatorKey(Hash(uint256_t(id))) {
+    chain.state().initChain(0,1'700'000'000ULL,{{validator,10}});
+    chain.state().setBalance(signer,uint256_t("1000000000000000000000"));
+    const auto before = chain.state().getCppContracts();
+    apply(1,{tx(ProtocolContractAddresses.at("ContractManager"), selector("createNewSimulationContextProbeContract()"),0)});
+    for (const auto& contract : chain.state().getCppContracts())
+      if (std::find(before.begin(),before.end(),contract)==before.end()) native=contract.second;
+    REQUIRE(native != Address{});
+    evm = generateContractAddress(chain.state().getNativeNonce(signer),signer);
+    const Bytes code=runtime();
+    REQUIRE(code.size()<256);
+    Bytes init{0x60,uint8_t(code.size()),0x60,0x0a,0x5f,0x39,0x60,uint8_t(code.size()),0x5f,0xf3};
+    Utils::appendBytes(init,code);
+    apply(2,{tx(std::nullopt,init,chain.state().getNativeNonce(signer))});
+    const uint64_t nonce=chain.state().getNativeNonce(signer);
+    apply(3,{tx(evm,evmInput(3,2),nonce),tx(native,nativeInput(3),nonce+1)});
+  }
+  TxBlock tx(std::optional<Address> to,const Bytes& data,uint64_t nonce) const {
+    return TxBlock(to,signer,data,options.getChainID(),nonce,uint256_t(0),uint256_t(0),price,1'000'000,signerKey,{});
+  }
+  std::unique_ptr<CometBlock> block(uint64_t height,const std::vector<TxBlock>& transactions={}, bool wrongHash=false) const {
+    auto body=std::make_unique<CometBlock>();
+    body->height=height;
+    body->timeNanos=(timeBase+height)*1000;
+    body->proposerAddr=Comet::getCometAddressFromPubKey(validator);
+    body->hash=Utils::makeBytes(blockId(height,wrongHash?identity+100:identity));
+    if(height>1) body->prevHash=Utils::makeBytes(blockId(height-1,identity));
+    for(const auto& transaction:transactions) body->txs.push_back(transaction.rlpSerialize());
+    body->txs.push_back(Bytes(32,0x42));
+    return body;
+  }
+  void apply(uint64_t height,const std::vector<TxBlock>& transactions={}) {
+    Bytes appHash;
+    std::vector<CometExecTxResult> results;
+    std::vector<CometValidatorUpdate> validators;
+    chain.incomingBlock(block(height,transactions),appHash,results,validators);
+    REQUIRE(results.size()==transactions.size()+1);
+    for(const auto& result:results) REQUIRE(result.code==0);
+    REQUIRE(chain.state().getHeight()==height);
+    REQUIRE(chain.latest()!=nullptr);
+    REQUIRE(chain.latest()->getHash()==blockId(height,identity));
+  }
+  Bytes nativeExpected(uint64_t height) const {
+    Bytes result;
+    word(result,height); word(result,timeBase+height);
+    Utils::appendBytes(result,Bytes(12,0)); Utils::appendBytes(result,coinbase);
+    Utils::appendBytes(result,blockId(height,identity));
+    return result;
+  }
+  Bytes nativeInput(uint64_t height) const {
+    Bytes result=selector("check(bytes)");
+    Utils::appendBytes(result,ABI::Encoder::encodeData(nativeExpected(height)));
+    return result;
+  }
+  Bytes evmExpected(uint64_t height,uint64_t ancestor) const {
+    Bytes result;
+    word(result,height); word(result,(timeBase+height)/1'000'000);
+    Utils::appendBytes(result,Bytes(12,0)); Utils::appendBytes(result,coinbase);
+    word(result,0); word(result,2'500'000'000ULL);
+    const Hash hash=ancestor>0 && ancestor<height && height-ancestor<=256 ? blockId(ancestor,identity) : Hash{};
+    Utils::appendBytes(result,hash);
+    return result;
+  }
+  Bytes evmInput(uint64_t height,uint64_t ancestor) const {
+    Bytes result;word(result,ancestor);Utils::appendBytes(result,evmExpected(height,ancestor));return result;
+  }
+  bool simulate(uint64_t height,bool isNative=false,uint64_t ancestor=2) {
+    const Address target=isNative?native:evm;
+    const Bytes data=isNative?nativeInput(height):evmInput(height,ancestor);
+    Gas callGas(1'000'000);
+    EncodedStaticCallMessage call(signer,target,callGas,data);
+    const Bytes expected=isNative?ABI::Encoder::encodeData(nativeExpected(height)):evmExpected(height,ancestor);
+    if(chain.state().ethCall(call)!=expected) return false;
+    Gas estimateGas(1'000'000);
+    return chain.state().estimateGas(EncodedCallMessage(signer,target,estimateGas,uint256_t(0),data))>0;
+  }
+  json request(const json& tag) const {
+    return json{{"params",json::array({json{{"from",signer.hex(true).get()},{"to",evm.hex(true).get()},
+      {"data",Hex::fromBytes(evmInput(3,2),true).get()}},tag})}};
+  }
+};
+template<class Operation> void checkSuccess(Operation operation) {
+  bool result=false; CHECK_NOTHROW(result=operation()); CHECK(result);
+}
+bool sameRows(const std::string& left,const std::string& right) {
+  const auto a=DB(left).getBatch(Bytes{}),b=DB(right).getBatch(Bytes{});
+  return a.size()==b.size() && std::equal(a.begin(),a.end(),b.begin(),b.end(),[](const auto& x,const auto& y){return x.key==y.key && x.value==y.value;});
+}
+}
+
+TEST_CASE("Committed native and EVM contexts match both simulations after restart and State overlap",
+          "[regression][simulation-context]") {
+  using namespace TSimulation;
+  Fixture first("contextFirst",2),second("contextSecond",3);
+  const auto before=first.root+"/before",after=first.root+"/after";
+  first.chain.state().saveSnapshot(before);
+  checkSuccess([&] { return first.simulate(3); });
+  checkSuccess([&] { return first.simulate(3,true); });
+  checkSuccess([&] { return second.simulate(3); });
+  Fixture restart("contextRestart",5);
+  restart.chain.state().loadSnapshot(before,false);
+  // Use the first node's expected metadata against the separately restored State.
+  auto checkRestored=[&](bool native) {
+    const Bytes data=native?first.nativeInput(3):first.evmInput(3,2);
+    Gas gas(1'000'000);
+    EncodedStaticCallMessage call(signer,native?first.native:first.evm,gas,data);
+    return restart.chain.state().ethCall(call);
+  };
+  checkSuccess([&] { return checkRestored(false)==first.evmExpected(3,2); });
+  checkSuccess([&] { return checkRestored(true)==ABI::Encoder::encodeData(first.nativeExpected(3)); });
+  std::barrier start(5);
+  std::atomic<size_t> failures=0;
+  std::vector<std::thread> readers;
+  for(size_t index=0;index<4;++index) readers.emplace_back([&,index] {
+    start.arrive_and_wait();
+    for(size_t repeat=0;repeat<32;++repeat) try {
+      if(!(index<2?first:second).simulate(3,repeat%2!=0)) ++failures;
+    } catch(...) {++failures;}
+  });
+  start.arrive_and_wait();
+  for(auto& reader:readers) reader.join();
+  CHECK(failures==0);
+  first.chain.state().saveSnapshot(after);
+  CHECK(sameRows(before,after));
+  CHECK(first.chain.state().getNativeNonce(signer)==4);
+  CHECK(first.chain.latest()->getHash()==blockId(3,first.identity));
+}
+
+TEST_CASE("Simulation selectors are checked against the captured State height",
+          "[regression][simulation-context]") {
+  using namespace TSimulation;
+  Fixture env("contextSelectors",2);
+  for(const json& selector:std::vector<json>{"latest","0x3"}) {
+    CHECK_NOTHROW(env.chain.eth_call(env.request(selector)));
+    CHECK_NOTHROW(env.chain.eth_estimateGas(env.request(selector)));
+  }
+  for(const json& selector:std::vector<json>{"earliest","pending","0x2","0x4",json::object(),json::array()}) {
+    CHECK_THROWS(env.chain.eth_call(env.request(selector)));
+    CHECK_THROWS(env.chain.eth_estimateGas(env.request(selector)));
+  }
+  auto extra=env.request("latest");extra["params"].push_back("ignored");
+  CHECK_THROWS(env.chain.eth_call(extra));
+  CHECK_THROWS(env.chain.eth_estimateGas(extra));
+}
+
+TEST_CASE("Rejected block application preserves State and finalized publication identity",
+          "[regression][simulation-context]") {
+  using namespace TSimulation;
+  Fixture env("contextPublication",2);
+  const auto previous=env.chain.latest();
+  Bytes appHash;
+  std::vector<CometExecTxResult> results;
+  std::vector<CometValidatorUpdate> validators;
+  CHECK_THROWS(env.chain.incomingBlock(env.block(3,{},true),appHash,results,validators));
+  CHECK(env.chain.latest()==previous);
+  CHECK_FALSE(env.chain.cached(blockId(3,102)));
+  CHECK(env.chain.state().getHeight()==3);
+  CHECK(results.empty());
+  checkSuccess([&] { return env.simulate(3,true); });
+}
