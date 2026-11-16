@@ -185,6 +185,9 @@ Bytes EvmContractExecutor::executeEvmcMessage(evmc_vm* vm, const evmc_host_inter
     code.data(),
     code.size()));
 
+  // BDK policy: no refunds, keep gross gas. The signed EVMC
+  // gas_refund counter is deliberately ignored; it cannot replenish executable
+  // gas or enter root settlement, including through nested or mixed frames.
   gas = Gas(result.gas_left);
 
   // A transient journal/retrieval failure is a native fault: poison the whole
@@ -679,6 +682,8 @@ evmc::Result EvmContractExecutor::call(const evmc_message& msg) noexcept {
           noteNativeParticipation();
         }
 
+        // Child callbacks expose zero refund under the same permanent BDK
+        // gross-only rule, for EVM, native and precompile execution alike.
         if constexpr (concepts::CreateMessage<decltype(msg)>) {
           return evmc::Result(EVMC_SUCCESS, int64_t(gas), 0, bytes::cast<evmc_address>(output));
         } else {

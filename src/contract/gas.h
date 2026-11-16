@@ -4,6 +4,8 @@
 #include "utils/evmcconv.h"
 #include "outofgas.h"
 
+// Remaining executable gas. BDK uses gross gas permanently: EVM refund
+// counters never replenish this meter or reduce transaction gasUsed/fees.
 class Gas {
 public:
   constexpr explicit Gas(uint256_t value = 0) : value_(value) {}
@@ -15,10 +17,6 @@ public:
     }
 
     value_ -= amount;
-  }
-
-  constexpr void refund(const uint256_t& amount) {
-    value_ += amount;
   }
 
   template<typename T>

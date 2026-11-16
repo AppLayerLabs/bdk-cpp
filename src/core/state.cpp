@@ -2122,16 +2122,20 @@ void State::processTransaction(
   }
 
   ++fromNonce;
-  txData.gasUsed = uint64_t(tx.getGasLimit() - uint256_t(gas));
+  // BDK settlement is permanently gross-only. Refund
+  // counters never reduce successful or failed transaction gasUsed. The same
+  // quantity feeds metadata/receipts, FinalizeBlock and burned fees on replay.
+  const uint64_t grossGasUsed = uint64_t(tx.getGasLimit() - uint256_t(gas));
+  txData.gasUsed = grossGasUsed;
 
   succeeded = txData.succeeded;
-  gasUsed = txData.gasUsed;
+  gasUsed = grossGasUsed;
 
   if (blockchain_.storage().getIndexingMode() != IndexingMode::DISABLED) {
     blockchain_.storage().putTxAdditionalData(txData);
   }
 
-  fromBalance -= (txData.gasUsed * tx.getMaxFeePerGas());
+  fromBalance -= (grossGasUsed * tx.getMaxFeePerGas());
 
   // Since we processed a transaction (that is in a finalized block, naturally), that means
   // this transaction is now gone from the mempool. Update the mempool model.
