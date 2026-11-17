@@ -22,6 +22,8 @@ See the LICENSE.txt file in the project root for more information.
 #include "net/abci/abcihandler.h"
 #include "core/blockchain.h"
 #include "utils/dynamicexception.h"
+#include "utils/db.h"
+#include <filesystem>
 
 #include <cstdint>
 #include <functional>
@@ -531,4 +533,42 @@ TEST_CASE("State::initChain rejects overflowing genesis seconds",
     rejected = true;
   }
   CHECK(rejected);
+}
+
+
+TEST_CASE("Noncanonical genesis nanos reject before real State reset", "[regression][genesis-nanos]") {
+  using namespace abci_timestamp_checked_range;
+  struct Chain:Blockchain {
+    int initializations=0;
+    explicit Chain(const Options& options):Blockchain(options,"invalid-genesis-nanos") {}
+    void initChain(uint64_t time,const std::string& id,const Bytes& app,uint64_t height,
+      const std::vector<CometValidatorUpdate>& validators,Bytes& hash) override {
+      ++initializations;Blockchain::initChain(time,id,app,height,validators,hash);
+    }
+  };
+  const auto readRows=[](const std::string& path) {
+    DB db(path);std::vector<std::pair<Bytes,Bytes>> result;
+    for(const auto& row:db.getBatch(Bytes{})) result.emplace_back(row.key,row.value);
+    return result;
+  };
+  const auto validator=Secp256k1::toPub(PrivKey(Hex::toBytes(
+    "0000000000000000000000000000000000000000000000000000000000000002"))).asBytes();
+  for(int32_t nanos:{-1,1'000'000'000}) {
+    DYNAMIC_SECTION("nanos="<<nanos) {
+      const auto root=std::filesystem::absolute("abci_timestamp-genesis-nanos-"+std::to_string(nanos)).string();
+      const auto options=SDKTestSuite::getOptionsForTest(root);
+      Chain chain(options);chain.state().initChain(7,1'700'000'000ULL,{{validator,10}});
+      chain.state().saveSnapshot(root+"/before");const auto before=readRows(root+"/before");
+      Comet comet(&chain,"invalid-genesis-nanos",options);auto* handler=abciHandlerOf(comet);
+      auto request=makeInitChain(1'700'000'000,nanos);request.set_chain_id(std::to_string(options.getChainID()));
+      auto* update=request.add_validators();update->set_power(10);
+      update->mutable_pub_key()->set_secp256k1(std::string(validator.begin(),validator.end()));
+      tendermint::abci::ResponseInitChain response;
+      const bool rejected=throwsException([&] {handler->init_chain(request,&response);});
+      INFO("nanos="<<nanos<<" callback_count="<<chain.initializations<<" height="<<chain.state().getHeight());
+      CHECK(rejected);CHECK(chain.initializations==0);CHECK(chain.state().getHeight()==7);
+      CHECK(chain.state().getTimeMicros()==1'700'000'000'000'000ULL);
+      chain.state().saveSnapshot(root+"/after");CHECK(readRows(root+"/after")==before);
+    }
+  }
 }
