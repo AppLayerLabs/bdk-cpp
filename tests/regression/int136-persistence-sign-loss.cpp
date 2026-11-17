@@ -82,7 +82,7 @@ struct Fixture {
     const auto receipt=node.storage().getTxAdditionalData(block.getTxs().front()->hash());
     REQUIRE(receipt.has_value());CHECK(receipt->succeeded==ok.front());return ok.front();
   }
-  Address nextAddress() const {return generateContractAddress(chain.state().getNativeNonce(sender),sender);}
+  Address nextAddress() {return generateContractAddress(chain.state().getNativeNonce(sender),sender);}
   bool enrolled(const Address& address) {
     const auto contracts=chain.state().getCppContracts();
     return std::find(contracts.begin(),contracts.end(),std::make_pair(std::string("SnailTracerOptimized"),address))!=contracts.end();
@@ -151,8 +151,8 @@ TEST_CASE("Registered optimized tracer negative dimensions lose public behavior 
       const auto snapshot=env.root+"/snapshot";env.chain.state().saveSnapshot(snapshot);
       {
         DB db(snapshot);const auto pfx=prefix(native);
-        CHECK(db.get("width_",pfx)==Hex::toBytes("0000000000000000000000000000000001"));
-        CHECK(db.get("height_",pfx)==Hex::toBytes("0000000000000000000000000000000001"));
+        CHECK(db.get(std::string("width_"),pfx)==Hex::toBytes("0000000000000000000000000000000001"));
+        CHECK(db.get(std::string("height_"),pfx)==Hex::toBytes("0000000000000000000000000000000001"));
         CHECK(db.has(native,DBPrefix::nativeAccounts));
         SnailTracerOptimized restored(native,db);
         CHECK(restored.TraceImage(int136_t(0))==Bytes(3,0)); // Fresh first-call instance.
@@ -193,8 +193,8 @@ TEST_CASE("Optimized tracer factory positive snapshot and degenerate failure con
       const auto snapshot=env.root+"/snapshot";env.chain.state().saveSnapshot(snapshot);
       if(index==0) {
         DB db(snapshot);
-        CHECK(db.get("width_",prefix(native))==Hex::toBytes("0000000000000000000000000000000400"));
-        CHECK(db.get("height_",prefix(native))==Hex::toBytes("0000000000000000000000000000000300"));
+        CHECK(db.get(std::string("width_"),prefix(native))==Hex::toBytes("0000000000000000000000000000000400"));
+        CHECK(db.get(std::string("height_"),prefix(native))==Hex::toBytes("0000000000000000000000000000000300"));
         SnailTracerOptimized loaded(native,db);CHECK(loaded.dump().getPuts().size()==11);
         Fixture restored("int136PositiveReload");CHECK_NOTHROW(restored.chain.state().loadSnapshot(snapshot,false));
         CHECK(restored.enrolled(native)); // No large render is needed.
