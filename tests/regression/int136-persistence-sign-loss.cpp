@@ -192,10 +192,12 @@ TEST_CASE("Optimized tracer factory positive snapshot and degenerate failure con
       CHECK(Fixture::apply(env.chain,*creation)==(index==0));CHECK(env.enrolled(native)==(index==0));
       const auto snapshot=env.root+"/snapshot";env.chain.state().saveSnapshot(snapshot);
       if(index==0) {
-        DB db(snapshot);
-        CHECK(db.get(std::string("width_"),prefix(native))==Hex::toBytes("0000000000000000000000000000000400"));
-        CHECK(db.get(std::string("height_"),prefix(native))==Hex::toBytes("0000000000000000000000000000000300"));
-        SnailTracerOptimized loaded(native,db);CHECK(loaded.dump().getPuts().size()==11);
+        {
+          DB db(snapshot);
+          CHECK(db.get(std::string("width_"),prefix(native))==Hex::toBytes("0000000000000000000000000000000400"));
+          CHECK(db.get(std::string("height_"),prefix(native))==Hex::toBytes("0000000000000000000000000000000300"));
+          SnailTracerOptimized loaded(native,db);CHECK(loaded.dump().getPuts().size()==11);
+        }
         Fixture restored("int136PositiveReload");CHECK_NOTHROW(restored.chain.state().loadSnapshot(snapshot,false));
         CHECK(restored.enrolled(native)); // No large render is needed.
       } else CHECK(contractRows(snapshot,native).empty());
