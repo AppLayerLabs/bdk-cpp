@@ -12,6 +12,7 @@ See the LICENSE.txt file in the project root for more information.
 #include "bytes/view.h"
 #include "bytes/random.h"
 #include "bytes/hex.h"
+#include <cryptopp/keccak.h>
 
 namespace TEvent {
   TEST_CASE("Event Class", "[unit][contract][event]") {
@@ -367,5 +368,157 @@ namespace TEvent {
             frame({word(2), word(0x40), word(0x80),
                    word(1), letter, word(0), word(0)}));
   }
+}
+
+namespace TLegacyArrayTopic {
+Bytes word(uint64_t number) {
+  Bytes result(32,0);
+  for (unsigned i=0;i<8;++i) result[31-i]=uint8_t(number>>(8*i));
+  return result;
+}
+Bytes concat(std::initializer_list<Bytes> parts) {
+  Bytes result;
+  for (const auto& part:parts) result.insert(result.end(),part.begin(),part.end());
+  return result;
+}
+Bytes padded(const Bytes& input) {
+  Bytes result=input;
+  result.resize(input.empty()?32:((input.size()+31)/32)*32,0);
+  return result;
+}
+Bytes digest(const Bytes& preimage) {
+  // Independent of BDK's ethash-backed Utils::sha3, with a fixed vector below.
+  std::array<uint8_t,32> result{};
+  CryptoPP::Keccak_256 keccak;
+  keccak.CalculateDigest(result.data(),preimage.data(),preimage.size());
+  return Bytes(result.begin(),result.end());
+}
+template<class T> void checkTopic(const T& value,const Bytes& expectedPreimage) {
+  REQUIRE(ABI::EventEncoder::TypeEncoder<T>::encode(value)==expectedPreimage);
+  CHECK(ABI::EventEncoder::encodeTopicSignature(value).asBytes()==digest(expectedPreimage));
+}
+}
+
+TEST_CASE("Legacy indexed static arrays hash both multiword and single-word preimages",
+          "[unit][contract][legacy-array-topic]") {
+  using namespace TLegacyArrayTopic;
+  SECTION("multiword") {
+    const std::array<uint256_t,2> value{uint256_t(1),uint256_t(2)};
+    const Bytes preimage=concat({word(1),word(2)});
+    REQUIRE(digest(preimage)==Hex::toBytes(
+      "e90b7bceb6e7df5418fb78d8ee546e97c83a08bbccc01a0644d599ccd2a7c2e0"));
+    checkTopic(value,preimage);
+  }
+  SECTION("one-word must be hashed instead of stored raw") {
+    const std::array<uint256_t,1> value{uint256_t(7)};
+    REQUIRE(digest(word(7))!=word(7));
+    checkTopic(value,word(7));
+  }
+  SECTION("zero extent hashes the empty preimage") {
+    const std::array<uint256_t,0> value{};
+    REQUIRE(digest(Bytes{})==Hex::toBytes(
+      "c5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470"));
+    checkTopic(value,Bytes{});
+  }
+  SECTION("one byte is a word array rather than the Bytes alias") {
+    const std::array<uint8_t,1> value{0x41};
+    checkTopic(value,word(0x41));
+  }
+}
+
+TEST_CASE("Legacy indexed string arrays preserve first and last empty padding before hashing",
+          "[unit][contract][legacy-array-topic]") {
+  using namespace TLegacyArrayTopic;
+  const int mode=GENERATE(0,1,2,3);
+  const std::array<std::string,2> value{
+    mode==0||mode==2?"":"A",mode==1||mode==2?"":"BC"};
+  const Bytes first=value[0].empty()?word(0):padded(Bytes{'A'});
+  const Bytes second=value[1].empty()?word(0):padded(Bytes{'B','C'});
+  CAPTURE(mode);
+  checkTopic(value,concat({first,second}));
+}
+
+TEST_CASE("Legacy indexed Bytes arrays preserve empty and multiword element padding",
+          "[unit][contract][legacy-array-topic]") {
+  using namespace TLegacyArrayTopic;
+  const int mode=GENERATE(0,1,2,3);
+  const std::array<Bytes,2> value{
+    mode==0||mode==2?Bytes{}:Bytes{0xa1},mode==1||mode==2?Bytes{}:Bytes(33,0xb2)};
+  CAPTURE(mode);
+  checkTopic(value,concat({padded(value[0]),padded(value[1])}));
+}
+
+TEST_CASE("Legacy indexed nested arrays and tuples hash the full in-place preimage",
+          "[unit][contract][legacy-array-topic]") {
+  using namespace TLegacyArrayTopic;
+  SECTION("array of tuples propagates legacy empty padding") {
+    using Pair=std::tuple<std::string,uint256_t>;
+    const std::array<Pair,2> value{Pair{"",uint256_t(7)},Pair{"A",uint256_t(9)}};
+    checkTopic(value,concat({word(0),word(7),padded(Bytes{'A'}),word(9)}));
+  }
+  SECTION("array of legacy arrays") {
+    using Inner=std::array<std::string,2>;
+    const std::array<Inner,1> value{Inner{"A",""}};
+    checkTopic(value,concat({padded(Bytes{'A'}),word(0)}));
+  }
+  SECTION("legacy array of dynamic vectors") {
+    const std::array<std::vector<std::string>,1> value{std::vector<std::string>{"","BC"}};
+    checkTopic(value,concat({word(0),padded(Bytes{'B','C'})}));
+  }
+}
+
+TEST_CASE("Legacy array Event construction preserves selector and nonindexed data",
+          "[unit][contract][legacy-array-topic]") {
+  using namespace TLegacyArrayTopic;
+  using Array=std::array<std::string,2>;
+  // EventParam stores const references. These values outlive every Event.
+  const Array indexed{"A",""};
+  const Array nonindexed{"A",""};
+  const uint256_t scalar=7;
+  const auto params=std::make_tuple(EventParam<Array,true>(indexed),
+    EventParam<Array,false>(nonindexed),EventParam<uint256_t,false>(scalar));
+  const Bytes arrayBody=concat({word(2),word(64),word(128),word(1),padded(Bytes{'A'}),word(0),word(0)});
+  // Historical std::array is inline count/offset body; its following sibling
+  // is appended after that body. This is a legacy compatibility control.
+  const Bytes expectedData=concat({arrayBody,word(7)});
+  REQUIRE(ABI::FunctorEncoder::listArgumentTypes<Array>()=="string[]");
+  REQUIRE(ABI::EventEncoder::encodeEventData(params)==expectedData);
+  const std::string signature="LegacyTopic(string[],string[],uint256)";
+  const Bytes selector=digest(Bytes(signature.begin(),signature.end()));
+  for(const bool anonymous:{false,true}) {
+    CAPTURE(anonymous);
+    const Event event("LegacyTopic",0,Hash{},0,Hash{},1,Address{},params,anonymous);
+    REQUIRE(event.getTopics().size()==(anonymous?1:2));
+    CHECK(event.getData()==expectedData);
+    if(!anonymous) CHECK(event.getTopics().front().asBytes()==selector);
+    CHECK(event.getTopics().back().asBytes()==digest(concat({padded(Bytes{'A'}),word(0)})));
+    // Stored historical topics are deserialized verbatim; never rewritten.
+    const Event restored(event.serializeToJson());
+    CHECK(restored.getTopics()==event.getTopics());
+    CHECK(restored.getData()==expectedData);
+  }
+}
+
+TEST_CASE("Legacy array topic encoding retains ordinary scalar string Bytes tuple and vector topics",
+          "[unit][contract][legacy-array-topic]") {
+  using namespace TLegacyArrayTopic;
+  const uint256_t scalar=7;
+  CHECK(ABI::EventEncoder::encodeTopicSignature(scalar).asBytes()==word(7));
+  const std::string text="A";
+  const Bytes content{'A'};
+  CHECK(ABI::EventEncoder::encodeTopicSignature(text).asBytes()==digest(content));
+  CHECK(ABI::EventEncoder::encodeTopicSignature(content).asBytes()==digest(content));
+  const std::tuple<uint256_t,uint256_t> tuple{uint256_t(1),uint256_t(2)};
+  const std::vector<uint256_t> vector{uint256_t(1),uint256_t(2)};
+  const ABI::FixedArray<uint256_t,2> canonical{uint256_t(1),uint256_t(2)};
+  const Bytes expected=digest(concat({word(1),word(2)}));
+  CHECK(ABI::EventEncoder::encodeTopicSignature(tuple).asBytes()==expected);
+  CHECK(ABI::EventEncoder::encodeTopicSignature(vector).asBytes()==expected);
+  CHECK(ABI::EventEncoder::encodeTopicSignature(canonical).asBytes()==expected);
+  // Opaque historical one-word topics remain exactly what storage contains.
+  const Event historical(0,Hash{},0,Hash{},1,Address{},Bytes{},std::vector<Hash>{Hash(word(7))},true);
+  const Event restored(historical.serializeToJson());
+  REQUIRE(restored.getTopics().size()==1);
+  CHECK(restored.getTopics()[0].asBytes()==word(7));
 }
 
