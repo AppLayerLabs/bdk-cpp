@@ -30,7 +30,9 @@ public:
   uint256_t pay() {
     ++entries;seenCaller=getCaller();seenValue=getValue();total_+=getValue();
     const uint256_t amount=getValue();emitEvent("ValueSeen",std::make_tuple(EventParam<uint256_t,false>(amount)));
-    if (exhaust) getHost()->getCurrentGas().use(10'000'000);
+    // Spend real shared native gas through bounded nested view dispatches.
+    if (exhaust) for (unsigned i=0;i<2000;++i)
+      getHost()->callContractViewFunction(this,target,&Probe::view);
     if (fail) throw DynamicException("late value probe failure");
     return amount;
   }
