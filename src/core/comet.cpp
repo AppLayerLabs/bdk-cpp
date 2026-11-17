@@ -889,6 +889,20 @@ json syncRPCPeerProbe(int port,unsigned mode) {
     bool waitPublished() {std::unique_lock lock(observedMutex);return observedCv.wait_for(lock,std::chrono::seconds(3),[&] {return published;});}
   } peer(mode);
   json out={{"connected",peer.rpcStartConnection(port)}};
+  if(mode==10) {
+    std::vector<std::future<std::pair<bool,json>>> calls;
+    for(unsigned i=0;i<8;++i) calls.emplace_back(std::async(std::launch::async,[&,i] {
+      json result;const auto method="concurrent"+std::to_string(i);
+      const bool ok=peer.rpcSyncCall(method,json::object(),result);
+      return std::pair{ok,json{{"method",method},{"response",result}}};
+    }));
+    out["concurrent"]=json::array();
+    for(auto& call:calls) {auto [ok,result]=call.get();result["success"]=ok;out["concurrent"].push_back(std::move(result));}
+    out["pending"]=peer.pending();peer.rpcStopConnection();out["pending_after_stop"]=peer.pending();
+    {std::lock_guard lock(peer.observedMutex);out["observations"]=peer.observations;}
+    return out;
+  }
+
   json result;bool success=false;long long stopMs=-1;
   const auto start=std::chrono::steady_clock::now();
   if(mode==6) {

@@ -120,6 +120,7 @@ class Peer {
       {std::lock_guard lock(fdMutex_);fd_=ws.next_layer().native_handle();}
       try {
         ws.accept();
+        std::vector<json> batch;
         while(!stopping_) {
           boost::beast::flat_buffer buffer;ws.read(buffer);
           const auto request=json::parse(boost::beast::buffers_to_string(buffer.data()));
@@ -127,6 +128,15 @@ class Peer {
           {std::lock_guard lock(requestMutex_);requests_.push_back(request);count=requests_.size();}
           if(mode_==4 && count==1) break; // genuine EOF; next connection remains available
           if(mode_==5 || mode_==6) continue; // true pending request, no fabricated response
+          if(mode_==10) {
+            batch.push_back(request);if(batch.size()<8) continue;
+            for(auto it=batch.rbegin();it!=batch.rend();++it) {
+              const auto id=it->at("id").get<uint64_t>();
+              const json response={{"jsonrpc","2.0"},{"id",id},{"result",{{"echo_method",it->at("method")},{"token",9000+id}}}};
+              const auto bytes=response.dump();ws.text(true);ws.write(boost::asio::buffer(bytes));
+            }
+            continue;
+          }
           const auto id=request.at("id").get<uint64_t>();
           if(mode_!=0) std::this_thread::sleep_for(50ms);
           json response={{"jsonrpc","2.0"},{"id",id},{"result",{{"echo_method",request.at("method")},{"token",9000+id}}}};
@@ -161,6 +171,17 @@ int localPeer(unsigned mode) {
   const auto requests=server.requests();
   std::cerr<<"peer_mode="<<mode<<" result="<<result.dump()<<" requests="<<requests.dump()<<'\n';
   if(!result.at("connected").get<bool>() || result.at("pending")!=0 || result.at("pending_after_stop")!=0) return 30;
+  if(mode==10) {
+    if(requests.size()!=8 || result.at("concurrent").size()!=8) return 43;
+    std::set<uint64_t> ids;
+    for(const auto& call:result.at("concurrent")) {
+      if(!call.at("success").get<bool>()) return 44;
+      const auto& response=call.at("response");const auto id=response.at("id").get<uint64_t>();
+      if(!ids.insert(id).second || id%2!=1 || response.at("result").at("token")!=9000+id ||
+         response.at("result").at("echo_method")!=call.at("method")) return 45;
+    }
+    return ids==std::set<uint64_t>{1,3,5,7,9,11,13,15}?0:46;
+  }
   const bool success=result.at("success").get<bool>();
   if(mode<=1 || mode==3) {
     if(!success || result.at("response").at("id")!=1 || result.at("response").at("result").at("token")!=9001 ||
@@ -292,6 +313,7 @@ TEST_CASE("Stopping a pending synchronous call is bounded and cleans its promise
 TEST_CASE("Websocket post allocation failure leaves no promise", "[regression][comet-sync-rpc-promise-behavioral]") { TCometSync::bounded(7); }
 TEST_CASE("Actual websocket write failure leaves no promise", "[regression][comet-sync-rpc-promise-behavioral]") { TCometSync::bounded(8); }
 TEST_CASE("Pinned Comet startup health header and block IDs keep sync async routing", "[regression][comet-sync-rpc-promise-behavioral]") { TCometSync::bounded(9); }
+TEST_CASE("Concurrent synchronous requests resolve reverse wire responses independently", "[regression][comet-sync-rpc-promise-behavioral]") { TCometSync::bounded(10); }
 TEST_CASE("Comet sync peer child executes with sanitizer shutdown", "[.comet-sync-worker]") {
   const char* path=std::getenv("BDK_SYNC_PATH");const char* which=std::getenv("BDK_SYNC_SCENARIO");
   REQUIRE(path!=nullptr);REQUIRE(which!=nullptr);
