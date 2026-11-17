@@ -26,11 +26,16 @@ public:
 
   uint64_t record(const uint64_t& indexes, const uint64_t& contents, const bool& cancel) {
     using Nested = std::tuple<std::tuple<uint256_t, uint256_t>, int24_t>;
-    const EventParam<Nested, false> nested(Nested{{uint256_t(11), uint256_t(7)}, int24_t(-2)});
-    const EventParam<std::string, false> text(contents & 1 ? "A" : "");
-    const EventParam<Bytes, false> bytes(contents & 2 ? Bytes{'B', 'C'} : Bytes{});
-    const EventParam<std::string, true> indexedText("");
-    const EventParam<Bytes, true> indexedBytes(Bytes{});
+    const Nested nestedValue{{uint256_t(11), uint256_t(7)}, int24_t(-2)};
+    const std::string textValue = (contents & 1) ? "A" : "";
+    const Bytes bytesValue = (contents & 2) ? Bytes{'B', 'C'} : Bytes{};
+    const std::string emptyText;
+    const Bytes emptyBytes;
+    const EventParam<Nested, false> nested(nestedValue);
+    const EventParam<std::string, false> text(textValue);
+    const EventParam<Bytes, false> bytes(bytesValue);
+    const EventParam<std::string, true> indexedText(emptyText);
+    const EventParam<Bytes, true> indexedBytes(emptyBytes);
     if (indexes == 0) emitEvent("Layout", std::make_tuple(nested, text, bytes));
     else if (indexes == 1) emitEvent("Layout", std::make_tuple(indexedText, nested, text, bytes));
     else emitEvent("Layout", std::make_tuple(indexedText, nested, text, indexedBytes, bytes));
