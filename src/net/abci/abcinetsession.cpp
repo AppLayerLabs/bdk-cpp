@@ -59,6 +59,13 @@ void ABCINetSession::failAndClose(const std::string& reason) {
   do_close(true);
 }
 
+void ABCINetSession::rejectPeer(const std::string& reason) {
+  // A transport/protocol fault identifies this session only. Comet supervises
+  // its real child independently; unrelated local peers carry no authority.
+  LOGTRACE("Closing ABCI peer: " + reason);
+  do_close(true);
+}
+
 bool ABCINetSession::beginFrame() {
   if (!server_->tryAcquireFrame()) {
     do_close(true);
@@ -170,18 +177,24 @@ void ABCINetSession::handle_read_varint_byte(boost::system::error_code ec, std::
     return;
   }
   if (ec) {
-    failAndClose("Error reading varint byte: " + ec.message());
+    rejectPeer("Error reading varint byte: " + ec.message());
     return;
   }
 
   if (!frameInFlight_ && !beginFrame()) return;
+  // The tenth uint64 varint byte has only one value bit. Reject overflow
+  // before shifting so high bits cannot alias a small accepted frame length.
+  if (varint_shift_ == 63 && varint_byte_ > 1) {
+    rejectPeer("Varint overflows uint64");
+    return;
+  }
   varint_value_ |= ((uint64_t)(varint_byte_ & 0x7F)) << varint_shift_;
   if (!(varint_byte_ & 0x80)) {
     handle_read_message_length(true, varint_value_);
   } else {
     varint_shift_ += 7;
     if (varint_shift_ >= 64) {
-      failAndClose("Varint too long");
+      rejectPeer("Varint too long");
       return;
     }
     start_read_varint_byte();
@@ -193,10 +206,10 @@ void ABCINetSession::handle_read_message_length(bool success, uint64_t msg_len) 
     return;
   }
   if (!success) {
-    failAndClose("Error reading message length (failed)");
+    rejectPeer("Error reading message length (failed)");
     return;
   } else if (msg_len == 0) {
-    failAndClose("Error reading message length (len==0)");
+    rejectPeer("Error reading message length (len==0)");
     return;
   } else if (msg_len > COMET_ABCI_MAX_MESSAGE_SIZE) {
     // Resource refusals retire only this session, without poisoning healthy
@@ -232,7 +245,7 @@ void ABCINetSession::handle_read_message(boost::system::error_code ec, std::size
     return;
   }
   if (ec) {
-    failAndClose("Error reading message data: " + ec.message());
+    rejectPeer("Error reading message data: " + ec.message());
     return;
   }
   try {
@@ -294,7 +307,7 @@ void ABCINetSession::handle_write_varint(boost::system::error_code ec, std::size
   if (ec) {
     responseInFlight_ = false;
     if (closing_) do_close();
-    else failAndClose("Error writing varint: " + ec.message());
+    else rejectPeer("Error writing varint: " + ec.message());
     return;
   }
 
@@ -312,7 +325,7 @@ void ABCINetSession::handle_write_message(boost::system::error_code ec, std::siz
   responseInFlight_ = false;
   if (ec) {
     if (closing_) do_close();
-    else failAndClose("Error writing response: " + ec.message());
+    else rejectPeer("Error writing response: " + ec.message());
     return;
   }
 
@@ -333,7 +346,7 @@ void ABCINetSession::process_request() {
   }
   tendermint::abci::Request request;
   if (!request.ParseFromArray(databuf_.data(), databuf_message_size_)) {
-    failAndClose("Failed to parse request");
+    rejectPeer("Failed to parse request");
     return;
   }
 
@@ -486,7 +499,6 @@ void ABCINetSession::process_request() {
     default:
     {
       LOGXTRACE("Unknown Request Type (ERROR)");
-      server_->failed("Received an unknown request type");
       // Deliver the existing exception response, then retire instead of
       // starting another request on this terminal connection.
       closing_ = true;

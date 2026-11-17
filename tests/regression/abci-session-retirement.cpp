@@ -231,9 +231,8 @@ int scenario(const std::string& path,int number) {
     const bool closed=eof(peer);
     const bool retired=waitUntil([&] { return weak.expired() && f.count()==0; },250ms);
     std::cerr<<"terminal="<<number<<" peer_eof="<<closed<<" retired="<<retired<<" destroyed="<<f.destroyed()<<'\n';
-    // Policy: resource ceilings retire only their session.
-    // Other historical malformed/EOF failure dispositions remain peer_isolation.
-    const bool expectedRunning=number==7;
+    // Transport/protocol failures stay isolated to their peer; the frame ceilings remain.
+    const bool expectedRunning=true;
     return closed && retired && f.destroyed()==1 && f.server->running()==expectedRunning?0:28;
   }
   if(number==9) { // failure writing a real response to a nonreading peer
@@ -241,7 +240,7 @@ int scenario(const std::string& path,int number) {
     if(!sendEcho(peer,"large-response") || !ready(peer.fd)) return 30;
     peer.close();
     const bool retired=waitUntil([&] { return weak.expired() && f.count()==0; },500ms);
-    return retired && f.destroyed()==1 && !f.server->running()?0:31;
+    return retired && f.destroyed()==1 && f.server->running()?0:31;
   }
   if(number==10) { // throwing application callback must release session too
     f.handler.mode=2;

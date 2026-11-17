@@ -2985,9 +2985,9 @@ void CometImpl::workerLoopInner() {
     while (!stop_) {
 
       // --------------------------------------------------------------------------------
-      // The ABCI connection can die if e.g. cometbft errors out and decides to close it or if
-      //   the cometbft process dies. In any case, the ABCI connection closing means this
-      //   run of the cometbft process is over.
+      // Application/internal ABCI failure is fatal. Individual peer transport faults
+      //   retire only that session; the pinned Comet child supervises its established
+      //   channels and exits on loss, which the RPC health path detects below.
       // --------------------------------------------------------------------------------
 
       if (!abciServer_->running()) {

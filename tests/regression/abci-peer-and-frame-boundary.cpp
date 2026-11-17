@@ -242,12 +242,13 @@ int scenario(const std::string& path,int number) {
       <<" uid="<<identity.uid<<" scenario="<<number<<" authenticated_by_server=false\n";
     const char go='Y'; if(::write(gate[1],&go,1)!=1) return 24; ::close(gate[1]);
     int status=0; if(::waitpid(child,&status,0)!=child || !WIFEXITED(status) || WEXITSTATUS(status)) return 25;
-    if(!waitUntil([&] { return !f.server->running() && malicious.expired(); })) return 26;
+    if(!waitUntil([&] { return f.server->running() && malicious.expired(); })) return 26;
     const bool continuity=sendEcho(healthy,"healthy-after") && readEcho(healthy,"healthy-after");
-    std::cerr<<"secondary_failure global_running="<<f.server->running()<<" healthy_callback_continues="<<continuity
+    std::cerr<<"secondary_retired global_running="<<f.server->running()<<" healthy_callback_continues="<<continuity
       <<" echoes="<<f.handler.echoes<<" retained_sessions="<<f.count()<<'\n';
-    // Characterization: this pins the existing global-failure policy.
-    return continuity && !f.server->running() && f.handler.echoes==2 && f.count()==1?0:27;
+    // Only the unrelated peer is retired.
+    // Older versions latched a global failure here instead.
+    return continuity && f.server->running() && f.handler.echoes==2 && f.count()==1?0:27;
   }
   if(number==4) {
     // Complete valid Echo frames straddle varint and 1 MiB transaction-size
@@ -351,9 +352,9 @@ void bounded(int number) {
 }
 }
 
-TEST_CASE("Separate local EOF peer latches failure while healthy callbacks continue", "[regression][abci-boundary]") { TAbciBoundary::bounded(1); }
-TEST_CASE("Separate local malformed varint peer latches failure while healthy callbacks continue", "[regression][abci-boundary]") { TAbciBoundary::bounded(2); }
-TEST_CASE("Separate local malformed protobuf peer latches failure while healthy callbacks continue", "[regression][abci-boundary]") { TAbciBoundary::bounded(3); }
+TEST_CASE("Separate local EOF peer retires while healthy callbacks continue", "[regression][abci-boundary]") { TAbciBoundary::bounded(1); }
+TEST_CASE("Separate local malformed varint peer retires while healthy callbacks continue", "[regression][abci-boundary]") { TAbciBoundary::bounded(2); }
+TEST_CASE("Separate local malformed protobuf peer retires while healthy callbacks continue", "[regression][abci-boundary]") { TAbciBoundary::bounded(3); }
 TEST_CASE("ABCI complete valid frames straddle varint and transaction size edges", "[regression][abci-boundary]") { TAbciBoundary::bounded(4); }
 TEST_CASE("ABCI block sized protobuf exceeds the block byte budget without transport truncation", "[regression][abci-boundary]") { TAbciBoundary::bounded(5); }
 TEST_CASE("ABCI accepted incomplete declaration defers body allocation until receipt", "[regression][abci-boundary]") { TAbciBoundary::bounded(6); }

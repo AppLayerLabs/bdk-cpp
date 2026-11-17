@@ -44,6 +44,7 @@ class ABCINetSession : public std::enable_shared_from_this<ABCINetSession> {
     int varint_shift_; ///< Bit shift counter that is increased for each varint_byte_ received while assembling the varint_value_.
 
     void failAndClose(const std::string& reason); ///< Preserve the server failure latch and retire this terminal session.
+    void rejectPeer(const std::string& reason); ///< Retire a faulty peer without setting the global application failure latch.
     bool beginFrame(); ///< Acquire aggregate admission and arm the absolute deadline on strand_.
     void endFrame(); ///< Release admission and cancel the deadline exactly once on strand_.
     void do_close(bool force = false); ///< Closes this session once any in-flight response drains (net handler in strand_).

@@ -41,7 +41,7 @@ class ABCINetServer : public std::enable_shared_from_this<ABCINetServer> {
 
     std::atomic<bool> started_{false}; ///< If net engine was ever started.
     std::atomic<bool> stopped_{false}; ///< If net engine was ever stopped (cannot be restarted).
-    std::atomic<bool> failed_{false}; ///< If an I/O failure was detected.
+    std::atomic<bool> failed_{false}; ///< If an application or internal server failure was detected.
     std::atomic<int> sessionDestroyed_{0}; ///< Count number of ABCINetSession objects that have been deleted by ASIO.
 
     void do_accept(); ///< Accepts another incoming ABCI stream connection through acceptor_ (net handler).
@@ -70,7 +70,7 @@ class ABCINetServer : public std::enable_shared_from_this<ABCINetServer> {
     void stop();
 
     /**
-     * An ABCINetSession (socket reader/writer) is notifying the ABCINetServer of an I/O failure.
+     * An application callback, response serializer or internal server operation failed.
      * Marks this instance as failed, so running() returns false.
      */
     void failed(const std::string &reason);
