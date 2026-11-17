@@ -823,8 +823,6 @@ void Blockchain::buildBlockProposal(
   const uint64_t maxTxBytes, const CometBlock& block, bool& noChange, std::vector<size_t>& txIds,
   std::vector<Bytes>& injectTxs
 ) {
-  noChange = false;
-
   // Validator generates a random number that user transactions can directly access from
   // the block that they are included in; this will always be at the last raw transaction index.
   // This basic randomness source is secure for an use case if (i) the proposer can be trusted,
@@ -835,7 +833,10 @@ void Blockchain::buildBlockProposal(
     throw DynamicException("Cannot buildBlockProposal: maxTxBytes must be at least 32");
   }
   uint64_t effectiveMaxTxBytes = maxTxBytes - 32; // randomHash uses block tx space
-  injectTxs.emplace_back(Utils::randBytes(32));
+  // Entropy failure must propagate before any caller-owned proposal output changes.
+  Bytes randomness = Utils::randBytes(32);
+  injectTxs.emplace_back(std::move(randomness));
+  noChange = false;
 
   // We need to build TxBlock objects from the raw transactions to parse from, nonce, etc.
   std::vector<std::optional<TxBlock>> parsedTxs;

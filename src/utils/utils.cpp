@@ -75,8 +75,12 @@ Bytes Account::serialize() const {
 }
 
 Bytes Utils::randBytes(const int& size) {
+  if (size < 0) throw DynamicException("Utils::randBytes: size must be nonnegative");
+  if (size == 0) return {};
   Bytes bytes(size, 0x00);
-  RAND_bytes(bytes.data(), size);
+  if (RAND_bytes(bytes.data(), size) != 1) {
+    throw DynamicException("Utils::randBytes: RAND_bytes failed");
+  }
   return bytes;
 }
 
