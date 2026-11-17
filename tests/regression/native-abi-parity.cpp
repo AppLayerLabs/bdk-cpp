@@ -246,6 +246,7 @@ template<class Contract> void qualify() {
   const auto name = Utils::getRealTypeName<Contract>();
   CAPTURE(name);
   auto fresh = create<Contract>(std::make_index_sequence<std::tuple_size_v<typename Contract::ConstructorArguments>>{});
+  std::filesystem::remove("ABI/" + name + ".json");
   JsonAbi::writeContractToJson<Contract>();
   std::ifstream file("ABI/" + name + ".json"); REQUIRE(file.good());
   const json entries = json::parse(file);
@@ -257,7 +258,7 @@ template<class Contract> void qualify() {
   const auto path = Utils::getTestDumpPath() + "/ABIParity/" + name;
   std::filesystem::remove_all(path);
   {
-    DB db(path); REQUIRE(db.putBatch(fresh->dump())); fresh.reset();
+    DB db(path); REQUIRE(db.putBatch(static_cast<const BaseContract&>(*fresh).dump())); fresh.reset();
     Contract loaded(address(0xa4), db);
     CHECK(surface == runtime(loaded));
     json reloaded = json::array(); JsonAbi::registerContractAndGetData<Contract>(reloaded);
@@ -305,7 +306,7 @@ TEST_CASE("Shared URI and owner ABIs retain literal selectors overloads and even
       CHECK(entry.at("outputs").at(0).at("type") == "string");
     }
     if (canonical == "Transfer(address,address,uint256)") {
-      CHECK(Utils::sha3(canonical).hex().get() == "ddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef");
+      CHECK(Utils::sha3(Bytes(canonical.begin(), canonical.end())).hex().get() == "ddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef");
       for (const auto& input : entry.at("inputs")) CHECK(input.at("indexed") == true);
     }
   }
