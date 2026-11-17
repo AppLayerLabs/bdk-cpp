@@ -96,6 +96,7 @@ bool refused(const std::string& path) {
 int scenario(const std::string& path,int number) {
   const size_t originalThreads=threadCount();const auto originalChildren=children();
   const std::string root=(std::filesystem::path(path).parent_path()/"node").string();
+  std::filesystem::create_directories(root);
   const int p2p=freePort(),rpc=freePort();
   if(p2p==rpc) return 10;
   const auto options=SDKTestSuite::getOptionsForTest(root,number!=4,"",p2p,rpc,0,1,{},0,0,"250ms","250ms");
@@ -202,11 +203,19 @@ void bounded(int number) {
   if(!exited) { ::kill(pid,SIGKILL); while(::waitpid(pid,&status,0)<0 && errno==EINTR) {} }
   std::ifstream in(log); std::ostringstream message; message<<in.rdbuf();
   std::filesystem::create_directories("comet_runtime-child-evidence");
+  // A stopped ABCIServer leaves its socket pathname behind. Archive real
+  // files/directories, not socket/device nodes; preserve all DB fault evidence.
+  const auto keepFiles=[](auto&& self,const std::filesystem::path& from,const std::filesystem::path& to)->void {
+    if(std::filesystem::is_directory(from)) {
+      std::filesystem::create_directories(to);
+      for(const auto& entry:std::filesystem::directory_iterator(from)) self(self,entry.path(),to/entry.path().filename());
+    } else if(std::filesystem::is_regular_file(from)) {
+      std::filesystem::copy_file(from,to,std::filesystem::copy_options::overwrite_existing);
+    }
+  };
   for(const auto& entry:std::filesystem::directory_iterator(directory)) {
-    if(!entry.is_regular_file() && !entry.is_directory()) continue;
-    std::filesystem::copy(entry.path(),std::filesystem::path("comet_runtime-child-evidence")/
-      (std::to_string(number)+"-"+entry.path().filename().string()),
-      std::filesystem::copy_options::recursive | std::filesystem::copy_options::overwrite_existing);
+    keepFiles(keepFiles,entry.path(),std::filesystem::path("comet_runtime-child-evidence")/
+      (std::to_string(number)+"-"+entry.path().filename().string()));
   }
   std::filesystem::remove_all(directory);
   INFO("scenario="<<number<<" exited="<<exited<<" wait_status="<<status<<"\n"<<message.str());
