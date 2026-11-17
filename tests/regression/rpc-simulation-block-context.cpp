@@ -11,6 +11,7 @@
 #include <array>
 #include <atomic>
 #include <barrier>
+#include <chrono>
 #include <iostream>
 #include <thread>
 
@@ -419,6 +420,13 @@ TEST_CASE("Live two-node context simulation survives follower snapshot restart w
   Utils::appendBytes(init,code);
   const Address evm=first.deployBytecode(init);
   second->advanceChain();
+  // One follower block does not establish that it has replayed the validator's
+  // deployments. Snapshot and read only after that real decided prefix arrives.
+  const uint64_t deploymentHeight=first.state().getHeight();
+  const auto caughtUpDeadline=std::chrono::steady_clock::now()+std::chrono::seconds(15);
+  while(second->state().getHeight()<deploymentHeight && std::chrono::steady_clock::now()<caughtUpDeadline)
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  REQUIRE(second->state().getHeight()>=deploymentHeight);
   const auto saved=second->saveSnapshot();
   REQUIRE(saved>0);
   first.advanceChain();
@@ -427,6 +435,7 @@ TEST_CASE("Live two-node context simulation survives follower snapshot restart w
   second=std::make_unique<SDKTestSuite>(secondOptions,"context-follower-restarted");
   REQUIRE(second->getSnapshotSelection().selected);
   CHECK(second->getSnapshotSelection().height==saved);
+  REQUIRE(second->state().getHeight()>=deploymentHeight);
   REQUIRE(&first.getState()!=&second->getState());
   std::cout << "Context topology validator=" << firstRoot << " State=" << &first.getState()
             << " follower=" << secondRoot << " State=" << &second->getState()
@@ -438,6 +447,7 @@ TEST_CASE("Live two-node context simulation survives follower snapshot restart w
   Bytes nativeInput=selector("check(bytes)");
   Utils::appendBytes(nativeInput,ABI::Encoder::encodeData(Bytes{}));
   std::atomic<size_t> failures=0;
+  std::array<std::string,4> diagnostics;
   std::barrier start(5);
   std::vector<std::thread> readers;
   for(size_t reader=0;reader<4;++reader) readers.emplace_back([&,reader] {
@@ -453,7 +463,10 @@ TEST_CASE("Live two-node context simulation survives follower snapshot restart w
       const Bytes raw=node.state().ethCall(call);
       const Bytes output=isNative?std::get<0>(ABI::Decoder::decodeData<Bytes>(raw)):raw;
       const uint64_t after=node.state().getHeight();
-      if(output.size()!=(isNative?128:192)) {++failures;continue;}
+      if(output.size()!=(isNative?128:192)) {
+        diagnostics[reader]+=" size="+std::to_string(output.size())+" native="+std::to_string(isNative);
+        ++failures;continue;
+      }
       const uint64_t height=static_cast<uint64_t>(uint256_t(Hash(Bytes(output.begin(),output.begin()+32))));
       if(height<before || height>after) {++failures;continue;}
       json rpc;
@@ -465,12 +478,21 @@ TEST_CASE("Live two-node context simulation survives follower snapshot restart w
       Utils::appendBytes(expected,Bytes(12,0));Utils::appendBytes(expected,expectedCoinbase);
       if(isNative) Utils::appendBytes(expected,decoded.getHash());
       else {word(expected,0);word(expected,2'500'000'000ULL);Utils::appendBytes(expected,height>1 && height<=257?firstHash:Hash{});}
-      if(output!=expected || decoded.getHash()!=header->getHash()) ++failures;
+      if(output!=expected || decoded.getHash()!=header->getHash()) {
+        diagnostics[reader]+=" native="+std::to_string(isNative)+" height="+std::to_string(height)+
+          " actual="+Hex::fromBytes(output,true).get()+" expected="+Hex::fromBytes(expected,true).get();
+        ++failures;
+      }
       Gas estimate(1'000'000);
       if(node.state().estimateGas(EncodedCallMessage(owner.address,target,estimate,uint256_t(0),data))<=0) ++failures;
-    } catch(...) {++failures;}
+    } catch(const std::exception& error) {diagnostics[reader]+=" exception="+std::string(error.what());++failures;}
+      catch(...) {diagnostics[reader]+=" nonstandard exception";++failures;}
   });
   start.arrive_and_wait();
   for(auto& reader:readers) reader.join();
+  for(size_t reader=0;reader<diagnostics.size();++reader) {
+    INFO("reader=" << reader << " deploymentHeight=" << deploymentHeight << " " << diagnostics[reader]);
+    CHECK(diagnostics[reader].empty());
+  }
   CHECK(failures==0);
 }
