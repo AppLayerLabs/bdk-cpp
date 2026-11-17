@@ -85,6 +85,150 @@ Surface generated(const json& entries) {
   }
   return result;
 }
+// Independent canonical schema inventory transcribed from the public method
+// declarations and event parameter types. No reflection description supplies
+// expected inputs, outputs, mutability, or event indexing.
+using Schema = std::map<std::string, std::string>;
+Schema schemas(const json& entries) {
+  Schema result;
+  for (const auto& entry : entries) {
+    std::string shape;
+    const bool event = entry.at("type") == "event";
+    if (event) {
+      for (const auto& input : entry.at("inputs")) shape += input.at("indexed").get<bool>() ? "1" : "0";
+      shape += entry.at("anonymous").get<bool>() ? "@anonymous" : "@named";
+    } else {
+      for (const auto& output : entry.at("outputs")) { if (!shape.empty()) shape += ","; shape += type(output); }
+      shape += "@" + entry.at("stateMutability").get<std::string>();
+    }
+    CHECK(result.emplace((event ? "E:" : "F:") + signature(entry), shape).second);
+  }
+  return result;
+}
+template<class Contract> Schema expectedSchema() {
+  Schema result{{"F:supportsInterface(bytes4)", "bool@view"}};
+  const auto method = [&](const std::string& signature, const std::string& output, const std::string& mutability = "nonpayable") {
+    REQUIRE(result.emplace("F:" + signature, output + "@" + mutability).second);
+  };
+  const auto event = [&](const std::string& signature, const std::string& indexed) {
+    REQUIRE(result.emplace("E:" + signature, indexed + "@named").second);
+  };
+  if constexpr (std::is_base_of_v<ERC20, Contract>) {
+    for (const auto* name : {"name", "symbol"}) method(std::string(name)+"()", "string", "view");
+    method("decimals()", "uint8", "view"); method("totalSupply()", "uint256", "view");
+    method("balanceOf(address)", "uint256", "view"); method("allowance(address,address)", "uint256", "view");
+    method("transfer(address,uint256)", "bool"); method("approve(address,uint256)", "bool");
+    method("transferFrom(address,address,uint256)", "bool");
+#ifndef BUILD_TESTNET
+    method("generate(address[])", ""); method("addall()", "");
+#endif
+    event("Transfer(address,address,uint256)", "110"); event("Approval(address,address,uint256)", "110");
+    if constexpr (std::is_same_v<Contract, NativeWrapper>) { method("deposit()", "", "payable"); method("withdraw(uint256)", "", "payable"); }
+    if constexpr (std::is_same_v<Contract, ERC20Mintable>) { method("mint(address,uint256)", ""); method("burn(uint256)", ""); }
+    if constexpr (std::is_same_v<Contract, DEXV2Pair>) {
+      method("initialize(address,address)", ""); method("getReserves()", "(uint256,uint256,uint256)", "view");
+      for (const auto* name : {"factory", "token0", "token1"}) method(std::string(name)+"()", "address", "view");
+      for (const auto* name : {"price0CumulativeLast", "price1CumulativeLast", "kLast"}) method(std::string(name)+"()", "uint256", "view");
+      method("mint(address)", "uint256"); method("burn(address)", "(uint256,uint256)");
+      method("swap(uint256,uint256,address)", ""); method("skim(address)", ""); method("sync()", "");
+    }
+  }
+  if constexpr (std::is_base_of_v<Ownable, Contract>) {
+    method("onlyOwner()", ""); method("owner()", "address", "view"); method("renounceOwnership()", "");
+    method("transferOwnership(address)", ""); event("ownershipTransferred(address,address)", "11");
+  }
+  if constexpr (std::is_base_of_v<ERC721, Contract>) {
+    method("name()", "string", "view"); method("symbol()", "string", "view");
+    method("balanceOf(address)", "uint256", "view"); method("ownerOf(uint256)", "address", "view");
+    method("tokenURI(uint256)", "string", "view"); method("getApproved(uint256)", "address", "view");
+    method("isApprovedForAll(address,address)", "bool", "view");
+    method("approve(address,uint256)", ""); method("setApprovalForAll(address,bool)", "");
+    method("transferFrom(address,address,uint256)", ""); method("safeTransferFrom(address,address,uint256)", "");
+    method("safeTransferFrom(address,address,uint256,bytes)", "");
+    event("Transfer(address,address,uint256)", "111"); event("Approval(address,address,uint256)", "111");
+    event("ApprovalForAll(address,address,bool)", "110");
+    if constexpr (std::is_same_v<Contract, ERC721Test>) {
+      method("mint(address)", ""); method("burn(uint256)", "");
+      for (const auto* name : {"tokenIdCounter", "maxTokens", "totalSupply"}) method(std::string(name)+"()", "uint64", "view");
+    }
+  }
+  if constexpr (std::is_same_v<Contract, ERC20Wrapper>) {
+    method("getContractBalance(address)", "uint256", "view"); method("getUserBalance(address,address)", "uint256", "view");
+    method("withdraw(address,uint256)", ""); method("transferTo(address,address,uint256)", ""); method("deposit(address,uint256)", "");
+  }
+  if constexpr (std::is_same_v<Contract, SimpleContract>) {
+    method("setName(string)", ""); method("setNames(string[])", ""); method("setNumber(uint256)", ""); method("setNumbers(uint256[])", "");
+    method("setNamesAndNumbers(string[],uint256[])", ""); method("setNamesAndNumbersInTuple((string,uint256)[])", "");
+    method("setNamesAndNumbersInArrayOfArrays((string,uint256)[][])", ""); method("setTuple((string,uint256))", "");
+    method("getName()", "string", "view"); method("getNameNonView()", "string"); method("getNames(uint256)", "string[]", "view");
+    method("getNumber()", "uint256", "view"); method("getNumber(uint256)", "uint256", "view"); method("getNumbers(uint256)", "uint256[]", "view");
+    method("getNameAndNumber()", "(string,uint256)", "view"); method("getTuple()", "(string,uint256)", "view");
+    method("getNamesAndNumbers(uint256)", "(string[],uint256[])", "view");
+    method("getNamesAndNumbersInTuple(uint256)", "(string,uint256)[]", "view");
+    method("getNamesAndNumbersInArrayOfArrays(uint256)", "(string,uint256)[][]", "view");
+    event("nameChanged(string)", "1"); event("numberChanged(uint256)", "0"); event("tupleChanged((string,uint256))", "1");
+    event("nameAndNumberChanged(string,uint256)", "11"); event("nameAndNumberTupleChanged((string,uint256))", "1");
+  }
+  if constexpr (std::is_same_v<Contract, DEXV2Factory>) {
+    method("feeTo()", "address", "view"); method("feeToSetter()", "address", "view"); method("allPairs()", "address[]", "view");
+    method("allPairsLength()", "uint64", "view"); method("getPair(address,address)", "address", "view");
+    method("getPairByIndex(uint64)", "address", "view"); method("createPair(address,address)", "address");
+    method("setFeeTo(address)", ""); method("setFeeToSetter(address)", "");
+  }
+  if constexpr (std::is_same_v<Contract, DEXV2Router02>) {
+    method("factory()", "address", "view"); method("wrappedNative()", "address", "view");
+    method("addLiquidity(address,address,uint256,uint256,uint256,uint256,address,uint256)", "(uint256,uint256,uint256)");
+    method("addLiquidityNative(address,uint256,uint256,uint256,address,uint256)", "(uint256,uint256,uint256)", "payable");
+    method("removeLiquidity(address,address,uint256,uint256,uint256,address,uint256)", "(uint256,uint256)");
+    method("removeLiquidityNative(address,uint256,uint256,uint256,address,uint256)", "(uint256,uint256)", "payable");
+    for (const auto* name : {"swapExactTokensForTokens", "swapTokensForExactTokens"})
+      method(std::string(name)+"(uint256,uint256,address[],address,uint256)", "uint256[]");
+    method("swapExactNativeForTokens(uint256,address[],address,uint256)", "uint256[]", "payable");
+    for (const auto* name : {"swapTokensForExactNative", "swapExactTokensForNative", "swapNativeForExactTokens"})
+      method(std::string(name)+"(uint256,uint256,address[],address,uint256)", "uint256[]", "payable");
+  }
+  if constexpr (std::is_same_v<Contract, ThrowTestA>) { method("getNumA()", "uint8", "view"); method("setNumA(uint8,address,uint8,address,uint8)", ""); }
+  if constexpr (std::is_same_v<Contract, ThrowTestB>) { method("getNumB()", "uint8", "view"); method("setNumB(uint8,address,uint8)", ""); }
+  if constexpr (std::is_same_v<Contract, ThrowTestC>) { method("getNumC()", "uint8", "view"); method("setNumC(uint8)", ""); }
+  if constexpr (std::is_same_v<Contract, RandomnessTest>) { method("setRandom()", "uint256"); method("getRandom()", "uint256", "view"); }
+  if constexpr (std::is_same_v<Contract, SnailTracer> || std::is_same_v<Contract, SnailTracerOptimized>) {
+    const std::string integer = std::is_same_v<Contract, SnailTracer> ? "int256" : "int136";
+    const std::string unsignedInteger = std::is_same_v<Contract, SnailTracer> ? "uint256" : "uint136";
+    const std::string vector = "("+integer+","+integer+","+integer+")";
+    const std::string ray = "("+vector+","+vector+","+integer+",bool)";
+    // Historical enum ABI is uint8, independent of C++ underlying int.
+    const std::string sphere = "("+integer+","+vector+","+vector+","+vector+",uint8)";
+    const std::string triangle = "("+vector+","+vector+","+vector+","+vector+","+vector+","+vector+",uint8)";
+    method("TracePixel("+integer+","+integer+","+unsignedInteger+")", "(uint8,uint8,uint8)");
+    method("TraceScanline("+integer+","+integer+")", "bytes"); method("TraceImage("+integer+")", "bytes");
+    method("Benchmark()", "(uint8,uint8,uint8)"); method("trace("+integer+","+integer+","+integer+")", vector);
+    method("rand()", "uint32");
+    for (const auto* name : {"clamp", "sqrt", "sin", "cos", "abs"}) method(std::string(name)+"("+integer+")", integer);
+    for (const auto* name : {"add", "sub", "mul", "cross"}) method(std::string(name)+"("+vector+","+vector+")", vector);
+    method("mul("+vector+","+integer+")", vector); method("div("+vector+","+integer+")", vector);
+    method("dot("+vector+","+vector+")", integer); method("norm("+vector+")", vector); method("clamp("+vector+")", vector);
+    method("intersect("+sphere+","+ray+")", integer); method("intersect("+triangle+","+ray+")", integer);
+    method("radiance("+ray+")", vector); method("radiance("+ray+","+sphere+","+integer+")", vector);
+    method("radiance("+ray+","+triangle+","+integer+")", vector);
+    method("diffuse("+ray+","+vector+","+vector+")", vector); method("specular("+ray+","+vector+","+vector+")", vector);
+    method("refractive("+ray+","+vector+","+vector+","+integer+","+integer+","+integer+")", vector);
+    method("traceray("+ray+")", "("+integer+",uint8,"+unsignedInteger+")");
+  }
+  if constexpr (std::is_same_v<Contract, OrderBook>) {
+    for (const auto* name : {"getNextOrderID", "getSpread", "getTickSize", "getLotSize", "getLastPrice", "getPrecision"}) method(std::string(name)+"()", "uint256", "view");
+    for (const auto* name : {"getAddressAssetA", "getAddressAssetB"}) method(std::string(name)+"()", "address", "view");
+    for (const auto* name : {"getTickerAssetA", "getTickerAssetB"}) method(std::string(name)+"()", "string", "view");
+    const std::string order = "(uint256,uint64,address,uint256,uint256,uint8)";
+    const std::string stop = "(uint256,uint64,address,uint256,uint256,uint256,uint8,uint8)";
+    method("getAsks()", order+"[]", "view"); method("getBids()", order+"[]", "view");
+    method("getFirstAsk()", order, "view"); method("getFirstBid()", order, "view");
+    method("getUserOrders(address)", "("+order+"[],"+order+"[],"+stop+"[])", "view");
+    for (const auto* name : {"addBidLimitOrder", "addAskLimitOrder", "addAskMarketOrder", "addBidMarketOrder"}) method(std::string(name)+"(uint256,uint256)", "");
+    method("delAskLimitOrder(uint256)", ""); method("delBidLimitOrder(uint256)", "");
+  }
+  return result;
+}
+
 template<class T, size_t Index> T argument() {
   if constexpr (std::is_same_v<T, Address>) return address(uint8_t(0xc0 + Index));
   else if constexpr (std::is_same_v<T, std::string>) return "ABI parity";
@@ -106,6 +250,7 @@ template<class Contract> void qualify() {
   std::ifstream file("ABI/" + name + ".json"); REQUIRE(file.good());
   const json entries = json::parse(file);
   const auto surface = generated(entries);
+  CHECK(schemas(entries) == expectedSchema<Contract>());
   REQUIRE_FALSE(surface.empty());
   CHECK(surface == runtime(*fresh));
   CHECK(surface.at(0x01ffc9a7) == "view"); // supportsInterface(bytes4)
