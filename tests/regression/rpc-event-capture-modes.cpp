@@ -7,6 +7,7 @@
 #include "utils/finalizedblock.h"
 #include "../sdktestsuite.hpp"
 #include <algorithm>
+#include <format>
 #include <map>
 #include <optional>
 
@@ -114,6 +115,7 @@ struct Fixture {
   const Address nativeFailure = generateContractAddress(uint64_t(3), sender);
   const uint256_t openingBalance{"1000000000000000000000"};
   uint256_t fees = 0;
+  std::vector<std::vector<uint64_t>> blockGas;
 
   explicit Fixture(IndexingMode mode, std::string kind)
     : root(SDKTestSuite::createTestDumpPath("eventCapture" + kind + std::string(mode.toString()))),
@@ -155,6 +157,7 @@ struct Fixture {
       CHECK(used > 0);
       fees += uint256_t(used) * FeeProfile::price;
     }
+    blockGas.push_back(gas);
     chain.cacheFinalized(block);
     CHECK(chain.state().getNativeBalance(sender) == openingBalance - fees);
     return block;
@@ -196,6 +199,26 @@ void checkEvent(const Event& actual, const ExpectedEvent& expected, size_t index
   CHECK(actual.getBlockHash() == Hash(block.getHash()));
   CHECK(actual.getBlockIndex() == block.getNHeight());
   CHECK(actual.getLogIndex() == index);
+}
+
+std::string quantity(uint64_t value) {
+  return std::format("0x{:x}", value);
+}
+
+json expectedRpcLog(const ExpectedEvent& expected, size_t logIndex, const FinalizedBlock& block) {
+  auto topics = json::array();
+  for (const auto& topic : expected.topics) topics.push_back(topic.hex(true).get());
+  return {
+    {"address", Address::checksum(expected.emitter)},
+    {"blockHash", Hash(block.getHash()).hex(true).get()},
+    {"blockNumber", quantity(block.getNHeight())},
+    {"data", Hex::fromBytes(expected.data, true).get()},
+    {"logIndex", quantity(logIndex)},
+    {"removed", false},
+    {"topics", topics},
+    {"transactionHash", block.getTxs().at(expected.txIndex)->hash().hex(true).get()},
+    {"transactionIndex", quantity(expected.txIndex)},
+  };
 }
 
 } // namespace
@@ -240,6 +263,11 @@ TEST_CASE("Indexed modes keep native and EVM logs with exact block-wide ordering
       const auto receipt = fixture.receipt(txs[index]->hash());
       REQUIRE(receipt.is_object());
       CHECK(receipt.at("status") == ((index == 2 || index == 4) ? "0x0" : "0x1"));
+      CHECK(receipt.at("transactionHash") == txs[index]->hash().hex(true).get());
+      CHECK(receipt.at("transactionIndex") == quantity(index));
+      CHECK(receipt.at("blockHash") == Hash(block->getHash()).hex(true).get());
+      CHECK(receipt.at("blockNumber") == quantity(block->getNHeight()));
+      CHECK(receipt.at("gasUsed") == quantity(fixture.blockGas.back().at(index)));
       const auto stored = std::find_if(persisted.begin(), persisted.end(),
         [index](const Event& event) { return event.getTxIndex() == index; });
       const auto matching = std::find_if(expected.begin(), expected.end(),
@@ -252,17 +280,18 @@ TEST_CASE("Indexed modes keep native and EVM logs with exact block-wide ordering
       INFO("expected emitter " << matching->emitter.hex(true).get());
       CHECK(receipt.at("logs").size() == 1);
       CHECK(stored != persisted.end());
-      if (stored == persisted.end()) continue;
       const auto logIndex = static_cast<size_t>(matching - expected.begin());
-      checkEvent(*stored, *matching, logIndex, *block);
-      CHECK(receipt.at("logs") == json::array({stored->serializeForRPC()}));
-      REQUIRE(logIndex < logs.size());
-      CHECK(logs.at(logIndex) == stored->serializeForRPC());
+      if (stored != persisted.end()) checkEvent(*stored, *matching, logIndex, *block);
+      const auto expectedLog = expectedRpcLog(*matching, logIndex, *block);
+      CHECK(receipt.at("logs") == json::array({expectedLog}));
+      if (logIndex < logs.size()) CHECK(logs.at(logIndex) == expectedLog);
 
       auto subset = blockFilter;
       subset["address"] = matching->emitter.hex(true).get();
       subset["topics"] = json::array({matching->topics.front().hex(true).get()});
-      CHECK(fixture.logs(subset) == json::array({stored->serializeForRPC()}));
+      CHECK(fixture.logs(subset) == json::array({expectedLog}));
+      subset["topics"] = json::array({Hash(word(99)).hex(true).get()});
+      CHECK(fixture.logs(subset).empty());
     }
   }
 }
@@ -277,6 +306,8 @@ TEST_CASE("Successful and failed event simulations leave all indexing modes unch
     const auto before = rows(beforePath);
     const auto indexes = rows(fixture.root + "/blocksDb/");
     REQUIRE(fixture.chain.storage().events().getEvents({}, 100).empty());
+    REQUIRE_FALSE(fixture.chain.storage().getCallTrace(Hash{}).has_value());
+    REQUIRE_FALSE(fixture.chain.storage().getTxAdditionalData(Hash{}).has_value());
 
     const auto native = fixture.request(fixture.token, transfer());
     CHECK(Hex::toBytes(fixture.chain.eth_call(native).get<std::string>()) == word(1));
@@ -292,5 +323,77 @@ TEST_CASE("Successful and failed event simulations leave all indexing modes unch
     CHECK(rows(afterPath) == before);
     CHECK(rows(fixture.root + "/blocksDb/") == indexes);
     CHECK(fixture.chain.storage().events().getEvents({}, 100).empty());
+    CHECK_FALSE(fixture.chain.storage().getCallTrace(Hash{}).has_value());
+    CHECK_FALSE(fixture.chain.storage().getTxAdditionalData(Hash{}).has_value());
+  }
+}
+
+TEST_CASE("Indexing mode leaves gross gas and every canonical snapshot row equal",
+          "[regression][event-index][event-mode-parity]") {
+  std::vector<std::vector<uint64_t>> baselineGas;
+  Rows baselineSnapshot;
+  const Address created = generateContractAddress(uint64_t(6), sender);
+  for (const auto mode : {IndexingMode::DISABLED, IndexingMode::RPC, IndexingMode::RPC_TRACE}) {
+    CAPTURE(mode.toString());
+    std::string root;
+    std::shared_ptr<FinalizedBlock> block;
+    Rows indexes;
+    {
+      Fixture fixture(mode, "ModeParity");
+      root = fixture.root;
+      auto init = logOne(3, 44);
+      // Return valid empty runtime after emitting from the constructor.
+      Utils::appendBytes(init, Bytes{0x5f, 0x5f, 0xf3});
+      block = fixture.apply({
+        fixture.transaction(fixture.token, transfer(), 4),
+        fixture.transaction(fixture.logger, Bytes{}, 5),
+        fixture.transaction(std::nullopt, init, 6),
+      }, {true, true, true});
+      const auto snapshotPath = root + "/after";
+      fixture.chain.state().saveSnapshot(snapshotPath);
+      const auto canonical = rows(snapshotPath);
+      REQUIRE_FALSE(canonical.empty());
+      if (mode == IndexingMode::DISABLED) {
+        baselineGas = fixture.blockGas;
+        baselineSnapshot = canonical;
+      } else {
+        CHECK(fixture.blockGas == baselineGas);
+        CHECK(canonical == baselineSnapshot);
+      }
+      const auto& txs = block->getTxs();
+      for (size_t i = 0; i < txs.size(); ++i) {
+        const auto hash = txs[i]->hash();
+        const auto additional = fixture.chain.storage().getTxAdditionalData(hash);
+        CHECK(additional.has_value() == (mode != IndexingMode::DISABLED));
+        if (additional) CHECK(additional->gasUsed == fixture.blockGas.back().at(i));
+        const auto trace = fixture.chain.storage().getCallTrace(hash);
+        CHECK(trace.has_value() == (mode == IndexingMode::RPC_TRACE));
+      }
+      if (mode != IndexingMode::DISABLED) {
+        const auto receipt = fixture.receipt(txs.back()->hash());
+        CHECK(receipt.at("contractAddress") == created.hex(true).get());
+        const ExpectedEvent event{created, 2, {Hash(word(3))}, word(44)};
+        CHECK(receipt.at("logs") == json::array({expectedRpcLog(event, 2, *block)}));
+      }
+      indexes = rows(root + "/blocksDb/");
+    }
+
+    CHECK(rows(root + "/blocksDb/") == indexes);
+    EventsDB reopened(root + "/newEventsDb/");
+    const auto events = reopened.getEvents({}, 100);
+    if (mode == IndexingMode::DISABLED) {
+      CHECK(events.empty());
+      continue;
+    }
+
+    REQUIRE(events.size() == 3);
+    const Hash transferTopic(Hex::toBytes("0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"));
+    const std::vector<ExpectedEvent> expected{
+      {generateContractAddress(uint64_t(0), sender), 0,
+       {transferTopic, Hash(addressWord(sender)), Hash(addressWord(beneficiary))}, word(7)},
+      {generateContractAddress(uint64_t(1), sender), 1, {Hash(word(1))}, word(42)},
+      {created, 2, {Hash(word(3))}, word(44)},
+    };
+    for (size_t i = 0; i < expected.size(); ++i) checkEvent(events.at(i), expected.at(i), i, *block);
   }
 }
