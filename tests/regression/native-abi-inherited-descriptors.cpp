@@ -224,7 +224,7 @@ TEST_CASE("Generated inherited mint surface preserves owner authority and encode
   Blockchain chain(SDKTestSuite::getOptionsForTest(root), root);
   std::unique_ptr<evmc_vm, void(*)(evmc_vm*)> vm(evmc_create_evmone(), evmc_destroy);
   REQUIRE(vm);
-  const Address owner = address(1), outsider = address(3), token = address(4), wrapper = address(5);
+  const Address owner = address(0xa1), outsider = address(0xa3), token = address(0xa4), wrapper = address(0xa5);
   ExecutionContext::Storage slots;
   ExecutionContext::Accounts accounts;
   ExecutionContext::Contracts contracts;
