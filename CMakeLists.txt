@@ -258,10 +258,13 @@ add_subdirectory(src/bins)
 # bdk_lib. The test therefore uses the seam-enabled State definitions and the
 # seam-free archive member is never pulled in. This is build-target isolation,
 # not a global definition.
+# Comet's read-only queue observations and controlled queue fixture use the
+# same link isolation: compile its source directly for the test executable.
 # ---------------------------------------------------------------------------
 if(BUILD_TESTS AND TARGET bdkd-tests)
   target_compile_definitions(bdkd-tests PRIVATE BUILD_TESTS)
   target_sources(bdkd-tests PRIVATE $<TARGET_OBJECTS:bdk_test_native_state>)
+  target_sources(bdkd-tests PRIVATE ${CMAKE_SOURCE_DIR}/src/core/comet.cpp)
   add_dependencies(bdkd-tests bdk_test_native_state bdkd networkdeployer)
 endif()
 
