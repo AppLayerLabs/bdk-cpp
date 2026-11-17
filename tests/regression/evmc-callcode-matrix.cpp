@@ -1,6 +1,7 @@
 #include "libs/catch2/catch_amalgamated.hpp"
 #include "contract/evmcontractexecutor.h"
 #include "contract/executioncontext.h"
+#include "contract/common.h"
 #include "bytes/cast.h"
 #include "evmone/evmone.h"
 #include <algorithm>
