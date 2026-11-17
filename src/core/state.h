@@ -364,6 +364,13 @@ class State : public Log::LogicalLocationProvider {
     void writeSnapshotLocked(const std::string& where);
 
 #if defined(BUILD_TESTS)
+    /// Read-only simulation residue witness, including otherwise unobservable
+    /// code-cache and absent-account membership. No production entry point.
+    auto simulationInventoryForTest() const {
+      std::shared_lock lock(stateMutex_);
+      return std::tuple{accounts_.size(), contracts_.size(), evmContracts_.size(),
+                        vmStorage_.size(), vmStorageOccupancy_.size()};
+    }
     /// Install a deterministic write-fault predicate (test builds only).
     static void setSnapshotWriteFaultPredicateForTest(SnapshotWriteFaultPredicate predicate);
     /// Remove any installed write-fault predicate (test builds only).
