@@ -770,6 +770,7 @@ void Blockchain::incomingBlock(
     // are processed into the state from its internal mempool model.
     std::vector<bool> succeeded;
     std::vector<uint64_t> gasUsed;
+    std::unique_lock publicationLock(simulationPublicationMutex_);
     state_.processBlock(*fbPtr, succeeded, gasUsed, validatorUpdates);
 
     // Application succeeded: publish the finalized identity and then retire
@@ -1594,6 +1595,7 @@ json Blockchain::eth_blockNumber(const json& request) {
 json Blockchain::eth_call(const json& request) {
   std::optional<uint64_t> requestedBlock;
   auto [from, to, gas, value, data] = parseMessage(request, true, &requestedBlock);
+  std::shared_lock publicationLock(simulationPublicationMutex_);
   EncodedStaticCallMessage msg(from, to, gas, data);
   return Hex::fromBytes(state().ethCall(msg, requestedBlock), true);
 }
@@ -1601,6 +1603,7 @@ json Blockchain::eth_call(const json& request) {
 json Blockchain::eth_estimateGas(const json& request) {
   std::optional<uint64_t> requestedBlock;
   auto [from, to, gas, value, data] = parseMessage(request, false, &requestedBlock);
+  std::shared_lock publicationLock(simulationPublicationMutex_);
 
   uint64_t gasUsed;
 

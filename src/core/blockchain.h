@@ -120,6 +120,9 @@ class Blockchain : public CometListener, public NodeRPCInterface, public Log::Lo
 
     std::unordered_map<Hash, std::shared_ptr<TxBlock>, SafeHash> mempool_; ///< Cache of pending transactions.
     std::shared_mutex mempoolMutex_; ///< Mutex protecting mempool_.
+    // RPC simulations cross State and finalized publication as one operation.
+    // Lock order is publication -> State; read-only decoding happens first.
+    mutable std::shared_mutex simulationPublicationMutex_;
 
     uint64_t persistStateSkipCount_ = 0; ///< Live Commit count since the last automatic snapshot; replay/catch-up Commits never advance it.
 
