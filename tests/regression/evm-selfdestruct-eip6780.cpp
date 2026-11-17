@@ -115,14 +115,18 @@ bool snapshotContainsAccount(const std::string& path, const Address& address) {
   });
 }
 
-std::optional<Hash> snapshotStorageAtZero(const std::string& path, const Address& address) {
+std::optional<Hash> snapshotStorageAt(const std::string& path, const Address& address, const Hash& slot) {
   DB db(path, DB::OpenMode::ReadOnly);
   auto key = Utils::makeBytes(address);
-  key.resize(ADDRESS_SIZE + 32, 0);
+  Utils::appendBytes(key, slot);
   for (const auto& row : db.getBatch(DBPrefix::vmStorage)) {
     if (row.key == key) return Hash(row.value);
   }
   return std::nullopt;
+}
+
+std::optional<Hash> snapshotStorageAtZero(const std::string& path, const Address& address) {
+  return snapshotStorageAt(path, address, Hash{});
 }
 
 } // namespace
@@ -219,4 +223,50 @@ TEST_CASE("SELFDESTRUCT through a cancelled enclosing frame preserves the native
   CHECK(chain.state().getNativeBalance(target) == nativeBalance + 17);
   CHECK(chain.state().getContractCode(target) == nativeCode);
   CHECK(chain.state().getContractCode(source) == runtime);
+}
+
+TEST_CASE("Eligible deletion removes untouched materialized zero slots and preserves other storage",
+          "[regression][selfdestruct-eip6780][selfdestruct-zero-slot]") {
+  Chain chain("destructionMaterializedZero");
+  chain.init(10);
+  const auto source = generateContractAddress(uint64_t(0), sender);
+  const Address unrelated = bytes::hex("0x0200000000000000000000000000000000000000");
+  const Hash untouchedSlot(uint256_t(9));
+  const Hash unrelatedValue(uint256_t(17));
+
+  const auto seed = chain.snapshot("seed");
+  const auto legacy = chain.root + "/legacy";
+  {
+    DBBatch batch;
+    for (const auto& row : DB(seed, DB::OpenMode::ReadOnly).getBatch(Bytes{})) batch.push_back(row);
+    batch.push_back(Utils::makeBytes(bytes::join(source, untouchedSlot)), Hash{}, DBPrefix::vmStorage);
+    batch.push_back(Utils::makeBytes(bytes::join(unrelated, untouchedSlot)), Hash{}, DBPrefix::vmStorage);
+    batch.push_back(Utils::makeBytes(bytes::join(unrelated, Hash{})), unrelatedValue, DBPrefix::vmStorage);
+    DB db(legacy);
+    REQUIRE(db.putBatch(batch));
+  }
+  REQUIRE_NOTHROW(chain.state().loadOldSnapshot(legacy));
+  const auto base = chain.snapshot("base");
+  REQUIRE(snapshotStorageAt(base, source, untouchedSlot) == Hash{});
+  REQUIRE(chain.state().debugStorageOccupancyCount(source) == 0);
+
+  auto init = initialStorage();
+  Utils::appendBytes(init, selfdestructTo(beneficiary));
+  const Call create{std::nullopt, init, 0, 13};
+  chain.apply(11, {create}, {true});
+  CHECK(chain.state().getNativeBalance(beneficiary) == 13);
+  CHECK(chain.state().debugStorageOccupancyMatchesMap());
+  const auto finalized = chain.snapshot("finalized");
+  CHECK_FALSE(snapshotContainsAccount(finalized, source));
+  CHECK_FALSE(snapshotStorageAtZero(finalized, source).has_value());
+  CHECK_FALSE(snapshotStorageAt(finalized, source, untouchedSlot).has_value());
+  CHECK(snapshotStorageAt(finalized, unrelated, untouchedSlot) == Hash{});
+  CHECK(snapshotStorageAtZero(finalized, unrelated) == unrelatedValue);
+
+  Chain replay("destructionMaterializedZeroReplay");
+  REQUIRE_NOTHROW(replay.state().loadSnapshot(base, false));
+  replay.apply(11, {create}, {true});
+  const auto recreated = replay.snapshot("replayed");
+  CHECK_FALSE(snapshotStorageAt(recreated, source, untouchedSlot).has_value());
+  CHECK(snapshotRows(recreated) == snapshotRows(finalized));
 }
