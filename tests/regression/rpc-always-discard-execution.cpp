@@ -37,12 +37,17 @@ public:
     if(fail) throw DynamicException("discard probe native failure");
     return {number_.get(),getValue(),getBalance(getContractAddress())};
   }
+  std::tuple<uint256_t,uint256_t,uint256_t> forward(const Address& target) {
+    number_=17;
+    return callContractFunction(target,getValue(),&DiscardProbe::write,uint256_t(13),false);
+  }
   static void registerContract() {
     static std::once_flag once;
     std::call_once(once,[] {
       DynamicContract::registerContractMethods<DiscardProbe>(std::vector<std::string>{},
         std::make_tuple("read",&DiscardProbe::read,FunctionTypes::View,std::vector<std::string>{}),
-        std::make_tuple("write",&DiscardProbe::write,FunctionTypes::Payable,std::vector<std::string>{"number","fail"}));
+        std::make_tuple("write",&DiscardProbe::write,FunctionTypes::Payable,std::vector<std::string>{"number","fail"}),
+        std::make_tuple("forward",&DiscardProbe::forward,FunctionTypes::Payable,std::vector<std::string>{"target"}));
     });
   }
   DBBatch dump() const override {
@@ -54,7 +59,8 @@ protected:
   void registerContractFunctions() override {
     registerMemberFunctions(
       std::make_tuple("read",&DiscardProbe::read,FunctionTypes::View,this),
-      std::make_tuple("write",&DiscardProbe::write,FunctionTypes::Payable,this));
+      std::make_tuple("write",&DiscardProbe::write,FunctionTypes::Payable,this),
+      std::make_tuple("forward",&DiscardProbe::forward,FunctionTypes::Payable,this));
   }
 };
 
@@ -135,7 +141,7 @@ struct Fixture {
     std::vector<std::shared_ptr<TxBlock>> txs{std::make_shared<TxBlock>(tx)};
     ++height;const Hash hash(uint256_t(height+100));
     const Bytes validator=Secp256k1::toPub(PrivKey(Hash(uint256_t(2)))).asBytes();
-    FinalizedBlock block(Address(Comet::getCometAddressFromPubKey(validator)),hash,parent,
+    FinalizedBlock block(Address(Comet::getCometAddressFromPubKey(validator)),Hash(hash),Hash(parent),
       1'700'000'000'000'000ULL+height,height,std::move(txs),Hash{},Hash{});
     std::vector<bool> success;std::vector<uint64_t> gas;std::vector<CometValidatorUpdate> updates;
     chain.state().processBlock(block,success,gas,updates);parent=hash;
@@ -265,9 +271,22 @@ TEST_CASE("RPC mixed calls discard native changes while genuine STATICCALL remai
       const auto expected=ABI::Encoder::encodeData(std::make_tuple(uint256_t(13),uint256_t(0),uint256_t(0)));
       env.unchanged([&] {CHECK(env.call(ordinary,nativeWrite())==expected);env.estimate(ordinary,nativeWrite());});
       env.unchanged([&] {CHECK_THROWS_AS(env.call(ordinary,nativeWrite(true)),VMExecutionError);});
+      env.unchanged([&] {CHECK_THROWS_AS(env.estimate(ordinary,nativeWrite(true)),VMExecutionError);});
       env.unchanged([&] {CHECK_THROWS_AS(env.call(restricted,nativeWrite()),VMExecutionError);});
       env.unchanged([&] {const auto result=env.call(restricted,selector("read()"));
         REQUIRE(result.size()==96);CHECK(Bytes(result.begin(),result.begin()+32)==ABI::Encoder::encodeData(uint256_t(7)));});
+      const auto runtime=mutator();
+      const Address evm=env.deploy(runtime),badEvm=env.deploy(mutator(true));
+      auto forward=selector("forward(address)");
+      Utils::appendBytes(forward,ABI::Encoder::encodeData(evm));
+      Bytes forwarded=ABI::Encoder::encodeData(uint256_t(11));
+      Utils::appendBytes(forwarded,Utils::sha3(runtime));
+      Utils::appendBytes(forwarded,UintConv::uint256ToBytes(uint256_t(11)));
+      env.unchanged([&] {CHECK(env.call(env.native,forward,11)==forwarded);env.estimate(env.native,forward,11);});
+      auto badForward=selector("forward(address)");
+      Utils::appendBytes(badForward,ABI::Encoder::encodeData(badEvm));
+      env.unchanged([&] {CHECK_THROWS_AS(env.call(env.native,badForward,11),VMExecutionError);
+        CHECK_THROWS_AS(env.estimate(env.native,badForward,11),VMExecutionError);});
     }
   }
 }
