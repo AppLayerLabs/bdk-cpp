@@ -199,7 +199,11 @@ ExecutionResult workload(IndexingMode mode,const std::string& name) {
   {const DB db(snapshot);Bytes key=target.asBytes();Utils::appendBytes(key,Hash{});
    CHECK(db.get(key,DBPrefix::vmStorage)==word(7));}
   EventsDB::Filters filters;filters.fromBlock=0;filters.toBlock=3;filters.address=target;
-  const auto events=chain.storage().events().getEvents(filters,10);REQUIRE(events.size()==1);
+  const auto events=chain.storage().events().getEvents(filters,10);
+  // DISABLED intentionally publishes no new durable event rows. Ordinary RPC
+  // must retain the same successful event as RPC_TRACE, independently of traces.
+  if(mode==IndexingMode::DISABLED) {CHECK(events.empty());return result;}
+  CHECK(events.size()==1);if(events.size()!=1)return result;
   CHECK(events[0].getBlockIndex()==2);CHECK(events[0].getData()==word(1));
   REQUIRE(events[0].getTopics().size()==1);CHECK(events[0].getTopics()[0].asBytes()==word(1));
   result.topics=events[0].getTopics();result.data.push_back(events[0].getData());return result;
@@ -214,6 +218,6 @@ TEST_CASE("Trace indexing preserves successful and failed canonical block execut
   const auto disabled=workload(IndexingMode::DISABLED,"disabledExecution");
   CHECK(traced.gas==rpc.gas);CHECK(traced.gas==disabled.gas);
   CHECK(traced.success==rpc.success);CHECK(traced.success==disabled.success);
-  CHECK(traced.topics==rpc.topics);CHECK(traced.topics==disabled.topics);
-  CHECK(traced.data==rpc.data);CHECK(traced.data==disabled.data);
+  CHECK(traced.topics==rpc.topics);CHECK(disabled.topics.empty());
+  CHECK(traced.data==rpc.data);CHECK(disabled.data.empty());
 }
