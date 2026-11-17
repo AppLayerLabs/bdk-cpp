@@ -191,6 +191,72 @@ bool ExecutionContext::isDestructed(View<Address> accountAddress) const {
   return destructedAccounts_.contains(accountAddress);
 }
 
+void ExecutionContext::registerEvmCreation(View<Address> address) {
+  if (!usesEip6780()) return;
+  requireMutable();
+  const auto account = accounts_.find(address);
+  if (account == accounts_.end()) throw std::logic_error("EVM creation has no prepared account");
+  auto [undo, inserted] = transactional::emplace(createdEvmAccounts_, Address(address), account->second.get());
+  if (!inserted) throw std::logic_error("EVM creation is already registered");
+  transactions_.push(transactional::AnyTransactional(std::move(undo)));
+}
+
+bool ExecutionContext::selfdestructEvmAccount(View<Address> source, View<Address> beneficiary) {
+  if (!usesEip6780()) return false;
+  requireMutable();
+  const auto account = accounts_.find(source);
+  if (account == accounts_.end() || account->second->contractType == ContractType::CPP || contracts_.contains(source)) {
+    return false;
+  }
+  const auto creation = createdEvmAccounts_.find(source);
+  const bool createdHere = creation != createdEvmAccounts_.end() && creation->second == account->second.get();
+  if (!createdHere && account->second->contractType != ContractType::EVM) return false;
+
+  auto checkpoint = this->checkpoint();
+  const bool firstRegistration = createdHere && !isDestructed(source);
+  if (firstRegistration) registerDestruction(source);
+  const uint256_t balance = account->second->balance;
+  if (source == beneficiary) {
+    if (createdHere && balance != 0) AccountPointer(*account->second, *this).setBalance(0);
+  } else {
+    if (balance > std::numeric_limits<uint256_t>::max() - getAccount(beneficiary).getBalance()) {
+      throw std::overflow_error("SELFDESTRUCT beneficiary balance overflow");
+    }
+    transferBalance(source, beneficiary, balance);
+  }
+  checkpoint.commit();
+  return firstRegistration;
+}
+
+void ExecutionContext::finalizeDestructions() noexcept {
+  if (destructedAccounts_.empty() || createdEvmAccounts_.empty()) return;
+
+  // Creation admission excludes existing nonzero words. The transaction's
+  // touched-slot map therefore contains every live word we may need to erase.
+  const auto eligible = [this](const Address& address) {
+    const auto created = createdEvmAccounts_.find(address);
+    const auto account = accounts_.find(address);
+    return created != createdEvmAccounts_.end() && account != accounts_.end() &&
+           created->second == account->second.get() && account->second->contractType != ContractType::CPP &&
+           !contracts_.contains(address);
+  };
+  for (const auto& [key, original] : originalStorage_) {
+    if (destructedAccounts_.contains(key.first) && eligible(key.first)) storage_.erase(key);
+  }
+  for (const auto& [address, token] : destructedAccounts_) {
+    if (!eligible(address)) continue;
+    const auto account = accounts_.find(address);
+    const bool hasCode = account->second->code != nullptr;
+    const Hash codeHash = account->second->codeHash;
+    accounts_.erase(account);
+    if (storageOccupancy_ != nullptr) storageOccupancy_->erase(address);
+    if (hasCode) {
+      const auto code = evmContracts_.find(codeHash);
+      if (code != evmContracts_.end() && code->second.use_count() == 1) evmContracts_.erase(code);
+    }
+  }
+}
+
 void ExecutionContext::addContract(View<Address> address, std::unique_ptr<BaseContract> contract) {
   requireMutable();
   auto checkpoint = this->checkpoint();
@@ -466,6 +532,7 @@ void ExecutionContext::commit() {
     transactions_.top().commit();
     transactions_.pop();
   }
+  finalizeDestructions();
   pruneZeroOccupancy();
   events_.clear();
   // Root finalization: transient words must not survive into another
@@ -482,6 +549,7 @@ void ExecutionContext::commit() {
   // registry and its token sequence so nothing survives into a later
   // transaction or a reused context.
   destructedAccounts_.clear();
+  createdEvmAccounts_.clear();
   destructionToken_ = 0;
 }
 
@@ -502,6 +570,7 @@ void ExecutionContext::revert() {
   clearStorageFaultInjection();
   // A poisoned root abort must not leave a destruction registration behind.
   destructedAccounts_.clear();
+  createdEvmAccounts_.clear();
   destructionToken_ = 0;
 }
 

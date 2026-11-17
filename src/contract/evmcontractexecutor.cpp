@@ -203,6 +203,9 @@ Bytes EvmContractExecutor::executeEvmcMessage(evmc_vm* vm, const evmc_host_inter
   if (context_.hasStorageFault()) {
     throw DynamicException("EVM storage journal failure");
   }
+  if (selfdestructFault_) {
+    throw DynamicException("EVM SELFDESTRUCT journal or balance failure");
+  }
 
   if (violation.violated) {
     throw DynamicException("Read-only EVM frame attempted a state change");
@@ -273,6 +276,7 @@ void EvmContractExecutor::createContractImpl(auto& msg, ExecutionContext& contex
     // see one canonical empty-runtime identity until nonempty code is stored.
     account.setCode(nullptr, Hash{});
     account.setContractType(ContractType::NOT_A_CONTRACT);
+    context.registerEvmCreation(contractAddress);
   }
 
   // Complete prefund-plus-endowment: debit the creator exactly once and credit
@@ -498,9 +502,18 @@ AccountCodeIdentity EvmContractExecutor::codeIdentity(const evmc::address& addr)
 }
 
 bool EvmContractExecutor::selfdestruct(const evmc::address& addr, const evmc::address& beneficiary) noexcept {
-  if (context_.isReadOnly()) latchStaticViolation();
-  // SELFDESTRUCT is not allowed in the current implementation
-  return false;
+  if (context_.isReadOnly()) {
+    latchStaticViolation();
+    return false;
+  }
+  try {
+    // EVMC's bool reports first registration, independently of opcode success.
+    return context_.selfdestructEvmAccount(addr, beneficiary);
+  } catch (...) {
+    selfdestructFault_ = true;
+    latchBodyAbort();
+    return false;
+  }
 }
 
 evmc_tx_context EvmContractExecutor::get_tx_context() const noexcept {

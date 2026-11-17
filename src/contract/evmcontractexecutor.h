@@ -183,6 +183,7 @@ private:
   uint64_t pendingCreateNonce_ = 0;
   bool hasPendingCreateNonce_ = false;
   bool bodyAbort_ = false;
+  bool selfdestructFault_ = false;
   Bytes executeEvmcMessage(evmc_vm* vm, const evmc_host_interface* host, evmc_host_context* context, const evmc_message& msg, Gas& gas, View<Bytes> code);
   void createContractImpl(auto& msg, ExecutionContext& context, View<Address> contractAddress, evmc_vm *vm, evmc::Host& host, uint64_t depth);
 };

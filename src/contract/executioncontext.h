@@ -179,6 +179,14 @@ public:
 
   bool isDestructed(View<Address> accountAddress) const;
 
+  // EIP-6780 applies after height 10. The execution height is shared
+  // by block processing, replay and simulation.
+  static constexpr int64_t kLastLegacySelfdestructHeight = 10;
+  bool usesEip6780() const noexcept { return blockNumber_ > kLastLegacySelfdestructHeight; }
+
+  void registerEvmCreation(View<Address> address);
+  bool selfdestructEvmAccount(View<Address> source, View<Address> beneficiary);
+
   BaseContract& getContract(View<Address> contractAddress);
 
   const BaseContract& getContract(View<Address> contractAddress) const;
@@ -313,6 +321,7 @@ private:
   mutable size_t creationStorageRowsExamined_ = 0;
   void writePersistentStorage(const StorageKey& key, const Hash& value, bool evmFault);
   void pruneZeroOccupancy() noexcept;
+  void finalizeDestructions() noexcept;
   int64_t blockGasLimit_;
   int64_t blockNumber_;
   // Native BDK block time in microseconds since the Unix epoch (the same unit
@@ -331,6 +340,7 @@ private:
   size_t eventIndex_ = 0;
   std::vector<Event> events_;
   TransientStorage transientStorage_;
+  boost::unordered_flat_map<Address, Account*, SafeHash, SafeCompare> createdEvmAccounts_;
   DestructedAccounts destructedAccounts_;
   uint64_t destructionToken_ = 0;
   mutable std::atomic<bool> transientFault_{false};
