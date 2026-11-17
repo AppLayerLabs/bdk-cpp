@@ -246,7 +246,7 @@ TEST_CASE("Simulation selectors are checked against the captured State height",
 }
 
 TEST_CASE("Rejected block application preserves State and finalized publication identity",
-          "[regression][simulation-context]") {
+          "[regression][simulation-context][simulation-context-failure]") {
   using namespace TSimulation;
   Fixture env("contextPublication",2);
   const auto previous=env.chain.latest();
@@ -259,6 +259,76 @@ TEST_CASE("Rejected block application preserves State and finalized publication 
   CHECK(env.chain.state().getHeight()==3);
   CHECK(results.empty());
   checkSuccess([&] { return env.simulate(3,true); });
+}
+
+TEST_CASE("Late block failure refuses simulations snapshots and further blocks until fresh recovery",
+          "[regression][simulation-context][simulation-context-failure]") {
+  using namespace TSimulation;
+  Fixture env("contextLateFailure",2);
+  const auto healthy=env.root+"/healthy";
+  env.chain.state().saveSnapshot(healthy);
+  const auto previous=env.chain.latest();
+  const auto nonce=env.chain.state().getNativeNonce(signer);
+  const auto balance=env.chain.state().getNativeBalance(signer);
+  const Address recipient(bytes::hex("0x1234567890123456789012345678901234567890"));
+  const auto prefix=env.tx(recipient,Bytes{},nonce);
+  const auto late=env.tx(recipient,Bytes{0x01},nonce); // distinct hash, same conflicting nonce
+  Bytes appHash;
+  std::vector<CometExecTxResult> results;
+  std::vector<CometValidatorUpdate> validators;
+  // Both envelopes pass whole-body gas/fee preflight. The first really settles;
+  // the repeated nonce fails only after those live effects have been committed.
+  CHECK_THROWS(env.chain.incomingBlock(env.block(4,{prefix,late}),appHash,results,validators));
+  REQUIRE(env.chain.state().getNativeNonce(signer)==nonce+1);
+  REQUIRE(env.chain.state().getNativeBalance(signer)<balance);
+  CHECK(env.chain.state().getHeight()==3);
+  CHECK(env.chain.latest()==previous);
+  CHECK_FALSE(env.chain.cached(blockId(4,env.identity)));
+
+  const auto refused=[&] {
+    for(bool native:{false,true}) {
+      const auto data=native?env.nativeInput(3):env.evmInput(3,2);
+      const auto target=native?env.native:env.evm;
+      Gas callGas(1'000'000),estimateGas(1'000'000);
+      EncodedStaticCallMessage call(signer,target,callGas,data);
+      CHECK_THROWS_AS(env.chain.state().ethCall(call),VMExecutionError);
+      CHECK_THROWS_AS(env.chain.state().estimateGas(
+        EncodedCallMessage(signer,target,estimateGas,uint256_t(0),data)),VMExecutionError);
+    }
+    CHECK_THROWS_AS(env.chain.eth_call(env.request("latest")),VMExecutionError);
+    CHECK_THROWS_AS(env.chain.eth_estimateGas(env.request("latest")),VMExecutionError);
+  };
+  refused();
+  const auto partial=env.root+"/must-not-publish";
+  CHECK_THROWS_AS(env.chain.state().saveSnapshot(partial),DynamicException);
+  CHECK_FALSE(std::filesystem::exists(partial));
+  const auto numeric=env.root+"/must-not-publish-numeric";
+  CHECK_THROWS_AS(env.chain.state().saveSnapshotForCurrentHeight(
+    [&](uint64_t) {return numeric;}),DynamicException);
+  CHECK_FALSE(std::filesystem::exists(numeric));
+  CHECK_THROWS(env.chain.incomingBlock(env.block(4,{env.tx(recipient,Bytes{},nonce+1)}),
+    appHash,results,validators));
+  CHECK(env.chain.state().getNativeNonce(signer)==nonce+1);
+  CHECK(env.chain.latest()==previous);
+
+  // Restoring only RAM cannot retract persistent indexing from the failed body.
+  // The failed instance remains latched even if a caller loads healthy State rows.
+  env.chain.state().loadSnapshot(healthy,false);
+  refused();
+  CHECK_THROWS_AS(env.chain.state().saveSnapshot(env.root+"/still-failed"),DynamicException);
+
+  // Explicit recovery reconstructs Blockchain/storage, restores the healthy
+  // snapshot, then replays a valid contiguous body into that fresh instance.
+  Fixture recovered("contextLateFailureRecovery",2);
+  recovered.chain.state().loadSnapshot(healthy,false);
+  recovered.chain.state().saveSnapshot(recovered.root+"/restored");
+  CHECK(sameRows(healthy,recovered.root+"/restored"));
+  checkSuccess([&] {return recovered.simulate(3);});
+  recovered.apply(4,{recovered.tx(recipient,Bytes{},nonce),recovered.tx(recipient,Bytes{},nonce+1)});
+  CHECK(recovered.chain.state().getNativeNonce(signer)==nonce+2);
+  checkSuccess([&] {return recovered.simulate(4);});
+  checkSuccess([&] {return recovered.simulate(4,true);});
+  CHECK_NOTHROW(recovered.chain.state().saveSnapshot(recovered.root+"/replayed"));
 }
 
 TEST_CASE("Undefined reset State rejects simulation with a stable context error",
