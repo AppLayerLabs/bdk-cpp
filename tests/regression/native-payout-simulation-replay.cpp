@@ -1,0 +1,332 @@
+#include "libs/catch2/catch_amalgamated.hpp"
+#include "contract/contractfactory.h"
+#include "contract/dynamiccontract.h"
+#include "core/blockchain.h"
+#include "core/comet.h"
+#include "core/feeprofile.h"
+#include "utils/db.h"
+#include "utils/finalizedblock.h"
+#include "../sdktestsuite.hpp"
+#include <filesystem>
+#include <map>
+#include <mutex>
+#include <optional>
+
+class PayoutReplayProbe final : public DynamicContract {
+public:
+  using ConstructorArguments = std::tuple<>;
+  PayoutReplayProbe(const Address& self, const Address& creator, const uint64_t& chainId)
+    : DynamicContract("PayoutReplayProbe", self, creator, chainId) {
+    registerContractFunctions();
+  }
+  PayoutReplayProbe(const Address& self, const DB& db) : DynamicContract(self, db) {
+    registerContractFunctions();
+  }
+
+  uint256_t pay(const Address& recipient) {
+    const auto amount = getValue();
+    sendTokens(recipient, amount);
+    return getBalance(recipient);
+  }
+
+  static void registerContract() {
+    static std::once_flag once;
+    std::call_once(once, [] {
+      DynamicContract::registerContractMethods<PayoutReplayProbe>(std::vector<std::string>{},
+        std::make_tuple("pay", &PayoutReplayProbe::pay, FunctionTypes::Payable,
+                        std::vector<std::string>{"recipient"}));
+    });
+  }
+
+private:
+  void registerContractFunctions() override {
+    registerMemberFunctions(
+      std::make_tuple("pay", &PayoutReplayProbe::pay, FunctionTypes::Payable, this));
+  }
+};
+
+namespace {
+
+using Rows = std::map<Bytes, Bytes>;
+const PrivKey key(Hash(uint256_t(4)));
+const Address sender = Secp256k1::toAddress(Secp256k1::toUPub(key));
+const Bytes validator = Secp256k1::toPub(PrivKey(Hash(uint256_t(2)))).asBytes();
+const Address payer = generateContractAddress(uint64_t(0), sender);
+const Address accepting = generateContractAddress(uint64_t(1), sender);
+const Address rejecting = generateContractAddress(uint64_t(2), sender);
+constexpr uint64_t amount = 17;
+
+void installPayoutFixture() {
+  PayoutReplayProbe::registerContract();
+  State::installNativeContractFixture(NativeContractFixture{
+    Utils::getRealTypeName<PayoutReplayProbe>(), [] { PayoutReplayProbe::registerContract(); },
+    [](CreateContractFuncsType& funcs) {
+      ContractFactory::addAllContractFuncs<std::tuple<PayoutReplayProbe>>(funcs);
+    },
+    [](const Address& address, const DB& db) -> std::unique_ptr<BaseContract> {
+      return std::make_unique<PayoutReplayProbe>(address, db);
+    }});
+}
+
+Options traceOptions(const std::string& root) {
+  const auto base = SDKTestSuite::getOptionsForTest(root);
+  return Options(root, base.getWeb3ClientVersion(), base.getVersion(), base.getChainID(),
+    base.getChainOwner(), base.getChainOwnerInitialBalance(), base.getHttpPort(), base.getEventBlockCap(),
+    base.getEventLogCap(), base.getStateDumpTrigger(), IndexingMode::RPC_TRACE, base.getCometBFT());
+}
+
+Bytes calldata(const std::string& signature, const Bytes& args = {}) {
+  const auto digest = Utils::sha3(StrConv::stringToBytes(signature));
+  Bytes result(digest.begin(), digest.begin() + 4);
+  Utils::appendBytes(result, args);
+  return result;
+}
+
+Bytes payment(const Address& recipient) {
+  return calldata("pay(address)", ABI::Encoder::encodeData(recipient));
+}
+
+Bytes receiverInit(bool reject) {
+  // Record CALLVALUE in storage and emit it as log data. The rejecting
+  // receiver performs the same work before explicitly declining payment.
+  Bytes runtime{0x34, 0x5f, 0x55, 0x34, 0x5f, 0x52, 0x60, 0x20, 0x5f, 0xa0};
+  if (reject) Utils::appendBytes(runtime, Bytes{0x5f, 0x5f, 0xfd});
+  else runtime.push_back(0x00);
+  const auto size = static_cast<uint8_t>(runtime.size());
+  Bytes init{0x60, size, 0x60, 0x0a, 0x5f, 0x39, 0x60, size, 0x5f, 0xf3};
+  Utils::appendBytes(init, runtime);
+  return init;
+}
+
+Rows rows(const std::string& path) {
+  DB db(path, DB::OpenMode::ReadOnly);
+  Rows result;
+  for (const auto& entry : db.getBatch(Bytes{})) result.emplace(entry.key, entry.value);
+  return result;
+}
+
+Bytes fullKey(Bytes prefix, const auto& suffix) {
+  Utils::appendBytes(prefix, suffix);
+  return prefix;
+}
+
+Bytes paymentWord() {
+  Bytes word(32, 0);
+  word.back() = static_cast<uint8_t>(amount);
+  return word;
+}
+
+struct PayoutReplay {
+  const std::string root;
+  const Options options;
+  Blockchain chain;
+  unsigned sequence = 0;
+
+  explicit PayoutReplay(const std::string& name, const std::optional<std::string>& snapshot = std::nullopt)
+    : root((installPayoutFixture(), SDKTestSuite::createTestDumpPath(name))),
+      options(traceOptions(root)), chain(options, name) {
+    if (snapshot) {
+      chain.state().loadSnapshot(*snapshot, false);
+    } else {
+      chain.state().initChain(0, 1'700'000'000ULL, {{validator, 10}});
+      chain.state().setBalance(sender, uint256_t("1000000000000000000000"));
+      const auto& manager = ProtocolContractAddresses.at("ContractManager");
+      REQUIRE(apply(*block(manager, calldata("createNewPayoutReplayProbeContract()"))).succeeded);
+      REQUIRE(apply(*block(std::nullopt, receiverInit(false))).succeeded);
+      REQUIRE(apply(*block(std::nullopt, receiverInit(true))).succeeded);
+    }
+    for (const auto& address : {payer, accepting, rejecting}) {
+      REQUIRE_FALSE(chain.state().getContractCode(address).empty());
+    }
+  }
+
+  std::shared_ptr<FinalizedBlock> block(std::optional<Address> target, const Bytes& input, uint256_t value = 0) {
+    const uint64_t height = chain.state().getHeight() + 1;
+    TxBlock tx(target, sender, input, options.getChainID(), chain.state().getNativeNonce(sender),
+               value, FeeProfile::price, FeeProfile::price, 2'000'000, key, {});
+    std::vector<std::shared_ptr<TxBlock>> txs{std::make_shared<TxBlock>(tx.rlpSerialize(), options.getChainID())};
+    return std::make_shared<FinalizedBlock>(Address(Comet::getCometAddressFromPubKey(validator)),
+      height > 1 ? Hash(uint256_t(height + 299)) : Hash{}, Hash{}, 1'700'000'000'000'000ULL + height,
+      height, std::move(txs), Hash(uint256_t(height + 300)), Hash{});
+  }
+
+  TxAdditionalData apply(const FinalizedBlock& block) {
+    std::vector<bool> success;
+    std::vector<uint64_t> gas;
+    std::vector<CometValidatorUpdate> updates;
+    chain.state().processBlock(block, success, gas, updates);
+    REQUIRE(success.size() == 1);
+    REQUIRE(gas.size() == 1);
+    auto receipt = chain.storage().getTxAdditionalData(block.getTxs().front()->hash());
+    REQUIRE(receipt.has_value());
+    CHECK(receipt->hash == block.getTxs().front()->hash());
+    CHECK(receipt->succeeded == success.front());
+    CHECK(receipt->gasUsed == gas.front());
+    CHECK(receipt->gasUsed > 0);
+    return *receipt;
+  }
+
+  json rpcRequest(const Address& recipient) const {
+    return json{{"params", json::array({json{{"from", sender.hex(true).get()}, {"to", payer.hex(true).get()},
+      {"data", Hex::fromBytes(payment(recipient), true).get()}, {"value", "0x11"}, {"gas", "0x1e8480"}},
+      "latest"})}};
+  }
+
+  json events() {
+    auto result = json::array();
+    for (const auto& event : chain.storage().events().getEvents({}, 100)) {
+      result.push_back(event.serializeForRPC());
+    }
+    return result;
+  }
+
+  Rows indexes() const { return rows(root + "/blocksDb/"); }
+
+  Rows image() {
+    const auto path = root + "/image-" + std::to_string(sequence++);
+    chain.state().saveSnapshot(path);
+    return rows(path);
+  }
+
+  void checkTrace(const TxAdditionalData& receipt, const Address& recipient) {
+    const auto trace = chain.storage().getCallTrace(receipt.hash);
+    REQUIRE(trace.has_value());
+    CHECK(trace->from == sender);
+    CHECK(trace->to == payer);
+    REQUIRE(trace->calls.size() == 1);
+    const auto& callback = trace->calls.front();
+    CHECK(callback.from == payer);
+    CHECK(callback.to == recipient);
+    CHECK(callback.input.empty());
+    CHECK(Utils::makeBytes(callback.value) == paymentWord());
+    const auto expected = receipt.succeeded ? trace::CallStatus::SUCCEEDED : trace::CallStatus::EXECUTION_REVERTED;
+    CHECK(trace->status == expected);
+    CHECK(callback.status == expected);
+    if (receipt.succeeded) CHECK(trace->output == paymentWord());
+  }
+
+  template<class Operation> void discarded(Operation operation) {
+    const auto before = image();
+    const auto db = indexes();
+    const auto logs = events();
+    const auto membership = chain.state().getCppContracts();
+    const auto inventory = chain.state().simulationInventoryForTest();
+    operation();
+    CHECK(image() == before);
+    CHECK(indexes() == db);
+    CHECK(events() == logs);
+    CHECK(chain.state().getCppContracts() == membership);
+    CHECK(chain.state().simulationInventoryForTest() == inventory);
+  }
+};
+
+bool rejectTerminal(const Bytes& key, const Bytes&) {
+  return key == fullKey(DBPrefix::snapshotMetadata, StrConv::stringToBytes("__END__"));
+}
+
+struct ScopedPublicationFault {
+  ScopedPublicationFault() { State::setSnapshotWriteFaultPredicateForTest(&rejectTerminal); }
+  ~ScopedPublicationFault() { State::clearSnapshotWriteFaultPredicateForTest(); }
+};
+
+} // namespace
+
+TEST_CASE("Native payout callbacks execute in both RPC methods and leave no durable changes",
+          "[regression][native-payout-replay]") {
+  PayoutReplay env("payoutRpc");
+  const auto accept = env.rpcRequest(accepting);
+  const auto reject = env.rpcRequest(rejecting);
+  env.discarded([&] {
+    CHECK(Hex::toBytes(env.chain.eth_call(accept).get<std::string>()) == paymentWord());
+  });
+  env.discarded([&] { CHECK(env.chain.eth_estimateGas(accept).get<std::string>() != "0x0"); });
+  env.discarded([&] { CHECK_THROWS_AS(env.chain.eth_call(reject), VMExecutionError); });
+  env.discarded([&] { CHECK_THROWS_AS(env.chain.eth_estimateGas(reject), VMExecutionError); });
+}
+
+TEST_CASE("Payout callback outcomes survive replay and a failed snapshot publication",
+          "[regression][native-payout-replay]") {
+  const bool reject = GENERATE(false, true);
+  CAPTURE(reject);
+  const auto suffix = reject ? std::string("Reject") : std::string("Accept");
+  const Address& recipient = reject ? rejecting : accepting;
+  PayoutReplay actual("nativePayout" + suffix);
+  const auto origin = actual.root + "/origin";
+  actual.chain.state().saveSnapshot(origin);
+  const auto priorSnapshot = rows(origin);
+  const auto nonce = actual.chain.state().getNativeNonce(sender);
+  const auto balance = actual.chain.state().getNativeBalance(sender);
+  const auto db = actual.indexes();
+  const auto members = actual.chain.state().getCppContracts();
+
+  const auto signedBlock = actual.block(payer, payment(recipient), amount);
+  const auto receipt = actual.apply(*signedBlock);
+  REQUIRE(receipt.succeeded == !reject);
+  actual.checkTrace(receipt, recipient);
+  CHECK(actual.chain.state().getNativeNonce(sender) == nonce + 1);
+  const auto expectedBalance = balance - uint256_t(receipt.gasUsed) * FeeProfile::price
+    - (reject ? uint256_t(0) : uint256_t(amount));
+  CHECK(actual.chain.state().getNativeBalance(sender) == expectedBalance);
+  CHECK(actual.chain.state().getNativeBalance(payer) == 0);
+  CHECK(actual.chain.state().getNativeBalance(accepting) == (reject ? 0 : amount));
+  CHECK(actual.chain.state().getNativeBalance(rejecting) == 0);
+  CHECK(actual.chain.state().getCppContracts() == members);
+
+  const auto canonicalIndexes = actual.indexes();
+  auto txIndexes = canonicalIndexes;
+  Rows replayIndexes;
+  for (const auto& prefix : {DBPrefix::txToAdditionalData, DBPrefix::txToCallTrace}) {
+    const auto txKey = fullKey(prefix, receipt.hash);
+    const auto entry = txIndexes.find(txKey);
+    REQUIRE(entry != txIndexes.end());
+    replayIndexes.emplace(entry->first, entry->second);
+    txIndexes.erase(entry);
+  }
+  CHECK(txIndexes == db);
+
+  const auto canonical = actual.image();
+  const auto logs = actual.events();
+  if (reject) {
+    CHECK(logs.empty());
+    PayoutReplay control("payoutNoBody", origin);
+    const auto noBody = control.apply(*control.block(Address{}, Bytes{}));
+    REQUIRE(noBody.succeeded);
+    CHECK(control.chain.state().getNativeBalance(sender) == balance - uint256_t(noBody.gasUsed) * FeeProfile::price);
+    control.chain.state().setBalance(sender, expectedBalance);
+    CHECK(control.image() == canonical);
+  } else {
+    REQUIRE(logs.size() == 1);
+    CHECK(logs.front().at("address") == Address::checksum(accepting));
+    CHECK(logs.front().at("transactionHash") == receipt.hash.hex(true).get());
+    CHECK(logs.front().at("data") == Hex::fromBytes(paymentWord(), true).get());
+    CHECK(logs.front().at("topics") == json::array());
+    const auto slot = fullKey(fullKey(DBPrefix::vmStorage, accepting), Hash{});
+    REQUIRE(canonical.contains(slot));
+    CHECK(canonical.at(slot) == paymentWord());
+  }
+
+  const auto publication = actual.root + "/published";
+  {
+    ScopedPublicationFault injected;
+    CHECK_THROWS_WITH(actual.chain.state().saveSnapshot(publication),
+      Catch::Matchers::ContainsSubstring("injected write fault prevented publication"));
+  }
+  CHECK_FALSE(std::filesystem::exists(publication));
+  CHECK(rows(origin) == priorSnapshot);
+  CHECK(actual.indexes() == canonicalIndexes);
+  CHECK(actual.events() == logs);
+  CHECK(actual.image() == canonical);
+
+  actual.chain.state().saveSnapshot(publication);
+  CHECK(rows(publication) == canonical);
+  PayoutReplay restored("payoutRestored" + suffix, publication);
+  CHECK(restored.image() == canonical);
+  PayoutReplay replay("payoutReplayed" + suffix, origin);
+  REQUIRE(replay.indexes().empty());
+  const auto replayReceipt = replay.apply(*signedBlock);
+  REQUIRE(replayReceipt.succeeded == !reject);
+  replay.checkTrace(replayReceipt, recipient);
+  CHECK(replay.indexes() == replayIndexes);
+  CHECK(replay.image() == canonical);
+  CHECK(replay.events() == logs);
+}
