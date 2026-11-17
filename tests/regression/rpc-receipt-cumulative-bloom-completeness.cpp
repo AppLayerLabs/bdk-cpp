@@ -53,6 +53,12 @@ struct ReceiptChain final : Blockchain {
       Address(Comet::getCometAddressFromPubKey(receiptValidator)),
       parent ? Hash(parent->getHash()) : Hash{}, Hash{}, 1'700'000'000'000'000ULL + height,
       height, std::move(txs), Hash(uint256_t(height)), Hash{});
+    execute(block, expected, grossGas);
+    return block;
+  }
+
+  void execute(const std::shared_ptr<const FinalizedBlock>& block, const std::vector<bool>& expected,
+               const std::optional<std::vector<uint64_t>>& grossGas) {
     std::vector<bool> success;
     std::vector<uint64_t> gas;
     std::vector<CometValidatorUpdate> updates;
@@ -60,12 +66,17 @@ struct ReceiptChain final : Blockchain {
     REQUIRE(success == expected);
     if (grossGas) REQUIRE(gas == *grossGas);
     fbCache_.insert(block);
+    const auto height = block->getNHeight();
     blockHeightToHashCache_.put(height, Hash(block->getHash()));
     for (size_t i = 0; i < block->getTxs().size(); ++i) {
       putTx(block->getTxs()[i]->hash(), TxCacheValueType{height, i});
     }
     latest_.store(block);
-    return block;
+  }
+
+  void rememberPending(const std::shared_ptr<TxBlock>& tx) {
+    std::unique_lock lock(mempoolMutex_);
+    mempool_.emplace(tx->hash(), tx);
   }
 
   std::shared_ptr<TxBlock> sign(std::optional<Address> target, const Bytes& data, uint64_t nonce) {
@@ -104,6 +115,8 @@ TEST_CASE("Finalized receipts report complete ordered logs, gross gas, and 2048-
       chain.sign(std::nullopt, reverter, 2)}, {true, true, true});
     REQUIRE_FALSE(chain.state().getContractCode(firstLogger).empty());
     REQUIRE_FALSE(chain.state().getContractCode(secondLogger).empty());
+    const auto snapshot = root + "/before-receipts";
+    chain.state().saveSnapshot(snapshot);
 
     // 21000 intrinsic, 1543 additional for two LOG1 operations and memory,
     // or 4 additional for the two PUSH0 instructions before REVERT.
@@ -163,5 +176,21 @@ TEST_CASE("Finalized receipts report complete ordered logs, gross gas, and 2048-
     const auto empty = chain.eth_getBlockByHash(json{{"params", json::array({emptyBlock->getHash().hex(true).get()})}});
     CHECK(empty.at("gasUsed") == "0x0");
     CHECK(empty.at("logsBloom") == bloom({}));
+
+    const auto pending = chain.sign(eoa, {}, 7);
+    chain.rememberPending(pending);
+    CHECK(chain.receipt(pending->hash()).is_null());
+
+    // Rebuild auxiliary indexes from a pre-block snapshot in a fresh root.
+    const auto replayRoot = SDKTestSuite::createTestDumpPath("receiptReplay" + std::string(mode.toString()));
+    ReceiptChain replay(receiptOptions(replayRoot, mode), replayRoot);
+    replay.setGetTxCacheSize(64);
+    replay.state().loadSnapshot(snapshot, false);
+    replay.execute(block, {true, true, true, false}, gas);
+    for (const auto& tx : hashes) {
+      CHECK(replay.receipt(tx->hash()).dump() == chain.receipt(tx->hash()).dump());
+    }
+    const auto replayBlock = replay.eth_getBlockByHash(json{{"params", json::array({blockHash, false})}});
+    CHECK(replayBlock.dump() == rpcBlock.dump());
   }
 }
