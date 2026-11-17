@@ -22,6 +22,18 @@ ABCINetServer::~ABCINetServer() {
   LOGXTRACE("~ABCINetServer()");
 }
 
+bool ABCINetServer::tryAcquireFrame() {
+  unsigned count = unfinishedFrames_.load();
+  while (count < MAX_UNFINISHED_FRAMES) {
+    if (unfinishedFrames_.compare_exchange_weak(count, count + 1)) return true;
+  }
+  return false;
+}
+
+void ABCINetServer::releaseFrame() {
+  unfinishedFrames_.fetch_sub(1);
+}
+
 void ABCINetServer::do_accept() {
   auto weakSelf = weak_from_this();
   acceptor_.async_accept(

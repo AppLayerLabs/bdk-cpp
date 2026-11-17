@@ -17,6 +17,14 @@ class ABCIHandler;
  */
 class ABCINetServer : public std::enable_shared_from_this<ABCINetServer> {
   private:
+    friend class ABCINetSession;
+    // Allow two groups of the four ABCI connections used by pinned Comet.
+    // Idle connections do not reserve a slot; the first frame byte does.
+    static constexpr unsigned MAX_UNFINISHED_FRAMES = 8;
+    std::atomic<unsigned> unfinishedFrames_{0};
+    bool tryAcquireFrame();
+    void releaseFrame();
+
     const std::string cometUNIXSocketPath_; ///< Pathname for the abci.sock UNIX domain sockets file
 
     ABCIHandler *handler_; ///< Listener for all ABCI callbacks received by this netserver.

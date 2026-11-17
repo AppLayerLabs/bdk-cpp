@@ -5,16 +5,21 @@
 
 #include "../../utils/logger.h"
 #include <chrono>
+#include <algorithm>
 
-// ABCI connections are trusted, but enforce a reasonable limit
-#define COMET_ABCI_MAX_MESSAGE_SIZE 1000000000
+// Inbound frames of every request type are capped
+// at 256 MiB, including InitChain and state-sync/snapshot requests. The pinned
+// Comet 100 MiB proposal fits; declarations alone must not reserve their body.
+static constexpr size_t COMET_ABCI_MAX_MESSAGE_SIZE = 256ull * 1024 * 1024;
+static constexpr auto COMET_ABCI_FRAME_TIMEOUT = std::chrono::seconds(30);
 
 ABCINetSession::ABCINetSession(ABCIHandler *handler, boost::asio::local::stream_protocol::socket socket, std::shared_ptr<ABCINetServer> server)
   : server_(std::move(server)),
     handler_(handler),
     socket_(std::move(socket)),
     strand_(socket_.get_executor()),
-    closeTimer_(strand_)
+    closeTimer_(strand_),
+    frameTimer_(strand_)
 {
 }
 
@@ -54,6 +59,36 @@ void ABCINetSession::failAndClose(const std::string& reason) {
   do_close(true);
 }
 
+bool ABCINetSession::beginFrame() {
+  if (!server_->tryAcquireFrame()) {
+    do_close(true);
+    return false;
+  }
+  frameInFlight_ = true;
+  const auto generation = ++frameGeneration_;
+  try {
+    frameTimer_.expires_after(COMET_ABCI_FRAME_TIMEOUT);
+    frameTimer_.async_wait(boost::asio::bind_executor(strand_,
+      [self = shared_from_this(), generation](boost::system::error_code ec) {
+        if (!ec && self->frameInFlight_ && self->frameGeneration_ == generation) {
+          self->do_close(true);
+        }
+      }));
+  } catch (...) {
+    do_close(true);
+    throw;
+  }
+  return true;
+}
+
+void ABCINetSession::endFrame() {
+  if (!frameInFlight_) return;
+  frameInFlight_ = false;
+  server_->releaseFrame();
+  boost::system::error_code ec;
+  frameTimer_.cancel(ec);
+}
+
 void ABCINetSession::do_close(bool force) {
   if (closed_) {
     return;
@@ -75,6 +110,7 @@ void ABCINetSession::do_close(bool force) {
 
   closing_ = true;
   closed_ = true;
+  endFrame();
 
   boost::system::error_code ec;
   closeTimer_.cancel(ec);
@@ -105,6 +141,9 @@ void ABCINetSession::start_read_varint() {
   }
   varint_value_ = 0;
   varint_shift_ = 0;
+  // No response write is outstanding when the next frame begins. Avoid
+  // retaining a large completed request/response on an otherwise idle socket.
+  std::vector<uint8_t>().swap(databuf_);
 
   boost::asio::post(
     strand_,
@@ -135,6 +174,7 @@ void ABCINetSession::handle_read_varint_byte(boost::system::error_code ec, std::
     return;
   }
 
+  if (!frameInFlight_ && !beginFrame()) return;
   varint_value_ |= ((uint64_t)(varint_byte_ & 0x7F)) << varint_shift_;
   if (!(varint_byte_ & 0x80)) {
     handle_read_message_length(true, varint_value_);
@@ -159,19 +199,21 @@ void ABCINetSession::handle_read_message_length(bool success, uint64_t msg_len) 
     failAndClose("Error reading message length (len==0)");
     return;
   } else if (msg_len > COMET_ABCI_MAX_MESSAGE_SIZE) {
-    failAndClose("Error reading message length (too large; len==" + std::to_string(msg_len) + ")");
+    // Resource refusals retire only this session, without poisoning healthy
+    // peers or allocating any declared body bytes.
+    do_close(true);
     return;
   }
 
-  if (databuf_.size() < msg_len) {
-    databuf_.resize(msg_len);
-  }
-
   databuf_message_size_ = msg_len;
+  read_message_chunk();
+}
 
-  boost::asio::async_read(
-    socket_,
-    boost::asio::buffer(databuf_, databuf_message_size_),
+void ABCINetSession::read_message_chunk() {
+  if (closing_) return;
+  const size_t remaining = databuf_message_size_ - databuf_.size();
+  socket_.async_read_some(
+    boost::asio::buffer(readChunk_.data(), std::min(remaining, readChunk_.size())),
     boost::asio::bind_executor(
       strand_,
       std::bind(&ABCINetSession::handle_read_message, shared_from_this(), std::placeholders::_1, std::placeholders::_2)
@@ -188,6 +230,19 @@ void ABCINetSession::handle_read_message(boost::system::error_code ec, std::size
     return;
   }
   try {
+    const size_t received = databuf_.size() + length;
+    // Geometric growth avoids quadratic copies, never exceeds the frame cap,
+    // and follows received bytes (at most 2x actual data plus fixed scratch).
+    if (received > databuf_.capacity()) {
+      databuf_.reserve(std::min(COMET_ABCI_MAX_MESSAGE_SIZE,
+        std::max(received, databuf_.capacity() * 2)));
+    }
+    databuf_.insert(databuf_.end(), readChunk_.begin(), readChunk_.begin() + length);
+    if (databuf_.size() < databuf_message_size_) {
+      read_message_chunk();
+      return;
+    }
+    endFrame();
     process_request();
   } catch (...) {
     // The worker boundary retains the existing exception/failure policy.
