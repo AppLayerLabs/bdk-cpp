@@ -1,4 +1,5 @@
 #include <sys/socket.h>
+#include <optional>
 /*
 Copyright (c) [2023-2024] [AppLayer Developers]
 
@@ -175,6 +176,7 @@ class WebsocketRPCConnection : public Log::LogicalLocationProvider {
      * @param errorMessage The JSON-RPC error message to use for the cancelled RPCs.
      */
     void rpcCancelAllAsyncRequests(const std::string& errorMessage);
+    void rpcCancelAllSyncRequests(const std::string& errorMessage);
 
     /**
      * Start the persisted rpcSocket_ connection to the cometbft process_.
@@ -208,7 +210,7 @@ class WebsocketRPCConnection : public Log::LogicalLocationProvider {
      * RPC call-result callback (*must not* be T{}). If a sync call, this *must be* T{}.
      * @return The requestId (can be passed to rpcGetSyncResponse() later) if successful, or 0 on error.
      */
-    uint64_t rpcDoCall(const std::string& method, const json& params, const T& requestData);
+    uint64_t rpcDoCall(const std::string& method, const json& params, const T& requestData, std::future<json>* syncFuture = nullptr);
 
   public:
 
@@ -297,23 +299,25 @@ void WebsocketRPCConnection<T>::rpcSetResponse(const uint64_t requestId, const j
     }
     rpcAsyncResponseCv_.notify_one();
   } else {
-    std::scoped_lock lock(rpcSyncResponseMapMutex_);
-    auto it = rpcSyncResponseMap_.find(requestId);
-#if defined(BUILD_TESTS)
-    const bool knownForTest=it!=rpcSyncResponseMap_.end();
-#endif
-    if (it != rpcSyncResponseMap_.end()) {
-      it->second.set_value(response);
-      rpcSyncResponseMap_.erase(it);
+    std::optional<std::promise<json>> promise;
+    {
+      std::lock_guard lock(rpcSyncResponseMapMutex_);
+      auto it = rpcSyncResponseMap_.find(requestId);
+      if (it != rpcSyncResponseMap_.end()) {
+        promise.emplace(std::move(it->second));
+        rpcSyncResponseMap_.erase(it);
+      }
+    }
+    const bool known = promise.has_value();
+    if (known) {
+      // Remove ownership before fulfillment: duplicates cannot set this promise twice.
+      promise->set_value(response);
     } else {
-      // Every request that we know is a sync request must have a promise.
-      // If no promise is found, which should never happen, just log it and discard.
       SLOGWARNING("WebsocketRPCConnection::rpcSetResponse(): got an unexpected response: " + response.dump());
     }
 #if defined(BUILD_TESTS)
-    if(syncObservedForTest_) syncObservedForTest_(requestId,knownForTest);
+    if(syncObservedForTest_) syncObservedForTest_(requestId,known);
 #endif
-
   }
 }
 
@@ -417,6 +421,21 @@ void WebsocketRPCConnection<T>::rpcHandleAsyncRead(boost::system::error_code ec,
 }
 
 template <typename T>
+void WebsocketRPCConnection<T>::rpcCancelAllSyncRequests(const std::string& errorMessage) {
+  decltype(rpcSyncResponseMap_) cancelled;
+  {
+    std::lock_guard lock(rpcSyncResponseMapMutex_);
+    cancelled.swap(rpcSyncResponseMap_);
+  }
+  if (cancelled.empty()) return;
+  const auto response = rpcMakeInternalError(errorMessage);
+  for (auto& [id, promise] : cancelled) {
+    try { promise.set_value(response); }
+    catch (const std::exception&) { /* Destruction still wakes an unfulfilled future. */ }
+  }
+}
+
+template <typename T>
 void WebsocketRPCConnection<T>::rpcCancelAllAsyncRequests(const std::string& errorMessage) {
   // Whenever the websocket RPC connection is reset, the RPC request IDs that
   //   we have in flight become meaningless, since they won't be answered in
@@ -426,8 +445,7 @@ void WebsocketRPCConnection<T>::rpcCancelAllAsyncRequests(const std::string& err
   // So we need to iterate over every txSent_ entry we have with a requestID
   //   waiting for an RPC response and generate local failure responses.
   //
-  // NOTE: sync calls hold an exclusive mutex over the entire RPC engine, so
-  // RPC failures can be directly addressed inside rpcSyncCall() instead.
+  // Sync promises are cancelled separately by rpcDoReset().
   json rpcClosedResponse = rpcMakeInternalError(errorMessage);
   // The rpcAsyncSent_ map is what gets filled in with pending requestIDs, so
   // we need to collect all those IDs
@@ -495,6 +513,7 @@ void WebsocketRPCConnection<T>::rpcDoStop() {
 
 template <typename T>
 void WebsocketRPCConnection<T>::rpcDoReset() {
+  rpcCancelAllSyncRequests("RPC_CONNECTION_CLOSED");
   if (!rpcRunning_) {
     return;
   }
@@ -514,7 +533,7 @@ void WebsocketRPCConnection<T>::rpcDoReset() {
 }
 
 template <typename T>
-uint64_t WebsocketRPCConnection<T>::rpcDoCall(const std::string& method, const json& params, const T& requestData) {
+uint64_t WebsocketRPCConnection<T>::rpcDoCall(const std::string& method, const json& params, const T& requestData, std::future<json>* syncFuture) {
   // Maybe this shouldn't be here -- potentially unnecessary, but otherwise it's guaranteed harmless
   // (the connection was flagged as failed for whatever reason, meaning we should positively not be
   // making RPC calls -- an RPC call request, sync or async, in a failed connection must itself fail).
@@ -551,33 +570,55 @@ uint64_t WebsocketRPCConnection<T>::rpcDoCall(const std::string& method, const j
 #endif
 
 
+  bool syncRegistered = false;
+  if (isSyncCall) {
+    if (syncFuture == nullptr) return 0;
+    std::promise<json> promise;
+    auto future = promise.get_future();
+    {
+      std::lock_guard lock(rpcSyncResponseMapMutex_);
+      const auto [it, inserted] = rpcSyncResponseMap_.emplace(requestId, std::move(promise));
+      if (!inserted) throw DynamicException("Duplicate synchronous RPC request ID");
+    }
+    *syncFuture = std::move(future);
+    syncRegistered = true;
+  }
+
   // rpcAsyncSent_ is used by async calls only
   if (requestData != T{}) {
     std::scoped_lock lock(rpcAsyncSentMutex_);
     rpcAsyncSent_[requestId] = requestData;
   }
 
+  try {
 #if defined(BUILD_TESTS)
-  if(isSyncCall && beforePostForTest_) beforePostForTest_();
+    if(isSyncCall && beforePostForTest_) beforePostForTest_();
 #endif
-  boost::asio::post(rpcStrand_, [this, requestId, message]() {
-    boost::system::error_code ec;
-    std::unique_lock<std::mutex> stateLock(rpcStateMutex_);
-    if (!rpcRunning_ && !rpcDoStart()) { // rpcRunning_ == true *must* mean that rpcWs_ is set (while holding rpcStateMutex_)
-      rpcSetResponse(requestId, rpcMakeInternalError("Websocket write failed, can't reconnect to RPC port."));
-    } else {
+    boost::asio::post(rpcStrand_, [this, requestId, message]() {
+      boost::system::error_code ec;
+      std::unique_lock<std::mutex> stateLock(rpcStateMutex_);
+      if (!rpcRunning_ && !rpcDoStart()) { // rpcRunning_ == true *must* mean that rpcWs_ is set (while holding rpcStateMutex_)
+        rpcSetResponse(requestId, rpcMakeInternalError("Websocket write failed, can't reconnect to RPC port."));
+      } else {
 #if defined(BUILD_TESTS)
-      if(beforeWriteForTest_) beforeWriteForTest_();
+        if(beforeWriteForTest_) beforeWriteForTest_();
 #endif
-      rpcWs_->write(boost::asio::buffer(*message), ec);
-      if (ec) {
-        rpcFailed_ = true;
-        // Since we can't make rpcDoCall() block on the completion handler, if the
-        // websocket->write() fails, it will set an error response to the request Id.
-        rpcSetResponse(requestId, rpcMakeInternalError("Websocket write failed: " + ec.message()));
+        rpcWs_->write(boost::asio::buffer(*message), ec);
+        if (ec) {
+          rpcFailed_ = true;
+          // Since we can't make rpcDoCall() block on the completion handler, if the
+          // websocket->write() fails, it will set an error response to the request Id.
+          rpcSetResponse(requestId, rpcMakeInternalError("Websocket write failed: " + ec.message()));
+        }
       }
+    });
+  } catch (...) {
+    if (syncRegistered) {
+      std::lock_guard lock(rpcSyncResponseMapMutex_);
+      rpcSyncResponseMap_.erase(requestId);
     }
-  });
+    throw;
+  }
 
   return requestId;
 }
@@ -800,50 +841,42 @@ bool WebsocketRPCConnection<T>::rpcSyncCall(const std::string& method, const jso
     rpcDoStart();
   }
 
-  // Do the sync call
-  uint64_t requestId;
+  // Registration and future ownership precede publication of the write.
+  uint64_t requestId = 0;
+  std::future<json> future;
   try {
-    // T{} is how rpcDoCall() knows it's being used for a sync call
-    requestId = rpcDoCall(method, params, T{});
+    requestId = rpcDoCall(method, params, T{}, &future);
   } catch (const std::exception& ex) {
     outResult = rpcMakeInternalError("Exception caught: " + std::string(ex.what()));
     return false;
   }
-
-  // Release the state mutex as we are done with comms and will
-  // just busy loop polling the rpcSyncRequestMap_
   stateLock.unlock();
-
+  stopLock.unlock(); // A pending call must not prevent stop from cancelling it.
+  if (requestId == 0) {
+    outResult = rpcMakeInternalError("RPC connection unavailable");
+    return false;
+  }
+  struct PendingGuard {
+    std::mutex& mutex;
+    decltype(rpcSyncResponseMap_)& pending;
+    uint64_t id;
+    ~PendingGuard() { std::lock_guard lock(mutex); pending.erase(id); }
+  } pendingGuard{rpcSyncResponseMapMutex_, rpcSyncResponseMap_, requestId};
 #if defined(BUILD_TESTS)
   if(syncPublishedForTest_) syncPublishedForTest_(requestId);
 #endif
-
-  // Block waiting for a response to the request.
-  // It is imperative that every request that is successfully sent gets a response
-  // OR that the RPC connection is closed.
-  if (requestId == 0) {
-    return false;
-  }
-
-  // Create the sync response slot (promise) and get the wait object for it (future)
-  std::promise<json> promise;
-  auto future = promise.get_future();
-  {
-    std::lock_guard<std::mutex> lock(rpcSyncResponseMapMutex_);
-    rpcSyncResponseMap_.emplace(requestId, std::move(promise));
-  }
-
-  // If the connection fails or closes for whatever reason, just fail the sync call since, upon stop,
-  // rpcCancelAllAsyncRequests() -- as the name implies -- doesn't do anything for sync calls (and stop
-  // isn't even called here on failure).
-  // NOTE: rpcCheckConnection() acquires the state mutex so you can't be already holding it here.
-  // Also, since it is conceivable that the RPC connection is power-cycled (thus making our promise
-  // unfulfillable) and we miss that here, we will also just wait for a maximum amount of time.
-  int timeoutSeconds = 10;
-  while (rpcCheckConnection()) {
-    // Wait for a response for 1 second, which should be more than enough for all requests.
-    // If an answer hasn't arrived, wake up and re-check the RPC connection.
+  // A completed response owns its outcome even if the connection closes next.
+  // Otherwise check connection loss between bounded waits, retaining the 10s limit.
+  for (int remaining = 10; remaining > 0; --remaining) {
     try {
+      if (future.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+        outResult = future.get();
+        return !outResult.contains("error");
+      }
+      if (!rpcCheckConnection()) {
+        outResult = rpcMakeInternalError("RPC_CONNECTION_CLOSED");
+        return false;
+      }
       if (future.wait_for(std::chrono::seconds(1)) == std::future_status::ready) {
         outResult = future.get();
         return !outResult.contains("error");
@@ -852,13 +885,8 @@ bool WebsocketRPCConnection<T>::rpcSyncCall(const std::string& method, const jso
       outResult = rpcMakeInternalError("rpcSyncCall(): exception in future: " + std::string(ex.what()));
       return false;
     }
-    if (--timeoutSeconds <= 0) {
-      outResult = rpcMakeInternalError("rpcSyncCall(): timed out (10s)");
-      std::lock_guard<std::mutex> lock(rpcSyncResponseMapMutex_);
-      rpcSyncResponseMap_.erase(requestId);
-      return false;
-    }
   }
+  outResult = rpcMakeInternalError("rpcSyncCall(): timed out (10s)");
   return false;
 }
 
