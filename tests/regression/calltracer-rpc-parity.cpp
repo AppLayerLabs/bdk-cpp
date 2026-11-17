@@ -126,14 +126,16 @@ TEST_CASE("Generated trace trees and historical records agree through Storage re
   {
     Legacy legacy;legacy.from=addr(0xa1);legacy.to=addr(0xb1);
     Legacy child;child.type=1;child.from=legacy.to;child.to=addr(0xc1);legacy.calls.push_back(child);
+    child.type=2;child.to=addr(0xc2);legacy.calls.push_back(child);
     Bytes blob;zpp::bits::out out(blob);out(legacy).or_throw();
-    const DB db(root+"/blocksDb/");db.put(legacyHash,blob,DBPrefix::txToCallTrace);
+    DB db(root+"/blocksDb/");REQUIRE(db.put(legacyHash,blob,DBPrefix::txToCallTrace));
   }
   Blockchain loaded(options,root);
   const auto old=loaded.storage().getCallTrace(legacyHash);REQUIRE(old);
   auto oldExpected=expectedFrame("CALL",addr(0xa1),addr(0xb1),"0x64","0x7","0xaa");oldExpected["output"]="0xbb";
   auto childExpected=expectedFrame("STATICCALL",addr(0xb1),addr(0xc1),"0x64","0x7","0xaa");childExpected["output"]="0xbb";
-  oldExpected["calls"]=json::array({childExpected});CHECK(sameJson(old->toJson(),oldExpected));
+  auto delegateExpected=expectedFrame("DELEGATECALL",addr(0xb1),addr(0xc2),"0x64","0x7","0xaa");delegateExpected["output"]="0xbb";
+  oldExpected["calls"]=json::array({childExpected,delegateExpected});CHECK(sameJson(old->toJson(),oldExpected));
   ready(loaded);const json tracer{{"tracer","callTracer"}};
   for(const auto& pair:std::vector<std::pair<Hash,json>>{{successHash,success.second},{failureHash,failure.second},{legacyHash,oldExpected}}) {
     CAPTURE(pair.first.hex().get());const auto direct=loaded.storage().getCallTrace(pair.first);REQUIRE(direct);
