@@ -320,7 +320,15 @@ void runIsolated(int scenario) {
       std::filesystem::copy_options::overwrite_existing);
   }
   std::filesystem::remove_all(directory);
-  INFO("isolated scenario=" << scenario << " status=" << status << "\n" << text.str());
+  // Catch's child diagnostics may print Bytes as raw chars. Keep raw logs as
+  // evidence, but make the parent's JUnit payload valid ASCII/XML even on red.
+  std::string printable;
+  constexpr char digits[] = "0123456789abcdef";
+  for (unsigned char byte : text.str()) {
+    if ((byte >= 0x20 && byte <= 0x7e) || byte == '\n' || byte == '\t') printable += byte;
+    else { printable += "\\x"; printable += digits[byte >> 4]; printable += digits[byte & 15]; }
+  }
+  INFO("isolated scenario=" << scenario << " status=" << status << "\n" << printable);
   REQUIRE(completed); REQUIRE(WIFEXITED(status)); REQUIRE(WEXITSTATUS(status) == 0);
 }
 } // namespace ProposalRng
