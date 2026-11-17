@@ -3485,7 +3485,7 @@ template struct Inspect<Strand,&ABCINetSession::strand_>;
 }
 // Caller holds the actual worker at its RUNNING pause point, keeping its
 // ABCIServer owner stable. Socket inspection/cut runs on each session strand.
-json activeAbciPeersForTest(Comet& comet,int cutPid) {
+json activeAbciPeersForTest(Comet& comet,int cutPid,int cutFd) {
   using namespace AbciPeerProbe;
   auto& impl=comet.*inspect(Impl{});
   auto& app=(*impl).*inspect(App{});
@@ -3495,13 +3495,13 @@ json activeAbciPeersForTest(Comet& comet,int cutPid) {
   json out={{"running_before",net->running()},{"peers",json::array()},{"cut",false}};
   for(auto session:sessions) {
     auto answer=std::make_shared<std::promise<json>>();auto result=answer->get_future();
-    boost::asio::post((*session).*inspect(Strand{}),[session,answer,cutPid] {
+    boost::asio::post((*session).*inspect(Strand{}),[session,answer,cutPid,cutFd] {
       auto& socket=(*session).*inspect(Socket{});ucred credentials{};socklen_t size=sizeof(credentials);
       json value={{"cut",false}};
       if(::getsockopt(socket.native_handle(),SOL_SOCKET,SO_PEERCRED,&credentials,&size)) value["error"]=errno;
       else {
         value["pid"]=credentials.pid;value["uid"]=credentials.uid;value["fd"]=socket.native_handle();
-        if(credentials.pid==cutPid) value["cut"]=(::shutdown(socket.native_handle(),SHUT_RDWR)==0);
+        if(credentials.pid==cutPid && (cutFd<0 || socket.native_handle()==cutFd)) value["cut"]=(::shutdown(socket.native_handle(),SHUT_RDWR)==0);
       }
       answer->set_value(std::move(value));
     });

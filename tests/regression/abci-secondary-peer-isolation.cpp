@@ -38,7 +38,7 @@
 #include "../sdktestsuite.hpp"
 #include <set>
 #include <iterator>
-namespace CometTesting {json activeAbciPeersForTest(Comet&,int);}
+namespace CometTesting {json activeAbciPeersForTest(Comet&,int,int=-1);}
 namespace TIsolation {
 using namespace std::chrono_literals;
 namespace abci = tendermint::abci;
@@ -322,12 +322,14 @@ struct Listener final:CometListener {
   }
   void rpcAsyncCallResult(uint64_t id,bool success,const json& result,const std::string& method,const json&) override {
     std::lock_guard lock(mutex);duplicateRPC|=!delivered.insert(id).second;
-    badRPC|=!success || method!="health" || !result.contains("result");++rpcDeliveries;
+    badRPC|=!success || method!="health" || result.contains("error") || !result.contains("result") ||
+      !result.at("result").is_object() || !result.at("result").empty();++rpcDeliveries;
   }
-  bool received(uint64_t id) {std::lock_guard lock(mutex);return delivered.contains(id);}
+  bool healthyRPC(uint64_t id) {std::lock_guard lock(mutex);
+    return delivered.contains(id) && !badRPC && !duplicateRPC && rpcDeliveries.load()==int(delivered.size());}
 };
 
-int live(const std::string& path,bool disconnect) {
+int live(const std::string& path,bool disconnect,bool storm=false,unsigned cutIndex=0) {
   const auto originalChildren=children();const auto originalThreads=threadCount();
   const std::string root=(std::filesystem::path(path).parent_path()/"node").string();std::filesystem::create_directories(root);
   const int p2p=freePort(),rpc=freePort();if(p2p==rpc) return 30;
@@ -345,33 +347,56 @@ int live(const std::string& path,bool disconnect) {
     if(goPid==::getpid() || !children().contains(goPid) || originalChildren.contains(goPid)) return 33;
     for(const auto& peer:peers.at("peers")) if(peer.at("pid")!=goPid || peer.at("uid")!=::geteuid()) return 34;
     if(disconnect) {
-      const auto cut=CometTesting::activeAbciPeersForTest(comet,goPid);
+      if(peers.at("peers").size()<=cutIndex) return 38;
+      const int cutFd=peers.at("peers").at(cutIndex).at("fd").get<int>();
+      const auto cut=CometTesting::activeAbciPeersForTest(comet,goPid,cutFd);
       const bool selfExit=cut.at("cut").get<bool>() && waitUntil([&] {return goneOrZombie(goPid);},8000ms);
       const bool stillPaused=comet.getState()==CometState::RUNNING && comet.getPauseState()==CometState::RUNNING;
       std::cerr<<"real_go_channel pid="<<goPid<<" peers="<<peers.dump()<<" cut="<<cut.dump()
-        <<" self_exit_before_driver_cleanup="<<selfExit<<" driver_paused="<<stillPaused<<'\n';
+        <<" cut_index="<<cutIndex<<" selected_fd="<<cutFd<<" self_exit_before_driver_cleanup="<<selfExit<<" driver_paused="<<stillPaused<<'\n';
       comet.setPauseState();
       const bool terminal=waitUntil([&] {return comet.getState()==CometState::TERMINATED;},15000ms);
       result=selfExit && stillPaused && terminal && !comet.getStatus() && comet.getErrorCode()!=CometError::NONE;
     } else {
-      const auto before=listener.finalizes.load();
-      ChildPeer child(root+"/comet/abci.sock",6);if(!child.connected()) return 35;
-      const auto withSecondary=CometTesting::activeAbciPeersForTest(comet,-1);bool found=false;
-      for(const auto& peer:withSecondary.at("peers")) if(peer.value("pid",-1)==child.pid && peer.value("uid",unsigned(-1))==::geteuid()) found=true;
-      if(!found || !child.trigger()) return 36;const bool closed=child.join();
-      comet.setPauseState();const auto ticket=comet.rpcAsyncCall("health",json::object());
-      const bool progress=ticket && waitUntil([&] {return listener.received(ticket) && listener.finalizes>=before+2;},5000ms);
-      result=closed && progress && comet.getStatus() && comet.getState()==CometState::RUNNING && !goneOrZombie(goPid);
-      std::cerr<<"malformed_live pid="<<goPid<<" secondary_pid="<<child.pid<<" peers="<<withSecondary.dump()
-        <<" closed="<<closed<<" before="<<before<<" finalized="<<listener.finalizes<<" progress="<<progress
-        <<" state="<<int(comet.getState())<<" status="<<comet.getStatus()<<'\n';
+      const unsigned first=storm?1:6,last=storm?8:6;
+      std::vector<std::unique_ptr<ChildPeer>> hostile;json accepted=json::array();
+      for(unsigned mode=first;mode<=last;++mode) {
+        auto child=std::make_unique<ChildPeer>(root+"/comet/abci.sock",mode);if(!child->connected()) return 35;
+        json withSecondary;
+        // Client connect completion does not synchronize Asio's accept callback.
+        const bool found=waitUntil([&] {
+          withSecondary=CometTesting::activeAbciPeersForTest(comet,-1);
+          for(const auto& peer:withSecondary.at("peers"))
+            if(peer.value("pid",-1)==child->pid && peer.value("uid",unsigned(-1))==::geteuid()) return true;
+          return false;
+        });
+        if(!found) {std::cerr<<"accept_identity_timeout pid="<<child->pid<<" observed="<<withSecondary.dump()<<'\n';return 36;}
+        accepted.push_back({{"mode",mode},{"secondary_pid",child->pid},{"observed",withSecondary}});
+        hostile.push_back(std::move(child));
+      }
+      // Every secondary is accepted/gated while the worker owner is stable.
+      // Resume before each attack so actual supervisor/RPC progress is exercised.
+      comet.setPauseState();json faults=json::array();bool healthy=true;
+      for(size_t i=0;i<hostile.size();++i) {
+        auto& child=*hostile[i];const auto before=listener.finalizes.load();
+        if(!child.trigger()) {std::cerr<<"trigger_failed pid="<<child.pid<<'\n';return 39;}
+        const bool closed=child.join();const auto ticket=comet.rpcAsyncCall("health",json::object());
+        const bool progress=ticket && waitUntil([&] {return listener.healthyRPC(ticket) && listener.finalizes>=before+2;},5000ms);
+        healthy &= closed && progress && comet.getStatus() && comet.getState()==CometState::RUNNING && !goneOrZombie(goPid);
+        faults.push_back({{"mode",first+unsigned(i)},{"secondary_pid",child.pid},{"closed",closed},
+          {"rpc_ticket",ticket},{"rpc_healthy",listener.healthyRPC(ticket)},{"before",before},
+          {"finalized",listener.finalizes.load()},{"progress",progress},{"state",int(comet.getState())}});
+      }
+      result=healthy;
+      std::cerr<<"malformed_live pid="<<goPid<<" accepted="<<accepted.dump()<<" faults="<<faults.dump()
+        <<" healthy="<<healthy<<" state="<<int(comet.getState())<<" status="<<comet.getStatus()<<'\n';
     }
     comet.setPauseState();comet.stop();
   }
   const bool drained=waitUntil([&] {return children()==originalChildren && threadCount()<=originalThreads;},3000ms);
   std::cerr<<"driver_result="<<result<<" drained="<<drained<<" threads="<<threadCount()<<'\n';return result && drained?0:37;
 }
-int scenario(const std::string& path,int mode) {return mode<=10?local(path,mode):live(path,mode==12);}
+int scenario(const std::string& path,int mode) {return mode<=10?local(path,mode):live(path,mode>=12 && mode<=15,mode==16,mode>=13 && mode<=15?unsigned(mode-12):0);}
 // A normal exec/exit preserves sanitizer exit diagnostics; watchdog bounds
 // hangs/UAF crashes without abandoning the test runner or builder lock.
 void bounded(int number) {
@@ -435,8 +460,25 @@ TEST_CASE("Standard application callback failure still latches global failure", 
 TEST_CASE("Nonstandard application callback failure still latches global failure", "[regression][abci-secondary-isolation]") {TIsolation::bounded(10);}
 TEST_CASE("Malformed distinct process leaves real Comet consensus and RPC healthy", "[regression][abci-secondary-isolation]") {TIsolation::bounded(11);}
 TEST_CASE("Real Go ABCI channel loss exits child before driver cleanup", "[regression][abci-secondary-isolation]") {TIsolation::bounded(12);}
+TEST_CASE("Real Go second observed ABCI channel loss remains fatal", "[regression][abci-secondary-isolation][abci-secondary-edge]") {TIsolation::bounded(13);}
+TEST_CASE("Real Go third observed ABCI channel loss remains fatal", "[regression][abci-secondary-isolation][abci-secondary-edge]") {TIsolation::bounded(14);}
+TEST_CASE("Real Go fourth observed ABCI channel loss remains fatal", "[regression][abci-secondary-isolation][abci-secondary-edge]") {TIsolation::bounded(15);}
+TEST_CASE("Eight accepted gated peers preserve per-fault real Go health and consensus", "[regression][abci-secondary-isolation][abci-secondary-edge]") {TIsolation::bounded(16);}
 TEST_CASE("ABCI isolation worker exits with sanitizer diagnostics", "[.abci-isolation-worker]") {
   const char* path=std::getenv("BDK_ISOLATION_PATH");const char* which=std::getenv("BDK_ISOLATION_SCENARIO");
   REQUIRE(path!=nullptr);REQUIRE(which!=nullptr);const int result=TIsolation::scenario(path,std::stoi(which));
   std::cerr<<"scenario="<<which<<" result="<<result<<'\n';REQUIRE(result==0);
+}
+
+TEST_CASE("Peer isolation health oracle rejects delivered errors and duplicate callbacks", "[regression][abci-secondary-isolation][comet-health-oracle]") {
+  const json valid={{"result",json::object()}};
+  TIsolation::Listener good;good.rpcAsyncCallResult(7,true,valid,"health",json::object());
+  REQUIRE(good.healthyRPC(7));REQUIRE_FALSE(good.healthyRPC(8));
+  good.rpcAsyncCallResult(7,true,valid,"health",json::object());REQUIRE_FALSE(good.healthyRPC(7));
+  TIsolation::Listener error;error.rpcAsyncCallResult(7,false,{{"error","delivered RPC error"}},"health",json::object());
+  REQUIRE_FALSE(error.healthyRPC(7));
+  TIsolation::Listener mixed;mixed.rpcAsyncCallResult(7,true,{{"result",json::object()},{"error","failure"}},"health",json::object());
+  REQUIRE_FALSE(mixed.healthyRPC(7));
+  TIsolation::Listener wrong;wrong.rpcAsyncCallResult(7,true,valid,"status",json::object());REQUIRE_FALSE(wrong.healthyRPC(7));
+  TIsolation::Listener shape;shape.rpcAsyncCallResult(7,true,{{"result",7}},"health",json::object());REQUIRE_FALSE(shape.healthyRPC(7));
 }

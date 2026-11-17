@@ -81,9 +81,11 @@ struct Listener final:CometListener {
   }
   void rpcAsyncCallResult(uint64_t id,bool success,const json& result,const std::string& method,const json&) override {
     std::lock_guard lock(mutex);duplicateRPC|=!delivered.insert(id).second;
-    badRPC|=!success || method!="health" || !result.contains("result");++rpcDeliveries;
+    badRPC|=!success || method!="health" || result.contains("error") || !result.contains("result") ||
+      !result.at("result").is_object() || !result.at("result").empty();++rpcDeliveries;
   }
-  bool received(uint64_t id) {std::lock_guard lock(mutex);return delivered.contains(id);}
+  bool healthyRPC(uint64_t id) {std::lock_guard lock(mutex);
+    return delivered.contains(id) && !badRPC && !duplicateRPC && rpcDeliveries.load()==int(delivered.size());}
 };
 bool refused(const std::string& path) {
   const int fd=::socket(AF_UNIX,SOCK_STREAM,0);if(fd<0) return false;
@@ -153,7 +155,7 @@ int scenario(const std::string& path,int number) {
           <<" readers_blocked="<<allBlocked<<" complete_ids="<<complete<<" id="<<identity<<" state="<<int(comet.getState())<<'\n';
         if(!ownsBefore || !complete || calls!=2 || comet.getNodeID()!=identity || comet.getState()!=CometState::RUNNING) return 15;
         comet.setPauseState();const auto ticket=comet.rpcAsyncCall("health",json::object());
-        if(!ticket || !waitUntil([&] {return listener.received(ticket);},1500ms)) return 16;
+        if(!ticket || !waitUntil([&] {return listener.healthyRPC(ticket);},1500ms)) return 16;
         const auto begin=std::chrono::steady_clock::now();if(!comet.stop()) return 17;
         const auto millis=std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now()-begin).count();
         if(millis>8000 || !comet.getNodeID().empty() || !waitUntil([&] {return children()==originalChildren;},2000ms)) return 18;
@@ -222,4 +224,17 @@ TEST_CASE("Node ID worker exits with sanitizer diagnostics", "[.comet-nodeid-wor
   const char* path=std::getenv("BDK_NODEID_PATH");const char* which=std::getenv("BDK_NODEID_SCENARIO");
   REQUIRE(path!=nullptr);REQUIRE(which!=nullptr);const int result=TNodeId::scenario(path,std::stoi(which));
   std::cerr<<"scenario="<<which<<" result="<<result<<'\n';REQUIRE(result==0);
+}
+
+TEST_CASE("Node ID lock health oracle rejects delivered errors and duplicate callbacks", "[regression][node-id-lock][comet-health-oracle]") {
+  const json valid={{"result",json::object()}};
+  TNodeId::Listener good;good.rpcAsyncCallResult(7,true,valid,"health",json::object());
+  REQUIRE(good.healthyRPC(7));REQUIRE_FALSE(good.healthyRPC(8));
+  good.rpcAsyncCallResult(7,true,valid,"health",json::object());REQUIRE_FALSE(good.healthyRPC(7));
+  TNodeId::Listener error;error.rpcAsyncCallResult(7,false,{{"error","delivered RPC error"}},"health",json::object());
+  REQUIRE_FALSE(error.healthyRPC(7));
+  TNodeId::Listener mixed;mixed.rpcAsyncCallResult(7,true,{{"result",json::object()},{"error","failure"}},"health",json::object());
+  REQUIRE_FALSE(mixed.healthyRPC(7));
+  TNodeId::Listener wrong;wrong.rpcAsyncCallResult(7,true,valid,"status",json::object());REQUIRE_FALSE(wrong.healthyRPC(7));
+  TNodeId::Listener shape;shape.rpcAsyncCallResult(7,true,{{"result",7}},"health",json::object());REQUIRE_FALSE(shape.healthyRPC(7));
 }
