@@ -4,15 +4,17 @@
 #include "abcinetsession.h"
 
 #include "../../utils/logger.h"
+#include <chrono>
 
 // ABCI connections are trusted, but enforce a reasonable limit
 #define COMET_ABCI_MAX_MESSAGE_SIZE 1000000000
 
 ABCINetSession::ABCINetSession(ABCIHandler *handler, boost::asio::local::stream_protocol::socket socket, std::shared_ptr<ABCINetServer> server)
-  : handler_(handler),
+  : server_(std::move(server)),
+    handler_(handler),
     socket_(std::move(socket)),
     strand_(socket_.get_executor()),
-    server_(server)
+    closeTimer_(strand_)
 {
 }
 
@@ -43,22 +45,41 @@ void ABCINetSession::close() {
 
   boost::asio::post(
     strand_,
-    std::bind(&ABCINetSession::do_close, shared_from_this())
+    [self = shared_from_this()] { self->do_close(); }
   );
 }
 
-void ABCINetSession::do_close() {
-  if (closing_) {
-    return;
-  }
+void ABCINetSession::do_close(bool force) {
   if (closed_) {
     return;
   }
+  if (responseInFlight_ && !force) {
+    if (!closeDeadlineArmed_) {
+      closeDeadlineArmed_ = true;
+      closeTimer_.expires_after(std::chrono::seconds(2));
+      closeTimer_.async_wait(boost::asio::bind_executor(strand_,
+        [self = shared_from_this()](boost::system::error_code ec) {
+          if (!ec) {
+            SLOGERROR("Timed out draining ABCI response during shutdown");
+            self->do_close(true);
+          }
+        }));
+    }
+    return;
+  }
+
+  closed_ = true;
 
   boost::system::error_code ec;
+  closeTimer_.cancel(ec);
   socket_.cancel(ec);
   if (ec) {
     LOGTRACE("Failed to cancel socket operations: " + ec.message());
+  }
+
+  socket_.shutdown(boost::asio::socket_base::shutdown_both, ec);
+  if (ec && ec != boost::asio::error::not_connected) {
+    LOGTRACE("Failed to shut down socket: " + ec.message());
   }
 
   socket_.close(ec);
@@ -67,7 +88,6 @@ void ABCINetSession::do_close() {
   }
 
   LOGXTRACE("Closed socket");
-  closed_ = true;
 }
 
 void ABCINetSession::start_read_varint() {
@@ -162,9 +182,9 @@ void ABCINetSession::handle_read_message(boost::system::error_code ec, std::size
 }
 
 void ABCINetSession::do_write_message() {
-  if (closing_) {
-    return;
-  }
+  // A request whose handler started before close() must have one chance to
+  // deliver its response, especially after a successful Commit callback.
+  responseInFlight_ = true;
   varint_buffer_.clear();
   uint64_t value = databuf_message_size_;
   while (true) {
@@ -190,11 +210,10 @@ void ABCINetSession::do_write_message() {
 }
 
 void ABCINetSession::handle_write_varint(boost::system::error_code ec, std::size_t length) {
-  if (closing_) {
-    return;
-  }
   if (ec) {
-    server_->failed("Error writing varint: " + ec.message());
+    responseInFlight_ = false;
+    if (closing_) do_close();
+    else server_->failed("Error writing varint: " + ec.message());
     return;
   }
 
@@ -209,11 +228,15 @@ void ABCINetSession::handle_write_varint(boost::system::error_code ec, std::size
 }
 
 void ABCINetSession::handle_write_message(boost::system::error_code ec, std::size_t length) {
-  if (closing_) {
+  responseInFlight_ = false;
+  if (ec) {
+    if (closing_) do_close();
+    else server_->failed("Error writing response: " + ec.message());
     return;
   }
-  if (ec) {
-    server_->failed("Error writing response: " + ec.message());
+
+  if (closing_) {
+    do_close();
     return;
   }
 
@@ -224,6 +247,9 @@ void ABCINetSession::handle_write_message(boost::system::error_code ec, std::siz
 }
 
 void ABCINetSession::process_request() {
+  if (closing_) {
+    return;
+  }
   tendermint::abci::Request request;
   if (!request.ParseFromArray(databuf_.data(), databuf_message_size_)) {
     server_->failed("Failed to parse request");

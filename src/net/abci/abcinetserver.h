@@ -28,11 +28,12 @@ class ABCINetServer : public std::enable_shared_from_this<ABCINetServer> {
     boost::asio::local::stream_protocol::acceptor acceptor_; ///< UNIX listen socket connection acceptor.
 
     std::mutex sessionsMutex_; ///< Serialize access to sessions_ (also protects acceptor_ so we don't need an acceptor strand).
+    std::mutex stopMutex_; ///< Every stop caller waits for the completed I/O drain.
     std::vector<std::shared_ptr<ABCINetSession>> sessions_; ///< So we can explicitly close all sockets on stop().
 
-    std::atomic<bool> started_; ///< If net engine was ever started.
-    std::atomic<bool> stopped_; ///< If net engine was ever stopped (cannot be restarted).
-    std::atomic<bool> failed_; ///< If an I/O failure was detected.
+    std::atomic<bool> started_{false}; ///< If net engine was ever started.
+    std::atomic<bool> stopped_{false}; ///< If net engine was ever stopped (cannot be restarted).
+    std::atomic<bool> failed_{false}; ///< If an I/O failure was detected.
     std::atomic<int> sessionDestroyed_{0}; ///< Count number of ABCINetSession objects that have been deleted by ASIO.
 
     void do_accept(); ///< Accepts another incoming ABCI stream connection through acceptor_ (net handler).
