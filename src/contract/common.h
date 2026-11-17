@@ -36,7 +36,9 @@ constexpr Address messageRecipientOrDefault(const auto& msg) {
 }
 
 constexpr Hash messageSaltOrDefault(const auto& msg) {
-  if constexpr (concepts::SaltMessage<decltype(msg)>) {
+  // Classify the message type, not the const observation reference: Message
+  // requires mutable gas access, so SaltMessage<const M&> is always false.
+  if constexpr (concepts::SaltMessage<std::remove_cvref_t<decltype(msg)>>) {
     return Hash(msg.salt());
   } else {
     return Hash{};
