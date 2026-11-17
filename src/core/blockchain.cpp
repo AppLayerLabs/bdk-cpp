@@ -1300,9 +1300,9 @@ static inline void forbidParams(const json& request) {
     throw DynamicException("\"params\" are not required for method");
 }
 
-std::tuple<Address, Address, Gas, uint256_t, Bytes> Blockchain::parseMessage(
-  const json& request, bool recipientRequired, std::optional<uint64_t>* requestedBlock) {
-  std::tuple<Address, Address, Gas, uint256_t, Bytes> result;
+std::tuple<Address, std::optional<Address>, Gas, uint256_t, Bytes> Blockchain::parseMessage(
+  const json& request, std::optional<uint64_t>* requestedBlock) {
+  std::tuple<Address, std::optional<Address>, Gas, uint256_t, Bytes> result;
 
   auto& [from, to, gas, value, data] = result;
 
@@ -1318,9 +1318,8 @@ std::tuple<Address, Address, Gas, uint256_t, Bytes> Blockchain::parseMessage(
 
   from = parseIfExists<Address>(txJson, "from").value_or(Address{});
 
-  to = recipientRequired
-    ? parse<Address>(txJson.at("to"))
-    : parseIfExists<Address>(txJson, "to").value_or(Address{});
+  // Presence is distinct from the explicit all-zero address.
+  to = parseIfExists<Address>(txJson, "to");
 
   gas = Gas(parseIfExists<uint64_t>(txJson, "gas").value_or(10'000'000));
 
@@ -1595,24 +1594,28 @@ json Blockchain::eth_blockNumber(const json& request) {
 
 json Blockchain::eth_call(const json& request) {
   std::optional<uint64_t> requestedBlock;
-  auto [from, to, gas, value, data] = parseMessage(request, true, &requestedBlock);
+  auto [from, to, gas, value, data] = parseMessage(request, &requestedBlock);
   std::shared_lock publicationLock(simulationPublicationMutex_);
-  EncodedStaticCallMessage msg(from, to, gas, data);
+  if (!to) {
+    EncodedCreateMessage msg(from, gas, value, data);
+    return Hex::fromBytes(state().ethCall(msg, requestedBlock), true);
+  }
+  EncodedCallMessage msg(from, *to, gas, value, data);
   return Hex::fromBytes(state().ethCall(msg, requestedBlock), true);
 }
 
 json Blockchain::eth_estimateGas(const json& request) {
   std::optional<uint64_t> requestedBlock;
-  auto [from, to, gas, value, data] = parseMessage(request, false, &requestedBlock);
+  auto [from, to, gas, value, data] = parseMessage(request, &requestedBlock);
   std::shared_lock publicationLock(simulationPublicationMutex_);
 
   uint64_t gasUsed;
 
-  if (to == Address()) {
+  if (!to) {
     EncodedCreateMessage msg(from, gas, value, data);
     gasUsed = state().estimateGas(msg, requestedBlock);
   } else {
-    EncodedCallMessage msg(from, to, gas, value, data);
+    EncodedCallMessage msg(from, *to, gas, value, data);
     gasUsed = state().estimateGas(msg, requestedBlock);
   }
 

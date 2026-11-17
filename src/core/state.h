@@ -524,6 +524,10 @@ class State : public Log::LogicalLocationProvider {
      * @param callInfo Tuple with info about the call (from, to, gasLimit, gasPrice, value, data).
      * @return The return of the called function as a data string.
      */
+    /// Ordinary call/create simulation; all effects are discarded by the host.
+    Bytes ethCall(EncodedMessageVariant msg, const std::optional<uint64_t>& requestedBlock = std::nullopt);
+
+    /// Compatibility for existing read callers, with zero supplied value.
     Bytes ethCall(EncodedStaticCallMessage& msg);
     Bytes ethCall(EncodedStaticCallMessage& msg, const std::optional<uint64_t>& requestedBlock);
 

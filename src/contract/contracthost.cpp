@@ -21,7 +21,8 @@ uint256_t ContractHost::getRandomValue() {
 }
 
 ContractHost::~ContractHost() {
-  if (mustRevert_ || messageHandler_.handler().evmExecutor().hasBodyAbort()) {
+  if (executionMode_ == ExecutionMode::Simulation || mustRevert_ ||
+      messageHandler_.handler().evmExecutor().hasBodyAbort()) {
     // Finalize and clear all remaining transaction-global CPP contract state
     // while its owners are still alive, then revert the context.
     this->stack_.finalize(true);

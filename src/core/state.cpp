@@ -1402,19 +1402,23 @@ Bytes State::ethCall(EncodedStaticCallMessage& msg) {
 }
 
 Bytes State::ethCall(EncodedStaticCallMessage& msg, const std::optional<uint64_t>& requestedBlock) {
-  // We actually need to lock uniquely here
-  // As the contract host will modify (reverting in the end) the state.
+  EncodedCallMessage call(msg.from(), msg.to(), msg.gas(), uint256_t(0), msg.input());
+  return ethCall(call, requestedBlock);
+}
+
+Bytes State::ethCall(EncodedMessageVariant msg, const std::optional<uint64_t>& requestedBlock) {
+  // Ordinary execution temporarily writes into the journal under the unique
+  // State lock. The Simulation host always reverts before releasing this lock.
   std::unique_lock lock(this->stateMutex_);
   blockHashHistory_->validate(height_);
   const auto blockContext = requireExecutionContext(requestedBlock);
-  const auto& accIt = this->accounts_.find(msg.to());
-  if (accIt == this->accounts_.end()) {
-    return {};
-  }
-  const auto& acc = accIt->second;
   try {
-    if (acc->isContract()) {
-      ExecutionContext context = ExecutionContext::Builder{}
+    if (!std::holds_alternative<EncodedCallMessage>(msg) &&
+        !std::holds_alternative<EncodedCreateMessage>(msg)) {
+      throw DynamicException("Invalid message type for RPC simulation");
+    }
+    const Address origin = std::visit([](const auto& message) { return Address(message.from()); }, msg);
+    ExecutionContext context = ExecutionContext::Builder{}
       .storage(this->vmStorage_)
       .storageOccupancy(this->vmStorageOccupancy_)
       .accounts(this->accounts_)
@@ -1423,7 +1427,7 @@ Bytes State::ethCall(EncodedStaticCallMessage& msg, const std::optional<uint64_t
       .blockHash(blockContext.blockHash)
       .blockHashHistory(blockHashHistory_)
       .txHash(Hash())
-      .txOrigin(msg.from())
+      .txOrigin(origin)
       .blockCoinbase(blockContext.coinbase)
       .txIndex(0)
       .blockNumber(static_cast<int64_t>(blockContext.height))
@@ -1432,19 +1436,16 @@ Bytes State::ethCall(EncodedStaticCallMessage& msg, const std::optional<uint64_t
       .txGasPrice(FeeProfile::price)
       .chainId(blockchain_.opt().getChainID())
       .build();
-      // As we are simulating, the randomSeed can be anything
-      const Hash randomSeed = bytes::random();
-
-      return ContractHost(
-        this->vm_,
-        this->blockchain_.storage(),
-        randomSeed,
-        context,
-        ContractHost::ExecutionMode::Simulation
-      ).execute(msg);
-    } else {
-      return {};
+    const Hash randomSeed = bytes::random();
+    ContractHost host(this->vm_, this->blockchain_.storage(), randomSeed, context,
+                      ContractHost::ExecutionMode::Simulation);
+    if (auto* create = std::get_if<EncodedCreateMessage>(&msg)) {
+      const Address created = host.simulate(*create);
+      // Copy the temporary runtime bytes before the host removes the created
+      // account and code-cache entry. No outer nonce or fee settlement runs.
+      return Bytes(context.getAccount(created).getCode());
     }
+    return host.simulate(std::get<EncodedCallMessage>(msg));
   } catch (VMExecutionError& e) {
     throw;
   } catch (std::exception& e) {

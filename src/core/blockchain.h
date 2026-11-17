@@ -186,8 +186,8 @@ class Blockchain : public CometListener, public NodeRPCInterface, public Log::Lo
     /**
      * Helper for BDK RPC services.
      */
-    static std::tuple<Address, Address, Gas, uint256_t, Bytes> parseMessage(
-      const json& request, bool recipientRequired, std::optional<uint64_t>* requestedBlock = nullptr);
+    static std::tuple<Address, std::optional<Address>, Gas, uint256_t, Bytes> parseMessage(
+      const json& request, std::optional<uint64_t>* requestedBlock = nullptr);
 
     /**
      * Helper for BDK RPC services.
