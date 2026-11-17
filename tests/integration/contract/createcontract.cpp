@@ -1962,7 +1962,7 @@ TEST_CASE("Real EVM native creation preserves next addresses across snapshot res
   const auto apply = [&](State& state, std::optional<Address> to, const Bytes& data,
                          uint64_t nonce, uint64_t height) {
     TxBlock tx(to, sender, data, options.getChainID(), uint256_t(nonce), uint256_t(0),
-      uint256_t(1), uint256_t(1), uint256_t(3'000'000), key, {});
+      uint256_t(0), uint256_t(2'500'000'000), uint256_t(3'000'000), key, {});
     std::vector<std::shared_ptr<TxBlock>> txs;
     txs.push_back(std::make_shared<TxBlock>(tx.rlpSerialize(), options.getChainID()));
     FinalizedBlock block(Address(Comet::getCometAddressFromPubKey(validator)), Hash{}, Hash{},

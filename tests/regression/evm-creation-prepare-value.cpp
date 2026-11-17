@@ -574,6 +574,8 @@ TEST_CASE("CREATE collision at a distant storage key has invalid-opcode gas and 
 
 namespace TEvmCreationPrepareValue {
 struct SignedFixture {
+  static constexpr uint64_t funding = 1'000'000'000'000'000'000;
+  static constexpr uint64_t price = 2'500'000'000;
   const std::string root;
   const Options options;
   Blockchain chain;
@@ -591,15 +593,20 @@ struct SignedFixture {
       validatorPub(Secp256k1::toPub(PrivKey(bytes::hex(
         "0x0000000000000000000000000000000000000000000000000000000000000002"))).asBytes()) {
     chain.state().initChain(9, 1'700'000'000ULL, {{validatorPub, 10}});
-    chain.state().setBalance(signer, uint256_t(1'000'000'000));
+    chain.state().setBalance(signer, uint256_t(funding));
   }
 
-  struct Receipt { bool succeeded; uint64_t gasUsed; Hash txHash; };
+  struct Receipt {
+    bool succeeded;
+    uint64_t gasUsed;
+    Hash txHash;
+    uint256_t burnedFee() const { return uint256_t(gasUsed) * price; }
+  };
 
   Receipt apply(std::optional<Address> to, const Bytes& input, uint64_t nonce,
                 uint64_t height, uint256_t value) {
     TxBlock signedTx(to, signer, input, options.getChainID(), uint256_t(nonce),
-      value, uint256_t(1), uint256_t(1), uint256_t(1'000'000), signerKey, {});
+      value, uint256_t(0), uint256_t(price), uint256_t(1'000'000), signerKey, {});
     std::vector<std::shared_ptr<TxBlock>> txs;
     txs.push_back(std::make_shared<TxBlock>(signedTx.rlpSerialize(), options.getChainID()));
     FinalizedBlock block(Address(Comet::getCometAddressFromPubKey(validatorPub)),
@@ -847,7 +854,7 @@ TEST_CASE("Signed top-level and opcode-nested creation conserve value and journa
     CHECK(fixture.chain.state().getNativeBalance(child) == uint256_t(11));
     CHECK(fixture.chain.state().getContractCode(child) == Bytes{0x00});
     CHECK(fixture.chain.state().getNativeBalance(fixture.signer)
-      + uint256_t(11) + uint256_t(receipt.gasUsed) == senderBefore);
+      + uint256_t(11) + receipt.burnedFee() == senderBefore);
   }
 
   for (const bool create2 : {false, true}) {
@@ -881,7 +888,7 @@ TEST_CASE("Signed top-level and opcode-nested creation conserve value and journa
         CHECK(fixture.chain.state().getNativeNonce(child)
           == uint64_t(revertParent ? 0 : 1));
         CHECK(fixture.chain.state().getNativeBalance(fixture.signer)
-          + uint256_t(revertParent ? 0 : 20) + uint256_t(receipt.gasUsed)
+          + uint256_t(revertParent ? 0 : 20) + receipt.burnedFee()
           == senderBefore);
         const auto contracts = fixture.chain.state().getEvmContracts();
         CHECK((std::find(contracts.begin(), contracts.end(), child) != contracts.end())
@@ -902,12 +909,12 @@ TEST_CASE("Signed invalid runtime creation burns its full gas limit and rolls ba
     const auto receipt = fixture.apply(std::nullopt, initcode, 0, 10, uint256_t(11));
     CHECK_FALSE(receipt.succeeded);
     // EIP-170 and EIP-3541 both require an exceptional abort, which consumes
-    // the whole supplied create-transaction gas. BDK's selected type-2 fee is
-    // one unit per gas here; the failed endowment is restored to the sender.
+    // the whole supplied create-transaction gas. The failed endowment is
+    // restored to the sender and the fixed-price fee is burned.
     CHECK(receipt.gasUsed == uint64_t(1'000'000));
     CHECK(fixture.chain.state().getNativeNonce(fixture.signer) == 1);
     CHECK(fixture.chain.state().getNativeBalance(fixture.signer)
-      == senderBefore - uint256_t(1'000'000));
+      == senderBefore - receipt.burnedFee());
     CHECK(fixture.chain.state().getNativeNonce(destination) == 0);
     CHECK(fixture.chain.state().getNativeBalance(destination) == uint256_t(0));
     CHECK(fixture.chain.state().getContractCode(destination).empty());
@@ -963,7 +970,7 @@ TEST_CASE("Signed top-level CREATE destination collision burns full gas and pres
     occupied.codeHash = codeHash;
     DBBatch rows;
     rows.push_back(UintConv::uint64ToBytes(9), validatorRow, DBPrefix::validatorSets);
-    rows.push_back(fixture.signer, Account(uint256_t(1'000'000'000), uint64_t(0)).serialize(),
+    rows.push_back(fixture.signer, Account(uint256_t(SignedFixture::funding), uint64_t(0)).serialize(),
                    DBPrefix::nativeAccounts);
     rows.push_back(destination, occupied.serialize(), DBPrefix::nativeAccounts);
     rows.push_back(codeHash, runtime, DBPrefix::evmContracts);
@@ -977,7 +984,7 @@ TEST_CASE("Signed top-level CREATE destination collision burns full gas and pres
   REQUIRE(fixture.chain.state().getHeight() == 9);
   REQUIRE(fixture.chain.state().getNativeNonce(fixture.signer) == 0);
   const uint256_t senderBefore = fixture.chain.state().getNativeBalance(fixture.signer);
-  REQUIRE(senderBefore == uint256_t(1'000'000'000));
+  REQUIRE(senderBefore == uint256_t(SignedFixture::funding));
   REQUIRE(fixture.chain.state().getNativeNonce(destination) == 7);
   REQUIRE(fixture.chain.state().getNativeBalance(destination) == uint256_t(13));
   REQUIRE(fixture.chain.state().getContractCode(destination) == runtime);
@@ -1005,7 +1012,7 @@ TEST_CASE("Signed top-level CREATE destination collision burns full gas and pres
   CHECK(fixture.chain.state().getHeight() == 10);
   CHECK(fixture.chain.state().getNativeNonce(fixture.signer) == 1);
   CHECK(fixture.chain.state().getNativeBalance(fixture.signer)
-        == senderBefore - uint256_t(1'000'000));
+        == senderBefore - receipt.burnedFee());
   CHECK(fixture.chain.state().getNativeNonce(destination) == 7);
   CHECK(fixture.chain.state().getNativeBalance(destination) == uint256_t(13));
   CHECK(fixture.chain.state().getContractCode(destination) == runtime);
@@ -1046,7 +1053,7 @@ TEST_CASE("Signed CREATE rejects storage-only high-slot destination with full fe
         validatorRow.insert(validatorRow.end(), power.begin(), power.end());
         DBBatch rows;
         rows.push_back(UintConv::uint64ToBytes(9), validatorRow, DBPrefix::validatorSets);
-        rows.push_back(fixture.signer, Account(uint256_t(1'000'000'000), uint64_t(0)).serialize(),
+        rows.push_back(fixture.signer, Account(uint256_t(SignedFixture::funding), uint64_t(0)).serialize(),
                        DBPrefix::nativeAccounts);
         rows.push_back(destination, Account(uint256_t(13), uint64_t(0)).serialize(),
                        DBPrefix::nativeAccounts);
@@ -1061,13 +1068,13 @@ TEST_CASE("Signed CREATE rejects storage-only high-slot destination with full fe
       REQUIRE(fixture.chain.state().getNativeBalance(destination) == uint256_t(13));
       REQUIRE(fixture.chain.state().getContractCode(destination).empty());
       const uint256_t senderBefore = fixture.chain.state().getNativeBalance(fixture.signer);
-      REQUIRE(senderBefore == uint256_t(1'000'000'000));
+      REQUIRE(senderBefore == uint256_t(SignedFixture::funding));
 
       const auto receipt = fixture.apply(std::nullopt, initcode, 0, 10, uint256_t(11));
       CHECK(receipt.succeeded == !occupied);
       CHECK(fixture.chain.state().getNativeNonce(fixture.signer) == 1);
       CHECK(fixture.chain.state().getNativeBalance(fixture.signer)
-            + uint256_t(receipt.gasUsed) + uint256_t(occupied ? 0 : 11)
+            + receipt.burnedFee() + uint256_t(occupied ? 0 : 11)
             == senderBefore);
       CHECK(fixture.chain.state().getNativeNonce(destination) == (occupied ? 0 : 1));
       CHECK(fixture.chain.state().getNativeBalance(destination)
@@ -1162,7 +1169,7 @@ TEST_CASE("Signed constructor-nested CREATE settles value and simulation discard
       CHECK(receipt.succeeded == !revertParent);
       CHECK(fixture.chain.state().getNativeNonce(fixture.signer) == 1);
       CHECK(fixture.chain.state().getNativeBalance(fixture.signer)
-        + uint256_t(revertParent ? 0 : 20) + uint256_t(receipt.gasUsed)
+        + uint256_t(revertParent ? 0 : 20) + receipt.burnedFee()
         == senderBefore);
       CHECK(fixture.chain.state().getNativeNonce(parent) == uint64_t(revertParent ? 0 : 2));
       CHECK(fixture.chain.state().getNativeNonce(child) == uint64_t(revertParent ? 0 : 1));
@@ -1209,7 +1216,7 @@ TEST_CASE("Child constructor callback transfers into its in-progress parent",
       CHECK(fixture.chain.state().getNativeBalance(child)
         == uint256_t(revertParent ? 0 : 10));
       CHECK(fixture.chain.state().getNativeBalance(fixture.signer)
-        + uint256_t(revertParent ? 0 : 20) + uint256_t(receipt.gasUsed)
+        + uint256_t(revertParent ? 0 : 20) + receipt.burnedFee()
         == senderBefore);
       CHECK(fixture.chain.state().getContractCode(parent)
         == (revertParent ? Bytes{} : Bytes{0x00}));
@@ -1257,7 +1264,7 @@ TEST_CASE("Signed nested CREATE replays identically from a saved State snapshot"
   CHECK(fixture.chain.state().getNativeNonce(child) == 1);
   CHECK(fixture.chain.state().getNativeBalance(parent) == uint256_t(9));
   CHECK(fixture.chain.state().getNativeBalance(child) == uint256_t(11));
-  CHECK(senderAfter + uint256_t(20) + uint256_t(first.gasUsed) == senderBefore);
+  CHECK(senderAfter + uint256_t(20) + first.burnedFee() == senderBefore);
   CHECK(fixture.chain.state().getContractCode(parent) == runtime);
   CHECK(fixture.chain.state().getContractCode(child) == Bytes{0x00});
   const auto firstContracts = fixture.chain.state().getEvmContracts();
@@ -1317,7 +1324,7 @@ TEST_CASE("Signed empty-runtime creation survives snapshot load and a later repl
   CHECK(fixture.chain.state().getNativeBalance(created) == uint256_t(11));
   CHECK(fixture.chain.state().getContractCode(created).empty());
   CHECK(fixture.chain.state().getNativeBalance(fixture.signer)
-    + uint256_t(11) + uint256_t(createReceipt.gasUsed) == senderBefore);
+    + uint256_t(11) + createReceipt.burnedFee() == senderBefore);
   auto contracts = fixture.chain.state().getEvmContracts();
   CHECK(std::find(contracts.begin(), contracts.end(), created) == contracts.end());
 
