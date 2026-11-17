@@ -181,24 +181,24 @@ class WebsocketRPCConnection : public Log::LogicalLocationProvider {
 
     /**
      * Start the persisted rpcSocket_ connection to the cometbft process_.
-     * NOTE: The caller must have locked mutex.
+     * NOTE: Caller owns stateLock and the lifecycle gate (rpcStopMutex_).
      * @param port Localhost TCP listen port to connect to (-1 to use previously given port number).
      * @return `true` if the connection was established or is already established, `false` if failed to
      * connect or can't connect (e.g. RPC port number is not yet known).
      */
-    bool rpcDoStart(int rpcPort = -1);
+    bool rpcDoStart(std::unique_lock<std::mutex>& stateLock, int rpcPort = -1);
 
     /**
      * Stop the websocket connection to the cometbft process_ (if there is one).
-     * NOTE: The caller must have locked rpcStateMutex_.
+     * NOTE: Caller owns stateLock and the lifecycle gate.
      */
-    void rpcDoStop();
+    void rpcDoStop(std::unique_lock<std::mutex>& stateLock);
 
     /**
      * Actually stops the websocket (called by rpcDoStop() and rpcDoStart()).
-     * NOTE: The caller must have locked rpcStateMutex_.
+     * NOTE: Caller owns stateLock and the lifecycle gate; reset temporarily unlocks stateLock.
      */
-    void rpcDoReset();
+    void rpcDoReset(std::unique_lock<std::mutex>& stateLock);
 
     /**
      * Back-end to rpcAsyncCall() and rpcSyncCall(). Generates an odd or even JSON-RPC request ID depending
@@ -475,7 +475,7 @@ void WebsocketRPCConnection<T>::rpcCancelAllAsyncRequests(const std::string& err
 }
 
 template <typename T>
-bool WebsocketRPCConnection<T>::rpcDoStart(int rpcPort) {
+bool WebsocketRPCConnection<T>::rpcDoStart(std::unique_lock<std::mutex>& stateLock, int rpcPort) {
   if (rpcRunning_) {
     return true;
   }
@@ -504,38 +504,56 @@ bool WebsocketRPCConnection<T>::rpcDoStart(int rpcPort) {
     return true;
   } catch (const std::exception& ex) {
     SLOGXTRACE("ERROR: websocket connection failed: " + std::string(ex.what()));
-    rpcDoReset();
+    rpcDoReset(stateLock);
     return false;
   }
 }
 
 template <typename T>
-void WebsocketRPCConnection<T>::rpcDoStop() {
-  rpcDoReset();
+void WebsocketRPCConnection<T>::rpcDoStop(std::unique_lock<std::mutex>& stateLock) {
+  rpcDoReset(stateLock);
   rpcCancelAllAsyncRequests("RPC_CONNECTION_CLOSED");
 }
 
 template <typename T>
-void WebsocketRPCConnection<T>::rpcDoReset() {
+void WebsocketRPCConnection<T>::rpcDoReset(std::unique_lock<std::mutex>& stateLock) {
+  // The lifecycle owner either holds rpcStopMutex_ (start/request failure), or
+  // has published rpcStop_ under it (explicit stop). Every public start/request
+  // honors that gate, so no new connection can appear while stateLock is open.
   rpcCancelAllSyncRequests("RPC_CONNECTION_CLOSED");
-  if (!rpcRunning_) {
-    return;
-  }
-  rpcRunning_ = false; // Set this first so that completion handlers can avoid calling rpcDoStop() again
-  if (rpcWs_) {
-    boost::system::error_code ec;
-    if (rpcWs_) {
-      rpcWs_->close(boost::beast::websocket::close_code::normal, ec);
-      rpcWs_.reset();
-    }
-  }
+  if (!rpcRunning_) return;
+  rpcRunning_ = false;
   rpcIoc_.stop();
   if (rpcThread_.joinable()) {
 #if defined(BUILD_TESTS)
     if(beforeResetJoinForTest_) beforeResetJoinForTest_();
 #endif
+    // Successful reads and queued writes may still need this mutex to finish.
+    // Keep their socket/buffer alive until they return; stop() alone cannot
+    // interrupt an executing handler blocked on stateLock.
+    stateLock.unlock();
     rpcThread_.join();
+    stateLock.lock();
   }
+  if (rpcWs_) {
+    boost::system::error_code ec;
+    rpcWs_->next_layer().cancel(ec);
+    rpcWs_->next_layer().shutdown(boost::asio::ip::tcp::socket::shutdown_both, ec);
+    rpcWs_->next_layer().close(ec);
+    rpcWs_.reset();
+  }
+  // Destruction queues canceled operations. Drain them and old queued writes
+  // before the next connection owns this context or input buffer. No I/O thread
+  // exists now; the lifecycle gate still excludes public start/request calls.
+  rpcIoc_.restart();
+  stateLock.unlock();
+  try { rpcIoc_.poll(); }
+  catch (const std::exception& ex) {
+    SLOGXTRACE("ERROR: exception draining stopped RPC operations: " + std::string(ex.what()));
+    rpcFailed_ = true;
+  }
+  stateLock.lock();
+  rpcReadBuffer_.consume(rpcReadBuffer_.size());
   rpcIoc_.restart();
 }
 
@@ -604,8 +622,10 @@ uint64_t WebsocketRPCConnection<T>::rpcDoCall(const std::string& method, const j
     boost::asio::post(rpcStrand_, [this, requestId, message]() {
       boost::system::error_code ec;
       std::unique_lock<std::mutex> stateLock(rpcStateMutex_);
-      if (!rpcRunning_ && !rpcDoStart()) { // rpcRunning_ == true *must* mean that rpcWs_ is set (while holding rpcStateMutex_)
-        rpcSetResponse(requestId, rpcMakeInternalError("Websocket write failed, can't reconnect to RPC port."));
+      if (!rpcRunning_) {
+        // Reconnect is owned by a public lifecycle caller. Never reset/join
+        // this I/O thread from one of its own queued write handlers.
+        rpcSetResponse(requestId, rpcMakeInternalError("RPC_CONNECTION_CLOSED"));
       } else {
 #if defined(BUILD_TESTS)
         if(beforeWriteForTest_) beforeWriteForTest_();
@@ -632,8 +652,14 @@ uint64_t WebsocketRPCConnection<T>::rpcDoCall(const std::string& method, const j
 
 template <typename T>
 bool WebsocketRPCConnection<T>::rpcStartConnection(int rpcPort) {
-  std::scoped_lock lock(rpcStateMutex_);
-  return rpcDoStart(rpcPort);
+  std::unique_lock stopLock(rpcStopMutex_);
+  while (rpcStop_) {
+    stopLock.unlock();
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    stopLock.lock();
+  }
+  std::unique_lock stateLock(rpcStateMutex_);
+  return rpcDoStart(stateLock, rpcPort);
 }
 
 template <typename T>
@@ -663,7 +689,7 @@ void WebsocketRPCConnection<T>::rpcStopConnection() {
   std::this_thread::sleep_for(std::chrono::seconds(1));
   // Now that we gave it some time for in-flight async RPC responses to be absorbed, do stop
   std::unique_lock<std::mutex> stateLock(rpcStateMutex_);
-  rpcDoStop();
+  rpcDoStop(stateLock);
   stateLock.unlock();
   // Finally, allow new rpc requests to go through
   stopLock.lock();
@@ -810,12 +836,12 @@ uint64_t WebsocketRPCConnection<T>::rpcAsyncCall(const std::string& method, cons
   }
 
   // Get the state mutex
-  std::scoped_lock stateLock(rpcStateMutex_);
+  std::unique_lock stateLock(rpcStateMutex_);
 
   // While holding both mutexes, it is safe to try to *start* the connection if we are not connected
   // (say, if we stopped due to detecting rpcFailed_ above).
   if (!rpcRunning_) {
-    rpcDoStart();
+    rpcDoStart(stateLock);
   }
 
   // Finally, do the call (if not connected or still failed, this will return 0)
@@ -845,7 +871,7 @@ bool WebsocketRPCConnection<T>::rpcSyncCall(const std::string& method, const jso
   // While holding both mutexes, it is safe to try to *start* the connection if we are not connected
   // (say, if we stopped due to detecting rpcFailed_ above).
   if (!rpcRunning_) {
-    rpcDoStart();
+    rpcDoStart(stateLock);
   }
 
   // Registration and future ownership precede publication of the write.
