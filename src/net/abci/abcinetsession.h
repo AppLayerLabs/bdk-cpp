@@ -3,6 +3,7 @@
 
 #include <boost/asio.hpp>
 #include <array>
+#include <memory>
 
 class ABCINetServer;
 
@@ -34,7 +35,7 @@ class ABCINetSession : public std::enable_shared_from_this<ABCINetSession> {
     bool closeDeadlineArmed_ = false; ///< The response drain timer is pending; accessed only on strand_.
 
     std::vector<uint8_t> databuf_; ///< Received body bytes or serialized response; released before the next frame.
-    std::array<uint8_t, 64 * 1024> readChunk_; ///< Fixed scratch space; never sized from a peer declaration.
+    std::unique_ptr<std::array<uint8_t, 64 * 1024>> readChunk_; ///< Fixed scratch, allocated only for an admitted body.
     uint64_t databuf_message_size_; ///< Size of the message stored in the data buffer, since message size <= buffer size.
 
     std::vector<uint8_t> varint_buffer_; ///< Write buffer for sending a varint.

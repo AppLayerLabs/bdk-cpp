@@ -212,13 +212,19 @@ void ABCINetSession::handle_read_message_length(bool success, uint64_t msg_len) 
 void ABCINetSession::read_message_chunk() {
   if (closing_) return;
   const size_t remaining = databuf_message_size_ - databuf_.size();
-  socket_.async_read_some(
-    boost::asio::buffer(readChunk_.data(), std::min(remaining, readChunk_.size())),
-    boost::asio::bind_executor(
-      strand_,
-      std::bind(&ABCINetSession::handle_read_message, shared_from_this(), std::placeholders::_1, std::placeholders::_2)
-    )
-  );
+  try {
+    if (!readChunk_) readChunk_ = std::make_unique<std::array<uint8_t, 64 * 1024>>();
+    socket_.async_read_some(
+      boost::asio::buffer(readChunk_->data(), std::min(remaining, readChunk_->size())),
+      boost::asio::bind_executor(
+        strand_,
+        std::bind(&ABCINetSession::handle_read_message, shared_from_this(), std::placeholders::_1, std::placeholders::_2)
+      )
+    );
+  } catch (...) {
+    do_close(true);
+    throw;
+  }
 }
 
 void ABCINetSession::handle_read_message(boost::system::error_code ec, std::size_t length) {
@@ -237,11 +243,12 @@ void ABCINetSession::handle_read_message(boost::system::error_code ec, std::size
       databuf_.reserve(std::min(COMET_ABCI_MAX_MESSAGE_SIZE,
         std::max(received, databuf_.capacity() * 2)));
     }
-    databuf_.insert(databuf_.end(), readChunk_.begin(), readChunk_.begin() + length);
+    databuf_.insert(databuf_.end(), readChunk_->begin(), readChunk_->begin() + length);
     if (databuf_.size() < databuf_message_size_) {
       read_message_chunk();
       return;
     }
+    readChunk_.reset();
     endFrame();
     process_request();
   } catch (...) {
