@@ -3,7 +3,7 @@
 #include "libs/catch2/catch_amalgamated.hpp"
 #include <boost/process.hpp>
 #include <boost/asio.hpp>
-#include <optional>
+#include <map>
 #include "utils/options.h"
 #include "utils/logger.h"
 #define private public
@@ -387,21 +387,22 @@ int recoveryPort() {
   boost::asio::ip::tcp::acceptor acceptor(io,{boost::asio::ip::address_v4::loopback(),0});
   return acceptor.local_endpoint().port();
 }
-Options recoveryOptions(const std::string& root) {
+Options recoveryOptions(const std::string& root,bool step=true) {
   const int p2p=recoveryPort();int rpc=recoveryPort();while(rpc==p2p) rpc=recoveryPort();
   const json override={{"config.toml",{
     {"p2p",{{"laddr","tcp://127.0.0.1:"+std::to_string(p2p)},{"pex",false},{"seeds",""},{"persistent_peers",""}}},
     {"rpc",{{"laddr","tcp://127.0.0.1:"+std::to_string(rpc)}}}}}};
-  return SDKTestSuite::getOptionsForTest(root,true,"",p2p,rpc,0,1,{},0,1,"250ms","250ms",0,{},"","",override);
+  return SDKTestSuite::getOptionsForTest(root,step,"",p2p,rpc,0,1,{},0,1,"250ms","250ms",0,{},"","",override);
 }
 struct RecoveryChain: Blockchain {
   int fault=0;
-  bool explicitTip=false;
+  bool explicitTip=false,explicitGenesis=false;
+  uint64_t target=1;
   std::atomic<int> finalized{0},persisted{0};
-  std::optional<CometBlock> observed;
+  std::map<uint64_t,CometBlock> observedBlocks;
   std::mutex observedMutex;
-  explicit RecoveryChain(const Options& options,int injection=0,bool tip=false)
-    :Blockchain(options,"commit-cutpoint"),fault(injection),explicitTip(tip) {}
+  explicit RecoveryChain(const Options& options,int injection=0,bool tip=false,uint64_t last=1,bool genesis=false)
+    :Blockchain(options,"commit-cutpoint"),fault(injection),explicitTip(tip),explicitGenesis(genesis),target(last) {}
   ~RecoveryChain() { comet_.stop(); }
   void initChain(uint64_t time,const std::string& id,const Bytes& app,uint64_t height,
     const std::vector<CometValidatorUpdate>& validators,Bytes& hash) override {
@@ -413,15 +414,15 @@ struct RecoveryChain: Blockchain {
   void buildBlockProposal(uint64_t limit,const CometBlock& block,bool& noChange,
     std::vector<size_t>& selected,std::vector<Bytes>& injected) override {
     Blockchain::buildBlockProposal(limit,block,noChange,selected,injected);
-    if(block.height==1) {
-      const TxBlock tx(recoveryRecipient,recoverySender,{},options_.getChainID(),uint256_t(0),uint256_t(123),
+    if(block.height>=1 && block.height<=target) {
+      const TxBlock tx(recoveryRecipient,recoverySender,{},options_.getChainID(),uint256_t(block.height-1),uint256_t(123),
         uint256_t(0),uint256_t(2'500'000'000ULL),50'000,recoveryKey,{});
       injected.insert(injected.begin(),tx.rlpSerialize()); // mandatory randomness remains last
     }
   }
   void incomingBlock(std::unique_ptr<CometBlock> block,Bytes& hash,
     std::vector<CometExecTxResult>& result,std::vector<CometValidatorUpdate>& updates) override {
-    {std::lock_guard lock(observedMutex);observed=*block;}
+    {std::lock_guard lock(observedMutex);observedBlocks.insert_or_assign(block->height,*block);}
     if(fault==-1) throw std::runtime_error("cutpoint before FinalizeBlock application");
     Blockchain::incomingBlock(std::move(block),hash,result,updates);++finalized;
     if(fault==-2) throw std::runtime_error("cutpoint after FinalizeBlock application");
@@ -437,22 +438,24 @@ struct RecoveryChain: Blockchain {
     // This explicitly selected variant tests real/mock handshake branches,
     // not an automatic production selection policy.
     if(explicitTip) state_.loadSnapshot(options_.getRootPath()+"/snapshots/1");
+    if(explicitGenesis) state_.loadSnapshot(options_.getRootPath()+"/pre-application");
   }
-  std::optional<CometBlock> recorded() {
-    std::lock_guard lock(observedMutex);return observed;
+  std::map<uint64_t,CometBlock> recorded() {
+    std::lock_guard lock(observedMutex);return observedBlocks;
   }
 };
 int recoverCutpoint(const std::string& path,int number) {
   Logger::setLogLevel(LogType::XTRACE); // retain the pinned child's fail-test marker
   const auto root=(std::filesystem::path(path).parent_path()/"recovery").string();
   const int fault=number<=10?-(number-6):0;
-  const int index=number>=16?number-9:number-7; // 11..15 -> hooks4..8;16/17 ->7/8
-  const bool builtin=number>=11,tip=number>=16;
-  const auto options=recoveryOptions(root);
-  std::optional<CometBlock> block;
+  const bool multi=number==18;const uint64_t target=multi?2:1;
+  const int index=multi?18:(number>=16?number-9:number-7); // 11..15 -> hooks4..8;16/17 ->7/8
+  const bool builtin=number>=11,tip=number==16 || number==17;
+  const auto options=recoveryOptions(root,!multi);
+  std::map<uint64_t,CometBlock> blocks;
   int beforeFinalized=0,beforePersisted=0;
   {
-    RecoveryChain chain(options,fault);
+    RecoveryChain chain(options,fault,false,target);
     if(builtin) ::setenv("FAIL_TEST_INDEX",std::to_string(index).c_str(),1);
     const bool started=chain.comet().start();
     const bool terminal=started && waitUntil([&] {return chain.comet().getState()==CometState::TERMINATED;},25000ms);
@@ -461,60 +464,70 @@ int recoverCutpoint(const std::string& path,int number) {
       <<" driver_state="<<int(chain.comet().getState())<<" error="<<int(chain.comet().getErrorCode())
       <<" applied="<<chain.finalized<<" commits="<<chain.persisted<<'\n';
     if(!terminal || chain.comet().getStatus() || chain.comet().getErrorCode()==CometError::NONE) return 60;
-    chain.comet().stop();block=chain.recorded();beforeFinalized=chain.finalized;beforePersisted=chain.persisted;
+    chain.comet().stop();blocks=chain.recorded();beforeFinalized=chain.finalized;beforePersisted=chain.persisted;
   }
   if(builtin) {
     if(!waitUntil([&] {
       std::ifstream log("bdk.log");std::ostringstream text;text<<log.rdbuf();
       return text.str().find("*** fail-test "+std::to_string(index)+" ***")!=std::string::npos;
     })) return 61;
-    if(beforeFinalized!=(index>=5?1:0) || beforePersisted!=(index>=7?1:0)) return 62;
+    if(beforeFinalized!=(multi?2:(index>=5?1:0)) || beforePersisted!=(multi?2:(index>=7?1:0))) return 62;
   } else if(beforeFinalized!=(fault==-1?0:1) || beforePersisted!=(fault==-4?1:0)) return 63;
-  const auto generation=root+"/snapshots/1";
+  const auto generation=root+"/snapshots/"+std::to_string(target);
   const bool published=std::filesystem::is_directory(generation);
   if(published!=(builtin?index>=7:fault==-4)) return 64;
   const Rows retained=published?rows(generation):Rows{};
+  const Rows earlier=multi?rows(root+"/snapshots/1"):Rows{};
   Rows recoveredRows;
   {
-    RecoveryChain recovered(options,0,tip);
+    const auto restartOptions=recoveryOptions(root);
+    RecoveryChain recovered(restartOptions,0,tip,target,multi);
     recovered.comet().setPauseState(CometState::RUNNING);
     if(!recovered.comet().start()) return 65;
     const auto error=recovered.comet().waitPauseState(20000);
     if(!error.empty()) {std::cerr<<"recovery_error="<<error<<'\n';return 66;}
     // RUNNING is reached only after the exact custom Comet handshake/replay.
-    if(recovered.state().getHeight()!=1 || recovered.state().getNativeNonce(recoverySender)!=1 ||
-       recovered.state().getNativeBalance(recoveryRecipient)!=uint256_t(123)) return 67;
-    const int expectedReplay=tip?0:1;
+    if(recovered.state().getHeight()!=target || recovered.state().getNativeNonce(recoverySender)!=target ||
+       recovered.state().getNativeBalance(recoveryRecipient)!=uint256_t(123*target)) return 67;
+    const int expectedReplay=tip?0:int(target);
     if(recovered.finalized!=expectedReplay || recovered.persisted!=expectedReplay) return 68;
-    if(!block) block=recovered.recorded();
+    if(blocks.empty()) blocks=recovered.recorded();
     recovered.state().saveSnapshot(root+"/recovered-state");recoveredRows=rows(root+"/recovered-state");
     recovered.comet().stop();
     std::cerr<<"recovered cutpoint="<<number<<" explicit_app_tip="<<tip<<" replay_applied="<<recovered.finalized
       <<" real_commits="<<recovered.persisted<<" height="<<recovered.state().getHeight()<<" rows="<<recoveredRows.size()<<'\n';
   }
   if(published && rows(generation)!=retained) return 69; // preserve completed generation exactly
-  if(tip) {
+  if(multi && rows(root+"/snapshots/1")!=earlier) return 69;
+  if(tip || multi) {
     const auto stateField=std::string("stateHeight=")+(index==7?"0":"1");
+    const auto appField=std::string("appHeight=")+(multi?"0":"1");
+    const auto storeField="storeHeight="+std::to_string(target);
     if(!waitUntil([&] {
       std::ifstream log("bdk.log");std::string line;bool branch=false,mock=false;
       while(std::getline(log,line)) {
         branch|=line.find("ABCI Replay Blocks")!=std::string::npos &&
-          line.find("appHeight=1")!=std::string::npos && line.find("storeHeight=1")!=std::string::npos &&
+          line.find(appField)!=std::string::npos && line.find(storeField)!=std::string::npos &&
           line.find(stateField)!=std::string::npos;
         mock|=line.find("Replay last block using mock app")!=std::string::npos;
       }
       return branch && (mock==(index==7));
     })) return 73;
   }
-  if(!block || block->height!=1 || block->txs.size()!=2) return 70;
+  if(blocks.size()!=target) return 70;
   // Independent uninterrupted application of the exact decided block, starting
   // from the retained pre-application genesis rows, not reconstructed expected balances.
   const auto oracleOptions=recoveryOptions(root+"/oracle");
   RecoveryChain oracle(oracleOptions);
   oracle.state().loadSnapshot(root+"/pre-application");
   Bytes hash;std::vector<CometExecTxResult> results;std::vector<CometValidatorUpdate> updates;
-  oracle.incomingBlock(std::make_unique<CometBlock>(*block),hash,results,updates);
-  if(oracle.finalized!=1 || results.size()!=2 || results.front().code!=0) return 71;
+  for(const auto& [height,block]:blocks) {
+    if(block.height!=height || block.txs.size()!=2) return 70;
+    results.clear();updates.clear();
+    oracle.incomingBlock(std::make_unique<CometBlock>(block),hash,results,updates);
+    if(results.size()!=2 || results.front().code!=0) return 71;
+  }
+  if(oracle.finalized!=int(target)) return 71;
   oracle.state().saveSnapshot(root+"/uninterrupted-state");
   return rows(root+"/uninterrupted-state")==recoveredRows?0:72;
 }
@@ -601,6 +614,7 @@ TEST_CASE("Real Blockchain recovery after app Commit before Comet state save", "
 TEST_CASE("Real Blockchain recovery after Comet state save", "[regression][abci-cutpoint-store]") { TCommitFailure::bounded(15); }
 TEST_CASE("Real Blockchain recovery app at tip with mock last block replay", "[regression][abci-cutpoint-store]") { TCommitFailure::bounded(16); }
 TEST_CASE("Real Blockchain recovery app at tip with synchronized Comet state", "[regression][abci-cutpoint-store]") { TCommitFailure::bounded(17); }
+TEST_CASE("Real Blockchain recovery replays earlier blocks then applies the stored last block", "[regression][abci-cutpoint-store]") { TCommitFailure::bounded(18); }
 TEST_CASE("ABCI Commit failure child executes with sanitizer shutdown", "[.abci-commit-worker]") {
   const char* path=std::getenv("BDK_COMMIT_PATH"); const char* which=std::getenv("BDK_COMMIT_SCENARIO");
   REQUIRE(path!=nullptr); REQUIRE(which!=nullptr);
