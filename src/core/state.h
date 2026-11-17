@@ -175,6 +175,10 @@ class State : public Log::LogicalLocationProvider {
     uint64_t height_; ///< This is the simulation timestamp the State machine is at.
     uint64_t timeMicros_; ///< This is the wallclock timestamp the State machine is at, in microseconds since epoch.
     std::optional<BlockExecutionContext> executionContext_;
+    // Latched for this State's lifetime after a block escapes during mutation.
+    // RAM-only reset/load cannot retract partially written persistent indexes;
+    // recover by reconstructing Blockchain/storage and restoring/replaying.
+    bool blockApplicationFailed_ = false; ///< Protected by stateMutex_.
     BlockExecutionContext requireExecutionContext(const std::optional<uint64_t>& requestedBlock) const;
     evmc_vm* vm_; ///< Pointer to the EVMC VM.
     ContractsContainerType contracts_; ///< Map with information about blockchain contracts (Address -> Contract).

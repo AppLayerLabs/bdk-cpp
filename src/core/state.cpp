@@ -612,6 +612,9 @@ uint64_t State::saveSnapshotForCurrentHeight(
   // the numeric directory name can never describe a different height than the rows
   // it is about to contain.
   std::shared_lock<std::shared_mutex> lock(stateMutex_);
+  if (blockApplicationFailed_) {
+    throw DynamicException("Cannot snapshot State after failed block application; reconstruct and recover State");
+  }
   if (height_ == 0) {
     return 0; // genesis state, nothing to save
   }
@@ -620,6 +623,9 @@ uint64_t State::saveSnapshotForCurrentHeight(
 }
 
 void State::writeSnapshotLocked(const std::string& where) {
+  if (blockApplicationFailed_) {
+    throw DynamicException("Cannot snapshot State after failed block application; reconstruct and recover State");
+  }
   blockHashHistory_->validate(height_);
   // Publish through a unique, nonnumeric staging directory in the same parent as
   // the final numeric snapshot directory. The final name therefore only ever
@@ -1379,6 +1385,9 @@ void State::setBalance(const Address& addr, const uint256_t& balance) {
 }
 
 BlockExecutionContext State::requireExecutionContext(const std::optional<uint64_t>& requestedBlock) const {
+  if (blockApplicationFailed_) {
+    throw VMExecutionError(-32603, "Block execution context not ready after failed block application; reconstruct and recover State", Bytes{});
+  }
   if (!executionContext_ || executionContext_->height != height_ || executionContext_->timeMicros != timeMicros_) {
     throw VMExecutionError(-32603, "Block execution context not ready", Bytes{});
   }
@@ -2021,6 +2030,9 @@ void State::processBlock(
   Address proposerEthAddr = blockchain_.state().validatorCometAddressToEthAddress(block.getProposerAddr());
 
   std::unique_lock lock(this->stateMutex_);
+  if (blockApplicationFailed_) {
+    throw DynamicException("Cannot process another block after failed block application; reconstruct and recover State");
+  }
 
   // NOTE: Block should already have been validated by the caller.
 
@@ -2087,6 +2099,9 @@ void State::processBlock(
   ContractGlobals::Scope blockScope(proposerEthAddr, blockHash, blockHeight, block.getTimestamp());
   // LOGTRACE("Coinbase set to: " + proposerEthAddr.hex().get() + " (CometBFT Addr: " + block.getProposerAddr().hex().get() + ")");
 
+  // Any escaping exception from here can leave settled transactions or indexes.
+  // Keep refusal latched unless this whole mutation/publication phase completes.
+  blockApplicationFailed_ = true;
   // Process transactions of the block within the current state
   uint64_t txIndex = 0;
   for (auto const& txPtr : block.getTxs()) {
@@ -2167,6 +2182,7 @@ void State::processBlock(
   timeMicros_ = block.getTimestamp();
   executionContext_ = blockContext;
   blockScope.publish();
+  blockApplicationFailed_ = false;
 }
 
 void State::processTransaction(
