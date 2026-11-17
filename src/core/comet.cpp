@@ -2992,11 +2992,15 @@ uint64_t toNanosSinceEpoch(const google::protobuf::Timestamp& timestamp) {
 
 // Helper to validate the genesis timestamp seconds before they are converted to
 // the uint64 microsecond domain used by State::initChain. The genesis handler
-// ignores the nanos component, so only the seconds value is validated here.
+// preserves its historical whole-second precision. The ignored fraction must
+// still be a valid protobuf nanos component before any listener can reset State.
 uint64_t toGenesisEpochSeconds(const google::protobuf::Timestamp& timestamp) {
   const int64_t seconds = timestamp.seconds();
   if (seconds < 0) {
     SLOGFATALP_THROW("ABCI genesis timestamp has negative seconds: " + std::to_string(seconds));
+  }
+  if (timestamp.nanos() < 0 || timestamp.nanos() >= 1000000000) {
+    SLOGFATALP_THROW("ABCI genesis timestamp nanos out of range [0, 1000000000): " + std::to_string(timestamp.nanos()));
   }
   const uint64_t secondsUnsigned = static_cast<uint64_t>(seconds);
   if (secondsUnsigned > std::numeric_limits<uint64_t>::max() / 1000000ULL) {
