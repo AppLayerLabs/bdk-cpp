@@ -141,8 +141,8 @@ struct Fixture {
     std::vector<std::shared_ptr<TxBlock>> txs{std::make_shared<TxBlock>(tx)};
     ++height;const Hash hash(uint256_t(height+100));
     const Bytes validator=Secp256k1::toPub(PrivKey(Hash(uint256_t(2)))).asBytes();
-    FinalizedBlock block(Address(Comet::getCometAddressFromPubKey(validator)),Hash(hash),Hash(parent),
-      1'700'000'000'000'000ULL+height,height,std::move(txs),Hash{},Hash{});
+    FinalizedBlock block(Address(Comet::getCometAddressFromPubKey(validator)),Hash(parent),Hash{},
+      1'700'000'000'000'000ULL+height,height,std::move(txs),Hash(hash),Hash{});
     std::vector<bool> success;std::vector<uint64_t> gas;std::vector<CometValidatorUpdate> updates;
     chain.state().processBlock(block,success,gas,updates);parent=hash;
     REQUIRE(success.size()==1);REQUIRE(success.front());
