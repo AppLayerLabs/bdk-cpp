@@ -280,6 +280,18 @@ struct Fixture {
   }
 };
 
+void checkReplayIndexes(Fixture& replay, Rows beforeReplay, const Fixture& original, const Hash& hash) {
+  // A state snapshot does not carry pre-snapshot transaction indexes. Replay
+  // must add exactly the original receipt and trace for the replayed body.
+  const auto originalRows = original.durable();
+  for (const auto& prefix : {DBPrefix::txToAdditionalData, DBPrefix::txToCallTrace}) {
+    const auto row = originalRows.find(databaseKey(prefix, hash));
+    REQUIRE(row != originalRows.end());
+    REQUIRE(beforeReplay.emplace(row->first, row->second).second);
+  }
+  CHECK(replay.durable() == beforeReplay);
+}
+
 void expectCancellation(const auto& operation) {
   try {
     operation();
@@ -320,6 +332,7 @@ json continuedExecution(Fixture& fixture, const Model& baseline) {
   const auto& log = logs.back();
   CHECK(log.at("address") == Address::checksum(probeAddress));
   CHECK(log.at("transactionHash") == committed.hash.hex(true).get());
+  CHECK(log.at("topics") == json::array({Utils::sha3(StrConv::stringToBytes("MapChanged(bytes)")).hex(true).get()}));
   CHECK(log.at("data") == Hex::fromBytes(ABI::Encoder::encodeData(modelBytes(expected)), true).get());
   return log;
 }
@@ -375,10 +388,11 @@ TEST_CASE("A cancelled mixed fixture restores the map and leaves only outer sett
   CHECK(control.snapshotRows() == expectedState);
 
   Fixture replay("mapMixedReplay", origin);
+  const auto replayBefore = replay.durable();
   REQUIRE_FALSE(replay.apply(*block).succeeded);
   CHECK(replay.events() == logs);
   CHECK(replay.snapshotRows() == expectedState);
-  CHECK(replay.durable() == actual.durable());
+  checkReplayIndexes(replay, replayBefore, actual, receipt.hash);
 }
 
 TEST_CASE("Map changes made by either simulation method are discarded", "[regression][map-host]") {
@@ -392,17 +406,19 @@ TEST_CASE("Committed map state replays and survives continuation in a fresh proc
   const auto origin = fixture.root + "/origin";
   fixture.chain.state().saveSnapshot(origin);
   const auto committed = fixture.makeBlock(probeAddress, changeInput(1));
-  REQUIRE(fixture.apply(*committed).succeeded);
+  const auto receipt = fixture.apply(*committed);
+  REQUIRE(receipt.succeeded);
   const auto baseline = nextMap(initialMap(), 1);
   fixture.checkMap(baseline);
   fixture.checkPersistedMap(baseline);
 
   Fixture replay("mapCommitReplay", origin);
+  const auto replayBefore = replay.durable();
   REQUIRE(replay.apply(*committed).succeeded);
   replay.checkMap(baseline);
   CHECK(replay.events() == fixture.events());
   CHECK(replay.snapshotRows() == fixture.snapshotRows());
-  CHECK(replay.durable() == fixture.durable());
+  checkReplayIndexes(replay, replayBefore, fixture, receipt.hash);
 
   const auto snapshot = fixture.root + "/fresh-start";
   fixture.chain.state().saveSnapshot(snapshot);
