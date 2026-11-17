@@ -15,7 +15,7 @@ namespace {
 using Rows = std::map<Bytes, Bytes>;
 const PrivKey key(Hash(uint256_t(4)));
 const Address sender = Secp256k1::toAddress(Secp256k1::toUPub(key));
-const Address beneficiary(bytes::hex("0xac00000000000000000000000000000000000001"));
+const Address beneficiary(Hex::toBytes("0xac00000000000000000000000000000000000001"));
 const Bytes validator = Secp256k1::toPub(PrivKey(Hash(uint256_t(2)))).asBytes();
 
 Bytes word(uint8_t value) {
@@ -116,7 +116,7 @@ struct Fixture {
   uint256_t fees = 0;
 
   explicit Fixture(IndexingMode mode, std::string kind)
-    : root(SDKTestSuite::createTestDumpPath("eventCapture" + kind + std::to_string(static_cast<int>(mode)))),
+    : root(SDKTestSuite::createTestDumpPath("eventCapture" + kind + std::string(mode.toString()))),
       options(optionsFor(root, mode)), chain(options, root) {
     chain.setGetTxCacheSize(64);
     chain.state().initChain(0, 1'700'000'000ULL, {{validator, 10}});
@@ -202,7 +202,7 @@ void checkEvent(const Event& actual, const ExpectedEvent& expected, size_t index
 
 TEST_CASE("Indexed modes keep native and EVM logs with exact block-wide ordering", "[regression][event-index]") {
   const auto mode = GENERATE(IndexingMode::RPC, IndexingMode::RPC_TRACE, IndexingMode::DISABLED);
-  DYNAMIC_SECTION("indexing mode " << static_cast<int>(mode)) {
+  DYNAMIC_SECTION("indexing mode " << mode.toString()) {
     Fixture fixture(mode, "Blocks");
     auto block = fixture.apply({
       fixture.transaction(fixture.token, transfer(), 4),
@@ -223,7 +223,7 @@ TEST_CASE("Indexed modes keep native and EVM logs with exact block-wide ordering
       CHECK(fixture.chain.storage().events().getEvents({}, 100).empty());
       return;
     }
-    const Hash transferTopic(bytes::hex("0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"));
+    const Hash transferTopic(Hex::toBytes("0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"));
     const std::vector<ExpectedEvent> expected{
       {fixture.token, 0, {transferTopic, Hash(addressWord(sender)), Hash(addressWord(beneficiary))}, word(7)},
       {fixture.logger, 1, {Hash(word(1))}, word(42)},
@@ -269,7 +269,7 @@ TEST_CASE("Indexed modes keep native and EVM logs with exact block-wide ordering
 
 TEST_CASE("Successful and failed event simulations leave all indexing modes unchanged", "[regression][event-index]") {
   const auto mode = GENERATE(IndexingMode::RPC, IndexingMode::RPC_TRACE, IndexingMode::DISABLED);
-  DYNAMIC_SECTION("indexing mode " << static_cast<int>(mode)) {
+  DYNAMIC_SECTION("indexing mode " << mode.toString()) {
     Fixture fixture(mode, "Simulation");
     const auto beforePath = fixture.root + "/before";
     const auto afterPath = fixture.root + "/after";
