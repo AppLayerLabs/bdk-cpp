@@ -124,7 +124,7 @@ int scenario(const std::string& path,int number) {
       {std::ofstream out(root+"/comet/config/node_key.json",std::ios::trunc);out<<"{invalid-node-key";if(!out) return 31;}
       comet.setPauseState();
       if(!waitUntil([&] {return comet.getState()==CometState::TERMINATED;},15000ms)) return 32;
-      const bool failed=!comet.getStatus() && comet.getErrorCode()==CometError::RUN && comet.getErrorStr().find("show-node-id")!=std::string::npos;
+      const bool failed=!comet.getStatus() && comet.getErrorCode()==CometError::FAIL && comet.getErrorStr().find("node-id of unexpected size")!=std::string::npos;
       std::cerr<<"failed_show_node_id status="<<comet.getStatus()<<" code="<<int(comet.getErrorCode())
         <<" publication_calls="<<gate.calls<<" error="<<comet.getErrorStr()<<'\n';
       if(!failed || gate.calls || !comet.getNodeID().empty() || !comet.stop()) return 33;
