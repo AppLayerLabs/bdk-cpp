@@ -139,7 +139,13 @@ bool readEcho(Peer& peer, const std::string& expected) {
   }
   return false;
 }
-bool eof(Peer& peer) { char b; return ready(peer.fd) && ::recv(peer.fd,&b,1,0)==0; }
+bool eof(Peer& peer) {
+  char b;if(!ready(peer.fd)) return false;
+  const auto n=::recv(peer.fd,&b,1,0);
+  // Closing on the first prefix byte may leave unread bytes in the kernel;
+  // Linux reports that terminal socket as ECONNRESET rather than a FIN/EOF.
+  return n==0 || (n<0 && errno==ECONNRESET);
+}
 struct Fixture {
   Handler handler;
   std::shared_ptr<ABCINetServer> server;
