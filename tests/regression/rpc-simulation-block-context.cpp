@@ -1,4 +1,5 @@
 #include "libs/catch2/catch_amalgamated.hpp"
+#include "bytes/hex.h"
 #include "contract/contractfactory.h"
 #include "contract/dynamiccontract.h"
 #include "core/blockchain.h"
@@ -6,8 +7,11 @@
 #include "utils/db.h"
 #include "utils/finalizedblock.h"
 #include "../sdktestsuite.hpp"
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <barrier>
+#include <iostream>
 #include <thread>
 
 class SimulationContextProbe : public DynamicContract {
@@ -29,7 +33,7 @@ public:
     Utils::appendBytes(actual, Bytes(12, 0));
     Utils::appendBytes(actual, getCoinbase());
     Utils::appendBytes(actual, getBlockHash());
-    if (actual != expected) throw DynamicException("native block context mismatch");
+    if (!expected.empty() && actual != expected) throw DynamicException("native block context mismatch");
     return actual;
   }
 protected:
@@ -70,6 +74,7 @@ Bytes runtime() {
   return code;
 }
 void installFixture() {
+  SimulationContextProbe::registerContract();
   State::installNativeContractFixture(NativeContractFixture{
     Utils::getRealTypeName<SimulationContextProbe>(),
     [] { SimulationContextProbe::registerContract(); },
@@ -254,4 +259,106 @@ TEST_CASE("Rejected block application preserves State and finalized publication 
   CHECK(env.chain.state().getHeight()==3);
   CHECK(results.empty());
   checkSuccess([&] { return env.simulate(3,true); });
+}
+
+TEST_CASE("Undefined reset State rejects simulation with a stable context error",
+          "[regression][simulation-context]") {
+  using namespace TSimulation;
+  Fixture env("contextNotReady",2);
+  env.chain.state().resetState(3,env.timeBase+3);
+  for(bool estimate:{false,true}) {
+    bool rejected=false;
+    try {
+      if(estimate) env.chain.eth_estimateGas(env.request("latest"));
+      else env.chain.eth_call(env.request("latest"));
+    } catch(const VMExecutionError& error) {
+      rejected=true;
+      CHECK(error.code()==-32603);
+      CHECK(std::string(error.message()).find("not ready")!=std::string::npos);
+    }
+    CHECK(rejected);
+  }
+}
+
+TEST_CASE("Live two-node context simulation survives follower snapshot restart without contamination",
+          "[regression][simulation-context-live]") {
+  using namespace TSimulation;
+  installFixture();
+  const auto ports=SDKTestSuite::generateCometTestPorts(2);
+  const auto firstRoot=SDKTestSuite::createTestDumpPath("contextLiveValidator");
+  const auto secondRoot=SDKTestSuite::createTestDumpPath("contextLiveFollower");
+  // Maintained topology: one validator and one nonvalidator on loopback only.
+  const Options firstOptions=SDKTestSuite::getOptionsForTest(firstRoot,false,"",ports[0].p2p,ports[0].rpc,0,2,ports,1);
+  const Options secondOptions=SDKTestSuite::getOptionsForTest(secondRoot,false,"",ports[1].p2p,ports[1].rpc,1,2,ports,1);
+  SDKTestSuite first(firstOptions,"context-validator");
+  auto second=std::make_unique<SDKTestSuite>(secondOptions,"context-follower");
+  first.advanceChain();
+  const Address native=first.deployContract<SimulationContextProbe>();
+  REQUIRE(native!=Address{});
+  // An observing opcode probe; committed-versus-simulation checks use the
+  // independently verifying bytecode in the offline cases above.
+  Bytes code;
+  for(size_t index=0;index<5;++index) {
+    code.push_back(std::array<uint8_t,5>{0x43,0x42,0x41,0x44,0x48}[index]);
+    Utils::appendBytes(code,Bytes{0x60,uint8_t(index*32),0x52});
+  }
+  Utils::appendBytes(code,Bytes{0x60,0x01,0x40,0x60,0xa0,0x52,0x60,0xc0,0x5f,0xf3});
+  Bytes init{0x60,uint8_t(code.size()),0x60,0x0a,0x5f,0x39,0x60,uint8_t(code.size()),0x5f,0xf3};
+  Utils::appendBytes(init,code);
+  const Address evm=first.deployBytecode(init);
+  second->advanceChain();
+  const auto saved=second->saveSnapshot();
+  REQUIRE(saved>0);
+  first.advanceChain();
+  first.advanceChain();
+  second.reset();
+  second=std::make_unique<SDKTestSuite>(secondOptions,"context-follower-restarted");
+  REQUIRE(second->getSnapshotSelection().selected);
+  CHECK(second->getSnapshotSelection().height==saved);
+  REQUIRE(&first.getState()!=&second->getState());
+  std::cout << "Context topology validator=" << firstRoot << " State=" << &first.getState()
+            << " follower=" << secondRoot << " State=" << &second->getState()
+            << " restoredSnapshot=" << saved << '\n';
+  const Address expectedCoinbase=Secp256k1::toAddress(PubKey(first.getComet().getValidatorPubKey()));
+  const Hash firstHash=first.getBlockHash(1,true); // Real forced custom-Comet header identity.
+  REQUIRE(firstHash!=Hash{});
+  const auto owner=SDKTestSuite::chainOwnerAccount();
+  Bytes nativeInput=selector("check(bytes)");
+  Utils::appendBytes(nativeInput,ABI::Encoder::encodeData(Bytes{}));
+  std::atomic<size_t> failures=0;
+  std::barrier start(5);
+  std::vector<std::thread> readers;
+  for(size_t reader=0;reader<4;++reader) readers.emplace_back([&,reader] {
+    SDKTestSuite& node=reader<2?first:*second;
+    start.arrive_and_wait();
+    for(size_t iteration=0;iteration<8;++iteration) try {
+      const bool isNative=iteration%2!=0;
+      const Bytes data=isNative?nativeInput:Bytes{};
+      const Address target=isNative?native:evm;
+      const uint64_t before=node.state().getHeight();
+      Gas gas(1'000'000);
+      EncodedStaticCallMessage call(owner.address,target,gas,data);
+      const Bytes raw=node.state().ethCall(call);
+      const Bytes output=isNative?std::get<0>(ABI::Decoder::decodeData<Bytes>(raw)):raw;
+      const uint64_t after=node.state().getHeight();
+      if(output.size()!=(isNative?128:192)) {++failures;continue;}
+      const uint64_t height=static_cast<uint64_t>(uint256_t(Hash(Bytes(output.begin(),output.begin()+32))));
+      if(height<before || height>after || height>=257) {++failures;continue;}
+      json rpc;
+      const auto header=node.getBlock(height,&rpc); // Force live RPC despite any cache hit.
+      if(!header) {++failures;continue;}
+      const auto decoded=FinalizedBlock::fromRPC(rpc,node.getOptions().getChainID());
+      Bytes expected;
+      word(expected,height);word(expected,isNative?decoded.getTimestamp():decoded.getTimestamp()/1'000'000);
+      Utils::appendBytes(expected,Bytes(12,0));Utils::appendBytes(expected,expectedCoinbase);
+      if(isNative) Utils::appendBytes(expected,decoded.getHash());
+      else {word(expected,0);word(expected,2'500'000'000ULL);Utils::appendBytes(expected,height>1?firstHash:Hash{});}
+      if(output!=expected || decoded.getHash()!=header->getHash()) ++failures;
+      Gas estimate(1'000'000);
+      if(node.state().estimateGas(EncodedCallMessage(owner.address,target,estimate,uint256_t(0),data))<=0) ++failures;
+    } catch(...) {++failures;}
+  });
+  start.arrive_and_wait();
+  for(auto& reader:readers) reader.join();
+  CHECK(failures==0);
 }
