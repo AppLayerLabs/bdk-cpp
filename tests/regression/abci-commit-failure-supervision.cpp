@@ -212,8 +212,20 @@ bool response(Peer& peer,abci::Response& parsed) {
 }
 bool terminalException(Peer& peer) {
   abci::Response result;
-  return response(peer,result) && result.has_exception() && !result.has_commit() &&
-    result.exception().error()=="ABCI Commit failed" && eof(peer);
+  const bool decoded=response(peer,result);
+  bool closed=false; ssize_t terminal=1;int terminalError=0;
+  if(decoded && ready(peer.fd)) {
+    char b=0;terminal=::recv(peer.fd,&b,1,0);terminalError=errno;
+    closed=terminal==0 || (terminal<0 && terminalError==ECONNRESET);
+  }
+  std::cerr<<"terminal_response decoded="<<decoded<<" exception="<<result.has_exception()
+    <<" commit="<<result.has_commit()<<" error="<<result.exception().error()
+    <<" close_result="<<terminal<<" errno="<<terminalError<<'\n';
+  // Linux may reset a stream closed with unread pipelined request bytes.
+  // Only a decoded explicit exception can satisfy this oracle; raw EOF/RST,
+  // a successful Commit, or any later response still fails.
+  return decoded && result.has_exception() && !result.has_commit() &&
+    result.exception().error()=="ABCI Commit failed" && closed;
 }
 using Rows=std::vector<std::pair<Bytes,Bytes>>;
 Rows rows(const std::string& path) {
