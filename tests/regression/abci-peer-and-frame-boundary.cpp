@@ -280,7 +280,8 @@ int scenario(const std::string& path,int number) {
     Peer incomplete(path); auto weak=f.onlyNew(healthyWeak);
     const auto before=f.retainedBytes();
     if(!writeAll(incomplete.fd,varint(declared))) return 50;
-    if(!waitUntil([&] { return f.retainedBytes()>=declared; })) return 51;
+    std::this_thread::sleep_for(100ms);
+    if(f.retainedBytes()>=64*1024) return 51; // a declaration alone reserves no body
     const auto after=f.retainedBytes();
     if(f.handler.echoes!=1 || !f.server->running() || !sendEcho(healthy,"during-incomplete") ||
        !readEcho(healthy,"during-incomplete")) return 52;
@@ -288,19 +289,20 @@ int scenario(const std::string& path,int number) {
     const auto released=f.retainedBytes(); struct rusage use{}; if(::getrusage(RUSAGE_SELF,&use)) return 54;
     std::cerr<<"incomplete_frame declared="<<declared<<" body_bytes=0 before_bytes="<<before<<" allocated_bytes="<<after
       <<" after_eof_bytes="<<released<<" peak_rss_kib="<<use.ru_maxrss<<'\n';
-    return after>=declared && after<=declared+1024 && released<1024?0:55;
+    return after<64*1024 && released<1024?0:55;
   }
   if(number==7) {
     Peer incomplete(path); auto weak=f.onlyNew(healthyWeak);
     if(!writeAll(incomplete.fd,varint(1'000'000'001))) return 60;
     const bool rejected=eof(incomplete) && waitUntil([&] { return weak.expired(); });
     std::cerr<<"oversize_declaration rejected="<<rejected<<" retained_bytes="<<f.retainedBytes()<<'\n';
-    return rejected && f.retainedBytes()<1024 && !f.server->running()?0:61;
+    return rejected && f.retainedBytes()<1024 && f.server->running()?0:61;
   }
   if(number==8) {
     Peer incomplete(path); auto weak=f.onlyNew(healthyWeak);
     if(!writeAll(incomplete.fd,varint(16*1024*1024))) return 70;
-    if(!waitUntil([&] { return f.retainedBytes()>=16*1024*1024; })) return 71;
+    std::this_thread::sleep_for(100ms);
+    if(f.retainedBytes()>=64*1024) return 71;
     const auto begin=std::chrono::steady_clock::now();f.server->stop();
     const auto millis=std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now()-begin).count();
     std::cerr<<"incomplete_frame_stop_ms="<<millis<<" destroyed="<<f.destroyed()<<'\n';
@@ -354,9 +356,9 @@ TEST_CASE("Separate local malformed varint peer latches failure while healthy ca
 TEST_CASE("Separate local malformed protobuf peer latches failure while healthy callbacks continue", "[regression][abci-boundary]") { TAbciBoundary::bounded(3); }
 TEST_CASE("ABCI complete valid frames straddle varint and transaction size edges", "[regression][abci-boundary]") { TAbciBoundary::bounded(4); }
 TEST_CASE("ABCI block sized protobuf exceeds the block byte budget without transport truncation", "[regression][abci-boundary]") { TAbciBoundary::bounded(5); }
-TEST_CASE("ABCI accepted incomplete declaration allocates its body before receiving bytes", "[regression][abci-boundary]") { TAbciBoundary::bounded(6); }
+TEST_CASE("ABCI accepted incomplete declaration defers body allocation until receipt", "[regression][abci-boundary]") { TAbciBoundary::bounded(6); }
 TEST_CASE("ABCI above ceiling declaration is rejected without a body allocation", "[regression][abci-boundary]") { TAbciBoundary::bounded(7); }
-TEST_CASE("ABCI stop cancels incomplete frame allocation and drains callbacks", "[regression][abci-boundary]") { TAbciBoundary::bounded(8); }
+TEST_CASE("ABCI stop cancels incomplete frame reads and drains callbacks", "[regression][abci-boundary]") { TAbciBoundary::bounded(8); }
 TEST_CASE("ABCI peer boundary child executes with sanitizer shutdown", "[.abci-boundary-worker]") {
   const char* path=std::getenv("BDK_BOUNDARY_PATH"); const char* which=std::getenv("BDK_BOUNDARY_SCENARIO");
   REQUIRE(path!=nullptr); REQUIRE(which!=nullptr);
