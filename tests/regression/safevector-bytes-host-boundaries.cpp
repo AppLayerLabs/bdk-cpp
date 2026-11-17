@@ -34,7 +34,8 @@ public:
   VectorHostProbe(const Address& self,const DB& db):DynamicContract(self,db) {
     const Bytes body=db.get(std::string("body"),getDBPrefix());
     const auto decoded=std::get<0>(ABI::Decoder::decodeData<std::tuple<Bytes,std::vector<uint256_t>>>(body));
-    bytes_=std::get<0>(decoded);elements_=std::get<1>(decoded);ready();
+    bytes_.assign(std::get<0>(decoded).begin(),std::get<0>(decoded).end());
+    elements_.assign(std::get<1>(decoded).begin(),std::get<1>(decoded).end());ready();
   }
   std::tuple<Bytes,std::vector<uint256_t>> read() const {return {bytes_.get(),elements_.get()};}
   std::tuple<Bytes,std::vector<uint256_t>> mutate(const uint256_t& kind) {
