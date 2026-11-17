@@ -197,6 +197,11 @@ TEST_CASE("Real CALLCODE fingerprint and child journal survive only successful e
         CHECK(env.context.retrieveTransient(recipient,word(3))==word(survives?43:0));
         CHECK(env.context.retrieve(owner,word(2))==Hash{}); CHECK(env.context.retrieveTransient(owner,word(3))==Hash{});
         CHECK(env.context.getEvents().size()==(survives?1:0));
+        if (survives) {
+          REQUIRE(env.context.getEvents().size()==1);
+          const auto& event=env.context.getEvents().front();
+          CHECK(event.getAddress()==recipient); CHECK(event.getData().empty()); CHECK(event.getTopics().empty());
+        }
         CHECK(env.accounts.at(recipient)->serialize()==recipientBefore); CHECK(env.accounts.at(owner)->serialize()==ownerBefore);
         CHECK(env.accounts.size()==2); CHECK(env.contracts.empty());
       };
