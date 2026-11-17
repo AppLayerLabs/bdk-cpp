@@ -2646,7 +2646,7 @@ void CometImpl::workerLoopInner() {
     if(nodeIdProbeForTest_) nodeIdProbeForTest_(0,lock.owns_lock());
 #endif
     this->nodeId_ = showNodeIdStdout;
-    this->nodeIdMutex_.unlock();
+    lock.unlock();
 #if defined(BUILD_TESTS)
     if(nodeIdProbeForTest_) {
       const bool stillOwns=lock.owns_lock();
