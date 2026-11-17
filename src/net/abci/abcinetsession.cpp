@@ -201,9 +201,6 @@ void ABCINetSession::do_write_message() {
   // A request whose handler started before close() must have one chance to
   // deliver its response, especially after a successful Commit callback.
   responseInFlight_ = true;
-  // A terminal error response also needs a deadline even if the owner has
-  // not called stop(). A peer may have stopped consuming earlier responses.
-  if (closing_) do_close();
   varint_buffer_.clear();
   uint64_t value = databuf_message_size_;
   while (true) {
@@ -350,19 +347,7 @@ void ABCINetSession::process_request() {
       LOGXTRACE("Commit");
       const auto &commit_req = request.commit();
       auto *commit_resp = response.mutable_commit();
-      try {
-        handler_->commit(commit_req, commit_resp);
-      } catch (const std::exception& ex) {
-        server_->failed("ABCI Commit callback failed: " + std::string(ex.what()));
-        closing_ = true;
-        // Changing the response oneof removes the provisional Commit success.
-        // Keep exception details in server diagnostics, not on the wire.
-        response.mutable_exception()->set_error("ABCI Commit failed");
-      } catch (...) {
-        server_->failed("ABCI Commit callback failed: nonstandard exception");
-        closing_ = true;
-        response.mutable_exception()->set_error("ABCI Commit failed");
-      }
+      handler_->commit(commit_req, commit_resp);
       break;
     }
     case tendermint::abci::Request::kExtendVote:
