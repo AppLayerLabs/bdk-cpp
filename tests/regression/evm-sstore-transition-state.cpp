@@ -2,6 +2,7 @@
 #include "contract/evmcontractexecutor.h"
 #include "contract/executioncontext.h"
 #include "bytes/hex.h"
+#include "bytes/cast.h"
 #include "evmone/evmone.h"
 #include <array>
 #include <functional>
