@@ -1443,7 +1443,6 @@ json Blockchain::getEIP1559TransactionJson(const TxBlock& transaction, const Has
 json Blockchain::getBlockJson(const FinalizedBlock* block, bool includeTransactions) {
   json ret;
   if (block == nullptr) { ret = json::value_t::null; return ret; }
-  std::shared_lock publicationLock(simulationPublicationMutex_);
   // https://ethereum.github.io/execution-apis/docs/reference/eth_getblockbyhash
   ret["hash"] = block->getHash().hex(true);
   ret["parentHash"] = block->getPrevBlockHash().hex(true);
@@ -1562,14 +1561,21 @@ json Blockchain::net_peerCount(const json& request) {
 json Blockchain::eth_getBlockByHash(const json& request) {
   const auto [blockHash, optionalIncludeTxs] = parseAllParams<Hash, std::optional<bool>>(request);
   const bool includeTxs = optionalIncludeTxs.value_or(false);
-  return getBlockJson(getBlock(blockHash).get(), includeTxs);
+  const auto block = getBlock(blockHash);
+  // Comet can store a block before the application publishes it.
+  std::shared_lock publicationLock(simulationPublicationMutex_);
+  if (!block || block->getNHeight() > state_.getHeight()) return json::value_t::null;
+  return getBlockJson(block.get(), includeTxs);
 }
 
 json Blockchain::eth_getBlockByNumber(const json& request) {
   const auto [blockNumberOrTag, optionalIncludeTxs] = parseAllParams<BlockTagOrNumber, std::optional<bool>>(request);
   const uint64_t blockNumber = blockNumberOrTag.number(getLatestHeight());
   const bool includeTxs = optionalIncludeTxs.value_or(false);
-  return getBlockJson(getBlock(blockNumber).get(), includeTxs);
+  const auto block = getBlock(blockNumber);
+  std::shared_lock publicationLock(simulationPublicationMutex_);
+  if (!block || block->getNHeight() > state_.getHeight()) return json::value_t::null;
+  return getBlockJson(block.get(), includeTxs);
 }
 
 json Blockchain::eth_getBlockTransactionCountByHash(const json& request) {
@@ -1882,8 +1888,6 @@ json Blockchain::eth_getTransactionReceipt(const json& request) {
   }
 
   const auto [txHash] = parseAllParams<Hash>(req);
-  if (getUnconfirmedTx(txHash)) return json::value_t::null;
-
   const auto txInfo = getTx(txHash);
   if (!txInfo.txBlockPtr || txInfo.blockHeight == 0) return json::value_t::null;
 
