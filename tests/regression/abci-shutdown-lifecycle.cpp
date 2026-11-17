@@ -602,6 +602,15 @@ ChildResult run_bounded(int scenario, std::chrono::steady_clock::duration timeou
   std::filesystem::create_directories("abci_shutdown-child-evidence");
   std::ofstream saved("abci_shutdown-child-evidence/scenario-"+std::to_string(scenario)+".log");
   saved<<text.str();saved.close();
+  // Retain server diagnostics and the worker's outcome before cleaning its
+  // disposable home, including watchdog and sanitizer failure paths.
+  for(const auto& entry:std::filesystem::directory_iterator(directory)) {
+    const auto name=entry.path().filename().string();
+    if(entry.is_regular_file() && (name.starts_with("bdk.log") || name=="status")) {
+      std::filesystem::copy_file(entry.path(),std::filesystem::path("abci_shutdown-child-evidence")/
+        ("scenario-"+std::to_string(scenario)+"-"+name),std::filesystem::copy_options::overwrite_existing);
+    }
+  }
   INFO("child phase log: "<<text.str());
   int result=92;
   if(timedOut) result=93;
