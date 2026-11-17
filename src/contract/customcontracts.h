@@ -8,6 +8,7 @@ See the LICENSE.txt file in the project root for more information.
 #ifndef CUSTOMCONTRACTS_H
 #define CUSTOMCONTRACTS_H
 
+#include "nativeidentity.h"
 #include "templates/standards/erc20.h"
 #include "templates/erc20wrapper.h"
 #include "templates/nativewrapper.h"
@@ -61,5 +62,10 @@ using PersistedContractTypes = decltype(
     std::declval<StatefulProtocolContractTypes>()
   )
 );
+
+static_assert(NativeIdentity::validRegistry(static_cast<PersistedContractTypes*>(nullptr)),
+  "Every persisted native type needs a unique explicit historical identity");
+static_assert(NativeIdentity::validRegistry(static_cast<InterfaceTypes*>(nullptr)),
+  "Every native interface needs a unique explicit historical identity");
 
 #endif // CUSTOMCONTRACTS_H

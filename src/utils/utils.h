@@ -29,6 +29,7 @@ See the LICENSE.txt file in the project root for more information.
 
 #include "../bytes/join.h" // range.h, view.h, initializer.h
 
+#include "../contract/nativeidentity.h"
 #include "../contract/variables/safeint.h"
 #include "../contract/variables/safeuint.h"
 
@@ -452,23 +453,27 @@ namespace Utils {
   }
 
   /**
-   * Get the real type name of a type.
+   * Get a native type's stable historical identity, or a utility type's RTTI name.
    * For example, `getRealTypeName<std::string>()` will return
    * "std::basic_string<char, std::char_traits<char>, std::allocator<char>>".
    * @tparam T The type to get the name of.
    * @return The real type name.
    */
   template <typename T> std::string getRealTypeName() {
-    int status;
-    char* demangledName = nullptr;
-    std::string mangledName = typeid(T).name();
-    demangledName = abi::__cxa_demangle(mangledName.c_str(), nullptr, nullptr, &status);
-    if (status == 0 && demangledName != nullptr) {
-      std::string realName(demangledName);
-      free(demangledName);
-      return realName;
+    if constexpr (NativeIdentity::Defined<T>) {
+      return std::string(NativeIdentity::Definition<std::remove_cvref_t<T>>::name);
     } else {
-      return mangledName;
+      int status;
+      char* demangledName = nullptr;
+      std::string mangledName = typeid(T).name();
+      demangledName = abi::__cxa_demangle(mangledName.c_str(), nullptr, nullptr, &status);
+      if (status == 0 && demangledName != nullptr) {
+        std::string realName(demangledName);
+        free(demangledName);
+        return realName;
+      } else {
+        return mangledName;
+      }
     }
   }
 
