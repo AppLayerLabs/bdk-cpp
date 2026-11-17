@@ -701,7 +701,15 @@ TEST_CASE("ContractABIGenerator Helper", "[unit][contract][contractabigenerator]
     json j;
     std::ifstream i("ABI/NativeWrapper.json");
     i >> j;
-    REQUIRE(j.size() == 3);
+    // NativeWrapper serves the inherited ERC20 surface as well as its two
+    // payable methods. Preserve every complete base descriptor exactly once.
+    json inherited;
+    std::ifstream base("ABI/ERC20.json");
+    base >> inherited;
+    REQUIRE(j.size() == inherited.size() + 2);
+    for (const auto& descriptor : inherited) {
+      REQUIRE(std::count(j.begin(), j.end(), descriptor) == 1);
+    }
 
     auto findDeposit = std::find(j.begin(), j.end(), EXPECTED::NativeWrapper::deposit);
     REQUIRE(findDeposit != j.end());
