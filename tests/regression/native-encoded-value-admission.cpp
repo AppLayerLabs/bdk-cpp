@@ -8,6 +8,7 @@
 #include <array>
 #include <map>
 #include <memory>
+#include <string>
 
 namespace TNativeValueEdge {
 Address address(uint8_t last) { Bytes raw(20,0);raw[0]=0xb9;raw.back()=last;return Address(raw); }
@@ -21,7 +22,8 @@ public:
   unsigned entries=0;
   Address seenCaller{};
   uint256_t seenValue=0,adapterValue=0,childValue=0;
-  bool fail=false,exhaust=false,rejectChild=false,restored=false;
+  bool fail=false,exhaust=false,rejectChild=false,restored=false,exhausted=false;
+  unsigned completedViews=0;
   Probe() : DynamicContract("NativeValueProbe",target,sender,8080) {
     total_.commit();total_.enableRegister();registerContractFunctions();
     caller_=parentCaller;value_=77;
@@ -31,8 +33,12 @@ public:
     ++entries;seenCaller=getCaller();seenValue=getValue();total_+=getValue();
     const uint256_t amount=getValue();emitEvent("ValueSeen",std::make_tuple(EventParam<uint256_t,false>(amount)));
     // Spend real shared native gas through bounded nested view dispatches.
-    if (exhaust) for (unsigned i=0;i<2000;++i)
-      getHost()->callContractViewFunction(this,target,&Probe::view);
+    if (exhaust) try {
+      for (unsigned i=0;i<2000;++i) {
+        getHost()->callContractViewFunction(this,target,&Probe::view);
+        ++completedViews;
+      }
+    } catch (const OutOfGas&) { exhausted=true; throw; }
     if (fail) throw DynamicException("late value probe failure");
     return amount;
   }
@@ -67,10 +73,42 @@ protected:
   Bytes fallback(const evmc_message& msg) override { adapterValue=EVMCConv::evmcUint256ToUint256(msg.value);pay();return Bytes{0xab,0x00,0xcd}; }
 };
 struct OfflineChain : Blockchain { using Blockchain::Blockchain;Storage& storage(){return storage_;} };
+// Transparent test-only VM boundary observer. The real engine receives the
+// actual host/context; only its CALL callback is wrapped to copy child results.
+struct ObservedVM : evmc_vm {
+  std::unique_ptr<evmc_vm,void(*)(evmc_vm*)> engine{evmc_create_evmone(),evmc_destroy};
+  inline static thread_local ObservedVM* active=nullptr;
+  const evmc_host_interface* original=nullptr;
+  bool nativeCalled=false;
+  int64_t childGasIn=-1,childGasLeft=-1;
+  evmc_status_code childStatus=EVMC_FAILURE;
+  ObservedVM() : evmc_vm{} {
+    REQUIRE(engine);
+    execute=[](evmc_vm* raw,const evmc_host_interface* host,evmc_host_context* context,
+               evmc_revision revision,const evmc_message* message,const uint8_t* code,size_t size) {
+      auto& self=*static_cast<ObservedVM*>(raw);
+      auto* previous=active;auto* previousHost=self.original;
+      active=&self;self.original=host;
+      auto observed=*host;
+      observed.call=[](evmc_host_context* childContext,const evmc_message* child) {
+        auto& observer=*active;
+        auto result=observer.original->call(childContext,child);
+        if(child->kind==EVMC_CALL && Address(child->recipient)==target) {
+          observer.nativeCalled=true;observer.childGasIn=child->gas;
+          observer.childGasLeft=result.gas_left;observer.childStatus=result.status_code;
+        }
+        return result;
+      };
+      const auto result=evmc_execute(self.engine.get(),&observed,context,revision,message,code,size);
+      self.original=previousHost;active=previous;
+      return result;
+    };
+  }
+};
 struct Fixture {
   const std::string root=SDKTestSuite::createTestDumpPath("nativeValueEdge");
   OfflineChain chain{SDKTestSuite::getOptionsForTest(root),root};
-  std::unique_ptr<evmc_vm,void(*)(evmc_vm*)> vm{evmc_create_evmone(),evmc_destroy};
+  ObservedVM vm;
   ExecutionContext::Storage slots;
   ExecutionContext::StorageOccupancy occupancy;
   ExecutionContext::Accounts accounts;
@@ -83,7 +121,7 @@ struct Fixture {
   Probe* probe=nullptr;
   const uint256_t initial=(uint256_t(1)<<255)+0x10203;
   Fixture() {
-    REQUIRE(vm);Probe::registerContract();context.createAccount(sender).setBalance(initial);
+    Probe::registerContract();context.createAccount(sender).setBalance(initial);
     auto owned=std::make_unique<Probe>();probe=owned.get();context.addContract(target,std::move(owned));context.commit();
   }
   std::map<Address,Bytes> state() const {
@@ -92,15 +130,23 @@ struct Fixture {
   size_t events() { return chain.storage().events().getEvents({.fromBlock=1,.toBlock=1},100).size(); }
   void frameRestored() {
     CHECK(probe->getHost()==nullptr);CHECK(probe->caller_==parentCaller);CHECK(probe->value_==77);
-    CHECK_FALSE(context.isReadOnly());CHECK(context.getEvents().empty());
+    CHECK_FALSE(context.isReadOnly());CHECK(context.getEvents().empty());CHECK(ObservedVM::active==nullptr);
   }
-  struct Result {bool success=false;Bytes output;uint256_t gas=0;};
+  struct Result {
+    enum class Cause { None,OutOfGas,VM,Other } cause=Cause::None;
+    bool success=false;Bytes output;uint256_t gas=0;std::string error,decoded;
+  };
   Result run(const Address& at,const uint256_t& value,const Bytes& input,bool simulate=false,uint64_t budget=1'000'000) {
     Gas gas(budget);EncodedCallMessage msg(sender,at,gas,value,input);Result result;
     {
-      ContractHost host(vm.get(),chain.storage(),Hash{},context,simulate?ContractHost::ExecutionMode::Simulation:ContractHost::ExecutionMode::IncludedTransaction);
+      ContractHost host(&vm,chain.storage(),Hash{},context,simulate?ContractHost::ExecutionMode::Simulation:ContractHost::ExecutionMode::IncludedTransaction);
       try {result.output=simulate?host.simulate(msg):host.execute(msg);result.success=true;}
-      catch(const std::exception&) {}
+      catch(const OutOfGas& error) {result.cause=Result::Cause::OutOfGas;result.error=error.what();}
+      catch(const VMExecutionError& error) {
+        result.cause=Result::Cause::VM;result.error=error.what();
+        if(!error.data().empty())result.decoded=ABI::Decoder::decodeError(error.data());
+      }
+      catch(const std::exception& error) {result.cause=Result::Cause::Other;result.error=error.what();}
     }
     result.gas=uint256_t(gas);frameRestored();return result;
   }
@@ -159,6 +205,31 @@ TEST_CASE("Native body failures and charge boundaries cannot retain preceding EV
       CHECK_FALSE(result.success);CHECK(env.state()==before);CHECK(env.probe->total()==0);
       CHECK(env.slots.empty());CHECK(env.occupancy.empty());CHECK(env.events()==0);
       CHECK(env.probe->entries==unsigned(failure<2?1:0));
+      if(failure==0) {
+        CHECK_FALSE(env.probe->exhausted);CHECK(env.probe->completedViews==0);
+        if(!throughEvm) {CHECK(result.cause==Fixture::Result::Cause::VM);CHECK(result.decoded=="late value probe failure");CHECK(result.gas==978000);}
+        else {CHECK(env.vm.nativeCalled);CHECK(env.vm.childStatus==EVMC_REVERT);CHECK(env.vm.childGasLeft==66835);}
+      } else {
+        if(!throughEvm||failure==3) {
+          CHECK(result.gas==0);
+          if(failure==1) {CHECK(result.cause==Fixture::Result::Cause::VM);CHECK(result.decoded=="Out of gas");}
+          else CHECK(result.cause==Fixture::Result::Cause::OutOfGas);
+        }
+        if(failure==1) {
+          REQUIRE(env.probe->exhausted);
+          // Direct: (1,000,000 - 21,000 - 1,000)/1,000 =978.
+          // EVM: (65,535 + 2,300 stipend - 1,000)/1,000 =66.
+          CHECK(env.probe->completedViews==unsigned(throughEvm?66:978));
+        } else {CHECK_FALSE(env.probe->exhausted);CHECK(env.probe->completedViews==0);}
+        if(throughEvm&&failure!=3) {
+          REQUIRE(env.vm.nativeCalled);CHECK(env.vm.childGasIn==(failure==2?500:67835));
+          CHECK(env.vm.childGasLeft==0);
+          // Encoded in-body native OutOfGas is error-wrapped to EVMC_REVERT;
+          // the pre-dispatch charge escapes as EVMC_OUT_OF_GAS.
+          CHECK(env.vm.childStatus==(failure==2?EVMC_OUT_OF_GAS:EVMC_REVERT));
+          CHECK(result.gas>0);
+        } else CHECK_FALSE(env.vm.nativeCalled);
+      }
     }
   }
 }
