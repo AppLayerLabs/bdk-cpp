@@ -372,6 +372,13 @@ TEST_CASE("Committed and simulated contexts retain exact BLOCKHASH eligibility a
 TEST_CASE("Live two-node context simulation survives follower snapshot restart without contamination",
           "[regression][simulation-context-live]") {
   using namespace TSimulation;
+  // Keep the real child handshake/consensus diagnostics when the bounded live
+  // probe fails; restore verbosity only after both SDK nodes have stopped.
+  struct TraceScope {
+    const LogType previous = Logger::getLogLevel();
+    TraceScope() { Logger::setLogLevel(LogType::XTRACE); }
+    ~TraceScope() { Logger::setLogLevel(previous); }
+  } traceScope;
   installFixture();
   const auto ports=SDKTestSuite::generateCometTestPorts(2);
   const auto firstRoot=SDKTestSuite::createTestDumpPath("contextLiveValidator");
