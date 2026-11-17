@@ -212,15 +212,20 @@ TEST_CASE("Owner backed vector failures retain only outer settlement and match n
       CHECK(afterDb.erase(fullKey(DBPrefix::txToAdditionalData,receipt->hash))==1);
       CHECK(afterDb.erase(fullKey(DBPrefix::txToCallTrace,receipt->hash))==1);CHECK(afterDb==durable);
       Fixture control("vectorNoCall"+std::to_string(kind),before);
+      // No contract body: a zero-value, empty EOA call advances the outer
+      // nonce in the same block. Normalize only its independently checked fee
+      // difference; then every snapshot row, including the certificate, must
+      // agree without excluding account or digest rows.
+      TxBlock noCall(Address{},sender,Bytes{},control.opt.getChainID(),nonce,0,
+        FeeProfile::price,FeeProfile::price,2'000'000,key,{});
+      std::vector<std::shared_ptr<TxBlock>> controls{std::make_shared<TxBlock>(noCall)};
       FinalizedBlock empty(Address(block->getProposerAddr()),Hash(block->getPrevBlockHash()),Hash{},
-        block->getTimestamp(),block->getNHeight(),{},Hash(block->getHash()),Hash{});
-      std::vector<bool> ok;std::vector<uint64_t> gas;std::vector<CometValidatorUpdate> updates;
-      control.chain.state().processBlock(empty,ok,gas,updates);CHECK(ok.empty());
+        block->getTimestamp(),block->getNHeight(),std::move(controls),Hash(block->getHash()),Hash{});
+      REQUIRE(Fixture::apply(control.chain,empty));
+      control.chain.state().setBalance(sender,balance-uint256_t(receipt->gasUsed)*FeeProfile::price);
       const auto actualPath=env.root+"/after",controlPath=control.root+"/after";
       env.chain.state().saveSnapshot(actualPath);control.chain.state().saveSnapshot(controlPath);
-      auto actual=rows(actualPath),expected=rows(controlPath);
-      const auto senderKey=fullKey(DBPrefix::nativeAccounts,sender);
-      CHECK(actual.erase(senderKey)==1);CHECK(expected.erase(senderKey)==1);CHECK(actual==expected);
+      CHECK(rows(actualPath)==rows(controlPath));
       CHECK(env.chain.state().simulationInventoryForTest()==control.chain.state().simulationInventoryForTest());
       Fixture replay("vectorReplay"+std::to_string(kind),before);
       REQUIRE_FALSE(Fixture::apply(replay.chain,*block));replay.check(initial());
@@ -253,8 +258,9 @@ TEST_CASE("Committed vector sequence replays restores in a fresh process and ret
   using namespace TVectorHost;
   Fixture env("vectorCommit");
   const auto before=env.root+"/before";env.chain.state().saveSnapshot(before);
+  const auto beforeEvents=events(env.root).size();
   const auto first=env.makeBlock(input(4));REQUIRE(Fixture::apply(env.chain,*first));env.check(next(initial()));
-  REQUIRE_FALSE(events(env.root).empty());
+  CHECK(events(env.root).size()==beforeEvents+1);
   const auto failed=env.makeBlock(input(1));REQUIRE_FALSE(Fixture::apply(env.chain,*failed));env.check(next(initial()));
   const auto second=env.makeBlock(input(0));REQUIRE(Fixture::apply(env.chain,*second));env.check(next(next(initial())));
   Fixture replay("vectorCommitReplay",before);
