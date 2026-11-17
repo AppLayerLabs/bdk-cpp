@@ -1,3 +1,4 @@
+#include <sys/socket.h>
 /*
 Copyright (c) [2023-2024] [AppLayer Developers]
 
@@ -102,6 +103,16 @@ json rpcMakeInternalError(const std::string& message) {
  * FIXME: Need to fix utils/logger.h instance logging macros (LOGxxx) to work in template classes like WebsocketRPCConnection.
  *        (Or replace the current logger macros with something better).
  */
+#if defined(BUILD_TESTS)
+namespace CometTesting {
+  std::mutex syncTraceMutex;
+  bool syncTraceEnabled=false;
+  json syncTrace=json::array();
+  void beginSyncTraceForTest() {std::lock_guard lock(syncTraceMutex);syncTrace=json::array();syncTraceEnabled=true;}
+  json endSyncTraceForTest() {std::lock_guard lock(syncTraceMutex);syncTraceEnabled=false;return syncTrace;}
+}
+#endif
+
 template <typename T>
 class WebsocketRPCConnection : public Log::LogicalLocationProvider {
   protected:
@@ -133,6 +144,12 @@ class WebsocketRPCConnection : public Log::LogicalLocationProvider {
 
     static constexpr uint64_t FIRST_DUMMY_REQUEST_ID = 0xFFFFFFFF00000000; ///< Large async request ID range for dummy async requests.
     uint64_t dummyRequestIdGenerator_ = FIRST_DUMMY_REQUEST_ID; ///< Dummy request ID generator.
+#if defined(BUILD_TESTS)
+    std::function<void(uint64_t)> syncPublishedForTest_;
+    std::function<void(uint64_t,bool)> syncObservedForTest_;
+    std::function<void()> beforePostForTest_,beforeWriteForTest_;
+#endif
+
 
     /**
      * Helper to set a JSON-RPC response to the correct map.
@@ -282,6 +299,9 @@ void WebsocketRPCConnection<T>::rpcSetResponse(const uint64_t requestId, const j
   } else {
     std::scoped_lock lock(rpcSyncResponseMapMutex_);
     auto it = rpcSyncResponseMap_.find(requestId);
+#if defined(BUILD_TESTS)
+    const bool knownForTest=it!=rpcSyncResponseMap_.end();
+#endif
     if (it != rpcSyncResponseMap_.end()) {
       it->second.set_value(response);
       rpcSyncResponseMap_.erase(it);
@@ -290,6 +310,10 @@ void WebsocketRPCConnection<T>::rpcSetResponse(const uint64_t requestId, const j
       // If no promise is found, which should never happen, just log it and discard.
       SLOGWARNING("WebsocketRPCConnection::rpcSetResponse(): got an unexpected response: " + response.dump());
     }
+#if defined(BUILD_TESTS)
+    if(syncObservedForTest_) syncObservedForTest_(requestId,knownForTest);
+#endif
+
   }
 }
 
@@ -521,6 +545,11 @@ uint64_t WebsocketRPCConnection<T>::rpcDoCall(const std::string& method, const j
     {"id", requestId}
   };
   auto message = std::make_shared<std::string>(requestBody.dump());
+#if defined(BUILD_TESTS)
+  {std::lock_guard lock(CometTesting::syncTraceMutex);
+   if(CometTesting::syncTraceEnabled) CometTesting::syncTrace.push_back(requestBody);}
+#endif
+
 
   // rpcAsyncSent_ is used by async calls only
   if (requestData != T{}) {
@@ -528,12 +557,18 @@ uint64_t WebsocketRPCConnection<T>::rpcDoCall(const std::string& method, const j
     rpcAsyncSent_[requestId] = requestData;
   }
 
+#if defined(BUILD_TESTS)
+  if(isSyncCall && beforePostForTest_) beforePostForTest_();
+#endif
   boost::asio::post(rpcStrand_, [this, requestId, message]() {
     boost::system::error_code ec;
     std::unique_lock<std::mutex> stateLock(rpcStateMutex_);
     if (!rpcRunning_ && !rpcDoStart()) { // rpcRunning_ == true *must* mean that rpcWs_ is set (while holding rpcStateMutex_)
       rpcSetResponse(requestId, rpcMakeInternalError("Websocket write failed, can't reconnect to RPC port."));
     } else {
+#if defined(BUILD_TESTS)
+      if(beforeWriteForTest_) beforeWriteForTest_();
+#endif
       rpcWs_->write(boost::asio::buffer(*message), ec);
       if (ec) {
         rpcFailed_ = true;
@@ -779,6 +814,10 @@ bool WebsocketRPCConnection<T>::rpcSyncCall(const std::string& method, const jso
   // just busy loop polling the rpcSyncRequestMap_
   stateLock.unlock();
 
+#if defined(BUILD_TESTS)
+  if(syncPublishedForTest_) syncPublishedForTest_(requestId);
+#endif
+
   // Block waiting for a response to the request.
   // It is imperative that every request that is successfully sent gets a response
   // OR that the RPC connection is closed.
@@ -822,6 +861,68 @@ bool WebsocketRPCConnection<T>::rpcSyncCall(const std::string& method, const jso
   }
   return false;
 }
+
+
+#if defined(BUILD_TESTS)
+namespace CometTesting {
+json syncRPCPeerProbe(int port,unsigned mode) {
+  struct Probe:WebsocketRPCConnection<uint64_t> {
+    std::mutex observedMutex;std::condition_variable observedCv;
+    std::vector<std::pair<uint64_t,bool>> observations;
+    bool published=false,barrierObserved=false;std::atomic<bool> writeFault{false};
+    explicit Probe(unsigned mode):WebsocketRPCConnection("sync-peer-test") {
+      syncObservedForTest_=[this](uint64_t id,bool known) {
+        std::lock_guard lock(observedMutex);observations.emplace_back(id,known);observedCv.notify_all();
+      };
+      syncPublishedForTest_=[this,mode](uint64_t id) {
+        std::unique_lock lock(observedMutex);published=true;observedCv.notify_all();
+        if(mode==0 || mode==8) barrierObserved=observedCv.wait_for(lock,std::chrono::seconds(2),[&] {
+          return std::any_of(observations.begin(),observations.end(),[&](const auto& x) {return x.first==id;});
+        });
+      };
+      if(mode==7) beforePostForTest_=[] {throw std::bad_alloc();};
+      if(mode==8) beforeWriteForTest_=[this] {
+        writeFault=true;::shutdown(rpcWs_->next_layer().native_handle(),SHUT_WR);
+      };
+    }
+    size_t pending() {std::lock_guard lock(rpcSyncResponseMapMutex_);return rpcSyncResponseMap_.size();}
+    bool waitPublished() {std::unique_lock lock(observedMutex);return observedCv.wait_for(lock,std::chrono::seconds(3),[&] {return published;});}
+  } peer(mode);
+  json out={{"connected",peer.rpcStartConnection(port)}};
+  json result;bool success=false;long long stopMs=-1;
+  const auto start=std::chrono::steady_clock::now();
+  if(mode==6) {
+    auto pending=std::async(std::launch::async,[&] {return peer.rpcSyncCall("health",json::object(),result);});
+    out["published"]=peer.waitPublished();const auto stopStart=std::chrono::steady_clock::now();
+    peer.rpcStopConnection();
+    stopMs=std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now()-stopStart).count();
+    success=pending.get();
+  } else success=peer.rpcSyncCall("health",json::object(),result);
+  if(mode==3) {
+    std::unique_lock lock(peer.observedMutex);
+    out["duplicate_seen"]=peer.observedCv.wait_for(lock,std::chrono::seconds(2),[&] {return peer.observations.size()>=2;});
+  }
+  out["success"]=success;out["response"]=result;
+  out["elapsed_ms"]=std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now()-start).count();
+  out["pending"]=peer.pending();out["stop_ms"]=stopMs;out["barrier_observed"]=peer.barrierObserved;out["write_fault"]=peer.writeFault.load();
+  if(mode==4) {
+    peer.rpcStopConnection();out["reconnected"]=peer.rpcStartConnection(port);
+    json again;out["reconnect_success"]=peer.rpcSyncCall("header",json::object(),again);
+    out["reconnect_response"]=again;out["pending_reconnect"]=peer.pending();
+  }
+  if(mode<=3) {
+    const auto id=peer.rpcAsyncCall("block",json::object(),99);
+    json response;uint64_t metadata=0,received=0;
+    const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(2);
+    while(!received && std::chrono::steady_clock::now()<deadline) received=peer.rpcGetNextAsyncResponse(response,metadata,100);
+    out["async_id"]=id;out["async_received"]=received;out["async_data"]=metadata;out["async_response"]=response;
+  }
+  peer.rpcStopConnection();out["pending_after_stop"]=peer.pending();
+  {std::lock_guard lock(peer.observedMutex);out["observations"]=peer.observations;}
+  return out;
+}
+}
+#endif
 
 // ---------------------------------------------------------------------------------------
 // RPC request data types
