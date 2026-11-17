@@ -493,6 +493,19 @@ int recoverCutpoint(const std::string& path,int number) {
       <<" real_commits="<<recovered.persisted<<" height="<<recovered.state().getHeight()<<" rows="<<recoveredRows.size()<<'\n';
   }
   if(published && rows(generation)!=retained) return 69; // preserve completed generation exactly
+  if(tip) {
+    const auto stateField=std::string("stateHeight=")+(index==7?"0":"1");
+    if(!waitUntil([&] {
+      std::ifstream log("bdk.log");std::string line;bool branch=false,mock=false;
+      while(std::getline(log,line)) {
+        branch|=line.find("ABCI Replay Blocks")!=std::string::npos &&
+          line.find("appHeight=1")!=std::string::npos && line.find("storeHeight=1")!=std::string::npos &&
+          line.find(stateField)!=std::string::npos;
+        mock|=line.find("Replay last block using mock app")!=std::string::npos;
+      }
+      return branch && (mock==(index==7));
+    })) return 73;
+  }
   if(!block || block->height!=1 || block->txs.size()!=2) return 70;
   // Independent uninterrupted application of the exact decided block, starting
   // from the retained pre-application genesis rows, not reconstructed expected balances.
