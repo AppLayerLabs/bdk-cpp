@@ -25,8 +25,9 @@ class DiscardProbe : public DynamicContract {
   }
 public:
   using ConstructorArguments=std::tuple<>;
+  inline static size_t constructions=0;
   DiscardProbe(const Address& self,const Address& creator,const uint64_t& chain)
-    :DynamicContract("DiscardProbe",self,creator,chain) {ready();}
+    :DynamicContract("DiscardProbe",self,creator,chain) {ready();++constructions;}
   DiscardProbe(const Address& self,const DB& db):DynamicContract(self,db) {
     number_=UintConv::bytesToUint256(db.get(std::string("number"),getDBPrefix()));ready();
   }
@@ -256,8 +257,15 @@ TEST_CASE("RPC absent destinations create while explicit zero EOAs and precompil
       env.unchanged([&] {CHECK(env.call(identity,Bytes{0x11,0x22})==Bytes({0x11,0x22}));env.estimate(identity,Bytes{0x11,0x22});});
       env.unchanged([&] {CHECK_THROWS_AS(env.call(std::nullopt,reverting,11),VMExecutionError);});
       const auto makeNative=selector("createNewDiscardProbeContract()");
-      env.unchanged([&] {CHECK(env.call(ProtocolContractAddresses.at("ContractManager"),makeNative).size()==32);
-        env.estimate(ProtocolContractAddresses.at("ContractManager"),makeNative);});
+      env.unchanged([&] {
+        const auto before=DiscardProbe::constructions;
+        // Native factory calls return void. Count actual construction so an
+        // empty result cannot falsely pass by skipping dispatch entirely.
+        CHECK(env.call(ProtocolContractAddresses.at("ContractManager"),makeNative).empty());
+        CHECK(DiscardProbe::constructions==before+1);
+        env.estimate(ProtocolContractAddresses.at("ContractManager"),makeNative);
+        CHECK(DiscardProbe::constructions==before+2);
+      });
     }
   }
 }
