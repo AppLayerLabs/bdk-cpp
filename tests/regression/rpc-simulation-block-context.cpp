@@ -280,6 +280,25 @@ TEST_CASE("Undefined reset State rejects simulation with a stable context error"
   }
 }
 
+TEST_CASE("Committed and simulated contexts retain exact BLOCKHASH eligibility at the full window",
+          "[regression][simulation-context]") {
+  using namespace TSimulation;
+  Fixture env("contextWindow",2);
+  for(uint64_t height=4;height<=258;++height) {
+    if(height<256) {env.apply(height);continue;}
+    const uint64_t oldest=height>256?height-256:1;
+    const std::vector<uint64_t> ancestors{oldest,oldest-1,height-1,height,height+1};
+    uint64_t nonce=env.chain.state().getNativeNonce(signer);
+    std::vector<TxBlock> transactions;
+    for(uint64_t ancestor:ancestors) transactions.push_back(env.tx(env.evm,env.evmInput(height,ancestor),nonce++));
+    transactions.push_back(env.tx(env.native,env.nativeInput(height),nonce));
+    env.apply(height,transactions); // Inclusion success proves every expected opcode/native word.
+    for(uint64_t ancestor:ancestors)
+      checkSuccess([&] {return env.simulate(height,false,ancestor);});
+    checkSuccess([&] {return env.simulate(height,true);});
+  }
+}
+
 TEST_CASE("Live two-node context simulation survives follower snapshot restart without contamination",
           "[regression][simulation-context-live]") {
   using namespace TSimulation;
