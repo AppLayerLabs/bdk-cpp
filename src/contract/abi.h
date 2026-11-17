@@ -1129,6 +1129,12 @@ namespace ABI {
 
     ///@endcond
 
+    // Recognize legacy arrays only for topic hashing. The historical isArray
+    // trait also affects ordinary ABI layout and must retain its old behavior.
+    template <typename T> struct isLegacyTopicArray : std::false_type {};
+    template <typename T, size_t N>
+    struct isLegacyTopicArray<std::array<T, N>> : std::true_type {};
+
     /**
      * Encode an indexed parameter for topic storage, as specified here:
      * https://docs.soliditylang.org/en/develop/abi-spec.html#events
@@ -1143,7 +1149,7 @@ namespace ABI {
         return Utils::sha3(Utils::create_view_span(item));
       }
       Bytes result = TypeEncoder<T>::encode(item);
-      if constexpr (isTuple<T>::value || isVector<T>::value || isArray<T>::value || isFixedArrayV<T>) {
+      if constexpr (isTuple<T>::value || isVector<T>::value || isLegacyTopicArray<T>::value || isFixedArrayV<T>) {
         return Utils::sha3(result); // If it is a dynamic type, hash the encoded result.
       }
       return Hash(result);
