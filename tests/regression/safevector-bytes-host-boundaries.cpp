@@ -33,7 +33,7 @@ public:
     :DynamicContract("VectorHostProbe",self,creator,chain) {ready();}
   VectorHostProbe(const Address& self,const DB& db):DynamicContract(self,db) {
     const Bytes body=db.get(std::string("body"),getDBPrefix());
-    const auto decoded=ABI::Decoder::decodeData<Bytes,std::vector<uint256_t>>(body);
+    const auto decoded=std::get<0>(ABI::Decoder::decodeData<std::tuple<Bytes,std::vector<uint256_t>>>(body));
     bytes_=std::get<0>(decoded);elements_=std::get<1>(decoded);ready();
   }
   std::tuple<Bytes,std::vector<uint256_t>> read() const {return {bytes_.get(),elements_.get()};}
@@ -270,7 +270,7 @@ TEST_CASE("Fresh process vector snapshot child", "[.][vector-host-child]") {
   std::ifstream in(path);REQUIRE(in.good());json data;in>>data;
   Fixture restored("vectorFreshChild",data.at("snapshot").get<std::string>());
   const Bytes expected=Hex::toBytes(data.at("expected").get<std::string>());
-  const auto decoded=ABI::Decoder::decodeData<Bytes,std::vector<uint256_t>>(expected);
+  const auto decoded=std::get<0>(ABI::Decoder::decodeData<Model>(expected));
   const Model model{std::get<0>(decoded),std::get<1>(decoded)};restored.check(model);
   const auto fail=restored.makeBlock(input(2));REQUIRE_FALSE(Fixture::apply(restored.chain,*fail));restored.check(model);
   const auto good=restored.makeBlock(input(4));REQUIRE(Fixture::apply(restored.chain,*good));restored.check(next(model));
