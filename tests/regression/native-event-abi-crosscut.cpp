@@ -259,6 +259,7 @@ TEST_CASE("Literal native event layouts survive indexed capture, rollback, simul
     installFixture();
     const auto root = SDKTestSuite::createTestDumpPath("nativeEventLayout" + std::string(mode.toString()));
     const auto options = indexedOptions(root, mode);
+    const auto committed = root + "/committed";
     std::shared_ptr<const FinalizedBlock> block;
     {
       LayoutChain chain(options, root);
@@ -304,10 +305,14 @@ TEST_CASE("Literal native event layouts survive indexed capture, rollback, simul
         CHECK(trace->calls.front().to == probe);
       }
       compareIndexed(chain, *block);
+      chain.state().saveSnapshot(committed);
     }
 
     LayoutChain reopened(options, root);
     reopened.cache(block);
+    const auto hash = block->getTxs().front()->hash().hex(true).get();
+    CHECK(reopened.eth_getTransactionReceipt(json{{"params", json::array({hash})}}).is_null());
+    reopened.state().loadSnapshot(committed, false);
     compareIndexed(reopened, *block);
   }
 }
