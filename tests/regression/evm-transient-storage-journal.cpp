@@ -6,6 +6,7 @@
 #include "contract/evmcontractexecutor.h"
 #include "core/blockchain.h"
 #include "core/comet.h"
+#include "core/feeprofile.h"
 #include "utils/db.h"
 #include "utils/ecdsa.h"
 #include "utils/finalizedblock.h"
@@ -73,16 +74,17 @@ struct Chain {
   Blockchain chain{options, root};
   Chain() {
     chain.state().initChain(9, 1'700'000'000ULL, {{validator, 10}});
-    chain.state().setBalance(signer, uint256_t(1'000'000'000));
+    chain.state().setBalance(signer, uint256_t("1000000000000000000000"));
   }
   void apply(State& state, std::optional<Address> to, const Bytes& input,
              uint64_t nonce, uint64_t height) const {
     TxBlock tx(to, signer, input, options.getChainID(), uint256_t(nonce), uint256_t(0),
-      uint256_t(1), uint256_t(1), uint256_t(1'000'000), key, {});
+      FeeProfile::price, FeeProfile::price, uint256_t(1'000'000), key, {});
     std::vector<std::shared_ptr<TxBlock>> txs;
     txs.push_back(std::make_shared<TxBlock>(tx.rlpSerialize(), options.getChainID()));
-    FinalizedBlock block(Address(Comet::getCometAddressFromPubKey(validator)), Hash{}, Hash{},
-      1'700'000'000'000'000ULL + height, height, std::move(txs), Hash{}, Hash{});
+    FinalizedBlock block(Address(Comet::getCometAddressFromPubKey(validator)),
+      height == 10 ? Hash{} : Hash(uint256_t(height - 1)), Hash{},
+      1'700'000'000'000'000ULL + height, height, std::move(txs), Hash(uint256_t(height)), Hash{});
     std::vector<bool> success; std::vector<uint64_t> used;
     std::vector<CometValidatorUpdate> updates;
     state.processBlock(block, success, used, updates);
