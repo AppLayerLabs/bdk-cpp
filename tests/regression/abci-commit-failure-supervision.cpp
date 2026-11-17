@@ -407,7 +407,7 @@ struct RecoveryChain: Blockchain {
     const std::vector<CometValidatorUpdate>& validators,Bytes& hash) override {
     Blockchain::initChain(time,id,app,height,validators,hash);
     state_.setBalance(recoverySender,uint256_t("1000000000000000000"));
-    const auto zero=options_.getRootPath()+"/snapshots/0";
+    const auto zero=options_.getRootPath()+"/pre-application";
     if(!std::filesystem::exists(zero)) state_.saveSnapshot(zero);
   }
   void buildBlockProposal(uint64_t limit,const CometBlock& block,bool& noChange,
@@ -443,7 +443,7 @@ struct RecoveryChain: Blockchain {
   }
 };
 int recoverCutpoint(const std::string& path,int number) {
-  Logger::setLogLevel(LogType::TRACE); // retain the pinned child's fail-test marker
+  Logger::setLogLevel(LogType::XTRACE); // retain the pinned child's fail-test marker
   const auto root=(std::filesystem::path(path).parent_path()/"recovery").string();
   const int fault=number<=10?-(number-6):0;
   const int index=number>=16?number-9:number-7; // 11..15 -> hooks4..8;16/17 ->7/8
@@ -498,7 +498,7 @@ int recoverCutpoint(const std::string& path,int number) {
   // from the retained pre-application genesis rows, not reconstructed expected balances.
   const auto oracleOptions=recoveryOptions(root+"/oracle");
   RecoveryChain oracle(oracleOptions);
-  oracle.state().loadSnapshot(root+"/snapshots/0");
+  oracle.state().loadSnapshot(root+"/pre-application");
   Bytes hash;std::vector<CometExecTxResult> results;std::vector<CometValidatorUpdate> updates;
   oracle.incomingBlock(std::make_unique<CometBlock>(*block),hash,results,updates);
   if(oracle.finalized!=1 || results.size()!=2 || results.front().code!=0) return 71;
