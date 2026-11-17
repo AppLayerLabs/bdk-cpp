@@ -1388,6 +1388,10 @@ BlockExecutionContext State::requireExecutionContext(const std::optional<uint64_
   return *executionContext_;
 }
 
+Bytes State::ethCall(EncodedStaticCallMessage& msg) {
+  return ethCall(msg, std::nullopt);
+}
+
 Bytes State::ethCall(EncodedStaticCallMessage& msg, const std::optional<uint64_t>& requestedBlock) {
   // We actually need to lock uniquely here
   // As the contract host will modify (reverting in the end) the state.
@@ -1437,6 +1441,10 @@ Bytes State::ethCall(EncodedStaticCallMessage& msg, const std::optional<uint64_t
   } catch (std::exception& e) {
     throw VMExecutionError(-32603, std::string("Internal error: ") + e.what(), Bytes());
   }
+}
+
+int64_t State::estimateGas(EncodedMessageVariant msg) {
+  return estimateGas(std::move(msg), std::nullopt);
 }
 
 int64_t State::estimateGas(EncodedMessageVariant msg, const std::optional<uint64_t>& requestedBlock) {

@@ -513,7 +513,8 @@ class State : public Log::LogicalLocationProvider {
      * @param callInfo Tuple with info about the call (from, to, gasLimit, gasPrice, value, data).
      * @return The return of the called function as a data string.
      */
-    Bytes ethCall(EncodedStaticCallMessage& msg, const std::optional<uint64_t>& requestedBlock = std::nullopt);
+    Bytes ethCall(EncodedStaticCallMessage& msg);
+    Bytes ethCall(EncodedStaticCallMessage& msg, const std::optional<uint64_t>& requestedBlock);
 
     /**
      * Estimate gas for callInfo in RPC.
@@ -521,7 +522,8 @@ class State : public Log::LogicalLocationProvider {
      * @param callInfo Tuple with info about the call (from, to, gasLimit, gasPrice, value, data).
      * @return The used gas limit of the transaction.
      */
-    int64_t estimateGas(EncodedMessageVariant msg, const std::optional<uint64_t>& requestedBlock = std::nullopt);
+    int64_t estimateGas(EncodedMessageVariant msg);
+    int64_t estimateGas(EncodedMessageVariant msg, const std::optional<uint64_t>& requestedBlock);
 
     /**
      * Get a list of the C++ contract addresses and names.
