@@ -28,6 +28,9 @@ public:
   /// @brief retrives the block number (NHeight) in the chain
   /// @return the block number (NHeight)
   uint64_t number(const uint64_t latestHeight) const;
+  // Resolve only the selector's shape here. State validates explicit heights
+  // while holding the same lock used to capture the simulation context.
+  std::optional<uint64_t> simulationNumber() const;
 
 private:
   std::variant<uint64_t, BlockTag> tagOrNumber_;

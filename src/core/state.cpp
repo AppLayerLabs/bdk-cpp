@@ -239,6 +239,7 @@ void State::initChain(
     height_ = initialHeight;
     timeMicros_ = initialTimeMicros;
     blockHashHistory_ = std::move(history);
+    executionContext_ = BlockExecutionContext{initialHeight, initialTimeMicros, Address{}, Hash{}};
   }
   // If the genesis snapshot file param is set, load it.
   if (genesisSnapshot != "") {
@@ -284,6 +285,11 @@ void State::initChain(
   // both Blockchain and SystemContract should see the same validator set, as the SystemContract
   // will seed itself from Options::getCometBFT() (which must match &initialValidators).
   setValidators(initialValidators);
+  // Genesis is context-ready only after initialization. A raw reset is an
+  // undefined machine state and must not silently become an RPC context.
+  if (!executionContext_ && blockHashHistory_->blocks.empty()) {
+    executionContext_ = BlockExecutionContext{height_, timeMicros_, Address{}, Hash{}};
+  }
 }
 
 void State::setValidators(const std::vector<CometValidatorUpdate>& newValidatorSet,
@@ -383,6 +389,7 @@ void State::resetState(uint64_t height, uint64_t timeMicros) {
   height_ = height;
   timeMicros_ = timeMicros;
   blockHashHistory_ = std::move(history);
+  executionContext_.reset();
 
   // Ensure all machine state is wiped out
   this->contracts_.clear();
@@ -424,6 +431,10 @@ namespace {
 const char* const kSnapshotSchema = "bdk-snapshot-v2";
 const char* const kSnapshotActivation = "native-snapshot-v2";
 const std::string kBlockHashHistoryKey = "blockHashHistory_v1_";
+const std::string kBlockExecutionContextKey = "blockExecutionContext_v1_";
+Bytes blockContextPrefix() {
+  return Utils::makeBytes(bytes::join(DBPrefix::snapshotMetadata, StrConv::stringToBytes(kBlockExecutionContextKey)));
+}
 
 /// Core relational prefixes whose rows the loader can reconstruct independently.
 ///
@@ -439,7 +450,8 @@ const std::vector<Bytes>& snapshotCertifiedPrefixes() {
     DBPrefix::vmStorage,
     DBPrefix::contractManager,
     DBPrefix::contracts,
-    Utils::makeBytes(bytes::join(DBPrefix::snapshotMetadata, StrConv::stringToBytes(kBlockHashHistoryKey)))
+    Utils::makeBytes(bytes::join(DBPrefix::snapshotMetadata, StrConv::stringToBytes(kBlockHashHistoryKey))),
+    blockContextPrefix()
   };
   return prefixes;
 }
@@ -533,7 +545,10 @@ bool snapshotGenerationComplete(const std::filesystem::path& dir, uint64_t expec
         rows.emplace(std::move(full), entry.value);
       }
       const std::string countKey = snapshotPrefixCountKey(prefix);
-      if (!in.has(countKey, DBPrefix::snapshotMetadata)) return false;
+      if (!in.has(countKey, DBPrefix::snapshotMetadata)) {
+        if (prefix == blockContextPrefix() && prefixRows.empty()) continue;
+        return false;
+      }
       if (UintConv::bytesToUint64(in.get(countKey, DBPrefix::snapshotMetadata))
           != static_cast<uint64_t>(prefixRows.size())) {
         return false;
@@ -630,6 +645,19 @@ void State::writeSnapshotLocked(const std::string& where) {
   auto historyBatch = std::make_unique<DBBatch>();
   historyBatch->push_back(StrConv::stringToBytes(kBlockHashHistoryKey), historyData, DBPrefix::snapshotMetadata);
   dataBatches.push_back(std::move(historyBatch));
+  if (executionContext_) {
+    const auto& context = *executionContext_;
+    if (context.height != height_ || context.timeMicros != timeMicros_) {
+      throw DynamicException("Cannot snapshot incoherent block execution context");
+    }
+    Bytes data = Utils::makeBytes(UintConv::uint64ToBytes(context.height));
+    Utils::appendBytes(data, UintConv::uint64ToBytes(context.timeMicros));
+    Utils::appendBytes(data, context.coinbase);
+    Utils::appendBytes(data, context.blockHash);
+    auto batch = std::make_unique<DBBatch>();
+    batch->push_back(StrConv::stringToBytes(kBlockExecutionContextKey), data, DBPrefix::snapshotMetadata);
+    dataBatches.push_back(std::move(batch));
+  }
   std::map<Bytes, uint64_t> prefixCounts;
   std::map<Bytes, Bytes> digestRows;
 
@@ -1052,6 +1080,7 @@ void State::loadSnapshot(
       }
       const std::string countKey = snapshotPrefixCountKey(prefix);
       if (!in.has(countKey, DBPrefix::snapshotMetadata)) {
+        if (prefix == blockContextPrefix() && rows.empty()) continue;
         throw DynamicException("Refusing to certify snapshot; missing per-relation row count.");
       }
       const uint64_t declared = UintConv::bytesToUint64(in.get(countKey, DBPrefix::snapshotMetadata));
@@ -1094,6 +1123,22 @@ void State::loadSnapshot(
     throw DynamicException("Read legacy snapshot; missing BLOCKHASH history, replay from genesis required");
   }
   stagedHistory->validate(snapshotHeight);
+  std::optional<BlockExecutionContext> stagedContext;
+  if (in.has(kBlockExecutionContextKey, DBPrefix::snapshotMetadata)) {
+    const Bytes data = in.get(kBlockExecutionContextKey, DBPrefix::snapshotMetadata);
+    if (data.size() != 68) throw DynamicException("Read corrupt snapshot; malformed block execution context");
+    stagedContext = BlockExecutionContext{
+      UintConv::bytesToUint64(Bytes(data.begin(), data.begin()+8)),
+      UintConv::bytesToUint64(Bytes(data.begin()+8, data.begin()+16)),
+      Address(Bytes(data.begin()+16, data.begin()+36)), Hash(Bytes(data.begin()+36, data.end()))};
+    const Hash expectedHash = stagedHistory->blocks.empty() ? Hash{} : stagedHistory->blocks.back().second;
+    if (stagedContext->height != snapshotHeight || stagedContext->timeMicros != snapshotTimeMicros ||
+        stagedContext->blockHash != expectedHash) {
+      throw DynamicException("Read corrupt snapshot; inconsistent block execution context");
+    }
+  } else if (stagedHistory->blocks.empty()) {
+    stagedContext = BlockExecutionContext{snapshotHeight, snapshotTimeMicros, Address{}, Hash{}};
+  }
 
   // Decode the entire snapshot into candidate containers first. Nothing below this
   // point mutates live State members: a malformed or truncated snapshot throws with
@@ -1315,6 +1360,7 @@ void State::loadSnapshot(
   this->height_ = snapshotHeight;
   this->timeMicros_ = snapshotTimeMicros;
   this->blockHashHistory_ = std::move(stagedHistory);
+  this->executionContext_ = std::move(stagedContext);
 
   // The block context globals are part of the same metadata pair. Restoring them
   // here keeps EVM replay on the loaded height/timestamp instead of the reset zeros.
@@ -1332,11 +1378,22 @@ void State::setBalance(const Address& addr, const uint256_t& balance) {
   this->accounts_[addr]->balance = balance;
 }
 
-Bytes State::ethCall(EncodedStaticCallMessage& msg) {
+BlockExecutionContext State::requireExecutionContext(const std::optional<uint64_t>& requestedBlock) const {
+  if (!executionContext_ || executionContext_->height != height_ || executionContext_->timeMicros != timeMicros_) {
+    throw VMExecutionError(-32603, "Block execution context not ready", Bytes{});
+  }
+  if (requestedBlock && *requestedBlock != executionContext_->height) {
+    throw VMExecutionError(-32602, "Only latest or current State height is supported", Bytes{});
+  }
+  return *executionContext_;
+}
+
+Bytes State::ethCall(EncodedStaticCallMessage& msg, const std::optional<uint64_t>& requestedBlock) {
   // We actually need to lock uniquely here
   // As the contract host will modify (reverting in the end) the state.
   std::unique_lock lock(this->stateMutex_);
   blockHashHistory_->validate(height_);
+  const auto blockContext = requireExecutionContext(requestedBlock);
   const auto& accIt = this->accounts_.find(msg.to());
   if (accIt == this->accounts_.end()) {
     return {};
@@ -1350,14 +1407,14 @@ Bytes State::ethCall(EncodedStaticCallMessage& msg) {
       .accounts(this->accounts_)
       .contracts(this->contracts_)
       .evmContracts(this->evmContracts_)
-      .blockHash(Hash())
+      .blockHash(blockContext.blockHash)
       .blockHashHistory(blockHashHistory_)
       .txHash(Hash())
       .txOrigin(msg.from())
-      .blockCoinbase(ContractGlobals::getCoinbase())
+      .blockCoinbase(blockContext.coinbase)
       .txIndex(0)
-      .blockNumber(static_cast<int64_t>(height_))
-      .blockTimestamp(ContractGlobals::getBlockTimestamp())
+      .blockNumber(static_cast<int64_t>(blockContext.height))
+      .blockTimestamp(static_cast<int64_t>(blockContext.timeMicros))
       .blockGasLimit(COMETBFT_BLOCK_PARAM_MAX_GAS)
       .txGasPrice(FeeProfile::price)
       .chainId(blockchain_.opt().getChainID())
@@ -1382,10 +1439,10 @@ Bytes State::ethCall(EncodedStaticCallMessage& msg) {
   }
 }
 
-int64_t State::estimateGas(EncodedMessageVariant msg) {
+int64_t State::estimateGas(EncodedMessageVariant msg, const std::optional<uint64_t>& requestedBlock) {
   std::unique_lock lock(this->stateMutex_);
   blockHashHistory_->validate(height_);
-  auto latestBlock = this->blockchain_.latest();
+  const auto blockContext = requireExecutionContext(requestedBlock);
   try {
     std::unique_ptr<ExecutionContext> context;
     const EncodedCallMessage* callMessage = std::get_if<EncodedCallMessage>(&msg);
@@ -1398,14 +1455,14 @@ int64_t State::estimateGas(EncodedMessageVariant msg) {
         .accounts(this->accounts_)
         .contracts(this->contracts_)
         .evmContracts(this->evmContracts_)
-        .blockHash((latestBlock != nullptr) ? latestBlock->getHash() : Hash())
+        .blockHash(blockContext.blockHash)
         .blockHashHistory(blockHashHistory_)
         .txHash(Hash())
         .txOrigin(callMessage->from())
-        .blockCoinbase((latestBlock != nullptr) ? latestBlock->getProposerAddr() : Address())
+        .blockCoinbase(blockContext.coinbase)
         .txIndex(0)
-        .blockNumber(static_cast<int64_t>(height_))
-        .blockTimestamp((latestBlock != nullptr) ? latestBlock->getTimestamp() : 0)
+        .blockNumber(static_cast<int64_t>(blockContext.height))
+        .blockTimestamp(static_cast<int64_t>(blockContext.timeMicros))
         .blockGasLimit(COMETBFT_BLOCK_PARAM_MAX_GAS)
         .txGasPrice(FeeProfile::price)
         .chainId(blockchain_.opt().getChainID())
@@ -1421,14 +1478,14 @@ int64_t State::estimateGas(EncodedMessageVariant msg) {
         .accounts(this->accounts_)
         .contracts(this->contracts_)
         .evmContracts(this->evmContracts_)
-        .blockHash((latestBlock != nullptr) ? latestBlock->getHash() : Hash())
+        .blockHash(blockContext.blockHash)
         .blockHashHistory(blockHashHistory_)
         .txHash(Hash())
         .txOrigin(createMessage->from())
-        .blockCoinbase((latestBlock != nullptr) ? latestBlock->getProposerAddr() : Address())
+        .blockCoinbase(blockContext.coinbase)
         .txIndex(0)
-        .blockNumber(static_cast<int64_t>(height_))
-        .blockTimestamp((latestBlock != nullptr) ? latestBlock->getTimestamp() : 0)
+        .blockNumber(static_cast<int64_t>(blockContext.height))
+        .blockTimestamp(static_cast<int64_t>(blockContext.timeMicros))
         .blockGasLimit(COMETBFT_BLOCK_PARAM_MAX_GAS)
         .txGasPrice(FeeProfile::price)
         .chainId(blockchain_.opt().getChainID())
@@ -2018,10 +2075,8 @@ void State::processBlock(
   const uint64_t blockHeight = block.getNHeight();
 
   // Update contract globals based on (now) latest block
-  ContractGlobals::blockHash_ = blockHash;
-  ContractGlobals::blockHeight_ = blockHeight;
-  ContractGlobals::blockTimestamp_ = block.getTimestamp();
-  ContractGlobals::coinbase_ = proposerEthAddr;
+  const BlockExecutionContext blockContext{blockHeight, block.getTimestamp(), proposerEthAddr, blockHash};
+  ContractGlobals::Scope blockScope(proposerEthAddr, blockHash, blockHeight, block.getTimestamp());
   // LOGTRACE("Coinbase set to: " + proposerEthAddr.hex().get() + " (CometBFT Addr: " + block.getProposerAddr().hex().get() + ")");
 
   // Process transactions of the block within the current state
@@ -2030,7 +2085,7 @@ void State::processBlock(
     const TxBlock& tx = *txPtr;
     bool txSucceeded;
     uint64_t txGasUsed;
-    this->processTransaction(tx, txIndex, blockHash, randomHash, txSucceeded, txGasUsed);
+    this->processTransaction(tx, txIndex, blockContext, randomHash, txSucceeded, txGasUsed);
     succeeded.push_back(txSucceeded);
     gasUsed.push_back(txGasUsed);
     txIndex++;
@@ -2102,12 +2157,15 @@ void State::processBlock(
   blockHashHistory_ = std::move(nextHistory);
   height_ = blockHeight;
   timeMicros_ = block.getTimestamp();
+  executionContext_ = blockContext;
+  blockScope.publish();
 }
 
 void State::processTransaction(
-  const TxBlock& tx, const uint64_t& txIndex, const Hash& blockHash, const Hash& randomnessHash,
+  const TxBlock& tx, const uint64_t& txIndex, const BlockExecutionContext& blockContext, const Hash& randomnessHash,
   bool& succeeded, uint64_t& gasUsed
 ) {
+  const Hash& blockHash = blockContext.blockHash;
   const auto fee = FeeProfile::checkAdmission(tx);
   if (!fee) throw DynamicException("Transaction fails fixed-price fee preflight");
   // Defensive FinalizeBlock/replay preflight: the same checked domain and
@@ -2167,10 +2225,10 @@ void State::processTransaction(
       .blockHashHistory(blockHashHistory_)
       .txHash(tx.hash())
       .txOrigin(tx.getFrom())
-      .blockCoinbase(ContractGlobals::getCoinbase())
+      .blockCoinbase(blockContext.coinbase)
       .txIndex(txIndex)
-      .blockNumber(ContractGlobals::getBlockHeight())
-      .blockTimestamp(ContractGlobals::getBlockTimestamp())
+      .blockNumber(blockContext.height)
+      .blockTimestamp(blockContext.timeMicros)
       .blockGasLimit(COMETBFT_BLOCK_PARAM_MAX_GAS)
       .txGasPrice(FeeProfile::price)
       .chainId(blockchain_.opt().getChainID())
@@ -2238,6 +2296,7 @@ uint64_t State::getNativeNonce(const Address& addr) const {
 // Adapted from State::processTransaction() as the process is the same
 void State::benchCall(const TxBlock& tx) {
   std::unique_lock lock(this->stateMutex_);
+  const auto blockContext = requireExecutionContext(std::nullopt);
 
   ExecutionContext context = ExecutionContext::Builder{}
     .storage(this->vmStorage_)
@@ -2245,13 +2304,14 @@ void State::benchCall(const TxBlock& tx) {
     .accounts(this->accounts_)
     .contracts(this->contracts_)
     .evmContracts(this->evmContracts_)
-    .blockHash(Hash())
+    .blockHash(blockContext.blockHash)
+    .blockHashHistory(blockHashHistory_)
     .txHash(tx.hash())
     .txOrigin(tx.getFrom())
-    .blockCoinbase(ContractGlobals::getCoinbase())
+    .blockCoinbase(blockContext.coinbase)
     .txIndex(0)
-    .blockNumber(ContractGlobals::getBlockHeight())
-    .blockTimestamp(ContractGlobals::getBlockTimestamp())
+    .blockNumber(blockContext.height)
+    .blockTimestamp(blockContext.timeMicros)
     .blockGasLimit(COMETBFT_BLOCK_PARAM_MAX_GAS)
     .txGasPrice(FeeProfile::price)
     .chainId(blockchain_.opt().getChainID())

@@ -119,6 +119,13 @@ class Blockchain;
 class FinalizedBlock;
 class SystemContract;
 
+struct BlockExecutionContext {
+  uint64_t height = 0;
+  uint64_t timeMicros = 0;
+  Address coinbase;
+  Hash blockHash;
+};
+
 /// A CometBFT validator set that becomes active at a given height
 class ValidatorSet {
   private:
@@ -167,6 +174,8 @@ class State : public Log::LogicalLocationProvider {
     mutable std::shared_mutex stateMutex_; ///< Mutex for managing read/write access to the state object.
     uint64_t height_; ///< This is the simulation timestamp the State machine is at.
     uint64_t timeMicros_; ///< This is the wallclock timestamp the State machine is at, in microseconds since epoch.
+    std::optional<BlockExecutionContext> executionContext_;
+    BlockExecutionContext requireExecutionContext(const std::optional<uint64_t>& requestedBlock) const;
     evmc_vm* vm_; ///< Pointer to the EVMC VM.
     ContractsContainerType contracts_; ///< Map with information about blockchain contracts (Address -> Contract).
     boost::unordered_flat_map<Hash, std::shared_ptr<Bytes>, SafeHash, SafeCompare> evmContracts_; ///< Map with EVM contract code (Code Hash -> Code).
@@ -219,7 +228,7 @@ class State : public Log::LogicalLocationProvider {
      * @param gasUsed Amount of gas used by the transaction.
      */
     void processTransaction(
-      const TxBlock& tx, const uint64_t& txIndex, const Hash& blockHash, const Hash& randomnessHash,
+      const TxBlock& tx, const uint64_t& txIndex, const BlockExecutionContext& blockContext, const Hash& randomnessHash,
       bool& succeeded, uint64_t& gasUsed
     );
 
@@ -504,7 +513,7 @@ class State : public Log::LogicalLocationProvider {
      * @param callInfo Tuple with info about the call (from, to, gasLimit, gasPrice, value, data).
      * @return The return of the called function as a data string.
      */
-    Bytes ethCall(EncodedStaticCallMessage& msg);
+    Bytes ethCall(EncodedStaticCallMessage& msg, const std::optional<uint64_t>& requestedBlock = std::nullopt);
 
     /**
      * Estimate gas for callInfo in RPC.
@@ -512,7 +521,7 @@ class State : public Log::LogicalLocationProvider {
      * @param callInfo Tuple with info about the call (from, to, gasLimit, gasPrice, value, data).
      * @return The used gas limit of the transaction.
      */
-    int64_t estimateGas(EncodedMessageVariant msg);
+    int64_t estimateGas(EncodedMessageVariant msg, const std::optional<uint64_t>& requestedBlock = std::nullopt);
 
     /**
      * Get a list of the C++ contract addresses and names.

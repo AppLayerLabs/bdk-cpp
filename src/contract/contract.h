@@ -39,10 +39,10 @@ struct ExecutionCapabilityState {
 /// Class that maintains global variables for contracts.
 class ContractGlobals {
   protected:
-    static Address coinbase_;         ///< Coinbase address (creator of current block).
-    static Hash blockHash_;           ///< Current block hash.
-    static uint64_t blockHeight_;     ///< Current block height.
-    static uint64_t blockTimestamp_;  ///< Current block timestamp.
+    static thread_local Address coinbase_;         ///< Bound execution's Ethereum coinbase.
+    static thread_local Hash blockHash_;
+    static thread_local uint64_t blockHeight_;
+    static thread_local uint64_t blockTimestamp_;
 
   public:
     ///@{
@@ -52,6 +52,27 @@ class ContractGlobals {
     static const uint64_t& getBlockHeight() { return ContractGlobals::blockHeight_; }
     static const uint64_t& getBlockTimestamp() { return ContractGlobals::blockTimestamp_; }
     ///@}
+
+    // Legacy native getters retain their ABI. Each host binds them from its
+    // immutable ExecutionContext, restoring the enclosing frame on every exit.
+    class Scope {
+      Address coinbase = coinbase_;
+      Hash hash = blockHash_;
+      uint64_t height = blockHeight_, time = blockTimestamp_;
+    public:
+      Scope(View<Address> nextCoinbase, View<Hash> nextHash, uint64_t nextHeight, uint64_t nextTime) {
+        coinbase_ = Address(nextCoinbase); blockHash_ = Hash(nextHash);
+        blockHeight_ = nextHeight; blockTimestamp_ = nextTime;
+      }
+      Scope(const Scope&) = delete;
+      Scope& operator=(const Scope&) = delete;
+      void publish() noexcept {
+        coinbase = coinbase_; hash = blockHash_; height = blockHeight_; time = blockTimestamp_;
+      }
+      ~Scope() {
+        coinbase_ = coinbase; blockHash_ = hash; blockHeight_ = height; blockTimestamp_ = time;
+      }
+    };
 
     /// State can update private global vars (e.g. before starting transaction execution).
     friend class State;

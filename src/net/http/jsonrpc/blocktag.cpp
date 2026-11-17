@@ -20,6 +20,12 @@ bool BlockTagOrNumber::isLatest(const uint64_t latestHeight) const {
   return number(latestHeight) == latestHeight;
 }
 
+std::optional<uint64_t> BlockTagOrNumber::simulationNumber() const {
+  if (const auto* number = std::get_if<uint64_t>(&tagOrNumber_)) return *number;
+  if (std::get<BlockTag>(tagOrNumber_) == BlockTag::LATEST) return std::nullopt;
+  throw Error(-32602, "Only latest or current State height is supported");
+}
+
 uint64_t BlockTagOrNumber::number(const uint64_t latestHeight) const {
   return std::visit(Overloaded{
     [](uint64_t number) { return number; },

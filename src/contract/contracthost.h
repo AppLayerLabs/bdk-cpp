@@ -50,6 +50,7 @@ class ContractHost {
     bool mustRevert_ = true; // We always assume that we must revert until proven otherwise.
     ExecutionMode executionMode_;
     ExecutionContext& context_;
+    ContractGlobals::Scope blockScope_;
     CallTracer<MessageDispatcher> messageHandler_;
 
   public:
@@ -62,6 +63,8 @@ class ContractHost {
     stack_(),
     executionMode_(executionMode),
     context_(context),
+    blockScope_(context.getBlockCoinbase(), context.getBlockHash(),
+                uint64_t(context.getBlockNumber()), uint64_t(context.getBlockTimestamp())),
     messageHandler_(MessageDispatcher(context_, stack_, CppContractExecutor(context_, *this), EvmContractExecutor(context_, vm, storage.getIndexingMode()), PrecompiledContractExecutor(RandomGen(randomnessSeed))), storage.getIndexingMode()) {
       messageHandler_.handler().evmExecutor().setMessageHandler(AnyEncodedMessageHandler::from(messageHandler_)); // TODO: is this really required?
     }
