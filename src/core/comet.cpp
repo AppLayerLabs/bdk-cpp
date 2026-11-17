@@ -1187,6 +1187,9 @@ class CometImpl : public ABCIHandler, public Log::LogicalLocationProvider {
 
     std::mutex nodeIdMutex_; ///< mutex to protect reading/writing nodeId_.
     std::string nodeId_; ///< Cometbft node id or an empty string if not yet retrieved.
+#if defined(BUILD_TESTS)
+    std::function<void(unsigned,bool)> nodeIdProbeForTest_;
+#endif
 
     std::mutex validatorPubKeyMutex_; ///< mutex to protect reading/writing validatorPubKey_.
     Bytes validatorPubKey_; ///< Validator ETH address derived from its secp256k1 public key (set by priv_validator_key.json), if any.
@@ -1223,6 +1226,9 @@ class CometImpl : public ABCIHandler, public Log::LogicalLocationProvider {
     std::string getLogicalLocation() const override { return instanceIdStr_; } ///< Log instance
     CometImpl(CometListener* listener, std::string instanceIdStr, const Options& options, json configToml = nullptr);
     virtual ~CometImpl();
+#if defined(BUILD_TESTS)
+    void setNodeIdProbeForTest(std::function<void(unsigned,bool)> probe) {nodeIdProbeForTest_=std::move(probe);}
+#endif
 #if defined(BUILD_TESTS)
     std::pair<size_t,size_t> asyncResponseCountsForTest() {return rpc_.asyncResponseCountsForTest();}
 #endif
@@ -2636,8 +2642,21 @@ void CometImpl::workerLoopInner() {
 
     LOGINFO("Node ID: " + showNodeIdStdout);
     std::unique_lock<std::mutex> lock(this->nodeIdMutex_);
+#if defined(BUILD_TESTS)
+    if(nodeIdProbeForTest_) nodeIdProbeForTest_(0,lock.owns_lock());
+#endif
     this->nodeId_ = showNodeIdStdout;
     this->nodeIdMutex_.unlock();
+#if defined(BUILD_TESTS)
+    if(nodeIdProbeForTest_) {
+      const bool stillOwns=lock.owns_lock();
+      // Observe the raw-unlock ownership contradiction before it reaches the
+      // destructor. Only this installed test probe relinquishes the stale
+      // owner so the baseline can shut down normally without a second unlock.
+      if(stillOwns) lock.release();
+      nodeIdProbeForTest_(1,stillOwns);
+    }
+#endif
 
     // Check if quitting
     if (stop_) break;
@@ -3441,6 +3460,7 @@ Comet::~Comet() {
 
 #if defined(BUILD_TESTS)
 std::pair<size_t,size_t> Comet::asyncResponseCountsForTest() {return impl_->asyncResponseCountsForTest();}
+void Comet::setNodeIdProbeForTest(std::function<void(unsigned,bool)> probe) {impl_->setNodeIdProbeForTest(std::move(probe));}
 #endif
 
 bool Comet::getStatus() {

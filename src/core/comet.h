@@ -10,6 +10,7 @@ See the LICENSE.txt file in the project root for more information.
 
 #include <boost/process.hpp>
 #include <utility>
+#include <functional>
 
 #include "../utils/options.h"
 #include "../utils/logger.h"
@@ -368,6 +369,8 @@ class Comet : public Log::LogicalLocationProvider {
 #if defined(BUILD_TESTS)
     /// Read-only queue observation for bounded restart regressions.
     std::pair<size_t,size_t> asyncResponseCountsForTest(); // all entries, dummy entries
+    /// Install before start; phases bracket the actual node-ID publication.
+    void setNodeIdProbeForTest(std::function<void(unsigned,bool)> probe);
 #endif
 
 
