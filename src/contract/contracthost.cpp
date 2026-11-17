@@ -30,14 +30,15 @@ ContractHost::~ContractHost() {
   } else {
     // Commit all remaining transaction-global CPP contract state on tx success
     this->stack_.finalize(false);
-    // Metadata persistence: event logs
-    // NOTE: With a bit of work, we could possibly get rid of event logging on our side
-    //       and use CometBFT event/log DB and indexing for this. But it's fine as it is.
-    auto transaction = this->storage_.events().transaction();
-    for (const auto& event : context_.getEvents()) {
-      this->storage_.events().putEvent(event);
+    // Both indexed modes publish events from successful included transactions.
+    // Every mode uses the same execution journal and rollback path.
+    if (storage_.getIndexingMode() != IndexingMode::DISABLED) {
+      auto transaction = this->storage_.events().transaction();
+      for (const auto& event : context_.getEvents()) {
+        this->storage_.events().putEvent(event);
+      }
+      transaction.commit();
     }
-    transaction.commit();
     // This clears the context_ so it has to be the last step
     context_.commit();
   }

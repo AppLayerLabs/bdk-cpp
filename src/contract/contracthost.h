@@ -268,9 +268,7 @@ class ContractHost {
       bool anonymous
     ) {
       context_.requireMutable();
-      if (storage_.getIndexingMode() == IndexingMode::RPC_TRACE) {
-        context_.addEvent(name, contract, args, anonymous);
-      }
+      context_.addEvent(name, contract, args, anonymous);
     }
 
     ExecutionContext& context() { return context_; }

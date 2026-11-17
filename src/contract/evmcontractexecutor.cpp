@@ -536,9 +536,6 @@ void EvmContractExecutor::emit_log(const evmc::address& addr, const uint8_t* dat
     latchStaticViolation();
     return;
   }
-  if (indexingMode_ != IndexingMode::RPC_TRACE) {
-    return;
-  }
   try {
     // We need the following arguments to build a event:
     // (std::string) name The event's name.

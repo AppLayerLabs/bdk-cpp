@@ -34,12 +34,13 @@ private:
 
 class EvmContractExecutor : public evmc::Host {
 public:
+  // Retain the mode argument for existing callers. ContractHost controls publication.
   EvmContractExecutor(
-    AnyEncodedMessageHandler messageHandler, ExecutionContext& context, evmc_vm *vm, IndexingMode indexingMode)
-      : messageHandler_(messageHandler), context_(context), vm_(vm), depth_(0), indexingMode_(indexingMode), deepestError_(nullptr) {}
+    AnyEncodedMessageHandler messageHandler, ExecutionContext& context, evmc_vm *vm, IndexingMode)
+      : messageHandler_(messageHandler), context_(context), vm_(vm), depth_(0), deepestError_(nullptr) {}
 
-  EvmContractExecutor(ExecutionContext& context, evmc_vm *vm, IndexingMode indexingMode)
-      : context_(context), vm_(vm), depth_(0), indexingMode_(indexingMode), deepestError_(nullptr) {}
+  EvmContractExecutor(ExecutionContext& context, evmc_vm *vm, IndexingMode)
+      : context_(context), vm_(vm), depth_(0), deepestError_(nullptr) {}
 
   void setMessageHandler(AnyEncodedMessageHandler messageHandler) { messageHandler_ = messageHandler; }
 
@@ -171,7 +172,6 @@ private:
   AnyEncodedMessageHandler messageHandler_;
   ExecutionContext& context_;
   evmc_vm *vm_;
-  IndexingMode indexingMode_;
   uint64_t depth_;
   std::unique_ptr<VMExecutionError> deepestError_;
   bool* staticViolation_ = nullptr;
