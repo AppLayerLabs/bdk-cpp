@@ -47,8 +47,8 @@ struct Fixture {
     for (const auto& [key, value] : storage) {
       if (key.first == address && value != Hash{}) ++fullCount;
     }
-    const auto it = occupancy.find(address);
-    CHECK((it == occupancy.end() ? 0 : it->second) == fullCount);
+    const auto it = occupancy.nonzero.find(address);
+    CHECK((it == occupancy.nonzero.end() ? 0 : it->second) == fullCount);
     CHECK(context.inspectCreationDestination(address).storageOccupied == (fullCount != 0));
   }
 };
@@ -148,13 +148,23 @@ TEST_CASE("Indexed occupancy agrees with full-map oracle through nested storage 
   check();
   fixture.context.store(target, highSlot, Hash{});
   check();
+  {
+    auto checkpoint = fixture.context.checkpoint();
+    fixture.context.store(target, secondSlot, Hash{});
+    CHECK(fixture.storage.contains(StorageKey(target, secondSlot)));
+    checkpoint.revert();
+    CHECK_FALSE(fixture.storage.contains(StorageKey(target, secondSlot)));
+  }
+  const std::set<StorageKey> zeroRows{{target, highSlot}};
   fixture.context.commit();
   check();
+  CHECK(fixture.occupancy.zeroRows == zeroRows);
   CHECK_FALSE(fixture.context.inspectCreationDestination(target).collision());
   fixture.context.storeStorage(target, highSlot, highValue);
   check();
   fixture.context.revert();
   check();
+  CHECK(fixture.occupancy.zeroRows == zeroRows);
 }
 #endif
 

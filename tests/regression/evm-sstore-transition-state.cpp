@@ -159,9 +159,9 @@ TEST_CASE("Repeated SSTORE no-ops do not grow persistent rows or per-key origina
   using namespace TSStoreEdge;
   Fixture env;
   for (size_t i=0;i<10'000;++i) REQUIRE(env.set(target,0,0) == EVMC_STORAGE_ASSIGNED);
-  CHECK(env.storage.empty()); CHECK(env.occupancy.empty()); CHECK(env.originalCount() == 1);
+  CHECK(env.storage.empty()); CHECK(env.occupancy.nonzero.empty()); CHECK(env.originalCount() == 1);
   for (uint64_t slot=1;slot<=512;++slot) REQUIRE(env.set(target,slot,0) == EVMC_STORAGE_ASSIGNED);
-  CHECK(env.storage.empty()); CHECK(env.occupancy.empty()); CHECK(env.originalCount() == 513);
+  CHECK(env.storage.empty()); CHECK(env.occupancy.nonzero.empty()); CHECK(env.originalCount() == 513);
   env.context.commit(); CHECK(env.originalCount() == 0); CHECK(env.storage.empty());
 }
 
@@ -203,7 +203,7 @@ TEST_CASE("Every nonthrowing SSTORE allocation seam preserves storage and latche
         CHECK(env.storage.empty());
         env.context.revert();
         CHECK_FALSE(env.context.hasStorageFault()); CHECK(env.originalCount() == 0);
-        CHECK(env.occupancy.empty()); CHECK(env.storage.empty());
+        CHECK(env.occupancy.nonzero.empty()); CHECK(env.storage.empty());
       }
     }
 }

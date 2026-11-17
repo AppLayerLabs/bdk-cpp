@@ -184,7 +184,7 @@ class State : public Log::LogicalLocationProvider {
     ContractsContainerType contracts_; ///< Map with information about blockchain contracts (Address -> Contract).
     boost::unordered_flat_map<Hash, std::shared_ptr<Bytes>, SafeHash, SafeCompare> evmContracts_; ///< Map with EVM contract code (Code Hash -> Code).
     boost::unordered_flat_map<StorageKey, Hash, SafeHash, SafeCompare> vmStorage_; ///< Map with the storage of the EVM.
-    boost::unordered_flat_map<Address, size_t, SafeHash, SafeCompare> vmStorageOccupancy_; ///< Derived current nonzero-word count; never persisted.
+    ExecutionContext::StorageOccupancy vmStorageOccupancy_; ///< Derived storage indexes, never persisted.
     boost::unordered_flat_map<Address, NonNullUniquePtr<Account>, SafeHash, SafeCompare> accounts_; ///< Map with information about blockchain accounts (Address -> Account).
     std::shared_ptr<const ExecutionContext::BlockHashHistory> blockHashHistory_ =
       std::make_shared<const ExecutionContext::BlockHashHistory>();
@@ -369,7 +369,7 @@ class State : public Log::LogicalLocationProvider {
     auto simulationInventoryForTest() const {
       std::shared_lock lock(stateMutex_);
       return std::tuple{accounts_.size(), contracts_.size(), evmContracts_.size(),
-                        vmStorage_.size(), vmStorageOccupancy_.size()};
+                        vmStorage_.size(), vmStorageOccupancy_.nonzero.size()};
     }
     /// Install a deterministic write-fault predicate (test builds only).
     static void setSnapshotWriteFaultPredicateForTest(SnapshotWriteFaultPredicate predicate);

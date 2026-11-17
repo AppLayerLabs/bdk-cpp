@@ -153,7 +153,7 @@ TEST_CASE("Real indexed creation paths fit one measured gross-gas block across s
         std::cout<<"CREATION_RESOURCE "<<json{{"unrelated_rows",rows},{"stored_rows",env.storage.size()},
           {"distributed",distributed},{"route",route},{"attempts",attempts},{"successes",successes},{"failures",failures},
           {"gross_gas",gross},{"declared_gas",declared},{"per_attempt_limit",perAttempt},{"block_budget",blockBudget},{"persistent_rows_examined",env.context.debugCreationStorageRowsExamined()},
-          {"index_addresses",env.occupancy.size()},{"index_rebuild_us",rebuildUs},{"wall_us",wallUs},
+          {"index_addresses",env.occupancy.nonzero.size()},{"index_rebuild_us",rebuildUs},{"wall_us",wallUs},
           {"cpu_us",cpuMicros(after)-cpuMicros(before)},{"peak_rss_kb",after.ru_maxrss},
           {"source_traced_index_lookups_per_attempt",native&&!collision&&!low?2:1}}.dump()<<'\n';
       }

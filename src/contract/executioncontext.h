@@ -2,6 +2,7 @@
 #define BDK_EXECUTIONCONTEXT_H
 
 #include <atomic>
+#include <set>
 #include <stack>
 #include "utils/dynamicexception.h"
 #include "utils/hash.h"
@@ -34,9 +35,22 @@ public:
     Hash ancestor(int64_t current, int64_t requested) const noexcept;
   };
   using Storage = boost::unordered_flat_map<StorageKey, Hash, SafeHash, SafeCompare>;
-  // Derived from current persistent words; zero counts may be retained until
-  // the owning context completes so journal undo never needs to allocate.
-  using StorageOccupancy = boost::unordered_flat_map<Address, size_t, SafeHash, SafeCompare>;
+  struct StorageOccupancy {
+    // Zero counts can stay until root completion so journal undo needs no allocation.
+    boost::unordered_flat_map<Address, size_t, SafeHash, SafeCompare> nonzero;
+    // Ordered by address, then slot. Tracks materialized zero rows separately
+    // from the nonzero count used to decide whether creation can proceed.
+    std::set<StorageKey> zeroRows;
+
+    void clear() noexcept {
+      nonzero.clear();
+      zeroRows.clear();
+    }
+    void swap(StorageOccupancy& other) noexcept {
+      nonzero.swap(other.nonzero);
+      zeroRows.swap(other.zeroRows);
+    }
+  };
   static StorageOccupancy buildStorageOccupancy(const Storage& storage);
   // EIP-1153 words are transaction-scoped: they live only in this context and
   // are never handed to State/Storage persistence. Mutations share the same
@@ -315,12 +329,11 @@ private:
   // Null is the explicitly selected exact full-map fallback for standalone
   // callers. State always supplies its paired index.
   StorageOccupancy* storageOccupancy_;
-  std::vector<Address> occupancyTouched_;
   // Keep the production and test class layout identical: bdk_lib is linked
   // into the BUILD_TESTS executable but is compiled without that definition.
   mutable size_t creationStorageRowsExamined_ = 0;
   void writePersistentStorage(const StorageKey& key, const Hash& value, bool evmFault);
-  void pruneZeroOccupancy() noexcept;
+  void pruneStorageOccupancy() noexcept;
   void finalizeDestructions() noexcept;
   int64_t blockGasLimit_;
   int64_t blockNumber_;

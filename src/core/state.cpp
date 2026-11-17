@@ -187,25 +187,21 @@ void validateSnapshotIdentities(const Accounts& accounts, const Code& code, cons
 #if defined(BUILD_TESTS)
 bool State::debugStorageOccupancyMatchesMap() const {
   std::shared_lock lock(stateMutex_);
-  decltype(vmStorageOccupancy_) full;
+  ExecutionContext::StorageOccupancy full;
   for (const auto& [key, value] : vmStorage_) {
-    if (value != Hash{}) ++full[key.first];
+    if (value == Hash{}) {
+      full.zeroRows.insert(key);
+    } else {
+      ++full.nonzero[key.first];
+    }
   }
-  for (const auto& [address, count] : full) {
-    const auto it = vmStorageOccupancy_.find(address);
-    if (it == vmStorageOccupancy_.end() || it->second != count) return false;
-  }
-  for (const auto& [address, count] : vmStorageOccupancy_) {
-    const auto it = full.find(address);
-    if (count != (it == full.end() ? 0 : it->second)) return false;
-  }
-  return true;
+  return vmStorageOccupancy_.nonzero == full.nonzero && vmStorageOccupancy_.zeroRows == full.zeroRows;
 }
 
 size_t State::debugStorageOccupancyCount(const Address& address) const {
   std::shared_lock lock(stateMutex_);
-  const auto it = vmStorageOccupancy_.find(address);
-  return it == vmStorageOccupancy_.end() ? 0 : it->second;
+  const auto it = vmStorageOccupancy_.nonzero.find(address);
+  return it == vmStorageOccupancy_.nonzero.end() ? 0 : it->second;
 }
 #endif
 

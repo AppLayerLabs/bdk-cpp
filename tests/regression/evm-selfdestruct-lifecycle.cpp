@@ -138,7 +138,7 @@ TEST_CASE("SELFDESTRUCT registration and repeated credits match the height-gated
           CHECK(fixture.accounts.contains(source) == !removed);
           CHECK_FALSE(fixture.context.isDestructed(source));
           CHECK(fixture.storage.contains(StorageKey{source, slot}) == !removed);
-          CHECK(fixture.occupancy.contains(source) == !removed);
+          CHECK(fixture.occupancy.nonzero.contains(source) == !removed);
           CHECK(fixture.storage.at(StorageKey{unrelated, slot}) == value);
           CHECK(fixture.accounts.at(sibling)->balance == 31);
           REQUIRE(fixture.code.contains(codeHash));

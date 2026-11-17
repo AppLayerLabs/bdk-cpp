@@ -7,8 +7,11 @@
 ExecutionContext::StorageOccupancy ExecutionContext::buildStorageOccupancy(const Storage& storage) {
   StorageOccupancy result;
   for (const auto& [key, value] : storage) {
-    if (value == Hash{}) continue;
-    auto [it, inserted] = result.try_emplace(key.first, 0);
+    if (value == Hash{}) {
+      result.zeroRows.insert(key);
+      continue;
+    }
+    auto [it, inserted] = result.nonzero.try_emplace(key.first, 0);
     if (it->second == std::numeric_limits<size_t>::max()) {
       throw std::overflow_error("persistent storage occupancy overflow");
     }
@@ -139,8 +142,9 @@ ExecutionContext::CreationDestinationFacts ExecutionContext::inspectCreationDest
   const Address address(accountAddress);
   if (storageOccupancy_ != nullptr) {
     // Expected O(1) unordered lookup, with collision-dependent worst case.
-    const auto it = storageOccupancy_->find(address);
-    facts.storageOccupied = it != storageOccupancy_->end() && it->second != 0;
+    const auto& nonzero = storageOccupancy_->nonzero;
+    const auto it = nonzero.find(address);
+    facts.storageOccupied = it != nonzero.end() && it->second != 0;
   } else {
     // Explicit exact O(global rows) fallback for standalone map callers.
     for (const auto& [key, value] : storage_) {
@@ -231,8 +235,9 @@ bool ExecutionContext::selfdestructEvmAccount(View<Address> source, View<Address
 void ExecutionContext::finalizeDestructions() noexcept {
   if (destructedAccounts_.empty() || createdEvmAccounts_.empty()) return;
 
-  // Creation admission excludes existing nonzero words. The transaction's
-  // touched-slot map therefore contains every live word we may need to erase.
+  // Creation admission excludes existing nonzero words. The touched-slot map
+  // covers transaction writes, while the zero-row index covers any untouched
+  // materialized zeros that existed before this account was created.
   const auto eligible = [this](const Address& address) {
     const auto created = createdEvmAccounts_.find(address);
     const auto account = accounts_.find(address);
@@ -240,8 +245,21 @@ void ExecutionContext::finalizeDestructions() noexcept {
            created->second == account->second.get() && account->second->contractType != ContractType::CPP &&
            !contracts_.contains(address);
   };
-  for (const auto& [key, original] : originalStorage_) {
-    if (destructedAccounts_.contains(key.first) && eligible(key.first)) storage_.erase(key);
+  if (storageOccupancy_ != nullptr) {
+    for (const auto& [key, original] : originalStorage_) {
+      if (destructedAccounts_.contains(key.first) && eligible(key.first)) storage_.erase(key);
+    }
+  } else {
+    // Standalone contexts have no paired index. Sweep once for all eligible
+    // identities so their physical cleanup matches State's indexed path.
+    for (auto it = storage_.begin(); it != storage_.end();) {
+      const auto& address = it->first.first;
+      if (destructedAccounts_.contains(address) && eligible(address)) {
+        storage_.erase(it++);
+      } else {
+        ++it;
+      }
+    }
   }
   for (const auto& [address, token] : destructedAccounts_) {
     if (!eligible(address)) continue;
@@ -249,7 +267,15 @@ void ExecutionContext::finalizeDestructions() noexcept {
     const bool hasCode = account->second->code != nullptr;
     const Hash codeHash = account->second->codeHash;
     accounts_.erase(account);
-    if (storageOccupancy_ != nullptr) storageOccupancy_->erase(address);
+    if (storageOccupancy_ != nullptr) {
+      auto& zeroRows = storageOccupancy_->zeroRows;
+      auto row = zeroRows.lower_bound(StorageKey(address, Hash{}));
+      while (row != zeroRows.end() && row->first == address) {
+        storage_.erase(*row);
+        row = zeroRows.erase(row);
+      }
+      storageOccupancy_->nonzero.erase(address);
+    }
     if (hasCode) {
       const auto code = evmContracts_.find(codeHash);
       if (code != evmContracts_.end() && code->second.use_count() == 1) evmContracts_.erase(code);
@@ -380,20 +406,24 @@ void ExecutionContext::writePersistentStorage(const StorageKey& key, const Hash&
 
   size_t previousCount = 0;
   const bool transition = (previous == Hash{}) != (value == Hash{});
-  if (storageOccupancy_ != nullptr && transition) {
+  if (storageOccupancy_ != nullptr && (transition || !existed)) {
     if (consumeStorageFault(StorageFaultPoint::IndexInsert)) {
       throw std::bad_alloc();
     }
-    // All allocations happen before the word or count is changed. The touched
-    // address is retained even if a later step fails; root cleanup is safe.
-    occupancyTouched_.push_back(key.first);
-    auto [it, inserted] = storageOccupancy_->try_emplace(key.first, 0);
-    previousCount = it->second;
-    if (previous == Hash{} && previousCount == std::numeric_limits<size_t>::max()) {
-      throw std::overflow_error("persistent storage occupancy overflow");
+    if (transition) {
+      auto [it, inserted] = storageOccupancy_->nonzero.try_emplace(key.first, 0);
+      previousCount = it->second;
+      if (previous == Hash{} && previousCount == std::numeric_limits<size_t>::max()) {
+        throw std::overflow_error("persistent storage occupancy overflow");
+      }
+      if (value == Hash{} && previousCount == 0) {
+        throw std::logic_error("persistent storage occupancy underflow");
+      }
     }
-    if (value == Hash{} && previousCount == 0) {
-      throw std::logic_error("persistent storage occupancy underflow");
+    // Keep a possibly stale zero-row entry until root cleanup. A nested undo
+    // can then restore a zero value without allocating in the index.
+    if (value == Hash{}) {
+      storageOccupancy_->zeroRows.insert(key);
     }
   }
 
@@ -409,8 +439,9 @@ void ExecutionContext::writePersistentStorage(const StorageKey& key, const Hash&
         storage.erase(key);
       }
       if (storageOccupancy_ != nullptr && transition) {
-        const auto it = storageOccupancy_->find(key.first);
-        if (it != storageOccupancy_->end()) it->second = previousCount;
+        auto& nonzero = storageOccupancy_->nonzero;
+        const auto it = nonzero.find(key.first);
+        if (it != nonzero.end()) it->second = previousCount;
       }
     });
   if (!evmFault && consumeStorageFault(StorageFaultPoint::NativeJournalPush)) {
@@ -424,7 +455,7 @@ void ExecutionContext::writePersistentStorage(const StorageKey& key, const Hash&
     }
     storage_.insert_or_assign(key, value);
     if (storageOccupancy_ != nullptr && transition) {
-      const auto it = storageOccupancy_->find(key.first);
+      const auto it = storageOccupancy_->nonzero.find(key.first);
       it->second = value == Hash{} ? previousCount - 1 : previousCount + 1;
     }
   } catch (...) {
@@ -433,15 +464,19 @@ void ExecutionContext::writePersistentStorage(const StorageKey& key, const Hash&
   }
 }
 
-void ExecutionContext::pruneZeroOccupancy() noexcept {
+void ExecutionContext::pruneStorageOccupancy() noexcept {
   if (storageOccupancy_ == nullptr) return;
-  for (const Address& address : occupancyTouched_) {
-    const auto it = storageOccupancy_->find(address);
-    if (it != storageOccupancy_->end() && it->second == 0) {
-      storageOccupancy_->erase(it);
+  auto& [nonzero, zeroRows] = *storageOccupancy_;
+  for (const auto& [key, original] : originalStorage_) {
+    const auto count = nonzero.find(key.first);
+    if (count != nonzero.end() && count->second == 0) {
+      nonzero.erase(count);
+    }
+    if (!zeroRows.empty()) {
+      const auto slot = storage_.find(key);
+      if (slot == storage_.end() || slot->second != Hash{}) zeroRows.erase(key);
     }
   }
-  occupancyTouched_.clear();
 }
 
 ExecutionContext::StorageStatus ExecutionContext::storeStorage(View<Address> addr, View<Hash> slot, View<Hash> data) {
@@ -533,7 +568,7 @@ void ExecutionContext::commit() {
     transactions_.pop();
   }
   finalizeDestructions();
-  pruneZeroOccupancy();
+  pruneStorageOccupancy();
   events_.clear();
   // Root finalization: transient words must not survive into another
   // transaction or a reused execution context.
@@ -558,7 +593,7 @@ void ExecutionContext::revert() {
   while (!transactions_.empty()) {
     transactions_.pop(); // transactions revert on destructor (by default)
   }
-  pruneZeroOccupancy();
+  pruneStorageOccupancy();
   events_.clear();
   // Even if a journal record was missing or the map was populated outside the
   // journal, a failed root finalization leaves no transient state behind.

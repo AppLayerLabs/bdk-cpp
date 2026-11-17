@@ -203,7 +203,7 @@ TEST_CASE("Native body failures and charge boundaries cannot retain preceding EV
       const auto result=env.run(throughEvm?evm:target,uint256_t(throughEvm&&failure==2?0:19),input,false,
         failure==3?CONTRACT_EXECUTION_COST-1:(!throughEvm&&failure==2?CONTRACT_EXECUTION_COST:1'000'000));
       CHECK_FALSE(result.success);CHECK(env.state()==before);CHECK(env.probe->total()==0);
-      CHECK(env.slots.empty());CHECK(env.occupancy.empty());CHECK(env.events()==0);
+      CHECK(env.slots.empty());CHECK(env.occupancy.nonzero.empty());CHECK(env.events()==0);
       CHECK(env.probe->entries==unsigned(failure<2?1:0));
       if(failure==0) {
         CHECK_FALSE(env.probe->exhausted);CHECK(env.probe->completedViews==0);
