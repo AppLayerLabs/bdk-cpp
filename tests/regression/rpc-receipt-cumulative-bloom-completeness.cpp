@@ -16,6 +16,7 @@ const Address receiptSender(Secp256k1::toAddress(Secp256k1::toUPub(receiptKey)))
 const Bytes receiptValidator = Secp256k1::toPub(PrivKey(Hash(uint256_t(2)))).asBytes();
 const Address firstLogger(Hex::toBytes("0xf2e246bb76df876cef8b38ae84130f4f55de395b"));
 const Address secondLogger(Hex::toBytes("0x2946259e0334f33a064106302415ad3391bed384"));
+const Address reverterAddress(Hex::toBytes("0xde09e74d4888bc4e65f589e8c13bce9f71ddf4c7"));
 
 Options receiptOptions(const std::string& root, IndexingMode mode) {
   const auto base = SDKTestSuite::getOptionsForTest(root);
@@ -109,7 +110,7 @@ TEST_CASE("Finalized receipts report complete ordered logs, gross gas, and 2048-
     const std::vector<uint64_t> gas{21'000, 22'543, 22'543, 21'004};
     const Address eoa(Hex::toBytes("0x8000000000000000000000000000000000000000"));
     const auto block = chain.apply({chain.sign(eoa, {}, 3), chain.sign(firstLogger, {}, 4),
-      chain.sign(secondLogger, {}, 5), chain.sign(generateContractAddress(uint64_t(2), receiptSender), {}, 6)},
+      chain.sign(secondLogger, {}, 5), chain.sign(reverterAddress, {}, 6)},
       {true, true, true, false}, gas);
     const auto hashes = block->getTxs();
     if (mode == IndexingMode::DISABLED) {
