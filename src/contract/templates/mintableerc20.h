@@ -26,6 +26,9 @@ class ERC20Mintable : virtual public ERC20, virtual public Ownable {
     void registerContractFunctions() override;
 
   public:
+    using DescriptorOwner = ERC20Mintable;
+    using InheritedContracts = std::tuple<ERC20, Ownable>;
+
     /// ConstructorArguments is a tuple of the contract constructor arguments in the order they appear in the constructor.
     using ConstructorArguments = std::tuple<
       const std::string &, const std::string &, const uint8_t &

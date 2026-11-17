@@ -38,6 +38,9 @@ class ERC721URIStorage : virtual public ERC721 {
     void registerContractFunctions() override;
 
   public:
+    using DescriptorOwner = ERC721URIStorage;
+    using InheritedContracts = std::tuple<ERC721>;
+
     /**
      * ConstructorArguments is a tuple of the contract constructor arguments in the order they appear in the constructor.
      */

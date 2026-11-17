@@ -31,6 +31,9 @@ class ERC721Test : public ERC721 {
     void registerContractFunctions() override; ///< Register contract functions.
 
   public:
+    using DescriptorOwner = ERC721Test;
+    using InheritedContracts = std::tuple<ERC721>;
+
     /**
      * ConstructorArguments is a tuple of the contract constructor arguments in
      * the order they appear in the constructor.

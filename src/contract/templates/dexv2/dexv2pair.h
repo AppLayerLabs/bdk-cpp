@@ -83,6 +83,9 @@ class DEXV2Pair : public ERC20 {
     bool _mintFee(uint112_t reserve0, uint112_t reserve1);
 
   public:
+    using DescriptorOwner = DEXV2Pair;
+    using InheritedContracts = std::tuple<ERC20>;
+
     /**
      * ConstructorArguments is a tuple of the contract constructor arguments in the order they appear in the constructor.
      */
