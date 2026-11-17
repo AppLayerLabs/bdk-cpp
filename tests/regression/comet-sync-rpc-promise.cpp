@@ -44,7 +44,8 @@
 
 namespace CometTesting {
   json syncRPCPeerProbe(int port,unsigned mode);
-  json resetRearmPeerProbe(int port,bool asynchronous);
+  json resetRearmPeerProbe(int port,bool asynchronous,bool drainFailure=false);
+  json streamLifetimePeerProbe(int port);
   void beginSyncTraceForTest();
   json endSyncTraceForTest();
 }
@@ -169,16 +170,30 @@ public:
 };
 int localPeer(unsigned mode) {
   Peer server(mode);
+  if(mode==13) {
+    const auto result=CometTesting::streamLifetimePeerProbe(server.port());
+    std::cerr<<"stream_lifetime result="<<result.dump()<<" requests="<<server.requests().dump()<<'\n';
+    if(!result.at("connected").get<bool>() || !result.at("success").get<bool>() || !result.at("reconnected").get<bool>() ||
+      !result.at("reconnect_success").get<bool>() || result.at("before_stop_reads")!=1 || result.at("after_stop_reads")!=0 ||
+      result.at("final_reads")!=0 || result.at("destroy_reads")!=json::array({0,0}) ||
+      result.at("response").at("result").at("token")!=9001 || result.at("reconnect_response").at("result").at("token")!=9003) return 63;
+    return 0;
+  }
   if(mode>=11) {
-    const auto result=CometTesting::resetRearmPeerProbe(server.port(),mode==12);
+    const auto result=CometTesting::resetRearmPeerProbe(server.port(),mode==12,mode==14);
     std::cerr<<"reset_rearm_mode="<<mode<<" result="<<result.dump()<<" requests="<<server.requests().dump()<<'\n';
     for(const char* field:{"connected","read_paused","pending_published","join_entered","restart_waited","reconnected","first_success","reconnect_success"})
       if(!result.value(field,false)) return 60;
-    const auto firstId=mode==12?2:1;
+    const auto firstId=mode==12?2:1;const auto lastId=mode==14?7:5;
+    const auto requests=server.requests();
+    if(requests.size()!=2 || requests[0].at("id")!=firstId || requests[1].at("id")!=lastId ||
+       result.at("cancelled_response").at("error").at("message")!="RPC_CONNECTION_CLOSED") return 64;
+    if(mode==14 && (!result.at("both_published").get<bool>() || result.at("drain_injections").get<unsigned>()<1 ||
+       result.at("second_success")!=false || result.at("second_response").at("error").at("message")!="RPC_CONNECTION_CLOSED")) return 65;
     if(result.at("first_id")!=firstId || result.at("first_response").at("result").at("token")!=9000+firstId ||
       (mode==12 && result.at("first_metadata")!=55)) return 61;
     if(result.at("cancelled_success")!=false || !result.at("cancelled_response").contains("error") ||
-      result.at("reconnect_response").at("id")!=5 || result.at("reconnect_response").at("result").at("token")!=9005 ||
+      result.at("reconnect_response").at("id")!=lastId || result.at("reconnect_response").at("result").at("token")!=9000+lastId ||
       result.at("stop_after_release_ms").get<int64_t>()>2000 || result.at("pending_after_reset")!=0 ||
       result.at("pending")!=0 || result.at("pending_after_stop")!=0) return 62;
     return 0;
@@ -339,3 +354,6 @@ TEST_CASE("Comet sync peer child executes with sanitizer shutdown", "[.comet-syn
 
 TEST_CASE("Successful sync read rearm overlaps reset and serialized reconnect", "[regression][rpc-reset-rearm]") {TCometSync::bounded(11);}
 TEST_CASE("Successful async read rearm overlaps reset and serialized reconnect", "[regression][rpc-reset-rearm]") {TCometSync::bounded(12);}
+
+TEST_CASE("Websocket stream outlives every pending asynchronous read", "[regression][rpc-stream-lifetime]") {TCometSync::bounded(13);}
+TEST_CASE("Throwing stopped writer cannot cross into a reconnected websocket", "[regression][rpc-drain-failure]") {TCometSync::bounded(14);}
