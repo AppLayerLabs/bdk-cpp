@@ -311,8 +311,11 @@ TEST_CASE("Live two-node context simulation survives follower snapshot restart w
     json local;
     local["config.toml"]["p2p"]["laddr"]="tcp://127.0.0.1:"+std::to_string(ports[peer].p2p);
     local["config.toml"]["rpc"]["laddr"]="tcp://127.0.0.1:"+std::to_string(ports[peer].rpc);
+    // Keep this bounded context probe below the unrelated epoch/snapshot work
+    // exercised by an unpaced empty-block chain. Snapshot the follower explicitly.
+    local["config.toml"]["consensus"]["create_empty_blocks_interval"]="100ms";
     return SDKTestSuite::getOptionsForTest(root,false,"",ports[peer].p2p,ports[peer].rpc,peer,2,ports,1,
-      1000,"1s","0s",-1,json::object(),"","",local);
+      0,"1s","100ms",-1,json::object(),"","",local);
   };
   const Options firstOptions=peerOptions(firstRoot,0);
   const Options secondOptions=peerOptions(secondRoot,1);
@@ -369,7 +372,7 @@ TEST_CASE("Live two-node context simulation survives follower snapshot restart w
       const uint64_t after=node.state().getHeight();
       if(output.size()!=(isNative?128:192)) {++failures;continue;}
       const uint64_t height=static_cast<uint64_t>(uint256_t(Hash(Bytes(output.begin(),output.begin()+32))));
-      if(height<before || height>after || height>=257) {++failures;continue;}
+      if(height<before || height>after) {++failures;continue;}
       json rpc;
       const auto header=node.getBlock(height,&rpc); // Force live RPC despite any cache hit.
       if(!header) {++failures;continue;}
@@ -378,7 +381,7 @@ TEST_CASE("Live two-node context simulation survives follower snapshot restart w
       word(expected,height);word(expected,isNative?decoded.getTimestamp():decoded.getTimestamp()/1'000'000);
       Utils::appendBytes(expected,Bytes(12,0));Utils::appendBytes(expected,expectedCoinbase);
       if(isNative) Utils::appendBytes(expected,decoded.getHash());
-      else {word(expected,0);word(expected,2'500'000'000ULL);Utils::appendBytes(expected,height>1?firstHash:Hash{});}
+      else {word(expected,0);word(expected,2'500'000'000ULL);Utils::appendBytes(expected,height>1 && height<=257?firstHash:Hash{});}
       if(output!=expected || decoded.getHash()!=header->getHash()) ++failures;
       Gas estimate(1'000'000);
       if(node.state().estimateGas(EncodedCallMessage(owner.address,target,estimate,uint256_t(0),data))<=0) ++failures;
