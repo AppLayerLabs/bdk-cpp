@@ -1,7 +1,6 @@
 #include "libs/catch2/catch_amalgamated.hpp"
 #include "contract/evmcontractexecutor.h"
 #include "contract/executioncontext.h"
-#include "contract/common.h"
 #include "bytes/cast.h"
 #include "evmone/evmone.h"
 #include <algorithm>
@@ -45,7 +44,10 @@ struct Fixture {
     if constexpr (std::is_same_v<M,EncodedDelegateCallMessage>) seen.kind=2;
     if constexpr (std::is_same_v<M,EncodedCallCodeMessage>) seen.kind=3;
     seen.from=Address(msg.from()); seen.to=Address(msg.to());
-    seen.code=Address(messageCodeAddress(msg)); seen.value=messageValueOrZero(msg);
+    if constexpr (std::is_same_v<M,EncodedDelegateCallMessage> || std::is_same_v<M,EncodedCallCodeMessage>)
+      seen.code=Address(msg.codeAddress());
+    else seen.code=Address(msg.to());
+    if constexpr (!std::is_same_v<M,EncodedStaticCallMessage>) seen.value=msg.value();
     seen.input=Bytes(msg.input()); seen.readOnly=context.isReadOnly();
     msg.gas().use(7);
     return Bytes{0xa1,0x00,0xff};
@@ -56,7 +58,8 @@ struct Fixture {
     if constexpr (std::is_same_v<M,EncodedCreateMessage>) seen.kind=4;
     if constexpr (std::is_same_v<M,EncodedSaltCreateMessage>) seen.kind=5;
     seen.from=Address(msg.from()); seen.value=msg.value(); seen.input=Bytes(msg.code());
-    seen.salt=Hash(messageSaltOrDefault(msg)); seen.readOnly=context.isReadOnly();
+    if constexpr (std::is_same_v<M,EncodedSaltCreateMessage>) seen.salt=Hash(msg.salt());
+    seen.readOnly=context.isReadOnly();
     msg.gas().use(7);
     return created;
   }
