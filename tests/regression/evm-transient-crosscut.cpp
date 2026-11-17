@@ -1,4 +1,5 @@
 #include "libs/catch2/catch_amalgamated.hpp"
+#include "contract/common.h"
 #include "core/blockchain.h"
 #include "core/comet.h"
 #include "core/feeprofile.h"
