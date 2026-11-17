@@ -307,8 +307,15 @@ TEST_CASE("Live two-node context simulation survives follower snapshot restart w
   const auto firstRoot=SDKTestSuite::createTestDumpPath("contextLiveValidator");
   const auto secondRoot=SDKTestSuite::createTestDumpPath("contextLiveFollower");
   // Maintained topology: one validator and one nonvalidator on loopback only.
-  const Options firstOptions=SDKTestSuite::getOptionsForTest(firstRoot,false,"",ports[0].p2p,ports[0].rpc,0,2,ports,1);
-  const Options secondOptions=SDKTestSuite::getOptionsForTest(secondRoot,false,"",ports[1].p2p,ports[1].rpc,1,2,ports,1);
+  auto peerOptions=[&](const std::string& root,int peer) {
+    json local;
+    local["config.toml"]["p2p"]["laddr"]="tcp://127.0.0.1:"+std::to_string(ports[peer].p2p);
+    local["config.toml"]["rpc"]["laddr"]="tcp://127.0.0.1:"+std::to_string(ports[peer].rpc);
+    return SDKTestSuite::getOptionsForTest(root,false,"",ports[peer].p2p,ports[peer].rpc,peer,2,ports,1,
+      1000,"1s","0s",-1,json::object(),"","",local);
+  };
+  const Options firstOptions=peerOptions(firstRoot,0);
+  const Options secondOptions=peerOptions(secondRoot,1);
   SDKTestSuite first(firstOptions,"context-validator");
   auto second=std::make_unique<SDKTestSuite>(secondOptions,"context-follower");
   first.advanceChain();
