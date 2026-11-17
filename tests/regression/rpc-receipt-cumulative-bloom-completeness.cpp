@@ -47,14 +47,22 @@ struct ReceiptChain final : Blockchain {
 
   std::shared_ptr<const FinalizedBlock> apply(std::vector<std::shared_ptr<TxBlock>> txs,
       const std::vector<bool>& expected, const std::optional<std::vector<uint64_t>>& grossGas = std::nullopt) {
+    auto block = nextBlock(std::move(txs));
+    execute(block, expected, grossGas);
+    return block;
+  }
+
+  std::shared_ptr<const FinalizedBlock> nextBlock(std::vector<std::shared_ptr<TxBlock>> txs) {
     const auto height = state().getHeight() + 1;
     const auto parent = latest();
-    auto block = std::make_shared<const FinalizedBlock>(
+    return std::make_shared<const FinalizedBlock>(
       Address(Comet::getCometAddressFromPubKey(receiptValidator)),
       parent ? Hash(parent->getHash()) : Hash{}, Hash{}, 1'700'000'000'000'000ULL + height,
       height, std::move(txs), Hash(uint256_t(height)), Hash{});
-    execute(block, expected, grossGas);
-    return block;
+  }
+
+  void cacheStoredBlock(const std::shared_ptr<const FinalizedBlock>& block) {
+    fbCache_.insert(block);
   }
 
   void execute(const std::shared_ptr<const FinalizedBlock>& block, const std::vector<bool>& expected,
@@ -65,7 +73,7 @@ struct ReceiptChain final : Blockchain {
     state().processBlock(*block, success, gas, updates);
     REQUIRE(success == expected);
     if (grossGas) REQUIRE(gas == *grossGas);
-    fbCache_.insert(block);
+    cacheStoredBlock(block);
     const auto height = block->getNHeight();
     blockHeightToHashCache_.put(height, Hash(block->getHash()));
     for (size_t i = 0; i < block->getTxs().size(); ++i) {
@@ -192,5 +200,50 @@ TEST_CASE("Finalized receipts report complete ordered logs, gross gas, and 2048-
     }
     const auto replayBlock = replay.eth_getBlockByHash(json{{"params", json::array({blockHash, false})}});
     CHECK(replayBlock.dump() == rpcBlock.dump());
+  }
+}
+
+TEST_CASE("Finalized RPC visibility follows applied blocks and receipts outrank the mirror",
+          "[regression][receipt-bloom][receipt-publication]") {
+  const auto empty = GENERATE(false, true);
+  DYNAMIC_SECTION("empty block " << empty) {
+    const auto root = SDKTestSuite::createTestDumpPath(empty ? "emptyPublished" : "transferPublished");
+    ReceiptChain chain(receiptOptions(root, IndexingMode::RPC), root);
+    chain.setGetTxCacheSize(64);
+    chain.state().initChain(0, 1'700'000'000ULL, {{receiptValidator, 10}});
+    chain.state().setBalance(receiptSender, uint256_t("1000000000000000000000"));
+    std::vector<std::shared_ptr<TxBlock>> txs;
+    const auto eoa = Address(Hex::toBytes("0x8000000000000000000000000000000000000000"));
+    if (!empty) txs.push_back(chain.sign(eoa, {}, 0));
+    const auto block = chain.nextBlock(txs);
+    chain.cacheStoredBlock(block);
+
+    const auto hash = block->getHash().hex(true).get();
+    const json byHash{{"params", json::array({hash})}};
+    const json byHeight{{"params", json::array({"0x1"})}};
+    auto earlyByHash = json::object();
+    auto earlyByHeight = json::object();
+    CHECK_NOTHROW(earlyByHash = chain.eth_getBlockByHash(byHash));
+    CHECK_NOTHROW(earlyByHeight = chain.eth_getBlockByNumber(byHeight));
+    CHECK(earlyByHash.is_null());
+    CHECK(earlyByHeight.is_null());
+
+    if (empty) {
+      chain.execute(block, {}, std::vector<uint64_t>{});
+    } else {
+      chain.execute(block, {true}, std::vector<uint64_t>{21'000});
+    }
+    const auto report = chain.eth_getBlockByHash(byHash);
+    REQUIRE(report.is_object());
+    CHECK(report.at("hash") == hash);
+    CHECK(report.at("gasUsed") == (empty ? "0x0" : "0x5208"));
+    CHECK(chain.eth_getBlockByNumber(byHeight) == report);
+    if (!empty) {
+      const auto& tx = txs.front();
+      const auto expected = chain.receipt(tx->hash());
+      REQUIRE(expected.is_object());
+      chain.rememberPending(tx);
+      CHECK(chain.receipt(tx->hash()) == expected);
+    }
   }
 }
