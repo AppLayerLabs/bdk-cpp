@@ -239,6 +239,17 @@ TEST_CASE("Three hosts preserve alias-only successful value on later failure",
   CHECK(fixture.probe->current()==9);CHECK(fixture.probe->dumpedScalar()==9);
 }
 
+TEST_CASE("Rollback then alias-only later simulation discards its write",
+          "[regression][persistent-alias-diagnostic]") {
+  using namespace PersistentAliases;
+  Harness fixture;REQUIRE(fixture.invoke(5));
+  REQUIRE(fixture.probe->current()==7);fixture.requireValidCache();
+  REQUIRE(fixture.probe->values.reverts==1);fixture.probe->values.resetCounts();
+  REQUIRE_FALSE(fixture.invoke(2,true));fixture.requireValidCache();
+  INFO("Post-rollback simulation finalizer count="<<fixture.probe->values.reverts);
+  CHECK(fixture.probe->current()==7);CHECK(fixture.probe->dumpedScalar()==7);
+}
+
 TEST_CASE("Real host reacquisition restores failures and simulations",
           "[regression][persistent-alias-positive]") {
   using namespace PersistentAliases;
