@@ -184,15 +184,28 @@ int boundary(const std::string& root,int number) {
   const int init=chain.initializations.load();
   std::cerr<<"boundary time="<<times.at(number-2)<<" state="<<int(state)<<" init="<<init
     <<" finalized="<<chain.finalized<<" code="<<int(chain.comet().getErrorCode())<<" error="<<chain.comet().getErrorStr()<<'\n';
+  if(number==4 && state==CometState::RUNNING) {
+    json response;
+    if(!chain.comet().rpcSyncCall("genesis",json::object(),response) ||
+       response["result"]["genesis"]["genesis_time"]!="2025-01-15T16:46:34.123456789Z") return 35;
+    std::cerr<<"normalized_genesis="<<response["result"]["genesis"]["genesis_time"]<<'\n';
+  }
   chain.comet().stop();
+  const auto logged=[&](const std::string& needle) {return waitUntil([&] {
+    std::ifstream in("bdk.log");std::ostringstream out;out<<in.rdbuf();return out.str().find(needle)!=std::string::npos;
+  });};
   if(!settled || (number!=4 && chain.finalized!=0)) return 31;
-  // The pinned process accepts this genesis into InitChain, but cannot reach
-  // a running BDK node. Keep the exact subprocess diagnostics in the evidence.
-  if(number==3) return state==CometState::TERMINATED && init==1?0:32;
+  // Go accepts future genesis into InitChain then sleeps before opening RPC.
+  // The driver times out; that is not upstream rejection of oversized time.
+  if(number==3) return state==CometState::TERMINATED && init==1 &&
+    chain.state().getTimeMicros()==18446744074000000ULL &&
+    logged("Genesis time is in the future. Sleeping until then...")?0:32;
   // Go RFC3339 parser truncates excess fractional digits, preserving the
   // first9. Record that boundary as accepted, not an upstream rejection.
   if(number==4) return state==CometState::RUNNING && init==1?0:33;
-  return state==CometState::TERMINATED && init==0?0:34;
+  if(number==2) return state==CometState::TERMINATED && init==0 &&
+    logged("ABCI genesis timestamp has negative seconds: -1")?0:34;
+  return state==CometState::TERMINATED && init==0 && logged("day out of range")?0:34;
 }
 int scenario(const std::string& path,int number) {
   Logger::setLogLevel(LogType::XTRACE);
