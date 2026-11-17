@@ -555,22 +555,30 @@ void WebsocketRPCConnection<T>::rpcDoReset(std::unique_lock<std::mutex>& stateLo
     rpcWs_->next_layer().cancel(ec);
     rpcWs_->next_layer().shutdown(boost::asio::ip::tcp::socket::shutdown_both, ec);
     rpcWs_->next_layer().close(ec);
+  }
+  // Keep the stream and input buffer alive until canceled asynchronous reads
+  // complete. No I/O thread exists now; the lifecycle gate excludes new public
+  // start/request calls and nonrunning handlers cannot start more socket work.
+  rpcIoc_.restart();
+  stateLock.unlock();
+  for (;;) {
+    try {
+      rpcIoc_.run();
+      break;
+    } catch (...) {
+      // A throwing handler was removed, but the strand may still own queued
+      // handlers. Continue draining before reconnect; even error reporting may
+      // allocate, so do not let a one-shot allocation failure escape cleanup.
+      rpcFailed_ = true;
+    }
+  }
+  stateLock.lock();
+  if (rpcWs_) {
 #if defined(BUILD_TESTS)
     if(beforeStreamDestroyForTest_) beforeStreamDestroyForTest_();
 #endif
     rpcWs_.reset();
   }
-  // Destruction queues canceled operations. Drain them and old queued writes
-  // before the next connection owns this context or input buffer. No I/O thread
-  // exists now; the lifecycle gate still excludes public start/request calls.
-  rpcIoc_.restart();
-  stateLock.unlock();
-  try { rpcIoc_.poll(); }
-  catch (const std::exception& ex) {
-    SLOGXTRACE("ERROR: exception draining stopped RPC operations: " + std::string(ex.what()));
-    rpcFailed_ = true;
-  }
-  stateLock.lock();
   rpcReadBuffer_.consume(rpcReadBuffer_.size());
   rpcIoc_.restart();
 }
