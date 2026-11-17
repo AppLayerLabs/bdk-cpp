@@ -260,7 +260,8 @@ void transportChecks() {
     REQUIRE(sendRequest(peer, request));
     const auto deadline = std::chrono::steady_clock::now() + 2s;
     while (server.running() && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(1ms);
-    CHECK_FALSE(server.running()); CHECK(entropyCalls == 1);
+    const bool failed = !server.running();
+    CHECK(failed); CHECK(entropyCalls == 1);
     uint8_t data = 0;
     const auto peek = ::recv(peer, &data, 1, MSG_PEEK | MSG_DONTWAIT);
     const auto peekError = errno;
@@ -268,9 +269,12 @@ void transportChecks() {
     if (peek < 0) CHECK((peekError == EAGAIN || peekError == EWOULDBLOCK));
     const auto stopBegin = std::chrono::steady_clock::now();
     REQUIRE(server.stop());
-    CHECK(std::chrono::steady_clock::now() - stopBegin < 2s);
+    const auto stopElapsed = std::chrono::steady_clock::now() - stopBegin;
+    CHECK(stopElapsed < 2s);
     REQUIRE(readable(peer, 1000)); CHECK(::recv(peer, &data, 1, 0) == 0); ::close(peer);
-    std::cerr << "ABCI entropy failure latched; no response; stop completed; explicit restart next\n";
+    std::cerr << "ABCI entropy failed=" << failed << " response-peek=" << peek
+              << " stop-ms=" << std::chrono::duration_cast<std::chrono::milliseconds>(stopElapsed).count()
+              << "; explicit restart next\n";
 
     entropy.set(1);
     REQUIRE(server.start());
