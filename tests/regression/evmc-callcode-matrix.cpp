@@ -1,6 +1,7 @@
 #include "libs/catch2/catch_amalgamated.hpp"
 #include "contract/evmcontractexecutor.h"
 #include "contract/executioncontext.h"
+#include "contract/common.h"
 #include "bytes/cast.h"
 #include "evmone/evmone.h"
 #include <algorithm>
@@ -226,4 +227,30 @@ TEST_CASE("Inherited static CALLCODE allows identity reads but rejects all child
       CHECK(env.context.retrieve(recipient,word(2))==word(writes?42:0));
     }
   }
+}
+
+TEST_CASE("CREATE2 preserves its nonzero salt at the VM message boundary",
+          "[regression][callcode-edge]") {
+  using namespace TCallCodeEdge;
+  struct CaptureVM : evmc_vm {
+    evmc_message seen{};
+    unsigned calls=0;
+    CaptureVM() : evmc_vm{} {
+      execute=[](evmc_vm* raw,const evmc_host_interface*,evmc_host_context*,evmc_revision,
+                 const evmc_message* message,const uint8_t*,size_t) noexcept {
+        auto& self=*static_cast<CaptureVM*>(raw); self.seen=*message; ++self.calls;
+        evmc_result result{}; result.status_code=EVMC_SUCCESS; result.gas_left=message->gas;
+        return result;
+      };
+    }
+  } vm;
+  Fixture env; env.context.createAccount(origin).setBalance(100); env.context.commit();
+  EvmContractExecutor executor(env.context,&vm,IndexingMode::RPC_TRACE);
+  const Bytes initcode{0x00}; const Hash salt=word(0x7b); Gas gas(1'000'000);
+  EncodedSaltCreateMessage message(origin,gas,uint256_t(0),initcode,salt);
+  REQUIRE_NOTHROW(executor.execute(message));
+  REQUIRE(vm.calls==1); CHECK(vm.seen.kind==EVMC_CREATE2);
+  CHECK(Hash(vm.seen.create2_salt)==salt);
+  CHECK(Address(vm.seen.sender)==origin); CHECK(vm.seen.depth==1);
+  CHECK(Address(vm.seen.recipient)==generateContractAddress(origin,salt,initcode));
 }
