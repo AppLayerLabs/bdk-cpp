@@ -198,6 +198,14 @@ class WebsocketRPCConnection : public Log::LogicalLocationProvider {
     std::string getLogicalLocation() const override { return instanceIdStr_; } ///< Log instance
 
     WebsocketRPCConnection(std::string instanceIdStr) : instanceIdStr_(instanceIdStr) {} ///< Constructor
+#if defined(BUILD_TESTS)
+    std::pair<size_t,size_t> asyncResponseCountsForTest() {
+      std::lock_guard lock(rpcAsyncResponseMapMutex_);size_t dummy=0;
+      for(const auto& [id,response]:rpcAsyncResponseMap_) if(id>=FIRST_DUMMY_REQUEST_ID) ++dummy;
+      return {rpcAsyncResponseMap_.size(),dummy};
+    }
+#endif
+
 
     /**
      * Start the persisted rpcSocket_ connection to the cometbft process_.
@@ -651,6 +659,52 @@ uint64_t WebsocketRPCConnection<T>::rpcGetPendingAsyncCount() {
   return rpcAsyncSent_.size();
 }
 
+
+#if defined(BUILD_TESTS)
+json CometTesting::asyncWakeupQueueProbe(unsigned layout,unsigned dummies,unsigned mode) {
+  struct Probe:WebsocketRPCConnection<uint64_t> {
+    Probe():WebsocketRPCConnection("wakeup-test") {}
+    void layout(unsigned n) {
+      std::lock_guard lock(rpcAsyncResponseMapMutex_);
+      rpcAsyncResponseMap_.max_load_factor(n%2?0.25f:2.0f);
+      rpcAsyncResponseMap_.reserve(n%3==0?11:(n%3==1?37:257));
+    }
+    void prepare(uint64_t id) {std::lock_guard lock(rpcAsyncSentMutex_);rpcAsyncSent_[id]=id+100;}
+    void reply(uint64_t id) {rpcSetResponse(id,json{{"result",id}});}
+    size_t sent() {std::lock_guard lock(rpcAsyncSentMutex_);return rpcAsyncSent_.size();}
+  } queue;
+  queue.layout(layout);
+  for(unsigned i=0;i<6;++i) queue.prepare(2+2*i);
+  if(layout%2==0) for(unsigned i=0;i<dummies;++i) queue.rpcInterruptGetNextAsyncResponse();
+  if(mode==0) for(unsigned i=0;i<6;++i) queue.reply(2+2*((i+layout)%6));
+  if(layout%2!=0) for(unsigned i=0;i<dummies;++i) queue.rpcInterruptGetNextAsyncResponse();
+  std::thread producer;
+  if(mode) producer=std::thread([&] {
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    for(unsigned i=0;i<6;++i) {
+      if(mode==2) queue.rpcInterruptGetNextAsyncResponse();
+      queue.reply(2+2*((i+layout)%6));
+    }
+  });
+  json delivered=json::array();bool preserved=true;
+  const unsigned bound=6+dummies+(mode==2?6:0)+4;
+  for(unsigned i=0;i<bound;++i) {
+    json response="unchanged";uint64_t data=999;
+    const auto id=queue.rpcGetNextAsyncResponse(response,data,mode?100:0);
+    if(id) delivered.push_back({{"id",id},{"data",data},{"response",response}});
+    else preserved&=response=="unchanged" && data==999;
+  }
+  if(producer.joinable()) producer.join();
+  const auto counts=queue.asyncResponseCountsForTest();
+  json response="unchanged";uint64_t data=999;
+  const auto start=std::chrono::steady_clock::now();
+  const auto idleId=queue.rpcGetNextAsyncResponse(response,data,100);
+  const auto millis=std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now()-start).count();
+  return {{"delivered",delivered},{"preserved",preserved},{"remaining",counts.first},{"dummies",counts.second},
+    {"pending",queue.sent()},{"idle_id",idleId},{"idle_ms",millis}};
+}
+#endif
+
 template <typename T>
 uint64_t WebsocketRPCConnection<T>::rpcAsyncCall(const std::string& method, const json& params, const T& requestData) {
   if (requestData == T{}) {
@@ -890,6 +944,10 @@ class CometImpl : public ABCIHandler, public Log::LogicalLocationProvider {
     std::string getLogicalLocation() const override { return instanceIdStr_; } ///< Log instance
     CometImpl(CometListener* listener, std::string instanceIdStr, const Options& options, json configToml = nullptr);
     virtual ~CometImpl();
+#if defined(BUILD_TESTS)
+    std::pair<size_t,size_t> asyncResponseCountsForTest() {return rpc_.asyncResponseCountsForTest();}
+#endif
+
     bool getStatus();
     const std::string& getErrorStr();
     CometError getErrorCode();
@@ -3097,6 +3155,10 @@ Comet::Comet(CometListener* listener, std::string instanceIdStr, const Options& 
 Comet::~Comet() {
   impl_->stop();
 }
+
+#if defined(BUILD_TESTS)
+std::pair<size_t,size_t> Comet::asyncResponseCountsForTest() {return impl_->asyncResponseCountsForTest();}
+#endif
 
 bool Comet::getStatus() {
   return impl_->getStatus();

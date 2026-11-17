@@ -9,6 +9,7 @@ See the LICENSE.txt file in the project root for more information.
 #define COMET_H
 
 #include <boost/process.hpp>
+#include <utility>
 
 #include "../utils/options.h"
 #include "../utils/logger.h"
@@ -364,6 +365,11 @@ class Comet : public Log::LogicalLocationProvider {
      * Destructor; ensures all subordinate jobs are stopped.
      */
     virtual ~Comet();
+#if defined(BUILD_TESTS)
+    /// Read-only queue observation for bounded restart regressions.
+    std::pair<size_t,size_t> asyncResponseCountsForTest(); // all entries, dummy entries
+#endif
+
 
     /**
      * Get the global status of the Comet worker.
@@ -528,6 +534,13 @@ class Comet : public Log::LogicalLocationProvider {
      */
     std::string getLogicalLocation() const override { return instanceIdStr_; }
 };
+
+#if defined(BUILD_TESTS)
+namespace CometTesting {
+  /// Exercise the actual private RPC queue with controlled valid request metadata.
+  json asyncWakeupQueueProbe(unsigned layout,unsigned dummies,unsigned mode);
+}
+#endif
 
 ///@{
 /** Options key "cometBFT" has these configuration option json subkeys. */
