@@ -121,11 +121,11 @@ TEST_CASE("Real indexed creation paths fit one measured gross-gas block across s
                 host.execute(msg);
               } else if(route<5) {
                 EncodedCreateMessage msg(origin,gas,uint256_t(0),env.initcode);
-                CHECK(host.execute(msg)==expected);
+                const Address actual=host.execute(msg);CHECK(actual==expected);
               } else {
                 const Hash salt{uint256_t(i)};
                 EncodedSaltCreateMessage msg(origin,gas,uint256_t(0),env.initcode,salt);
-                CHECK(host.execute(msg)==expected);
+                const Address actual=host.execute(msg);CHECK(actual==expected);
               }
               succeeded=true;
             } catch(const std::exception& e){error=e.what();}
@@ -136,7 +136,7 @@ TEST_CASE("Real indexed creation paths fit one measured gross-gas block across s
             CHECK(env.context.getAccount(expected).getBalance()==0);
           } else {
             ++failures;CHECK_FALSE(env.context.accountExists(expected));
-            if(native)CHECK(error.find(collision?"creation destination collides":"insufficient funds")!=std::string::npos);
+            CHECK(error.find(collision?"creation destination collides":"insufficient funds")!=std::string::npos);
           }
           const auto used=perAttempt-uint64_t(gas);CHECK(used==perAttempt);gross+=used;
         }
