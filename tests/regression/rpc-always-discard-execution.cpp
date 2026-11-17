@@ -39,7 +39,7 @@ public:
   }
   std::tuple<uint256_t,uint256_t,uint256_t> forward(const Address& target) {
     number_=17;
-    return callContractFunction(target,getValue(),&DiscardProbe::write,uint256_t(13),false);
+    return callContractFunction(getValue(),target,&DiscardProbe::write,uint256_t(13),false);
   }
   static void registerContract() {
     static std::once_flag once;
