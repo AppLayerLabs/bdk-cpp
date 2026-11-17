@@ -1,5 +1,6 @@
 #include "libs/catch2/catch_amalgamated.hpp"
 #include "bytes/hex.h"
+#include "contract/common.h"
 #include "contract/calltracer.h"
 #include "contract/encodedmessages.h"
 #include "core/blockchain.h"
@@ -46,19 +47,20 @@ json expectedFrame(const std::string& type,const Address& from,const Address& to
 std::pair<trace::Call,json> generated(bool failed) {
   Handler handler;CallTracer<Handler> tracer(handler,IndexingMode::RPC_TRACE);
   const Address owner=addr(0xa1),root=addr(0xb1),first=addr(0xc1),created=addr(0xd1);
+  const Address nestedTarget=addr(0xe1),voidFirst=addr(0xf1),voidSecond=addr(0xf2);
   tracer.handler().create=[&](EncodedCreateMessage& message) {message.gas().use(13);return created;};
   tracer.handler().call=[&](EncodedCallMessage& message)->Bytes {
-    if(Address(message.to())==addr(0xe1)) {message.gas().use(3);return Bytes{0x55};}
+    if(Address(message.to())==nestedTarget) {message.gas().use(3);return Bytes{0x55};}
     if(Address(message.to())==first) {
       Gas nestedGas(50);const Bytes nestedInput{0x66};
-      (void)tracer.onMessage(EncodedCallMessage(first,addr(0xe1),nestedGas,uint256_t(0),nestedInput));
+      (void)tracer.onMessage(EncodedCallMessage(first,nestedTarget,nestedGas,uint256_t(0),nestedInput));
       message.gas().use(7);return Bytes{0x22};
     }
     Gas firstGas(100);const Bytes input{0x11};
     (void)tracer.onMessage(EncodedCallMessage(root,first,firstGas,uint256_t(0),input));
     Gas voidGas1(80),voidGas2(70);
-    tracer.onMessage(VoidMessage(root,addr(0xf1),voidGas1,uint256_t(0)));
-    tracer.onMessage(VoidMessage(root,addr(0xf2),voidGas2,uint256_t(0)));
+    tracer.onMessage(VoidMessage(root,voidFirst,voidGas1,uint256_t(0)));
+    tracer.onMessage(VoidMessage(root,voidSecond,voidGas2,uint256_t(0)));
     Gas createGas(200);const Bytes code{0x00};
     CHECK(tracer.onMessage(EncodedCreateMessage(root,createGas,uint256_t(0),code))==created);
     message.gas().use(29);
