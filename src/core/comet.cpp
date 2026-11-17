@@ -618,9 +618,9 @@ uint64_t WebsocketRPCConnection<T>::rpcGetNextAsyncResponse(json& outResponse, T
     requestId = it->first;
     if (requestId >= FIRST_DUMMY_REQUEST_ID) {
       // Fake async request response detected; this call is just being interrupted.
-      // These entries are otherwise harmless; even if we restart the driver and keep
-      //   the RPC response queue for some reason, it's always fine to have these in
-      //   the response map as they are just discarded over time.
+      // Retire the wakeup under the map lock. Leaving it queued would keep the
+      // wait predicate true after restart and could hide real responses.
+      rpcAsyncResponseMap_.erase(it);
       return 0;
     }
     // Retrieve the response and erase it from the async request map
