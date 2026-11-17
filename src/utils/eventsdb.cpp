@@ -141,6 +141,19 @@ void EventsDB::putEvent(const Event &event) {
 }
 
 std::vector<Event> EventsDB::getEvents(const EventsDB::Filters& filters, const int64_t& limit) const {
+  std::vector<Event> events;
+  visitEvents(filters, limit, [&events](Event&& event) { events.push_back(std::move(event)); });
+  return events;
+}
+
+void EventsDB::visitBlockEvents(const Hash& blockHash, std::optional<int64_t> txIndex,
+                                const std::function<void(Event&&)>& visitor) const {
+  // SQLite interprets -1 as no row cap. The fixed block hash scopes this query.
+  visitEvents({.blockHash = blockHash, .txIndex = txIndex}, -1, visitor);
+}
+
+void EventsDB::visitEvents(const EventsDB::Filters& filters, int64_t limit,
+                           const std::function<void(Event&&)>& visitor) const {
   std::stringstream query; // Print current clock wall with millisecond precision
   query << "SELECT rowid, address, event_index, block_number, block_hash, tx_index,"
            "       tx_hash, data, topic_0, topic_1, topic_2, topic_3"
@@ -231,7 +244,6 @@ std::vector<Event> EventsDB::getEvents(const EventsDB::Filters& filters, const i
 
   statement.bind(count++, limit);
 
-  std::vector<Event> events;
   while (statement.executeStep()) {
     // Column 0 is the SQLite rowid, used only to locate a malformed row.
     const int64_t rowId = statement.getColumn(0).getInt64();
@@ -279,11 +291,9 @@ std::vector<Event> EventsDB::getEvents(const EventsDB::Filters& filters, const i
       std::memcpy(topic.data(), column.getBlob(), topic.size());
     }
 
-    events.emplace_back(Event(eventIndex, txHash, txIndex, blockHash, blockNumber, address, std::move(data), std::move(topics), false));
+    visitor(Event(eventIndex, txHash, txIndex, blockHash, blockNumber, address,
+                  std::move(data), std::move(topics), false));
   }
-
-  Utils::safePrint("Returning events...");
-  return events;
 }
 
 SQLite::Transaction EventsDB::transaction() { return SQLite::Transaction(db_); }

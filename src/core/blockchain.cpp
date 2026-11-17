@@ -19,6 +19,7 @@ using namespace jsonrpc;
 #include "../libs/base64.hpp"
 
 #include "../contract/templates/systemcontract.h"
+#include <array>
 
 //#define NODE_DATABASE_DIRECTORY_SUFFIX "/db/"
 
@@ -38,6 +39,48 @@ using namespace jsonrpc;
 static std::string fixedPriceForRPC() {
   return Hex::fromBytes(Utils::uintToBytes(FeeProfile::price), true).forRPC();
 }
+
+namespace {
+
+using LogsBloom = std::array<uint8_t, 256>;
+
+void addBloomValue(LogsBloom& bloom, const View<Bytes> value) {
+  const auto hash = Utils::sha3(value);
+  for (size_t i = 0; i < 6; i += 2) {
+    const auto bit = ((static_cast<unsigned>(hash[i]) << 8) | hash[i + 1]) & 2047;
+    bloom[bloom.size() - 1 - bit / 8] |= 1U << (bit % 8);
+  }
+}
+
+void addEventToBloom(LogsBloom& bloom, const Event& event) {
+  addBloomValue(bloom, event.getAddress());
+  for (const auto& topic : event.getTopics()) addBloomValue(bloom, topic);
+}
+
+TxAdditionalData accountTransactionGas(const Storage& storage, const TxBlock& tx, uint64_t& cumulativeGas) {
+  const auto data = storage.getTxAdditionalData(tx.hash());
+  if (!data) throw DynamicException("Block transaction gas accounting is missing");
+  if (uint256_t(data->gasUsed) > tx.getGasLimit()) {
+    throw DynamicException("Block transaction gas accounting exceeds its gas limit");
+  }
+  const auto budget = static_cast<uint64_t>(COMETBFT_BLOCK_PARAM_MAX_GAS);
+  if (data->gasUsed > budget - cumulativeGas) {
+    throw DynamicException("Block gas accounting exceeds the block budget");
+  }
+  cumulativeGas += data->gasUsed;
+  return *data;
+}
+
+void checkEventIdentity(const FinalizedBlock& block, const Event& event) {
+  const auto& txs = block.getTxs();
+  const auto index = event.getTxIndex();
+  if (event.getBlockIndex() != block.getNHeight() || index >= txs.size() ||
+      event.getTxHash() != txs[index]->hash()) {
+    throw DynamicException("Event does not identify a transaction in its finalized block");
+  }
+}
+
+} // namespace
 
 // ------------------------------------------------------------------
 // FinalizedBlockCache
@@ -1400,6 +1443,7 @@ json Blockchain::getEIP1559TransactionJson(const TxBlock& transaction, const Has
 json Blockchain::getBlockJson(const FinalizedBlock* block, bool includeTransactions) {
   json ret;
   if (block == nullptr) { ret = json::value_t::null; return ret; }
+  std::shared_lock publicationLock(simulationPublicationMutex_);
   // https://ethereum.github.io/execution-apis/docs/reference/eth_getblockbyhash
   ret["hash"] = block->getHash().hex(true);
   ret["parentHash"] = block->getPrevBlockHash().hex(true);
@@ -1408,7 +1452,6 @@ json Blockchain::getBlockJson(const FinalizedBlock* block, bool includeTransacti
   ret["stateRoot"] = Hash().hex(true); // No State root.
   ret["transactionsRoot"] = block->getTxMerkleRoot().hex(true);
   ret["receiptsRoot"] = Hash().hex(true); // No receiptsRoot.
-  ret["logsBloom"] = Hash().hex(true); // No logsBloom.
   ret["difficulty"] = "0x1";
   ret["number"] = Hex::fromBytes(Utils::uintToBytes(block->getNHeight()),true).forRPC();
   ret["gasLimit"] = Hex::fromBytes(Utils::uintToBytes(static_cast<uint64_t>(COMETBFT_BLOCK_PARAM_MAX_GAS)),true).forRPC();
@@ -1418,22 +1461,19 @@ json Blockchain::getBlockJson(const FinalizedBlock* block, bool includeTransacti
   // hardcoded sentinel and, for an admitted block, can never exceed the same budget
   // used by proposal admission and the EVMC execution context. Missing or impossible
   // accounting must fail the request: skipping or clamping would publish a false sum.
-  const uint64_t blockGasBudget = static_cast<uint64_t>(COMETBFT_BLOCK_PARAM_MAX_GAS);
   uint64_t blockGasUsed = 0;
   for (const auto& tx : block->getTxs()) {
-    const std::optional<TxAdditionalData> txAddData = storage_.getTxAdditionalData(tx->hash());
-    if (!txAddData) {
-      throw DynamicException("Block transaction gas accounting is missing");
-    }
-    if (uint256_t(txAddData->gasUsed) > tx->getGasLimit()) {
-      throw DynamicException("Block transaction gas accounting exceeds its gas limit");
-    }
-    if (txAddData->gasUsed > blockGasBudget - blockGasUsed) {
-      throw DynamicException("Block gas accounting exceeds the block budget");
-    }
-    blockGasUsed += txAddData->gasUsed;
+    accountTransactionGas(storage_, *tx, blockGasUsed);
   }
   ret["gasUsed"] = Hex::fromBytes(Utils::uintToBytes(blockGasUsed), true).forRPC();
+  LogsBloom bloom{};
+  if (storage_.getIndexingMode() != IndexingMode::DISABLED) {
+    storage_.events().visitBlockEvents(block->getHash(), std::nullopt, [&](const Event& event) {
+      checkEventIdentity(*block, event);
+      addEventToBloom(bloom, event);
+    });
+  }
+  ret["logsBloom"] = Hex::fromBytes(bloom, true).get();
   ret["timestamp"] = Hex::fromBytes(Utils::uintToBytes((block->getTimestamp()/1000000)),true).forRPC(); // Block tim
   ret["extraData"] = "0x0000000000000000000000000000000000000000000000000000000000000000";
   ret["mixHash"] = Hash().hex(true); // No mixHash.
@@ -1842,49 +1882,60 @@ json Blockchain::eth_getTransactionReceipt(const json& request) {
   }
 
   const auto [txHash] = parseAllParams<Hash>(req);
-  GetTxResultType txInfo = this->getTx(txHash);
-  const std::shared_ptr<TxBlock>& tx = txInfo.txBlockPtr;
-  const Hash& blockHash = getBlockHash(txInfo.blockHeight);
-  const uint64_t& txIndex = txInfo.blockIndex;
-  const uint64_t& blockHeight = txInfo.blockHeight;
+  if (getUnconfirmedTx(txHash)) return json::value_t::null;
 
-  if (tx != nullptr) {
-    json ret;
+  const auto txInfo = getTx(txHash);
+  if (!txInfo.txBlockPtr || txInfo.blockHeight == 0) return json::value_t::null;
 
-    const TxAdditionalData txAddData = storage_.getTxAdditionalData(tx->hash())
-      .or_else([]() -> std::optional<TxAdditionalData> {
-        throw DynamicException("Unable to fetch existing transaction data");
-      }).value();
+  // Resolve the immutable block before taking the publication lock. This
+  // lookup can call Comet, which also needs to deliver blocks to the writer.
+  const auto block = getBlock(txInfo.blockHeight);
+  if (!block || txInfo.blockIndex >= block->getTxs().size()) return json::value_t::null;
+  const auto& tx = block->getTxs()[txInfo.blockIndex];
+  if (tx->hash() != txHash) return json::value_t::null;
 
-    // https://ethereum.github.io/execution-apis/docs/reference/eth_getTransactionReceipt
-    ret["type"] = "0x2"; // EIP-1559 transaction type
-    ret["transactionHash"] = tx->hash().hex(true);
-    ret["transactionIndex"] = Hex::fromBytes(Utils::uintToBytes(txIndex), true).forRPC();
-    ret["blockHash"] = blockHash.hex(true);
-    ret["blockNumber"] = Hex::fromBytes(Utils::uintToBytes(blockHeight), true).forRPC();
-    ret["from"] = tx->getFrom().hex(true);
-    if (tx->hasTo()) {
-      ret["to"] = tx->getTo().hex(true);
-    } else {
-      ret["to"] = json::value_t::null; // If the transaction created a contract, the "to" field is null.
-    }
-    ret["cumulativeGasUsed"] = Hex::fromBytes(Utils::uintToBytes(txAddData.gasUsed), true).forRPC(); // TODO: Fix this, cumulativeGasUsed is not the same as gasUsed
-    ret["gasUsed"] =  Hex::fromBytes(Utils::uintToBytes(txAddData.gasUsed), true).forRPC();
-    if (txAddData.contractAddress) {
-      ret["contractAddress"] = txAddData.contractAddress.hex(true);
-    } else {
-      ret["contractAddress"] = json::value_t::null; // If the transaction did not create a contract, the "contractAddress" field is null.
-    }
-    ret["logs"] = json::array();
-    ret["logsBloom"] = Hash().hex(true); // TODO: Properly generate logsBloom (add to TxAdditionalData like with cumulativeGasUsed) values defined while processing tx/block
-    ret["status"] = txAddData.succeeded ? "0x1" : "0x0";
-    ret["effectiveGasPrice"] = fixedPriceForRPC();
-    for (const Event& e : storage_.events().getEvents({ .fromBlock = blockHeight, .toBlock = blockHeight, .txIndex = txIndex }, options_.getEventLogCap())) {
-      ret["logs"].push_back(e.serializeForRPC());
-    }
-    return ret;
+  std::shared_lock publicationLock(simulationPublicationMutex_);
+  if (block->getNHeight() > state_.getHeight()) return json::value_t::null;
+
+  const Hash& blockHash = block->getHash();
+  const uint64_t txIndex = txInfo.blockIndex;
+  uint64_t cumulativeGas = 0;
+  for (size_t i = 0; i < txIndex; ++i) {
+    accountTransactionGas(storage_, *block->getTxs()[i], cumulativeGas);
   }
-  return json::value_t::null;
+  const auto txAddData = accountTransactionGas(storage_, *tx, cumulativeGas);
+
+  // https://ethereum.github.io/execution-apis/docs/reference/eth_getTransactionReceipt
+  json ret;
+  ret["type"] = "0x2";
+  ret["transactionHash"] = txHash.hex(true);
+  ret["transactionIndex"] = Hex::fromBytes(Utils::uintToBytes(txIndex), true).forRPC();
+  ret["blockHash"] = blockHash.hex(true);
+  ret["blockNumber"] = Hex::fromBytes(Utils::uintToBytes(block->getNHeight()), true).forRPC();
+  ret["from"] = tx->getFrom().hex(true);
+  if (tx->hasTo()) {
+    ret["to"] = tx->getTo().hex(true);
+  } else {
+    ret["to"] = json::value_t::null;
+  }
+  ret["cumulativeGasUsed"] = Hex::fromBytes(Utils::uintToBytes(cumulativeGas), true).forRPC();
+  ret["gasUsed"] = Hex::fromBytes(Utils::uintToBytes(txAddData.gasUsed), true).forRPC();
+  if (txAddData.contractAddress) {
+    ret["contractAddress"] = txAddData.contractAddress.hex(true);
+  } else {
+    ret["contractAddress"] = json::value_t::null;
+  }
+  ret["logs"] = json::array();
+  LogsBloom bloom{};
+  storage_.events().visitBlockEvents(blockHash, static_cast<int64_t>(txIndex), [&](const Event& event) {
+    checkEventIdentity(*block, event);
+    addEventToBloom(bloom, event);
+    ret["logs"].push_back(event.serializeForRPC());
+  });
+  ret["logsBloom"] = Hex::fromBytes(bloom, true).get();
+  ret["status"] = txAddData.succeeded ? "0x1" : "0x0";
+  ret["effectiveGasPrice"] = fixedPriceForRPC();
+  return ret;
 }
 
 json Blockchain::eth_getUncleByBlockHashAndIndex(const json& request) {

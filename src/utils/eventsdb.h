@@ -5,6 +5,7 @@
 #include "contract/event.h"
 #include "SQLiteCpp/SQLiteCpp.h"
 #include <boost/algorithm/string/case_conv.hpp>
+#include <functional>
 
 class EventsDB {
 public:
@@ -21,11 +22,18 @@ public:
 
   std::vector<Event> getEvents(const Filters& filters, const int64_t& limit) const;
 
+  /// Visit every event from one finalized block in log-index order.
+  void visitBlockEvents(const Hash& blockHash, std::optional<int64_t> txIndex,
+                        const std::function<void(Event&&)>& visitor) const;
+
   void putEvent(const Event& event);
 
   SQLite::Transaction transaction();
 
 private:
+  void visitEvents(const Filters& filters, int64_t limit,
+                   const std::function<void(Event&&)>& visitor) const;
+
   SQLite::Database db_;
 };
 
