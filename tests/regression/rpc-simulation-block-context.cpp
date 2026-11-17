@@ -387,6 +387,12 @@ TEST_CASE("Live two-node context simulation survives follower snapshot restart w
   auto peerOptions=[&](const std::string& root,int peer) {
     json local;
     local["config.toml"]["p2p"]["laddr"]="tcp://127.0.0.1:"+std::to_string(ports[peer].p2p);
+    // The SDK default uses localhost, which can resolve to ::1 although this
+    // fixture intentionally binds IPv4. Keep the maintained peers on one family.
+    local["config.toml"]["p2p"]["persistent_peers"]=cometTestKeys[1-peer].node_id+
+      "@127.0.0.1:"+std::to_string(ports[1-peer].p2p);
+    local["config.toml"]["p2p"]["pex"]=false;
+    local["config.toml"]["p2p"]["seeds"]="";
     local["config.toml"]["rpc"]["laddr"]="tcp://127.0.0.1:"+std::to_string(ports[peer].rpc);
     // Keep this bounded context probe below the unrelated epoch/snapshot work
     // exercised by an unpaced empty-block chain. Snapshot the follower explicitly.
