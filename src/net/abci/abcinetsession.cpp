@@ -49,6 +49,11 @@ void ABCINetSession::close() {
   );
 }
 
+void ABCINetSession::failAndClose(const std::string& reason) {
+  server_->failed(reason);
+  do_close(true);
+}
+
 void ABCINetSession::do_close(bool force) {
   if (closed_) {
     return;
@@ -68,6 +73,7 @@ void ABCINetSession::do_close(bool force) {
     return;
   }
 
+  closing_ = true;
   closed_ = true;
 
   boost::system::error_code ec;
@@ -88,6 +94,9 @@ void ABCINetSession::do_close(bool force) {
   }
 
   LOGXTRACE("Closed socket");
+  // Every caller runs with an operation-owned shared_ptr on strand_. Do not
+  // clear buffers here: cancellation callbacks may still refer to them.
+  server_->sessionClosed(this);
 }
 
 void ABCINetSession::start_read_varint() {
@@ -122,7 +131,7 @@ void ABCINetSession::handle_read_varint_byte(boost::system::error_code ec, std::
     return;
   }
   if (ec) {
-    server_->failed("Error reading varint byte: " + ec.message());
+    failAndClose("Error reading varint byte: " + ec.message());
     return;
   }
 
@@ -132,7 +141,7 @@ void ABCINetSession::handle_read_varint_byte(boost::system::error_code ec, std::
   } else {
     varint_shift_ += 7;
     if (varint_shift_ >= 64) {
-      server_->failed("Varint too long");
+      failAndClose("Varint too long");
       return;
     }
     start_read_varint_byte();
@@ -144,13 +153,13 @@ void ABCINetSession::handle_read_message_length(bool success, uint64_t msg_len) 
     return;
   }
   if (!success) {
-    server_->failed("Error reading message length (failed)");
+    failAndClose("Error reading message length (failed)");
     return;
   } else if (msg_len == 0) {
-    server_->failed("Error reading message length (len==0)");
+    failAndClose("Error reading message length (len==0)");
     return;
   } else if (msg_len > COMET_ABCI_MAX_MESSAGE_SIZE) {
-    server_->failed("Error reading message length (too large; len==" + std::to_string(msg_len) + ")");
+    failAndClose("Error reading message length (too large; len==" + std::to_string(msg_len) + ")");
     return;
   }
 
@@ -175,10 +184,17 @@ void ABCINetSession::handle_read_message(boost::system::error_code ec, std::size
     return;
   }
   if (ec) {
-    server_->failed("Error reading message data: " + ec.message());
+    failAndClose("Error reading message data: " + ec.message());
     return;
   }
-  process_request();
+  try {
+    process_request();
+  } catch (...) {
+    // The worker boundary retains the existing exception/failure policy.
+    // Retire this session first, so unwinding cannot strand its ownership.
+    do_close(true);
+    throw;
+  }
 }
 
 void ABCINetSession::do_write_message() {
@@ -213,7 +229,7 @@ void ABCINetSession::handle_write_varint(boost::system::error_code ec, std::size
   if (ec) {
     responseInFlight_ = false;
     if (closing_) do_close();
-    else server_->failed("Error writing varint: " + ec.message());
+    else failAndClose("Error writing varint: " + ec.message());
     return;
   }
 
@@ -231,7 +247,7 @@ void ABCINetSession::handle_write_message(boost::system::error_code ec, std::siz
   responseInFlight_ = false;
   if (ec) {
     if (closing_) do_close();
-    else server_->failed("Error writing response: " + ec.message());
+    else failAndClose("Error writing response: " + ec.message());
     return;
   }
 
@@ -252,7 +268,7 @@ void ABCINetSession::process_request() {
   }
   tendermint::abci::Request request;
   if (!request.ParseFromArray(databuf_.data(), databuf_message_size_)) {
-    server_->failed("Failed to parse request");
+    failAndClose("Failed to parse request");
     return;
   }
 
@@ -394,6 +410,9 @@ void ABCINetSession::process_request() {
     {
       LOGXTRACE("Unknown Request Type (ERROR)");
       server_->failed("Received an unknown request type");
+      // Deliver the existing exception response, then retire instead of
+      // starting another request on this terminal connection.
+      closing_ = true;
       auto *exception_resp = response.mutable_exception();
       exception_resp->set_error("Unknown request type");
       break;
@@ -406,7 +425,7 @@ void ABCINetSession::process_request() {
   }
 
   if (!response.SerializeToArray(databuf_.data(), response_size)) {
-    server_->failed("Failed to serialize response");
+    failAndClose("Failed to serialize response");
     return;
   }
 

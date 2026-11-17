@@ -37,6 +37,7 @@ class ABCINetSession : public std::enable_shared_from_this<ABCINetSession> {
     uint64_t varint_value_; ///< Read buffer for reconstructing the whole varint_value_.
     int varint_shift_; ///< Bit shift counter that is increased for each varint_byte_ received while assembling the varint_value_.
 
+    void failAndClose(const std::string& reason); ///< Preserve the server failure latch and retire this terminal session.
     void do_close(bool force = false); ///< Closes this session once any in-flight response drains (net handler in strand_).
     void start_read_varint(); ///< Starts reading a new incoming varint (net handler in strand_).
     void start_read_varint_byte(); ///< Starts reading the next byte in the current varint being read (net handler in strand_).

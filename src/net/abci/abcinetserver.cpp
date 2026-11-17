@@ -3,6 +3,7 @@
 #include "abcinetsession.h"
 
 #include "../../utils/logger.h"
+#include <algorithm>
 
 // Since the ABCI opens 4 stream connections, run 4 threads just so no request can ever block other requests in other connections.
 // REVIEW: Do we actually need 4 threads, or can we get away with processing just one (or two) ABCI requests at a time?
@@ -105,6 +106,13 @@ bool ABCINetServer::start() {
 void ABCINetServer::sessionDestroyed() {
   ++sessionDestroyed_;
   LOGXTRACE("ABCINetServer::sessionDestroyed() #" + std::to_string(sessionDestroyed_));
+}
+
+void ABCINetServer::sessionClosed(const ABCINetSession* session) {
+  std::scoped_lock lock(sessionsMutex_);
+  // stop() may already have moved these owners into its local drain list.
+  // Erase only this exact session; callbacks on other strands remain live.
+  std::erase_if(sessions_, [session](const auto& owned) { return owned.get() == session; });
 }
 
 void ABCINetServer::stop() {

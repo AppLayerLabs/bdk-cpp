@@ -29,7 +29,7 @@ class ABCINetServer : public std::enable_shared_from_this<ABCINetServer> {
 
     std::mutex sessionsMutex_; ///< Serialize access to sessions_ (also protects acceptor_ so we don't need an acceptor strand).
     std::mutex stopMutex_; ///< Every stop caller waits for the completed I/O drain.
-    std::vector<std::shared_ptr<ABCINetSession>> sessions_; ///< So we can explicitly close all sockets on stop().
+    std::vector<std::shared_ptr<ABCINetSession>> sessions_; ///< Live sessions; terminal sessions retire themselves; stop() takes the remaining owners.
 
     std::atomic<bool> started_{false}; ///< If net engine was ever started.
     std::atomic<bool> stopped_{false}; ///< If net engine was ever stopped (cannot be restarted).
@@ -71,6 +71,10 @@ class ABCINetServer : public std::enable_shared_from_this<ABCINetServer> {
      * Notifies of one ABCINetSession being destroyed.
      */
     void sessionDestroyed();
+
+    /** Relinquish server ownership after terminal socket close. In-flight
+     * callbacks retain their own shared_ptr until they finish. */
+    void sessionClosed(const ABCINetSession* session);
 
     /**
      * Check if the net server is running (started, not stopped, and not failed).
