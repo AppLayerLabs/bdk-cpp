@@ -149,6 +149,7 @@ class WebsocketRPCConnection : public Log::LogicalLocationProvider {
     std::function<void(uint64_t)> syncPublishedForTest_;
     std::function<void(uint64_t,bool)> syncObservedForTest_;
     std::function<void()> beforePostForTest_,beforeWriteForTest_;
+    std::function<void()> beforeRearmForTest_,beforeResetJoinForTest_;
 #endif
 
 
@@ -416,6 +417,9 @@ void WebsocketRPCConnection<T>::rpcHandleAsyncRead(boost::system::error_code ec,
     // A message format failure (which is unlikely) would not necessarily mean a failure of the connection itself
   }
   // Post the next read handler
+#if defined(BUILD_TESTS)
+  if(beforeRearmForTest_) beforeRearmForTest_();
+#endif
   std::scoped_lock stateLock(rpcStateMutex_);
   rpcAsyncRead();
 }
@@ -527,6 +531,9 @@ void WebsocketRPCConnection<T>::rpcDoReset() {
   }
   rpcIoc_.stop();
   if (rpcThread_.joinable()) {
+#if defined(BUILD_TESTS)
+    if(beforeResetJoinForTest_) beforeResetJoinForTest_();
+#endif
     rpcThread_.join();
   }
   rpcIoc_.restart();
@@ -893,6 +900,55 @@ bool WebsocketRPCConnection<T>::rpcSyncCall(const std::string& method, const jso
 
 #if defined(BUILD_TESTS)
 namespace CometTesting {
+json resetRearmPeerProbe(int port,bool asynchronous) {
+  struct Probe:WebsocketRPCConnection<uint64_t> {
+    std::mutex mutex;std::condition_variable cv;
+    bool paused=false,release=false,joining=false,published=false,armed=true;
+    Probe():WebsocketRPCConnection("reset-rearm-test") {
+      beforeRearmForTest_=[this] {
+        std::unique_lock lock(mutex);if(!armed) return;armed=false;paused=true;cv.notify_all();
+        cv.wait(lock,[&] {return release;});
+      };
+      beforeResetJoinForTest_=[this] {std::lock_guard lock(mutex);joining=true;cv.notify_all();};
+      syncPublishedForTest_=[this](uint64_t id) {if(id==3) {std::lock_guard lock(mutex);published=true;cv.notify_all();}};
+    }
+    bool wait(bool Probe::*flag) {std::unique_lock lock(mutex);return cv.wait_for(lock,std::chrono::seconds(3),[&] {return this->*flag;});}
+    void unblock() {std::lock_guard lock(mutex);release=true;cv.notify_all();}
+    size_t pending() {std::lock_guard lock(rpcSyncResponseMapMutex_);return rpcSyncResponseMap_.size();}
+  } peer;
+  json out={{"connected",peer.rpcStartConnection(port)}};
+  if(!out["connected"].get<bool>()) return out;
+  std::future<std::pair<bool,json>> first;
+  uint64_t firstId=1;
+  if(asynchronous) firstId=peer.rpcAsyncCall("health",json::object(),55);
+  else first=std::async(std::launch::async,[&] {json result;const bool ok=peer.rpcSyncCall("health",json::object(),result);return std::pair{ok,result};});
+  out["read_paused"]=peer.wait(&Probe::paused);
+  if(!out["read_paused"].get<bool>()) {peer.unblock();peer.rpcStopConnection();return out;}
+  if(asynchronous) {
+    json response;uint64_t metadata=0;
+    out["first_id"]=peer.rpcGetNextAsyncResponse(response,metadata,1000);out["first_metadata"]=metadata;
+    out["first_success"]=response.contains("result");out["first_response"]=response;
+  } else {
+    const auto value=first.get();out["first_success"]=value.first;out["first_response"]=value.second;out["first_id"]=firstId;
+  }
+  auto pending=std::async(std::launch::async,[&] {json result;const bool ok=peer.rpcSyncCall("pending",json::object(),result);return std::pair{ok,result};});
+  out["pending_published"]=peer.wait(&Probe::published);
+  auto stopping=std::async(std::launch::async,[&] {peer.rpcStopConnection();});
+  out["join_entered"]=peer.wait(&Probe::joining);
+  auto restarting=std::async(std::launch::async,[&] {return peer.rpcStartConnection(port);});
+  out["restart_waited"]=restarting.wait_for(std::chrono::milliseconds(50))==std::future_status::timeout;
+  const auto start=std::chrono::steady_clock::now();peer.unblock();
+  if(stopping.wait_for(std::chrono::seconds(2))!=std::future_status::ready) {
+    std::cerr<<"reset_rearm_deadlock read_paused="<<out["read_paused"]<<" join_entered="<<out["join_entered"]
+      <<" pending_published="<<out["pending_published"]<<std::endl;std::_Exit(79);
+  }
+  stopping.get();out["stop_after_release_ms"]=std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now()-start).count();
+  out["reconnected"]=restarting.get();const auto cancelled=pending.get();
+  out["cancelled_success"]=cancelled.first;out["cancelled_response"]=cancelled.second;out["pending_after_reset"]=peer.pending();
+  json response;out["reconnect_success"]=peer.rpcSyncCall("header",json::object(),response);out["reconnect_response"]=response;
+  out["pending"]=peer.pending();peer.rpcStopConnection();out["pending_after_stop"]=peer.pending();
+  return out;
+}
 json syncRPCPeerProbe(int port,unsigned mode) {
   struct Probe:WebsocketRPCConnection<uint64_t> {
     std::mutex observedMutex;std::condition_variable observedCv;

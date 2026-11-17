@@ -44,6 +44,7 @@
 
 namespace CometTesting {
   json syncRPCPeerProbe(int port,unsigned mode);
+  json resetRearmPeerProbe(int port,bool asynchronous);
   void beginSyncTraceForTest();
   json endSyncTraceForTest();
 }
@@ -167,7 +168,22 @@ public:
   }
 };
 int localPeer(unsigned mode) {
-  Peer server(mode);const auto result=CometTesting::syncRPCPeerProbe(server.port(),mode);
+  Peer server(mode);
+  if(mode>=11) {
+    const auto result=CometTesting::resetRearmPeerProbe(server.port(),mode==12);
+    std::cerr<<"reset_rearm_mode="<<mode<<" result="<<result.dump()<<" requests="<<server.requests().dump()<<'\n';
+    for(const char* field:{"connected","read_paused","pending_published","join_entered","restart_waited","reconnected","first_success","reconnect_success"})
+      if(!result.value(field,false)) return 60;
+    const auto firstId=mode==12?2:1;
+    if(result.at("first_id")!=firstId || result.at("first_response").at("result").at("token")!=9000+firstId ||
+      (mode==12 && result.at("first_metadata")!=55)) return 61;
+    if(result.at("cancelled_success")!=false || !result.at("cancelled_response").contains("error") ||
+      result.at("reconnect_response").at("id")!=5 || result.at("reconnect_response").at("result").at("token")!=9005 ||
+      result.at("stop_after_release_ms").get<int64_t>()>2000 || result.at("pending_after_reset")!=0 ||
+      result.at("pending")!=0 || result.at("pending_after_stop")!=0) return 62;
+    return 0;
+  }
+  const auto result=CometTesting::syncRPCPeerProbe(server.port(),mode);
   const auto requests=server.requests();
   std::cerr<<"peer_mode="<<mode<<" result="<<result.dump()<<" requests="<<requests.dump()<<'\n';
   if(!result.at("connected").get<bool>() || result.at("pending")!=0 || result.at("pending_after_stop")!=0) return 30;
@@ -320,3 +336,6 @@ TEST_CASE("Comet sync peer child executes with sanitizer shutdown", "[.comet-syn
   const int result=TCometSync::scenario(path,std::stoi(which));
   std::cerr<<"scenario="<<which<<" result="<<result<<'\n';REQUIRE(result==0);
 }
+
+TEST_CASE("Successful sync read rearm overlaps reset and serialized reconnect", "[regression][rpc-reset-rearm]") {TCometSync::bounded(11);}
+TEST_CASE("Successful async read rearm overlaps reset and serialized reconnect", "[regression][rpc-reset-rearm]") {TCometSync::bounded(12);}
