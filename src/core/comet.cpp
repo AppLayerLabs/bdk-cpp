@@ -17,6 +17,10 @@ See the LICENSE.txt file in the project root for more information.
 
 #include "../net/abci/abciserver.h"
 #include "../net/abci/abcihandler.h"
+#if defined(BUILD_TESTS)
+#include "../net/abci/abcinetserver.h"
+#include "../net/abci/abcinetsession.h"
+#endif
 
 #include <boost/asio.hpp>
 #include <boost/beast.hpp>
@@ -3459,6 +3463,55 @@ Comet::~Comet() {
 }
 
 #if defined(BUILD_TESTS)
+namespace CometTesting {
+namespace AbciPeerProbe {
+template<class Tag, typename Tag::Member Pointer> struct Inspect {
+  friend typename Tag::Member inspect(Tag) {return Pointer;}
+};
+struct Impl {using Member=std::unique_ptr<CometImpl> Comet::*;friend Member inspect(Impl);};
+struct App {using Member=std::unique_ptr<ABCIServer> CometImpl::*;friend Member inspect(App);};
+struct Net {using Member=std::shared_ptr<ABCINetServer> ABCIServer::*;friend Member inspect(Net);};
+struct Sessions {using Member=std::vector<std::shared_ptr<ABCINetSession>> ABCINetServer::*;friend Member inspect(Sessions);};
+struct Mutex {using Member=std::mutex ABCINetServer::*;friend Member inspect(Mutex);};
+struct Socket {using Member=boost::asio::local::stream_protocol::socket ABCINetSession::*;friend Member inspect(Socket);};
+struct Strand {using Member=boost::asio::strand<boost::asio::any_io_executor> ABCINetSession::*;friend Member inspect(Strand);};
+template struct Inspect<Impl,&Comet::impl_>;
+template struct Inspect<App,&CometImpl::abciServer_>;
+template struct Inspect<Net,&ABCIServer::abciNetServer_>;
+template struct Inspect<Sessions,&ABCINetServer::sessions_>;
+template struct Inspect<Mutex,&ABCINetServer::sessionsMutex_>;
+template struct Inspect<Socket,&ABCINetSession::socket_>;
+template struct Inspect<Strand,&ABCINetSession::strand_>;
+}
+// Caller holds the actual worker at its RUNNING pause point, keeping its
+// ABCIServer owner stable. Socket inspection/cut runs on each session strand.
+json activeAbciPeersForTest(Comet& comet,int cutPid) {
+  using namespace AbciPeerProbe;
+  auto& impl=comet.*inspect(Impl{});
+  auto& app=(*impl).*inspect(App{});
+  auto net=(*app).*inspect(Net{});
+  std::vector<std::shared_ptr<ABCINetSession>> sessions;
+  {std::lock_guard lock((*net).*inspect(Mutex{}));sessions=(*net).*inspect(Sessions{});}
+  json out={{"running_before",net->running()},{"peers",json::array()},{"cut",false}};
+  for(auto session:sessions) {
+    auto answer=std::make_shared<std::promise<json>>();auto result=answer->get_future();
+    boost::asio::post((*session).*inspect(Strand{}),[session,answer,cutPid] {
+      auto& socket=(*session).*inspect(Socket{});ucred credentials{};socklen_t size=sizeof(credentials);
+      json value={{"cut",false}};
+      if(::getsockopt(socket.native_handle(),SOL_SOCKET,SO_PEERCRED,&credentials,&size)) value["error"]=errno;
+      else {
+        value["pid"]=credentials.pid;value["uid"]=credentials.uid;value["fd"]=socket.native_handle();
+        if(credentials.pid==cutPid) value["cut"]=(::shutdown(socket.native_handle(),SHUT_RDWR)==0);
+      }
+      answer->set_value(std::move(value));
+    });
+    if(result.wait_for(std::chrono::seconds(2))!=std::future_status::ready) throw DynamicException("ABCI peer probe timed out");
+    auto value=result.get();out["peers"].push_back(value);
+    if(value.value("cut",false)) {out["cut"]=true;break;}
+  }
+  out["running_after"]=net->running();return out;
+}
+}
 std::pair<size_t,size_t> Comet::asyncResponseCountsForTest() {return impl_->asyncResponseCountsForTest();}
 void Comet::setNodeIdProbeForTest(std::function<void(unsigned,bool)> probe) {impl_->setNodeIdProbeForTest(std::move(probe));}
 #endif
