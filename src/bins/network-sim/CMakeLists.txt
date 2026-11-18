@@ -5,7 +5,6 @@ if (BUILD_NETWORK_SIM)
     ${CMAKE_SOURCE_DIR}/src/bins/network-sim/src/networksimulator.h
     ${CMAKE_SOURCE_DIR}/src/bins/network-sim/src/simulatorworker.h
     ${CMAKE_SOURCE_DIR}/src/bins/network-sim/src/common.cpp
-    ${CMAKE_SOURCE_DIR}/src/bins/network-sim/src/httpclient.cpp
     ${CMAKE_SOURCE_DIR}/src/bins/network-sim/src/networksimulator.cpp
     ${CMAKE_SOURCE_DIR}/src/bins/network-sim/src/simulatorworker.cpp
   )

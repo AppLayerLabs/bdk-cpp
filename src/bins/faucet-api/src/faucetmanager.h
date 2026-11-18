@@ -12,7 +12,6 @@ See the LICENSE.txt file in the project root for more information.
 #include "net/http/httpclient.h"
 #include "utils/utils.h"
 #include "utils/tx.h"
-#include "net/http/httpclient.h"
 #include <boost/algorithm/string.hpp>
 #include "libs/BS_thread_pool_light.hpp"
 #include <shared_mutex>
@@ -61,11 +60,10 @@ namespace Faucet {
        * @param httpEndpoint The endpoint to operate on.
        */
       FaucetWorker(Manager& manager, const std::pair<net::ip::address_v4, uint16_t>& httpEndpoint)
-        : manager_(manager), client_(httpEndpoint.first.to_string(), std::to_string(httpEndpoint.second))
-      { this->client_.connect(); }
+        : manager_(manager), client_(httpEndpoint.first.to_string(), std::to_string(httpEndpoint.second)) {}
 
       /// Destructor.
-      ~FaucetWorker() { this->client_.close(); this->stop(); }
+      ~FaucetWorker() noexcept;
 
       FaucetWorker(const FaucetWorker& other) = delete; ///< Copy constructor (deleted, Rule of Zero).
       FaucetWorker& operator=(const FaucetWorker& other) = delete; ///< Copy assignment operator (deleted, Rule of Zero).
@@ -79,8 +77,6 @@ namespace Faucet {
   /// Faucet manager class.
   class Manager {
     private:
-      FaucetWorker faucetWorker_; ///< Worker object.
-      BS::thread_pool_light threadPool_;  ///< Thread pool.
       std::vector<WorkerAccount> faucetWorkers_;  ///< List of worker objects.
       const uint64_t chainId_;  ///<  CHain ID that the faucet is operating on.
       HTTPServer server_; ///< HTTP server object.
@@ -92,6 +88,9 @@ namespace Faucet {
       uint64_t lastIndex_ = 0;  ///< Last index.
       std::shared_mutex accountsMutex_; ///< Mutex for managing read/write access to the accounts list.
       std::unordered_set<Address, SafeHash> accounts_;  ///< List of accounts.
+      // Join both workers before destroying the queue and account state they use.
+      BS::thread_pool_light threadPool_;
+      FaucetWorker faucetWorker_;
 
     public:
 
@@ -109,9 +108,9 @@ namespace Faucet {
         const uint16_t& port
       ) : faucetWorkers_(faucetWorkers),
           chainId_(chainId),
+          server_(port, *this),
           httpEndpoint_(httpEndpoint),
           port_(port),
-          server_(port, *this),
           threadPool_(8),
           faucetWorker_(*this, httpEndpoint) {}
 

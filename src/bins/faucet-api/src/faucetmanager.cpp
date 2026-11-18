@@ -11,11 +11,19 @@ std::string makeRequestMethod(const std::string& method, const T& params) {
 
 
 namespace Faucet {
+  FaucetWorker::~FaucetWorker() noexcept {
+    if (!this->runFuture_.valid()) return;
+    this->stop_ = true;
+    this->client_.interrupt();
+    this->runFuture_.wait();
+  }
+
   bool FaucetWorker::run() {
     bool log = true;
     while(!this->stop_) {
       try {
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        if (this->stop_) break;
         std::unique_ptr<std::vector<Address>> dripQueue;
         {
           std::unique_lock lock(this->manager_.dripMutex_);
@@ -93,10 +101,10 @@ namespace Faucet {
   }
 
   void FaucetWorker::start() {
-    this->stop_ = false;
     if (this->runFuture_.valid()) {
       throw std::runtime_error("FaucetWorker already running");
     }
+    this->stop_ = false;
     this->runFuture_ = std::async(std::launch::async, &FaucetWorker::run, this);
   }
 
@@ -120,7 +128,6 @@ namespace Faucet {
 
     for (auto& worker : this->faucetWorkers_) {
       HTTPSyncClient client(this->httpEndpoint_.first.to_string(), std::to_string(this->httpEndpoint_.second));
-      client.connect();
       auto response = client.makeHTTPRequest(makeRequestMethod("eth_getTransactionCount", json::array({worker.address.hex(true).get(), "latest"})));
       auto json = json::parse(response);
       if (json.contains("error")) {

@@ -34,6 +34,13 @@ void HTTPSyncClient::connect() {
   if (ec) throw DynamicException("Error while connecting the HTTP Client: " + ec.message());
 }
 
+void HTTPSyncClient::interrupt() noexcept {
+  // Synchronous shutdown can run alongside socket I/O. The owner closes the
+  // descriptor after its worker has stopped using the stream.
+  boost::system::error_code ec;
+  stream.socket().shutdown(tcp::socket::shutdown_both, ec);
+}
+
 void HTTPSyncClient::close() {
   boost::system::error_code ec;
   // Report a repeated close deterministically instead of silently succeeding:

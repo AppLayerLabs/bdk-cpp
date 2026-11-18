@@ -45,6 +45,9 @@ class HTTPSyncClient {
 
     void connect(); ///< Start the connection.
 
+    /// Unblock synchronous I/O while keeping the socket owned by this client.
+    void interrupt() noexcept;
+
     /// Close the connection and release its descriptor. Still throws on a
     /// shutdown/close error (including a repeated close) so explicit callers
     /// keep their error-reporting contract; the destructor never propagates it.
