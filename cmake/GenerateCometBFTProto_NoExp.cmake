@@ -64,8 +64,39 @@ list(APPEND PROTO_SOURCES "${PROTO_ROOT_DIR}/tendermint/types/validator.pb.cc")
 list(APPEND PROTO_SOURCES "${PROTO_ROOT_DIR}/tendermint/version/types.pb.cc")
 list(APPEND PROTO_SOURCES "${PROTO_ROOT_DIR}/gogoproto/gogo.pb.cc")
 
-# Each command tracks imports through a depfile written by the same protoc
-# invocation that generates the C++ pair.
+# Protoc writes one prerequisite per continuation line without escaping spaces.
+# Read those paths as a list here so CMake can quote them for each generator.
+function(proto_input_dependencies schema output)
+  set(descriptor ".bdk-proto-dependency-scan.pb")
+  set(manifest ".bdk-proto-dependency-scan.d")
+  execute_process(
+    COMMAND "${PROTOC_CMD}" "--proto_path=${PROTO_ROOT_DIR}"
+            "--descriptor_set_out=${descriptor}" "--dependency_out=${manifest}" "${schema}"
+    WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
+    RESULT_VARIABLE result
+  )
+  if(NOT result STREQUAL "0")
+    message(FATAL_ERROR "Cannot determine protobuf dependencies for ${schema}: ${result}")
+  endif()
+
+  file(READ "${CMAKE_CURRENT_BINARY_DIR}/${manifest}" contents)
+  set(prefix "${descriptor}: ")
+  string(FIND "${contents}" "${prefix}" prefix_position)
+  if(NOT prefix_position EQUAL 0)
+    message(FATAL_ERROR "Unexpected protobuf dependency manifest for ${schema}")
+  endif()
+  string(LENGTH "${prefix}" prefix_length)
+  string(SUBSTRING "${contents}" "${prefix_length}" -1 inputs)
+  string(REPLACE "\\\n " ";" inputs "${inputs}")
+  foreach(input IN LISTS inputs)
+    if(NOT IS_ABSOLUTE "${input}" OR NOT EXISTS "${input}")
+      message(FATAL_ERROR "Invalid protobuf dependency for ${schema}: ${input}")
+    endif()
+  endforeach()
+  set("${output}" "${inputs}" PARENT_SCOPE)
+endfunction()
+
+set(proto_configure_inputs)
 foreach(source IN LISTS PROTO_SOURCES)
   string(REGEX REPLACE "[.]pb[.]cc$" "" schema_base "${source}")
   set(schema "${schema_base}.proto")
@@ -73,9 +104,8 @@ foreach(source IN LISTS PROTO_SOURCES)
   list(APPEND PROTO_HEADERS "${header}")
 
   file(RELATIVE_PATH schema_path "${PROTO_ROOT_DIR}" "${schema}")
-  set(depfile "${CMAKE_CURRENT_BINARY_DIR}/proto-deps/${schema_path}.d")
-  get_filename_component(depfile_dir "${depfile}" DIRECTORY)
-  file(MAKE_DIRECTORY "${depfile_dir}")
+  proto_input_dependencies("${schema}" input_dependencies)
+  list(APPEND proto_configure_inputs ${input_dependencies})
 
   unset(postprocess_command)
   unset(postprocess_inputs)
@@ -87,13 +117,14 @@ foreach(source IN LISTS PROTO_SOURCES)
   add_custom_command(
     OUTPUT "${source}" "${header}"
     COMMAND "${PROTOC_CMD}" "--cpp_out=lite:${PROTO_ROOT_DIR}"
-            "--proto_path=${PROTO_ROOT_DIR}" "--dependency_out=${depfile}" "${schema}"
+            "--proto_path=${PROTO_ROOT_DIR}" "${schema}"
     ${postprocess_command}
-    DEPENDS "${schema}" "${PROTOC_CMD}" ${postprocess_inputs}
-    DEPFILE "${depfile}"
+    DEPENDS "${schema}" "${PROTOC_CMD}" ${input_dependencies} ${postprocess_inputs}
     VERBATIM
   )
 endforeach()
+list(REMOVE_DUPLICATES proto_configure_inputs)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${proto_configure_inputs} "${PROTOC_CMD}")
 
 add_library(gen-proto STATIC ${PROTO_SOURCES} ${PROTO_HEADERS})
 
