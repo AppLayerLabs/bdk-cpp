@@ -26,12 +26,27 @@ namespace {
 template<class Profile, class = void>
 struct Inventory {
   using Creation = ContractTypes;
+  using Historical = ContractTypes;
 };
 
 template<class Profile>
 struct Inventory<Profile, std::void_t<typename Profile::Creation>> {
   using Creation = typename Profile::Creation;
+  using Historical = typename Profile::Historical;
 };
+
+struct HistoricalLoader {
+  using Member = bool (ContractManager::*)(const DBEntry&, const Address&, const DB&);
+  friend Member getLoader(HistoricalLoader);
+};
+
+template<HistoricalLoader::Member Load>
+struct TestLoaderAccess {
+  friend HistoricalLoader::Member getLoader(HistoricalLoader) { return Load; }
+};
+
+using ReleaseHistory = Inventory<NativeRegistry::ReleaseV1>::Historical;
+template struct TestLoaderAccess<&ContractManager::loadFromDB<ReleaseHistory, DBEntry>>;
 
 const std::set<std::string> releaseNames{
   "createNewERC20Contract", "createNewERC20WrapperContract", "createNewNativeWrapperContract",
@@ -149,12 +164,10 @@ TEST_CASE("The release registry rejects demo creation while admitting a normal n
   context.createAccount(sender).setBalance(1);
   context.addContract(manager, std::make_unique<ContractManager>(contracts, callbacks, options));
   context.commit();
-  ContractHost host(vm.get(), chain.testStorage(), Hash{}, context);
   const auto execute = [&](const Bytes& data) {
+    ContractHost host(vm.get(), chain.testStorage(), Hash{}, context);
     Gas gas(200'000);
-    const auto result = host.execute(EncodedCallMessage(sender, manager, gas, uint256_t(0), data));
-    context.commit();
-    return result;
+    return host.execute(EncodedCallMessage(sender, manager, gas, uint256_t(0), data));
   };
 
   const auto demo = input("createNewSimpleContractContract(string,uint256,(string,uint256))",
@@ -170,4 +183,29 @@ TEST_CASE("The release registry rejects demo creation while admitting a normal n
   REQUIRE(created != nullptr);
   CHECK(created->name() == "Test token");
   CHECK(created->balanceOf(sender) == 12);
+}
+
+TEST_CASE("The release history factory restores a legacy demo contract",
+          "[regression][production-native-registry]") {
+  const Address creator(Hex::toBytes("0x000000000000000000000000000000000000a901"));
+  const Address address(Hex::toBytes("0x000000000000000000000000000000000000a902"));
+  const auto state = std::make_tuple(std::string("historical"), uint256_t(9));
+  const auto path = SDKTestSuite::createTestDumpPath("nativeReleaseHistory");
+  const auto options = SDKTestSuite::getOptionsForTest(path);
+  const SimpleContract original("Demo", uint256_t(17), state, address, creator, options.getChainID());
+  DB db(path + "/fixture");
+  db.putBatch(original.dump());
+
+  ExecutionContext::Contracts contracts;
+  CreateContractFuncsType callbacks;
+  ContractManager manager(contracts, callbacks, options);
+  const DBEntry entry(address.asBytes(), StrConv::stringToBytes("SimpleContract"));
+  REQUIRE((manager.*getLoader(HistoricalLoader{}))(entry, address, db));
+  REQUIRE(contracts.contains(address));
+  const auto* restored = dynamic_cast<const SimpleContract*>(contracts.at(address).get());
+  REQUIRE(restored != nullptr);
+  CHECK(restored->getContractCreator() == creator);
+  CHECK(restored->getName() == "Demo");
+  CHECK(restored->getNumber() == 17);
+  CHECK(restored->getTuple() == state);
 }
