@@ -5,14 +5,14 @@ This software is distributed under the MIT License.
 See the LICENSE.txt file in the project root for more information.
 */
 
-#ifndef COMMON_H
-#define COMMON_H
+#ifndef BDK_NETWORK_SIM_COMMON_H
+#define BDK_NETWORK_SIM_COMMON_H
 
 #include "../../../utils/utils.h"
 #include "../../../utils/tx.h"
 
 /// Helper struct for a worker account.
-struct WorkerAccount {
+struct SimulatorAccount {
   const PrivKey privKey;  ///< The account's private key.
   const Address address;  ///< The account's address.
   uint64_t nonce; ///< The account's nonce.
@@ -21,7 +21,7 @@ struct WorkerAccount {
    * Constructor.
    * @param privKey Private key of the account.
    */
-  explicit WorkerAccount (const PrivKey& privKey)
+  explicit SimulatorAccount (const PrivKey& privKey)
     : privKey(privKey), address(Secp256k1::toAddress(Secp256k1::toUPub(privKey))), nonce(0) {}
 };
 
@@ -35,4 +35,4 @@ template <typename T> std::string makeRequestMethod(const std::string& method, c
   return json({ {"jsonrpc", "2.0"}, {"id", 1}, {"method", method}, {"params", params} }).dump();
 }
 
-#endif // COMMON_H
+#endif // BDK_NETWORK_SIM_COMMON_H

@@ -33,7 +33,7 @@ private:
   int fd_;
 };
 
-void exportWorkerKeys(const std::filesystem::path& output, const std::vector<std::vector<WorkerAccount>>& accounts) {
+void exportWorkerKeys(const std::filesystem::path& output, const std::vector<std::vector<SimulatorAccount>>& accounts) {
   const auto parent = output.has_parent_path() ? output.parent_path() : std::filesystem::path(".");
   const ExportDescriptor directory(::open(parent.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC),
                                    "Cannot create generated-key output");
@@ -123,7 +123,7 @@ void NetworkSimulator::setup(const std::filesystem::path& keyOutput) {
   std::cout << "Setting up the network simulator..." << std::endl;
   std::cout << "Creating accounts for each worker..." << std::endl;
   for (uint64_t i = 0; i < workerThreads_; i++) {
-    std::vector<WorkerAccount> accounts;
+    std::vector<SimulatorAccount> accounts;
     for (uint64_t j = 0; j < packetSize_; j++) {
       Utils::randBytes(32);
       accounts.emplace_back(PrivKey(Utils::randBytes(32)));
@@ -154,15 +154,15 @@ void NetworkSimulator::setup(const std::filesystem::path& keyOutput) {
   {
     // Reference wrapper so we can modify the nonce of the accounts within the accounts_ vector
     // each of the vector inside accounts_ will be passed to a SimulatorWorker instance when run() is called
-    std::vector<std::reference_wrapper<WorkerAccount>> allAccounts;
+    std::vector<std::reference_wrapper<SimulatorAccount>> allAccounts;
     for (auto& accounts : accounts_) {
       for (auto& account : accounts) {
         allAccounts.emplace_back(account);
       }
     }
-    std::vector<WorkerAccount> chainOwnerAccount = { WorkerAccount(this->chainOwnerPrivKey_) };
+    std::vector<SimulatorAccount> chainOwnerAccount = { SimulatorAccount(this->chainOwnerPrivKey_) };
     uint256_t txValue = initNativeBalance_ * packetSize_ * workerThreads_;
-    std::vector<std::reference_wrapper<WorkerAccount>> createTxAccounts;
+    std::vector<std::reference_wrapper<SimulatorAccount>> createTxAccounts;
     createTxAccounts.emplace_back(chainOwnerAccount[0]);
 
     uint64_t currentTo = 0;

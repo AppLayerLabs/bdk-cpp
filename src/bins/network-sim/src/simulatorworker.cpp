@@ -6,7 +6,7 @@
 
 SimulatorWorker::SimulatorWorker(
   const std::pair<net::ip::address_v4, uint16_t>& httpEndpoint,
-  const std::vector<WorkerAccount>& accounts, const uint64_t& chainId, const uint256_t& txNativeBalance
+  const std::vector<SimulatorAccount>& accounts, const uint64_t& chainId, const uint256_t& txNativeBalance
 ) : client_(httpEndpoint.first.to_string(), std::to_string(httpEndpoint.second)),
     httpEndpoint_(httpEndpoint),
     accounts_(accounts),
@@ -15,7 +15,7 @@ SimulatorWorker::SimulatorWorker(
 
 
 /// Create a number of transactions based on the number of accounts
-std::vector<std::string> SimulatorWorker::createTransactions(std::vector<WorkerAccount>& accounts,
+std::vector<std::string> SimulatorWorker::createTransactions(std::vector<SimulatorAccount>& accounts,
                                const uint256_t& txNativeBalance,
                                const uint64_t& chainId,
                                const Address& to) {

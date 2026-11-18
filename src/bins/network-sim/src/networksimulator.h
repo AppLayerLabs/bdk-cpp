@@ -28,7 +28,7 @@ class NetworkSimulator {
     const uint256_t txNativeBalance_; ///< Transaction native balance.
     const uint64_t workerThreads_;  ///< Number of worker threads.
     const std::vector<std::pair<net::ip::address_v4, uint16_t>> httpEndpoints_; ///< List of active endpoints in the network.
-    std::vector<std::vector<WorkerAccount>> accounts_; ///< Vector of accounts for each worker
+    std::vector<std::vector<SimulatorAccount>> accounts_; ///< Vector of accounts for each worker
     std::atomic<SetupState> setupState_ = SetupState::idle;
 
   public:

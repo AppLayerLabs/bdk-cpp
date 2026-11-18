@@ -222,7 +222,7 @@ TEST_CASE("Simulator prevents worker start when funding receipts fail", "[sim-fu
 }
 
 TEST_CASE("Simulator worker packets use the configured chain and fixed fee cap", "[sim-funding-guard]") {
-  std::vector<WorkerAccount> accounts{WorkerAccount(PrivKey(Hash(uint256_t(7))))};
+  std::vector<SimulatorAccount> accounts{SimulatorAccount(PrivKey(Hash(uint256_t(7))))};
   const auto recipient = Secp256k1::toAddress(Secp256k1::toUPub(PrivKey(Hash(uint256_t(8)))));
   const auto packet = SimulatorWorker::createTransactions(accounts, 1, 42, recipient);
   REQUIRE(packet.size() == 1);
