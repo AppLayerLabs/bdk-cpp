@@ -48,6 +48,13 @@ public:
   R onMessage(M&& msg) {
     ExecutionContext::ReadOnlyFrame readOnlyFrame(context_, concepts::StaticCallMessage<M>);
     if constexpr (concepts::CreateMessage<M>) context_.requireMutable();
+    if (context_.messageFrameLimitReached()) [[unlikely]] {
+      // EVMC callbacks check admission before dispatch. An overflow here is
+      // a native dispatch failure and follows the existing body-poison rule.
+      cppContractReverted_ = true;
+      throw DynamicException("Message call depth exceeded");
+    }
+    ExecutionContext::MessageFrame messageFrame(context_);
     auto checkpoint = context_.checkpoint();
     ContractStackFrame stackFrame(stack_, stack_.checkpoint());
 

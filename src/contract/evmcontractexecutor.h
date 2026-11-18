@@ -186,7 +186,8 @@ private:
   mutable bool bodyAbort_ = false;
   bool selfdestructFault_ = false;
   Bytes executeEvmcMessage(evmc_vm* vm, const evmc_host_interface* host, evmc_host_context* context, evmc_message msg, Gas& gas, View<Bytes> code);
-  void createContractImpl(auto& msg, ExecutionContext& context, View<Address> contractAddress, evmc_vm *vm, evmc::Host& host, uint64_t depth);
+  int32_t enterEvmFrameDepth() noexcept;
+  void createContractImpl(auto& msg, ExecutionContext& context, View<Address> contractAddress, evmc_vm *vm, evmc::Host& host, int32_t depth);
 };
 
 #endif // BDK_MESSAGES_EVMCONTRACTEXECUTOR_H

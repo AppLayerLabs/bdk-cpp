@@ -86,6 +86,38 @@ public:
 
   class Checkpoint;
 
+  static constexpr int64_t kLastLegacyMessageDepthHeight = 10;
+  static constexpr int32_t kMessageFrameLimit = 1024;
+
+  bool messageFrameLimitReached() const noexcept {
+    return messageFrameDepth_ >= kMessageFrameLimit;
+  }
+
+  // Zero identifies execution outside the activated dispatcher.
+  int32_t messageFrameDepth() const noexcept { return messageFrameDepth_; }
+
+  // The dispatcher constructs this only after admitting the message. Every
+  // logical message counts once, including a native call or precompile that
+  // does not enter evmone. Keep the first active frame at EVMC depth one.
+  class MessageFrame {
+  public:
+    explicit MessageFrame(ExecutionContext& context) noexcept
+      : context_(context), counted_(context.getBlockNumber() > kLastLegacyMessageDepthHeight) {
+      if (counted_) ++context_.messageFrameDepth_;
+    }
+
+    MessageFrame(const MessageFrame&) = delete;
+    MessageFrame& operator=(const MessageFrame&) = delete;
+
+    ~MessageFrame() {
+      if (counted_) --context_.messageFrameDepth_;
+    }
+
+  private:
+    ExecutionContext& context_;
+    bool counted_;
+  };
+
   // A call frame may add read-only authority restrictions, never remove them.
   // The previous capability is restored when the frame leaves, including on
   // exceptions, so a failed static child cannot constrain a mutable sibling.
@@ -337,6 +369,7 @@ private:
   void finalizeDestructions() noexcept;
   int64_t blockGasLimit_;
   int64_t blockNumber_;
+  int32_t messageFrameDepth_ = 0;
   // Native BDK block time in microseconds since the Unix epoch (the same unit
   // as FinalizedBlock and the RPC timestamp). EVM TIMESTAMP is derived from it
   // as whole seconds only when the EVMC tx context is built.

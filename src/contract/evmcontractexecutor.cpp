@@ -135,11 +135,11 @@ constexpr evmc_flags getEvmcFlags(const M& msg, bool inheritedReadOnly) {
 }
 
 template<concepts::CallMessage M>
-constexpr evmc_message makeEvmcMessage(const M& msg, uint64_t depth, bool readOnly) {
+constexpr evmc_message makeEvmcMessage(const M& msg, int32_t depth, bool readOnly) {
   return evmc_message{
     .kind = getEvmcKind(msg),
     .flags = getEvmcFlags(msg, readOnly),
-    .depth = int32_t(depth),
+    .depth = depth,
     .gas = int64_t(msg.gas()),
     .recipient = bytes::cast<evmc_address>(messageRecipientOrDefault(msg)),
     .sender = bytes::cast<evmc_address>(msg.from()),
@@ -151,11 +151,11 @@ constexpr evmc_message makeEvmcMessage(const M& msg, uint64_t depth, bool readOn
 }
 
 template<concepts::CreateMessage M>
-constexpr evmc_message makeEvmcMessage(const M& msg, uint64_t depth, View<Address> contractAddress) {
+constexpr evmc_message makeEvmcMessage(const M& msg, int32_t depth, View<Address> contractAddress) {
   return evmc_message{
     .kind = getEvmcKind(msg),
     .flags = 0,
-    .depth = int32_t(depth),
+    .depth = depth,
     .gas = int64_t(msg.gas()),
     .recipient = bytes::cast<evmc_address>(contractAddress),
     .sender = bytes::cast<evmc_address>(msg.from()),
@@ -259,7 +259,7 @@ Bytes EvmContractExecutor::executeEvmcMessage(evmc_vm* vm, const evmc_host_inter
   }
 }
 
-void EvmContractExecutor::createContractImpl(auto& msg, ExecutionContext& context, View<Address> contractAddress, evmc_vm *vm, evmc::Host& host, uint64_t depth) {
+void EvmContractExecutor::createContractImpl(auto& msg, ExecutionContext& context, View<Address> contractAddress, evmc_vm *vm, evmc::Host& host, int32_t depth) {
   // Ordered creation state machine. Admission was already performed without
   // mutation by the caller. Everything below is journaled under this child
   // checkpoint so a failed initcode, validation or deposit restores the
@@ -334,14 +334,18 @@ void EvmContractExecutor::createContractImpl(auto& msg, ExecutionContext& contex
   checkpoint.commit();
 }
 
+int32_t EvmContractExecutor::enterEvmFrameDepth() noexcept {
+  const int32_t sharedDepth = context_.messageFrameDepth();
+  if (sharedDepth != 0) return sharedDepth;
+  return static_cast<int32_t>(++depth_);
+}
+
 Bytes EvmContractExecutor::execute(EncodedCallMessage& msg) {
   // msg.gas().use(EVM_CONTRACT_CALL_COST); When executing a EVM contract
   // We let the VM handle the gas usage
   auto depthGuard = transactional::copy(depth_); // TODO: checkpoint (and deprecate copy)
-  ++depth_;
-
   const Bytes output = executeEvmcMessage(this->vm_, &this->get_interface(), this->to_context(),
-    makeEvmcMessage(msg, depth_, context_.isReadOnly()), msg.gas(), context_.getAccount(msg.to()).getCode());
+    makeEvmcMessage(msg, enterEvmFrameDepth(), context_.isReadOnly()), msg.gas(), context_.getAccount(msg.to()).getCode());
 
   return output;
 }
@@ -353,20 +357,16 @@ Bytes EvmContractExecutor::execute(EncodedStaticCallMessage& msg) {
   View<Bytes> code = context_.getAccount(msg.to()).getCode();
 
   auto depthGuard = transactional::copy(depth_);
-  ++depth_;
-
   return executeEvmcMessage(this->vm_, &this->get_interface(), this->to_context(),
-    makeEvmcMessage(msg, depth_, context_.isReadOnly()), msg.gas(), code);
+    makeEvmcMessage(msg, enterEvmFrameDepth(), context_.isReadOnly()), msg.gas(), code);
 }
 
 Bytes EvmContractExecutor::execute(EncodedDelegateCallMessage& msg) {
   // msg.gas().use(EVM_CONTRACT_CALL_COST); When executing a EVM contract
   // We let the VM handle the gas usage
   auto depthGuard = transactional::copy(depth_);
-  ++depth_;
-
   const Bytes output = executeEvmcMessage(this->vm_, &this->get_interface(), this->to_context(),
-    makeEvmcMessage(msg, depth_, context_.isReadOnly()), msg.gas(), context_.getAccount(msg.codeAddress()).getCode());
+    makeEvmcMessage(msg, enterEvmFrameDepth(), context_.isReadOnly()), msg.gas(), context_.getAccount(msg.codeAddress()).getCode());
 
   return output;
 }
@@ -376,8 +376,6 @@ Bytes EvmContractExecutor::execute(EncodedCallCodeMessage& msg) {
   // balance and address context. The value is passed to the frame but no
   // balance transfer happens: sender and recipient are the same account.
   auto depthGuard = transactional::copy(depth_);
-  ++depth_;
-
   // Standard precompiles are selected by the independent code address, never
   // by the recipient. The recipient account is untouched: no transfer, nonce,
   // code or storage mutation. Direct executor use has no externally seeded
@@ -395,7 +393,7 @@ Bytes EvmContractExecutor::execute(EncodedCallCodeMessage& msg) {
   }
 
   const Bytes output = executeEvmcMessage(this->vm_, &this->get_interface(), this->to_context(),
-    makeEvmcMessage(msg, depth_, context_.isReadOnly()), msg.gas(), context_.getAccount(msg.codeAddress()).getCode());
+    makeEvmcMessage(msg, enterEvmFrameDepth(), context_.isReadOnly()), msg.gas(), context_.getAccount(msg.codeAddress()).getCode());
 
   return output;
 }
@@ -411,7 +409,7 @@ Address EvmContractExecutor::execute(EncodedCreateMessage& msg) {
     msg.gas().use(static_cast<uint256_t>(msg.gas()));
     throw ContractCollisionFailure{};
   }
-  createContractImpl(msg, context_, contractAddress, vm_, *this, ++depth_);
+  createContractImpl(msg, context_, contractAddress, vm_, *this, enterEvmFrameDepth());
   return contractAddress;
 }
 
@@ -429,7 +427,7 @@ Address EvmContractExecutor::execute(EncodedSaltCreateMessage& msg) {
     msg.gas().use(static_cast<uint256_t>(msg.gas()));
     throw ContractCollisionFailure{};
   }
-  createContractImpl(msg, context_, contractAddress, vm_, *this, ++depth_);
+  createContractImpl(msg, context_, contractAddress, vm_, *this, enterEvmFrameDepth());
   return contractAddress;
 }
 
@@ -642,6 +640,13 @@ evmc::Result EvmContractExecutor::call(const evmc_message& msg) noexcept {
   // that poisons the enclosing transaction body.
   if ((msg.kind == EVMC_CREATE || msg.kind == EVMC_CREATE2) && context_.isReadOnly()) {
     return evmc::Result(EVMC_STATIC_MODE_VIOLATION);
+  }
+
+  if (context_.messageFrameLimitReached()) {
+    // Prague normally rejects this before the callback. Keep the same failed
+    // call and unused gas if the host receives it. Check before CREATE can
+    // advance its sender nonce or any dispatcher frame can transfer value.
+    return evmc::Result(EVMC_REVERT, msg.gas, 0);
   }
 
   Gas gas(msg.gas);

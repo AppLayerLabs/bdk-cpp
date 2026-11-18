@@ -79,7 +79,7 @@ private:
     const evmc_message evmcMsg{
       .kind = EVMC_CALL,
       .flags = context_.isReadOnly() ? EVMC_STATIC : evmc_flags(0),
-      .depth = 0,
+      .depth = context_.messageFrameDepth(),
       .gas = int64_t(msg.gas()),
       .recipient = bytes::cast<evmc_address>(msg.to()),
       .sender = bytes::cast<evmc_address>(msg.from()),
@@ -134,11 +134,12 @@ private:
     }, msg.args());
 
     const Address& to = ProtocolContractAddresses.at("ContractManager");
+    const int32_t sharedDepth = context_.messageFrameDepth();
 
     const evmc_message evmcMsg{
       .kind = EVMC_CREATE,
       .flags = 0,
-      .depth = 1,
+      .depth = sharedDepth == 0 ? 1 : sharedDepth,
       .gas = int64_t(msg.gas()),
       .recipient = bytes::cast<evmc_address>(to),
       .sender = bytes::cast<evmc_address>(msg.from()),
