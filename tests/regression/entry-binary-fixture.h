@@ -9,6 +9,7 @@
 #include <fcntl.h>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iterator>
 #include <spawn.h>
 #include <string>
@@ -82,7 +83,8 @@ struct ChildResult {
 
 inline ChildResult runEntry(const std::string& name, const fs::path& directory,
                             std::vector<std::string> arguments = {},
-                            std::chrono::milliseconds timeout = 10s) {
+                            std::chrono::milliseconds timeout = 10s,
+                            const std::function<void(pid_t)>& observe = {}) {
   auto executable = entryExecutable(name).string();
   const auto log = directory / "console.txt";
   CAPTURE(name, directory);
@@ -115,6 +117,7 @@ inline ChildResult runEntry(const std::string& name, const fs::path& directory,
       waitError = errno;
       break;
     }
+    if (observe) observe(child);
     std::this_thread::sleep_for(10ms);
   }
 
