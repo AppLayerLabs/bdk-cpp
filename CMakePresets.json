@@ -5,10 +5,11 @@
       "name": "linux-release",
       "displayName": "Linux Release",
       "generator": "Ninja",
-      "binaryDir": "/bdk-data/build_local_testnet",
+      "binaryDir": "/bdk-data/build/linux-release",
       "installDir": "${sourceDir}/out/install/${presetName}",
       "cacheVariables": {
-        "CMAKE_BUILD_TYPE": "Release"
+        "CMAKE_BUILD_TYPE": "Release",
+        "DEBUG": "OFF"
       },
       "condition": {
         "type": "equals",
