@@ -6,12 +6,14 @@
 #include <csignal>
 #include <cstdlib>
 #include <filesystem>
+#include <fcntl.h>
 #include <fstream>
 #include <iterator>
 #include <spawn.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <thread>
+#include <unistd.h>
 
 extern char** environ;
 
@@ -69,7 +71,7 @@ ChildResult runSimulator(const fs::path& directory, const std::string& input) {
     if (waited == child) {
       REQUIRE(WIFEXITED(status));
       std::ifstream console(outputPath);
-      return {WEXITSTATUS(status), std::string(std::istreambuf_iterator<char>(console), {})};
+      return {WEXITSTATUS(status), std::string(std::istreambuf_iterator<char>(console), std::istreambuf_iterator<char>())};
     }
     REQUIRE((waited == 0 || errno == EINTR));
     std::this_thread::sleep_for(10ms);
@@ -125,7 +127,9 @@ TEST_CASE("Simulator exports generated keys only to an explicit new owner-only f
   REQUIRE(static_cast<bool>(std::getline(keyFile, line)));
   CHECK(line.size() == 64);
   CHECK(Hex::isValid(line));
-  CHECK(line != fixture.dummyKey.substr(2));
+  const bool generated = line != fixture.dummyKey.substr(2);
+  CHECK(generated);
+  const auto firstKey = line;
   CHECK_FALSE(static_cast<bool>(std::getline(keyFile, line)));
   CHECK_FALSE(fs::exists(fixture.directory / "privkeys.txt"));
 
@@ -134,6 +138,8 @@ TEST_CASE("Simulator exports generated keys only to an explicit new owner-only f
   CHECK(existing.console.find("Cannot publish generated keys") != std::string::npos);
   std::ifstream retained(path);
   CHECK(static_cast<bool>(std::getline(retained, line)));
+  const bool unchanged = line == firstKey;
+  CHECK(unchanged);
   CHECK_FALSE(static_cast<bool>(std::getline(retained, line)));
 
   const auto missingParent = runSimulator(fixture.directory, setupInput(port, "missing/key"));

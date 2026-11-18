@@ -12,6 +12,8 @@ See the LICENSE.txt file in the project root for more information.
 #include "common.h"
 #include "simulatorworker.h"
 
+#include <filesystem>
+
 /// Network Simulator class. Used to manage and coordinate the workers on the network simulator.
 class NetworkSimulator {
   private:
@@ -53,7 +55,8 @@ class NetworkSimulator {
     NetworkSimulator& operator=(const NetworkSimulator& other) = delete; ///< Copy assignment operator (deleted, Rule of Zero)
     NetworkSimulator& operator=(NetworkSimulator&& other) = delete; ///< Move assignment operator (deleted, Rule of Zero)
 
-    void setup(); ///< Setup the network simulator.
+    /// Set up the simulator and optionally export generated keys before funding.
+    void setup(const std::filesystem::path& keyOutput = {});
     void run(); ///< Run the network simulator.
 };
 

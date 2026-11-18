@@ -1,5 +1,54 @@
 #include "networksimulator.h"
 
+#include <cerrno>
+#include <cstdlib>
+#include <fcntl.h>
+#include <system_error>
+#include <unistd.h>
+#include <utility>
+
+namespace {
+
+void exportWorkerKeys(const std::filesystem::path& output, const std::vector<std::vector<WorkerAccount>>& accounts) {
+  auto temporary = output.string() + ".tmp.XXXXXX";
+  int fd = ::mkostemp(temporary.data(), O_CLOEXEC);
+  if (fd < 0) throw std::system_error(errno, std::generic_category(), "Cannot create generated-key output");
+
+  try {
+    for (const auto& worker : accounts) {
+      for (const auto& account : worker) {
+        const auto line = account.privKey.hex().get() + '\n';
+        std::string_view remaining(line);
+        while (!remaining.empty()) {
+          const auto written = ::write(fd, remaining.data(), remaining.size());
+          if (written < 0 && errno == EINTR) continue;
+          if (written <= 0) {
+            throw std::system_error(written < 0 ? errno : EIO, std::generic_category(), "Cannot write generated keys");
+          }
+          remaining.remove_prefix(static_cast<std::size_t>(written));
+        }
+      }
+    }
+    if (::fsync(fd) != 0) throw std::system_error(errno, std::generic_category(), "Cannot flush generated keys");
+    if (::close(std::exchange(fd, -1)) != 0) {
+      throw std::system_error(errno, std::generic_category(), "Cannot close generated-key output");
+    }
+    // Link the completed file into place without replacing an existing entry.
+    if (::link(temporary.c_str(), output.c_str()) != 0) {
+      throw std::system_error(errno, std::generic_category(), "Cannot publish generated keys");
+    }
+  } catch (...) {
+    if (fd >= 0) ::close(fd);
+    ::unlink(temporary.c_str());
+    throw;
+  }
+  if (::unlink(temporary.c_str()) != 0) {
+    throw std::system_error(errno, std::generic_category(), "Cannot clean up generated-key output");
+  }
+}
+
+} // namespace
+
 NetworkSimulator::NetworkSimulator(
   const PrivKey& chainOwnerPrivKey,
   const uint64_t& chainId,
@@ -19,7 +68,7 @@ NetworkSimulator::NetworkSimulator(
     httpEndpoints_(httpEndpoints) {}
 
 
-void NetworkSimulator::setup() {
+void NetworkSimulator::setup(const std::filesystem::path& keyOutput) {
   std::cout << "Setting up the network simulator..." << std::endl;
   std::cout << "Creating accounts for each worker..." << std::endl;
   for (uint64_t i = 0; i < workerThreads_; i++) {
@@ -32,6 +81,7 @@ void NetworkSimulator::setup() {
   }
 
   std::cout << "Accounts created!" << std::endl;
+  if (!keyOutput.empty()) exportWorkerKeys(keyOutput, accounts_);
 
   std::cout << "Creating the necessary transactions from the chain owner to the workers accounts..." << std::endl;
   std::vector<std::vector<std::string>> packets;
@@ -119,15 +169,7 @@ void NetworkSimulator::setup() {
     auto endTime = std::chrono::high_resolution_clock::now();
     std::cout << "Time taken: " << std::chrono::duration_cast<std::chrono::milliseconds>(endTime - startTime).count() << " ms" << std::endl;
   }
-  std::cout << "Setup complete! Dumping privkeys to privkeys.txt" << std::endl;
-  // Write to "privkeys.txt" file one line per hex private key
-  std::ofstream privKeysFile("privkeys.txt");
-  for (auto& accounts : accounts_) {
-    for (auto& account : accounts) {
-      privKeysFile << account.privKey.hex() << std::endl;
-    }
-  }
-  privKeysFile.close();
+  std::cout << "Setup complete!" << std::endl;
 }
 
 void NetworkSimulator::run() {
