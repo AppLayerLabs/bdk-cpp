@@ -20,6 +20,7 @@ using namespace jsonrpc;
 
 #include "../contract/templates/systemcontract.h"
 #include <array>
+#include <cmath>
 
 //#define NODE_DATABASE_DIRECTORY_SUFFIX "/db/"
 
@@ -69,6 +70,25 @@ TxAdditionalData accountTransactionGas(const Storage& storage, const TxBlock& tx
   }
   cumulativeGas += data->gasUsed;
   return *data;
+}
+
+uint64_t checkedBlockGasUsed(const Storage& storage, const FinalizedBlock& block) {
+  uint64_t used = 0;
+  for (const auto& tx : block.getTxs()) accountTransactionGas(storage, *tx, used);
+  return used;
+}
+
+uint64_t feeHistoryQuantity(const json& parameter) {
+  if (parameter.is_string()) {
+    const auto& value = parameter.get_ref<const std::string&>();
+    const size_t maxLength = value.starts_with("0x") ? 18 : 20;
+    if (value.size() > maxLength) throw Error(-32602, "Fee history quantity exceeds uint64");
+  }
+  try {
+    return parse<uint64_t>(parameter);
+  } catch (const Error&) {
+    throw Error(-32602, "Fee history expects a block quantity or the latest selector");
+  }
 }
 
 void checkEventIdentity(const FinalizedBlock& block, const Event& event) {
@@ -1460,10 +1480,7 @@ json Blockchain::getBlockJson(const FinalizedBlock* block, bool includeTransacti
   // hardcoded sentinel and, for an admitted block, can never exceed the same budget
   // used by proposal admission and the EVMC execution context. Missing or impossible
   // accounting must fail the request: skipping or clamping would publish a false sum.
-  uint64_t blockGasUsed = 0;
-  for (const auto& tx : block->getTxs()) {
-    accountTransactionGas(storage_, *tx, blockGasUsed);
-  }
+  const auto blockGasUsed = checkedBlockGasUsed(storage_, *block);
   ret["gasUsed"] = Hex::fromBytes(Utils::uintToBytes(blockGasUsed), true).forRPC();
   LogsBloom bloom{};
   if (storage_.getIndexingMode() != IndexingMode::DISABLED) {
@@ -1674,25 +1691,83 @@ json Blockchain::eth_gasPrice(const json& request) {
 }
 
 json Blockchain::eth_feeHistory(const json& request) {
-  // FIXME/TODO: We should probably just have this computed and saved in RAM as we process incoming blocks.
-  // The previous implementation wasn't doing anything (it was just returning a default value, which can be
-  // returned here directly as well); it was just requesting 1,024 blocks from (potentially, or at least now
-  // with the new Comet-backed Blockchain::getBlock()) the backing storage, which is expensive and an attack
-  // vector on the node, really, and we should just not do that.
-  //
-  // Interim compatibility contract: fee-history
-  // inputs (block gas budget and historical block metrics)
-  // remain unqualified, so returning an empty success result is an invalid public
-  // response. Fail explicitly and deterministically before touching storage. The
-  // stable public contract is JSON-RPC code -32601 with the exact message below
-  // for every parameter shape; reusing the method-not-found code for a
-  // registered-but-unavailable method is intentional and the exact message keeps
-  // it distinguishable from a truly unknown method. Any message change must also
-  // update the focused regression test. The full implementation remains tracked
-  // as open work.
-  (void)request;
-  throw Error(-32601,
-    "Method \"eth_feeHistory\" is not available: fee-history inputs remain unqualified");
+  // Bound block fetches, gas metadata reads, and response dimensions before
+  // looking up any historical block.
+  constexpr uint64_t maxBlocks = 16;
+  constexpr size_t maxPercentiles = 100;
+  requiresIndexing(storage_, "eth_feeHistory");
+  const auto params = request.find("params");
+  if (params == request.end() || !params->is_array() || params->size() < 2 || params->size() > 3) {
+    throw Error(-32602, "Fee history expects block count, newest block, and optional reward percentiles");
+  }
+  const auto count = feeHistoryQuantity(params->at(0));
+  if (count == 0 || count > maxBlocks) {
+    throw Error(-32602, "Fee history block count must be between 1 and 16");
+  }
+  const auto& newestParam = params->at(1);
+  const auto newestHeight = newestParam == "latest"
+    ? std::optional<uint64_t>{}
+    : std::optional<uint64_t>{feeHistoryQuantity(newestParam)};
+
+  size_t rewards = 0;
+  if (params->size() == 3) {
+    const auto& percentiles = params->at(2);
+    if (!percentiles.is_array() || percentiles.size() > maxPercentiles) {
+      throw Error(-32602, "Fee history accepts an array of up to 100 reward percentiles");
+    }
+    double previous = 0.0;
+    for (const auto& entry : percentiles) {
+      if (!entry.is_number()) throw Error(-32602, "Fee history reward percentiles must be numbers");
+      const auto value = entry.get<double>();
+      if (!std::isfinite(value) || value < previous || value > 100.0) {
+        throw Error(-32602, "Fee history reward percentiles must be ordered from 0 to 100");
+      }
+      previous = value;
+    }
+    rewards = percentiles.size();
+  }
+
+  const auto appliedHeight = state_.getHeight();
+  const auto newest = newestHeight.value_or(appliedHeight);
+  if (newest > appliedHeight || newest < count) {
+    throw Error(-32000, "Fee history range is outside applied blocks");
+  }
+  const auto oldest = newest - count + 1;
+  std::vector<double> ratios;
+  ratios.reserve(count);
+  for (uint64_t offset = 0; offset < count; ++offset) {
+    const auto height = oldest + offset;
+    auto block = fbCache_.getByHeight(height);
+    if (!block) {
+      // Read one cold block at a time without replacing the live block cache.
+      // Comet calls must finish before taking the application publication lock.
+      json reply;
+      if (!getBlockRPC(height, reply) || !reply.contains("result") || !reply["result"].is_object()) {
+        throw Error(-32000, "Fee history block is unavailable at height " + std::to_string(height));
+      }
+      block = std::make_shared<const FinalizedBlock>(FinalizedBlock::fromRPC(reply, options_.getChainID()));
+    }
+    std::shared_lock publicationLock(simulationPublicationMutex_);
+    if (block->getNHeight() != height || height > state_.getHeight()) {
+      throw Error(-32000, "Fee history block is unavailable at height " + std::to_string(height));
+    }
+    try {
+      const auto gasUsed = checkedBlockGasUsed(storage_, *block);
+      ratios.push_back(static_cast<double>(gasUsed) / COMETBFT_BLOCK_PARAM_MAX_GAS);
+    } catch (const DynamicException&) {
+      throw Error(-32000, "Fee history gas accounting is unavailable at height " + std::to_string(height));
+    }
+  }
+
+  json result{
+    {"oldestBlock", Hex::fromBytes(Utils::uintToBytes(oldest), true).forRPC()},
+    {"baseFeePerGas", std::vector<std::string>(count + 1, fixedPriceForRPC())},
+    {"gasUsedRatio", std::move(ratios)},
+  };
+  if (rewards != 0) {
+    result["reward"] = std::vector<json>(count, json(std::vector<std::string>(rewards, "0x0")));
+  }
+  return result;
 }
 
 json Blockchain::eth_getLogs(const json& request) {
