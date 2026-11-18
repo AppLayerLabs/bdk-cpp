@@ -32,11 +32,12 @@ public:
     return callCreateContract<SimpleContract>(std::string("ordinary"), uint256_t(3),
       std::make_tuple(std::string("first"), uint256_t(7)));
   }
-  void change(const std::tuple<std::string, uint256_t>& value, const bool& cancel) {
+  std::tuple<std::string, uint256_t> change(const std::tuple<std::string, uint256_t>& value, const bool& cancel) {
     // Native contract accounts start at nonce 1 before their first creation.
     const Address simple = generateContractAddress(uint64_t(1), getContractAddress());
     callContractFunction(simple, &SimpleContract::setTuple, value);
     if (cancel) throw DynamicException("tuple caller cancelled after nested setTuple");
+    return callContractViewFunction(simple, &SimpleContract::getTuple);
   }
   static void registerContract() {
     static std::once_flag once;
@@ -188,7 +189,9 @@ void expectCancellation(const auto& operation) {
   }
 }
 void checkSimulation(Fixture& fixture, const Model& baseline) {
-  fixture.discarded([&] { fixture.call(callerAddress, changeInput(changed, false)); });
+  fixture.discarded([&] {
+    CHECK(fixture.call(callerAddress, changeInput(changed, false)) == ABI::Encoder::encodeData(changed));
+  });
   fixture.discarded([&] { CHECK_NOTHROW(fixture.chain.eth_estimateGas(fixture.request(callerAddress, changeInput(changed, false)))); });
   fixture.discarded([&] { expectCancellation([&] { (void)fixture.call(callerAddress, changeInput(changed, true)); }); });
   fixture.discarded([&] { expectCancellation([&] { (void)fixture.chain.eth_estimateGas(fixture.request(callerAddress, changeInput(changed, true))); }); });
@@ -206,6 +209,10 @@ json continueExecution(Fixture& fixture, const Model& baseline) {
   const auto logs = fixture.events(); REQUIRE(logs.size() == before + 1);
   CHECK(logs.back().at("address") == Address::checksum(simpleAddress));
   CHECK(logs.back().at("transactionHash") == success.hash.hex(true).get());
+  CHECK(logs.back().at("topics").size() == 2);
+  CHECK(logs.back().at("topics").at(0) ==
+    Utils::sha3(StrConv::stringToBytes("tupleChanged((string,uint256))")).hex(true).get());
+  CHECK(logs.back().at("data") == Hex::fromBytes(Bytes{}, true).get());
   return logs.back();
 }
 } // namespace
