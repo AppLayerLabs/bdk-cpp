@@ -1,6 +1,7 @@
 #include "libs/catch2/catch_amalgamated.hpp"
 
 #include "contract/abi.h"
+#include "contract/common.h"
 #include "core/blockchain.h"
 #include "core/comet.h"
 #include "core/feeprofile.h"
@@ -25,8 +26,8 @@ const PrivKey key(Hash(uint256_t(4)));
 const Address sender = Secp256k1::toAddress(Secp256k1::toUPub(key));
 const Bytes validator = Secp256k1::toPub(PrivKey(Hash(uint256_t(2)))).asBytes();
 const Address token = generateContractAddress(uint64_t(0), sender);
-constexpr Address first = bytes::hex("0x000000000000000000000000000000000000a801");
-constexpr Address second = bytes::hex("0x000000000000000000000000000000000000a802");
+const Address first(Hex::toBytes("0x000000000000000000000000000000000000a801"));
+const Address second(Hex::toBytes("0x000000000000000000000000000000000000a802"));
 
 Bytes calldata(const std::string& signature, const Bytes& args = {}) {
   const auto digest = Utils::sha3(StrConv::stringToBytes(signature));
