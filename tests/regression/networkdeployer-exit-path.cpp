@@ -4,12 +4,12 @@ namespace {
 
 namespace fs = std::filesystem;
 
-void createSetupStub(const fs::path& root, int exitCode) {
+void createSetupStub(const fs::path& root, int exitCode, bool hasInterpreter = true) {
   REQUIRE(fs::create_directories(root / "scripts"));
   const auto path = root / "scripts/AIO-setup.sh";
   std::ofstream script(path);
-  script << "#!/bin/sh\n"
-            "[ \"$#\" -eq 1 ] && [ \"$1\" = --only-deploy ] || exit 41\n"
+  if (hasInterpreter) script << "#!/bin/sh\n";
+  script << "[ \"$#\" -eq 1 ] && [ \"$1\" = --only-deploy ] || exit 41\n"
             "printf '%s\\n' \"$1\" > stub-arguments.txt\n"
             "exit " << exitCode << '\n';
   script.close();
@@ -57,4 +57,13 @@ TEST_CASE("Network deployer reports the setup program's result", "[.][networkdep
     CHECK(result.exitCode == 0);
     checkStubRan(directory);
   }
+}
+
+TEST_CASE("Network deployer accepts an executable script with no interpreter line", "[.][networkdeployer-exit-path]") {
+  const entry_test::TemporaryRoot root;
+  createSetupStub(root.path, 7, false);
+  const auto result = entry_test::runEntry("networkdeployer", root.path);
+  INFO(result.output);
+  CHECK(result.exitCode == 7);
+  checkStubRan(root.path);
 }
