@@ -13,6 +13,8 @@ See the LICENSE.txt file in the project root for more information.
 #include <boost/beast/websocket.hpp>
 #include <boost/asio/buffers_iterator.hpp>
 
+#include <chrono>
+
 namespace beast = boost::beast;         // from <boost/beast.hpp>
 namespace http = beast::http;           // from <boost/beast/http.hpp>
 namespace websocket = beast::websocket; // from <boost/beast/websocket.hpp>
@@ -35,6 +37,9 @@ class HTTPSyncClient {
      * @param port The port the client will connect to.
      */
     HTTPSyncClient(const std::string& host, const std::string& port);
+
+    /// Connect to a numeric endpoint with an explicit deadline.
+    HTTPSyncClient(const tcp::endpoint& endpoint, std::chrono::milliseconds connectTimeout);
 
     /// Destructor. Never propagates a shutdown error (noexcept cleanup).
     ~HTTPSyncClient() noexcept;

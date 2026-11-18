@@ -68,9 +68,9 @@ public:
     return sent_;
   }
 
-  void releaseSecondReceipt() {
+  void releaseHeldReceipts() {
     std::lock_guard lock(mutex_);
-    secondReceiptReady_ = true;
+    heldReceiptsReady_ = true;
   }
 
 private:
@@ -87,15 +87,17 @@ private:
       http::request_parser<http::string_body> parser;
       parser.body_limit(4096);
       co_await http::async_read(socket, buffer, parser, net::use_awaitable);
+      const auto result = reply(json::parse(parser.get().body()));
+      if (!result) co_return;
       http::response<http::string_body> response{http::status::ok, 11};
       response.set(http::field::content_type, "application/json");
-      response.body() = reply(json::parse(parser.get().body())).dump();
+      response.body() = result->dump();
       response.prepare_payload();
       co_await http::async_write(socket, response, net::use_awaitable);
     }
   }
 
-  json reply(const json& request) {
+  std::optional<json> reply(const json& request) {
     std::lock_guard lock(mutex_);
     json response{{"jsonrpc", "2.0"}, {"id", request.at("id")}};
     const auto& method = request.at("method");
@@ -107,16 +109,13 @@ private:
       sent_.push_back({tx.getFrom(), tx.getTo(), static_cast<uint64_t>(tx.getNonce()), tx.hash(),
                        FeeProfile::checkAdmission(tx).has_value(), tx.getValue()});
       ready_.notify_all();
-      if (sent_.size() == 2) {
-        response["error"] = {{"code", -32000}, {"message", "Submission outcome unavailable"}};
-      } else {
-        response["result"] = tx.hash().hex(true).get();
-      }
+      if (sent_.size() == 2) return std::nullopt;
+      response["result"] = tx.hash().hex(true).get();
     } else if (method == "eth_getTransactionReceipt") {
       response["result"] = nullptr;
       for (std::size_t i = 0; i < sent_.size(); ++i) {
         const auto& tx = sent_[i];
-        if (tx.hash.hex(true).get() != parameter || (i == 1 && !secondReceiptReady_)) continue;
+        if (tx.hash.hex(true).get() != parameter || ((i == 1 || i == 2) && !heldReceiptsReady_)) continue;
         auto& nonce = nonces_[tx.sender.hex(true).get()];
         nonce = std::max(nonce, tx.nonce + 1);
         response["result"] = {{"transactionHash", parameter}, {"status", "0x1"}};
@@ -133,7 +132,7 @@ private:
   std::condition_variable ready_;
   std::map<std::string, uint64_t> nonces_;
   std::vector<Submission> sent_;
-  bool secondReceiptReady_ = false;
+  bool heldReceiptsReady_ = false;
   std::jthread thread_;
 };
 
@@ -177,7 +176,16 @@ TEST_CASE("Faucet retains each signing decision through ambiguous delivery and r
   CHECK(before[2].recipient == recipient(3));
   CHECK(before[2].nonce == 1);
 
-  upstream.releaseSecondReceipt();
+  {
+    Faucet::Manager faucet(signers, fixtureChain, endpoint, 0, journal);
+    faucet.setup();
+    const auto available = Faucet::DripQueue::maxPending - 2;
+    for (std::size_t i = 0; i < available; ++i) {
+      REQUIRE(faucet.dripToAddress(recipient(9)));
+    }
+    CHECK_FALSE(faucet.dripToAddress(recipient(9)));
+  }
+  upstream.releaseHeldReceipts();
   {
     Faucet::Manager faucet(signers, fixtureChain, endpoint, 0, journal);
     faucet.setup();

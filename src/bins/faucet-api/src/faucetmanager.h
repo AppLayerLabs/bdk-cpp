@@ -71,6 +71,7 @@ namespace Faucet {
    */
   class FaucetWorker {
     private:
+      static constexpr auto connectTimeout_ = std::chrono::seconds(1);
       Manager& manager_; ///< Reference to the manager.
       const std::pair<net::ip::address_v4, uint16_t> endpoint_;
       std::mutex clientMutex_; ///< Protects publication of the connection across shutdown.
@@ -90,7 +91,7 @@ namespace Faucet {
        */
       FaucetWorker(Manager& manager, const std::pair<net::ip::address_v4, uint16_t>& httpEndpoint)
         : manager_(manager), endpoint_(httpEndpoint),
-          client_(std::make_shared<HTTPSyncClient>(httpEndpoint.first.to_string(), std::to_string(httpEndpoint.second))) {}
+          client_(std::make_shared<HTTPSyncClient>(tcp::endpoint(httpEndpoint.first, httpEndpoint.second), connectTimeout_)) {}
 
       /// Destructor.
       ~FaucetWorker() noexcept;

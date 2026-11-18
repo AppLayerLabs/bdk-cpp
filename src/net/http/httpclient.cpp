@@ -12,6 +12,17 @@ See the LICENSE.txt file in the project root for more information.
 HTTPSyncClient::HTTPSyncClient(const std::string& host, const std::string& port)
   : host(host), port(port), resolver(ioc), stream(ioc) { this->connect(); }
 
+HTTPSyncClient::HTTPSyncClient(const tcp::endpoint& endpoint, std::chrono::milliseconds connectTimeout)
+  : host(endpoint.address().to_string()), port(std::to_string(endpoint.port())), resolver(ioc), stream(ioc) {
+  boost::system::error_code result;
+  stream.expires_after(connectTimeout);
+  stream.async_connect(endpoint, [&result](boost::system::error_code error) { result = error; });
+  ioc.run();
+  ioc.restart();
+  stream.expires_never();
+  if (result) throw DynamicException("Error while connecting the HTTP Client: " + result.message());
+}
+
 // The destructor is declared noexcept, so a shutdown error must never escape
 // it: shutdown() fails after a rejected connect, a peer reset or an earlier
 // explicit close(), and an exception leaving a noexcept destructor calls

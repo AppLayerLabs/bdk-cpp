@@ -81,7 +81,21 @@ namespace Faucet {
   public:
     NonceJournal(const std::filesystem::path& path, uint64_t chainId)
       : lock_(path), database_(path.string(), SQLite::OPEN_READWRITE), chainId_(std::to_string(chainId)) {
-      database_.exec("PRAGMA synchronous=FULL");
+      {
+        SQLite::Statement mode(database_, "PRAGMA journal_mode=DELETE");
+        if (!mode.executeStep() || mode.getColumn(0).getString() != "delete") {
+          throw std::runtime_error("Cannot enable rollback-journal mode for faucet nonces");
+        }
+      }
+      // EXTRA also syncs the directory after deleting the rollback journal.
+      // A send can start only after its nonce reservation reaches that commit.
+      database_.exec("PRAGMA synchronous=EXTRA");
+      {
+        SQLite::Statement sync(database_, "PRAGMA synchronous");
+        if (!sync.executeStep() || sync.getColumn(0).getInt() != 3) {
+          throw std::runtime_error("Cannot enable durable faucet nonce commits");
+        }
+      }
       database_.exec("CREATE TABLE IF NOT EXISTS inflight ("
                      "chain TEXT NOT NULL, sender TEXT NOT NULL, nonce TEXT NOT NULL, "
                      "recipient TEXT NOT NULL, hash TEXT NOT NULL, PRIMARY KEY (chain, sender))");
@@ -175,7 +189,8 @@ namespace Faucet {
       client = this->client_;
     }
     if (!client) {
-      client = std::make_shared<HTTPSyncClient>(this->endpoint_.first.to_string(), std::to_string(this->endpoint_.second));
+      client = std::make_shared<HTTPSyncClient>(
+        tcp::endpoint(this->endpoint_.first, this->endpoint_.second), connectTimeout_);
       std::lock_guard lock(this->clientMutex_);
       if (this->stop_) throw std::runtime_error("Faucet worker is stopping");
       this->client_ = client;
@@ -218,6 +233,8 @@ namespace Faucet {
         throw std::runtime_error("Faucet submission acknowledged a different transaction");
       }
       drip.sendAcknowledged = true;
+      LOGINFO("Faucet drip pending for recipient " + drip.recipient.hex(true).get() +
+              " with transaction " + drip.hash->hex(true).get());
       return;
     }
 
