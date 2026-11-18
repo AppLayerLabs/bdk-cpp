@@ -97,11 +97,11 @@ TEST_CASE("Registered native calls retain their coarse gas charge and shared ABI
     CHECK(context.messageFrameDepth() == 0);
   }
 
-  // A vector of empty tuples contributes two ABI words. The existing byte
-  // budget allows 16,896 logical bytes and charges 32 per vector element.
+  // A vector of empty tuples contributes just an offset and a length word.
+  // Its existing byte budget allows 16,896 logical bytes at 32 per element.
   const auto count = ABI::FunctorEncoder::encode<NativePolicyProbe::EmptyItems>("countItems");
-  const auto atBudget = ABI::Encoder::encodeData(NativePolicyProbe::EmptyItems(528));
-  const auto overBudget = ABI::Encoder::encodeData(NativePolicyProbe::EmptyItems(529));
+  const auto atBudget = ABI::Encoder::encodeData(uint256_t(32), uint256_t(528));
+  const auto overBudget = ABI::Encoder::encodeData(uint256_t(32), uint256_t(529));
   REQUIRE(atBudget.size() == 64);
   REQUIRE(overBudget.size() == 64);
 
