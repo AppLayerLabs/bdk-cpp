@@ -49,7 +49,10 @@ TEST_CASE("Faucet queue retains each admitted recipient through completion", "[f
 }
 
 TEST_CASE("Faucet RPC reports queue saturation with its request identifier", "[faucet-admission]") {
-  Faucet::Manager faucet({}, 1, {net::ip::address_v4::loopback(), 0}, 0);
+  net::io_context io;
+  const auto loopback = net::ip::address_v4::loopback();
+  tcp::acceptor upstream(io, {loopback, 0});
+  Faucet::Manager faucet({}, 1, {loopback, upstream.local_endpoint().port()}, 0);
   json request = {
     {"jsonrpc", "2.0"},
     {"id", "capacity-check"},
