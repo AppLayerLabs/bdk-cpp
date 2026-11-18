@@ -152,12 +152,17 @@ TEST_CASE("Faucet retains each signing decision through ambiguous delivery and r
   {
     Faucet::Manager faucet(signers, fixtureChain, endpoint, 0, journal);
     faucet.setup();
+    Faucet::Manager secondManager(signers, fixtureChain, endpoint, 0, journal);
+    CHECK_THROWS_WITH(secondManager.setup(), "Cannot lock faucet nonce journal");
     REQUIRE(faucet.dripToAddress(recipient(1)));
     REQUIRE(faucet.dripToAddress(recipient(2)));
     REQUIRE(faucet.dripToAddress(recipient(3)));
-    Faucet::FaucetWorker worker(faucet, endpoint);
-    worker.start();
-    REQUIRE(upstream.waitForSubmissions(3));
+    {
+      Faucet::FaucetWorker worker(faucet, endpoint);
+      worker.start();
+      REQUIRE(upstream.waitForSubmissions(3));
+    }
+    REQUIRE(faucet.dripToAddress(recipient(9)));
   }
 
   const auto before = upstream.submissions();
@@ -176,7 +181,7 @@ TEST_CASE("Faucet retains each signing decision through ambiguous delivery and r
   {
     Faucet::Manager faucet(signers, fixtureChain, endpoint, 0, journal);
     faucet.setup();
-    REQUIRE(faucet.dripToAddress(recipient(4)));
+    REQUIRE(faucet.dripToAddress(recipient(2)));
     REQUIRE(faucet.dripToAddress(recipient(5)));
     Faucet::FaucetWorker worker(faucet, endpoint);
     worker.start();
@@ -189,7 +194,7 @@ TEST_CASE("Faucet retains each signing decision through ambiguous delivery and r
     CHECK(tx.feeAdmitted);
     CHECK(tx.value == uint256_t(1'000'000'000'000'000'000));
   }
-  CHECK(after[3].recipient == recipient(4));
+  CHECK(after[3].recipient == recipient(2));
   CHECK(after[4].recipient == recipient(5));
   for (std::size_t i = 3; i < after.size(); ++i) {
     const auto prior = after[i].sender == signers[0].address ? before[2] : before[1];
