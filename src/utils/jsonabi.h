@@ -10,6 +10,11 @@ See the LICENSE.txt file in the project root for more information.
 
 #include "../contract/customcontracts.h" // contract templates -> dynamiccontract.h -> contracthost.h -> contractreflectioninterface.h -> contract/abi.h -> utils.h, libs/json.hpp
 
+#include <filesystem>
+#include <fstream>
+#include <iomanip>
+#include <stdexcept>
+
 /// Namespace for managing and converting contract ABI data to JSON format.
 namespace JsonAbi {
   /**
@@ -100,6 +105,20 @@ namespace JsonAbi {
     for (const auto& event : eventData) contractData.push_back(eventToJSON(event));
   }
 
+  namespace detail {
+    inline void writeAbiFile(const std::filesystem::path& path, const json& entries) {
+      std::filesystem::create_directories(path.parent_path());
+      std::ofstream output(path);
+      if (!output) throw std::runtime_error("Cannot open " + path.string());
+      if (!(output << std::setw(2) << entries << '\n')) {
+        throw std::runtime_error("Cannot write " + path.string());
+      }
+      if (!output.flush()) throw std::runtime_error("Cannot flush " + path.string());
+      output.close();
+      if (!output) throw std::runtime_error("Cannot close " + path.string());
+    }
+  }
+
   /**
    * Write contract data to a JSON file. Output filename is the contract's class name.
    * @tparam Contract The contract to write the data of.
@@ -109,9 +128,7 @@ namespace JsonAbi {
     registerContractAndGetData<Contract>(contractData);
     std::string fileName = Utils::getRealTypeName<Contract>();
     if (!fileName.substr(fileName.find_last_of(".") + 1).ends_with("json")) fileName += ".json";
-    if (!std::filesystem::exists("ABI")) std::filesystem::create_directory("ABI");
-    std::ofstream jsonFile("ABI/" + fileName);
-    jsonFile << std::setw(2) << contractData << std::endl;
+    detail::writeAbiFile("ABI/" + fileName, contractData);
   }
 
   /**
@@ -241,15 +258,15 @@ namespace JsonAbi {
       {"type", "function"}
     });
 
-    std::ofstream jsonFile("ABI/ContractManager.json");
-    jsonFile << std::setw(2) << managerABI << std::endl;
+    detail::writeAbiFile("ABI/ContractManager.json", managerABI);
   }
 
   /**
    * Write all contract ABIs to JSON files.
    * @tparam Contracts The list of contracts to write.
    * @tparam ContractTypes Declared in customcontracts.h.
-   * @return 0
+   * @return 0 when all files have been written and closed successfully.
+   * @throw std::exception if an ABI cannot be generated or written.
    */
   template <typename... Contracts> int writeContractsToJson() {
     (ContractWriter<Contracts>::write(), ...);
