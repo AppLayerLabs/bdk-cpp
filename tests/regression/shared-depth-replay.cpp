@@ -1,0 +1,209 @@
+#include "libs/catch2/catch_amalgamated.hpp"
+
+#include "contract/contractfactory.h"
+#include "contract/dynamiccontract.h"
+#include "contract/variables/safeuint.h"
+#include "core/blockchain.h"
+#include "core/comet.h"
+#include "utils/db.h"
+#include "utils/finalizedblock.h"
+#include "../sdktestsuite.hpp"
+
+#include <initializer_list>
+#include <map>
+#include <string_view>
+
+class DepthReplayContract final : public DynamicContract {
+public:
+  using ConstructorArguments = std::tuple<>;
+
+  DepthReplayContract(const Address& self, const Address& creator, const uint64_t& chain)
+    : DynamicContract("DepthReplayContract", self, creator, chain) {
+    initialize();
+  }
+
+  DepthReplayContract(const Address& self, const DB& db)
+    : DynamicContract(self, db) {
+    visits_ = UintConv::bytesToUint256(db.get(std::string_view("visits"), getDBPrefix()));
+    initialize();
+  }
+
+  DBBatch dump() const override {
+    auto batch = BaseContract::dump();
+    batch.push_back(StrConv::stringToBytes("visits"), UintConv::uint256ToBytes(visits_.get()),
+                     getDBPrefix());
+    return batch;
+  }
+
+  void walk(const uint256_t& frames) {
+    if (frames == 0 || frames > 1025) throw DynamicException("Depth fixture frame count out of range");
+    visits_ += 1;
+    if (frames > 1) {
+      const uint256_t remaining = frames - 1;
+      callContractFunction(getContractAddress(), &DepthReplayContract::walk, remaining);
+    }
+  }
+
+  static void registerContract() {
+    DynamicContract::registerContractMethods<DepthReplayContract>(
+      std::vector<std::string>{},
+      std::make_tuple("walk", &DepthReplayContract::walk, FunctionTypes::Payable,
+                      std::vector<std::string>{"frames"}));
+  }
+
+protected:
+  void registerContractFunctions() override {
+    registerMemberFunctions(
+      std::make_tuple("walk", &DepthReplayContract::walk, FunctionTypes::Payable, this));
+  }
+
+private:
+  void initialize() {
+    visits_.commit();
+    visits_.enableRegister();
+    registerContractFunctions();
+  }
+
+  SafeUint256_t visits_{this};
+};
+
+namespace {
+
+const PrivKey signingKey(Hash(uint256_t(4)));
+const Address sender = Secp256k1::toAddress(Secp256k1::toUPub(signingKey));
+const Address probe = generateContractAddress(uint64_t(0), sender);
+const Bytes validator = Secp256k1::toPub(PrivKey(Hash(uint256_t(2)))).asBytes();
+constexpr uint64_t transactionGas = 2'000'000;
+constexpr uint64_t price = 2'500'000'000;
+
+Bytes input(const std::string& signature, const Bytes& arguments = {}) {
+  const auto hash = Utils::sha3(StrConv::stringToBytes(signature));
+  Bytes data(hash.begin(), hash.begin() + 4);
+  Utils::appendBytes(data, arguments);
+  return data;
+}
+
+void install() {
+  State::installNativeContractFixture(NativeContractFixture{
+    "DepthReplayContract",
+    &DepthReplayContract::registerContract,
+    [](CreateContractFuncsType& functions) {
+      ContractFactory::addAllContractFuncs<std::tuple<DepthReplayContract>>(functions);
+    },
+    [](const Address& address, const DB& db) -> std::unique_ptr<BaseContract> {
+      return std::make_unique<DepthReplayContract>(address, db);
+    }
+  });
+}
+
+struct SignedCall {
+  Address recipient;
+  Bytes data;
+  uint64_t value;
+};
+
+struct Chain {
+  const std::string root;
+  const Options options;
+  Blockchain chain;
+
+  explicit Chain(const std::string& label)
+    : root(SDKTestSuite::createTestDumpPath(label)), options(SDKTestSuite::getOptionsForTest(root)),
+      chain(options, root) {}
+
+  State& state() { return chain.state(); }
+
+  std::unique_ptr<FinalizedBlock> block(std::initializer_list<SignedCall> calls) {
+    const uint64_t height = state().getHeight() + 1;
+    uint64_t nonce = state().getNativeNonce(sender);
+    std::vector<std::shared_ptr<TxBlock>> txs;
+    for (const auto& call : calls) {
+      const TxBlock tx(call.recipient, sender, call.data, options.getChainID(), nonce++,
+                       call.value, 0, price, transactionGas, signingKey, {});
+      txs.push_back(std::make_shared<TxBlock>(tx.rlpSerialize(), options.getChainID()));
+    }
+    return std::make_unique<FinalizedBlock>(
+      Address(Comet::getCometAddressFromPubKey(validator)),
+      Hash(uint256_t(height - 1)), Hash{}, 1'700'000'000'000'000ULL + height,
+      height, std::move(txs), Hash(uint256_t(height)), Hash{});
+  }
+
+  std::vector<uint64_t> apply(const FinalizedBlock& block, const std::vector<bool>& expected) {
+    std::vector<bool> succeeded;
+    std::vector<uint64_t> gas;
+    std::vector<CometValidatorUpdate> updates;
+    state().processBlock(block, succeeded, gas, updates);
+    REQUIRE(succeeded == expected);
+    REQUIRE(gas.size() == expected.size());
+    for (size_t i = 0; i < gas.size(); ++i) {
+      const auto receipt = chain.storage().getTxAdditionalData(block.getTxs().at(i)->hash());
+      REQUIRE(receipt.has_value());
+      CHECK(receipt->succeeded == expected[i]);
+      CHECK(receipt->gasUsed == gas[i]);
+    }
+    return gas;
+  }
+
+  std::string snapshot(const std::string& label) {
+    auto path = root + "/" + label;
+    state().saveSnapshot(path);
+    return path;
+  }
+};
+
+std::map<Bytes, Bytes> rows(const std::string& path) {
+  DB db(path, DB::OpenMode::ReadOnly);
+  std::map<Bytes, Bytes> result;
+  for (const auto& row : db.getBatch(Bytes{})) result.emplace(row.key, row.value);
+  return result;
+}
+
+uint256_t visits(const std::string& path) {
+  DB db(path, DB::OpenMode::ReadOnly);
+  Bytes prefix = DBPrefix::contracts;
+  Utils::appendBytes(prefix, probe);
+  return UintConv::bytesToUint256(db.get(std::string_view("visits"), prefix));
+}
+
+SignedCall walk(unsigned frames) {
+  return {probe, input("walk(uint256)", ABI::Encoder::encodeData(uint256_t(frames))), 1};
+}
+
+} // namespace
+
+TEST_CASE("Native depth activation preserves signed height ten replay and gross fee settlement",
+          "[regression][mixed-runtime-depth-replay]") {
+  install();
+  Chain original("depthReplayOriginal");
+  original.state().initChain(8, 1'700'000'000ULL, {{validator, 10}});
+  original.state().setBalance(sender, uint256_t("1000000000000000000000"));
+  original.apply(*original.block({
+    {ProtocolContractAddresses.at("ContractManager"), input("createNewDepthReplayContract()"), 0}
+  }), {true});
+  const auto base = original.snapshot("before-ten");
+
+  const auto legacy = original.block({walk(1025)});
+  CHECK(original.apply(*legacy, {true}) == std::vector<uint64_t>{1'046'000});
+  const auto heightTen = original.snapshot("height-ten");
+  CHECK(visits(heightTen) == 1025);
+
+  Chain replay("depthReplayRestored");
+  replay.state().loadSnapshot(base, false);
+  CHECK(replay.apply(*legacy, {true}) == std::vector<uint64_t>{1'046'000});
+  CHECK(rows(replay.snapshot("height-ten")) == rows(heightTen));
+
+  const auto before = original.state().getNativeBalance(sender);
+  constexpr uint64_t expectedGas = 1'045'000;
+  const auto switched = original.block({walk(1024), walk(1025)});
+  const auto gas = original.apply(*switched, {true, false});
+  CHECK((gas == std::vector<uint64_t>{expectedGas, expectedGas}));
+  CHECK(original.state().getNativeBalance(sender) ==
+        before - uint256_t(expectedGas) * 2 * price - 1);
+  CHECK(original.state().getNativeNonce(sender) == 4);
+  CHECK(original.state().getNativeBalance(probe) == 2);
+  const auto heightEleven = original.snapshot("height-eleven");
+  CHECK(visits(heightEleven) == 2049);
+
+  CHECK(replay.apply(*switched, {true, false}) == gas);
+  CHECK(rows(replay.snapshot("height-eleven")) == rows(heightEleven));
+}
