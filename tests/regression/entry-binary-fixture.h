@@ -5,6 +5,7 @@
 #include <cerrno>
 #include <chrono>
 #include <csignal>
+#include <cstdlib>
 #include <fcntl.h>
 #include <filesystem>
 #include <fstream>
@@ -23,6 +24,25 @@ namespace entry_test {
 
 namespace fs = std::filesystem;
 using namespace std::chrono_literals;
+
+class TemporaryRoot {
+public:
+  TemporaryRoot() {
+    auto name = (fs::temp_directory_path() / "bdk-entry-XXXXXX").string();
+    REQUIRE(::mkdtemp(name.data()) != nullptr);
+    path = std::move(name);
+  }
+
+  ~TemporaryRoot() {
+    std::error_code ignored;
+    fs::remove_all(path, ignored);
+  }
+
+  TemporaryRoot(const TemporaryRoot&) = delete;
+  TemporaryRoot& operator=(const TemporaryRoot&) = delete;
+
+  fs::path path;
+};
 
 class SpawnOptions {
 public:

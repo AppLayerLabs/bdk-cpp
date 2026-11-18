@@ -2,28 +2,11 @@
 #include "libs/json.hpp"
 
 #include <algorithm>
-#include <cstdlib>
 
 namespace {
 
 namespace fs = std::filesystem;
 using json = nlohmann::json;
-
-class AbiOutputRoot {
-public:
-  AbiOutputRoot() {
-    auto name = (fs::temp_directory_path() / "bdk-abi-output-XXXXXX").string();
-    REQUIRE(::mkdtemp(name.data()) != nullptr);
-    path = std::move(name);
-  }
-
-  ~AbiOutputRoot() {
-    std::error_code ignored;
-    fs::remove_all(path, ignored);
-  }
-
-  fs::path path;
-};
 
 json readAbi(const fs::path& file) {
   CAPTURE(file);
@@ -44,7 +27,7 @@ void checkOutputFailure(const fs::path& root, const fs::path& blocked) {
 } // namespace
 
 TEST_CASE("ABI generator emits the existing ERC20 and manager descriptors", "[.][abi-generator-io]") {
-  const AbiOutputRoot root;
+  const entry_test::TemporaryRoot root;
   const auto result = entry_test::runEntry("contractabigenerator", root.path);
   INFO(result.output);
   REQUIRE(result.exitCode == 0);
@@ -63,7 +46,7 @@ TEST_CASE("ABI generator emits the existing ERC20 and manager descriptors", "[.]
 }
 
 TEST_CASE("ABI generator reports filesystem failures for contract and manager output", "[.][abi-generator-io]") {
-  const AbiOutputRoot root;
+  const entry_test::TemporaryRoot root;
   SECTION("ABI directory path occupied by a file") {
     const auto path = root.path / "ABI";
     std::ofstream(path) << "keep\n";
