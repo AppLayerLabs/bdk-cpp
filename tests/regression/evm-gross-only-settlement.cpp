@@ -40,8 +40,14 @@ struct Chain : Blockchain {
 // settlement. Only the refund counter changes; executable gas cost stays 17.
 struct CounterVm : evmc_vm {
   int64_t counter = 0;
-  CounterVm() : evmc_vm{EVMC_ABI_VERSION, "gross-gas-counter", "1",
-    [](evmc_vm*) {}, &run, [](evmc_vm*) -> evmc_capabilities_flagset { return EVMC_CAPABILITY_EVM1; }, nullptr} {}
+  CounterVm() : evmc_vm{
+    .abi_version = EVMC_ABI_VERSION,
+    .name = "gross-gas-counter",
+    .version = "1",
+    .destroy = [](evmc_vm*) {},
+    .execute = &run,
+    .set_option = nullptr
+  } {}
   static evmc_result run(evmc_vm* vm, const evmc_host_interface*, evmc_host_context*,
                         evmc_revision, const evmc_message* message, const uint8_t*, size_t) {
     static const uint8_t empty = 0;
