@@ -12,6 +12,7 @@
 #include <fcntl.h>
 #include <memory>
 #include <sstream>
+#include <sys/resource.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -23,6 +24,7 @@ constexpr Address native = bytes::hex("0x000000000000000000000000000000000000d60
 constexpr Address identity = bytes::hex("0x0000000000000000000000000000000000000004");
 constexpr Address created = bytes::hex("0x000000000000000000000000000000000000d604");
 constexpr unsigned maxFrames = 1024;
+constexpr rlim_t childStackBytes = 64 * 1024 * 1024;
 
 enum class Route { Evm, Mixed };
 enum class Leaf { Call, Create, Precompile };
@@ -192,6 +194,10 @@ BoundaryResult runChild(int64_t height, Transcript trace, const Address& root) {
     close(channel[0]);
     if (dup2(log, STDOUT_FILENO) < 0 || dup2(log, STDERR_FILENO) < 0) _exit(2);
     close(log);
+    // ASan expands each instrumented native frame. Keep the 1024-frame stack
+    // check finite and explicit rather than inheriting the host's 8 MiB cap.
+    const rlimit stack{childStackBytes, childStackBytes};
+    if (setrlimit(RLIMIT_STACK, &stack) != 0) _exit(5);
     alarm(20);
     execve("/proc/self/exe", args, env.data());
     _exit(3);
@@ -217,6 +223,10 @@ BoundaryResult runChild(int64_t height, Transcript trace, const Address& root) {
 } // namespace
 
 TEST_CASE("Isolated frame depth fixture", "[.depth-fixture-child]") {
+  rlimit stack{};
+  REQUIRE(getrlimit(RLIMIT_STACK, &stack) == 0);
+  REQUIRE(stack.rlim_cur == childStackBytes);
+  REQUIRE(stack.rlim_max == childStackBytes);
   const char* specification = std::getenv("BDK_DEPTH_FIXTURE");
   REQUIRE(specification != nullptr);
   std::istringstream fields(specification);
