@@ -244,3 +244,36 @@ TEST_CASE("Fee history rejects invalid and unavailable ranges before backend wor
   disabled.apply(disabled.block(), {});
   CHECK(errorCode(disabled, json::array({"0x1", "latest"})) == -32601);
 }
+
+TEST_CASE("Fee history rejects inconsistent persisted gas metadata",
+          "[regression][fixed-fee-history][fixed-fee-history-receipt-identity]") {
+  const auto root = SDKTestSuite::createTestDumpPath("fixedFeeHistoryReceiptIdentity");
+  const auto params = json::array({"0x1", "latest"});
+  std::shared_ptr<const FinalizedBlock> block;
+  {
+    FeeHistoryChain chain(feeOptions(root, IndexingMode::RPC), root);
+    chain.init();
+    block = chain.block({chain.transaction(recipient, {}, 0)});
+    chain.apply(block, {true}, std::vector<uint64_t>{21'000});
+    REQUIRE(chain.eth_feeHistory(request(params)).at("gasUsedRatio") == json::array({21'000.0 / blockBudget}));
+  }
+
+  const auto txHash = block->getTxs().front()->hash();
+  {
+    DB db(root + "/blocksDb/");
+    const TxAdditionalData mismatched{Hash(uint256_t(1)), 21'001, true, Address{}};
+    REQUIRE(mismatched.hash != txHash);
+    Bytes serialized;
+    zpp::bits::out writer(serialized);
+    writer(mismatched).or_throw();
+    db.put(txHash, serialized, DBPrefix::txToAdditionalData);
+  }
+
+  FeeHistoryChain reopened(feeOptions(root, IndexingMode::RPC), root);
+  reopened.init(1);
+  size_t coldLookups = 0;
+  reopened.serveColdHistory({block}, coldLookups);
+  CHECK(errorCode(reopened, params) == -32000);
+  CHECK(coldLookups == 1);
+  CHECK_FALSE(reopened.blockIsCached(1));
+}
