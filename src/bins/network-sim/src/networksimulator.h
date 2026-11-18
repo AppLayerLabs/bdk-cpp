@@ -12,11 +12,14 @@ See the LICENSE.txt file in the project root for more information.
 #include "common.h"
 #include "simulatorworker.h"
 
+#include <atomic>
 #include <filesystem>
 
 /// Network Simulator class. Used to manage and coordinate the workers on the network simulator.
 class NetworkSimulator {
   private:
+    enum class SetupState { idle, started, ready };
+
     const PrivKey chainOwnerPrivKey_; ///< Private key of the chain owner address.
     const uint64_t chainId_;  ///< Chain ID of the network.
     const uint64_t packetSize_; ///< Network packet size.
@@ -26,6 +29,7 @@ class NetworkSimulator {
     const uint64_t workerThreads_;  ///< Number of worker threads.
     const std::vector<std::pair<net::ip::address_v4, uint16_t>> httpEndpoints_; ///< List of active endpoints in the network.
     std::vector<std::vector<WorkerAccount>> accounts_; ///< Vector of accounts for each worker
+    std::atomic<SetupState> setupState_ = SetupState::idle;
 
   public:
     /// Validate dimensions and derived counts before collecting endpoints or allocating accounts.

@@ -1,5 +1,7 @@
 #include "simulatorworker.h"
 
+#include "core/feeprofile.h"
+
 
 
 SimulatorWorker::SimulatorWorker(
@@ -29,8 +31,8 @@ std::vector<std::string> SimulatorWorker::createTransactions(std::vector<WorkerA
             chainId,
             account.nonce,
             txNativeBalance,
-            1000000000,
-            1000000000,
+            0,
+            FeeProfile::price,
             21000,
             account.privKey).rlpSerialize()
           ,true).forRPC()})));

@@ -1,5 +1,6 @@
 #include "bins/network-sim/src/networksimulator.h"
 #include "libs/catch2/catch_amalgamated.hpp"
+#include "sim_rpc_stub.h"
 
 #include <cerrno>
 #include <chrono>
@@ -127,13 +128,13 @@ TEST_CASE("Simulator rejects invalid CLI dimensions before exporting keys or con
     CHECK((error == net::error::would_block || error == net::error::try_again));
   }
 
-  const auto tiny = runSimulator(fixture.directory, setupInput(port, ""));
+  const PrivKey ownerKey(Hash(uint256_t(7)));
+  utility_test::SimulatorRpcStub healthy(42, Secp256k1::toAddress(Secp256k1::toUPub(ownerKey)));
+  const auto tiny = runSimulator(fixture.directory, setupInput(healthy.endpoint().second, ""));
   CHECK(tiny.status == 0);
   CHECK(tiny.console.find("Setup complete!") != std::string::npos);
-  tcp::socket incoming(io);
-  boost::system::error_code error;
-  upstream.accept(incoming, error);
-  CHECK_FALSE(error);
+  CHECK(healthy.submissions().size() == 1);
+  CHECK(healthy.confirmations().size() == 1);
 }
 
 TEST_CASE("Simulator rejects malformed owner key files without echoing content", "[sim-key-handling]") {
@@ -202,4 +203,32 @@ TEST_CASE("Simulator exports generated keys only to an explicit new owner-only f
   CHECK(skipped.status == 1);
   CHECK(skipped.console.find(fixture.dummyKey) == std::string::npos);
   CHECK_FALSE(fs::exists(fixture.directory / "privkeys.txt"));
+}
+
+TEST_CASE("Simulator prevents worker start when funding receipts fail", "[sim-funding-guard]") {
+  const PrivKey ownerKey(Hash(uint256_t(7)));
+  utility_test::SimulatorRpcStub upstream(42, Secp256k1::toAddress(Secp256k1::toUPub(ownerKey)));
+  NetworkSimulator simulator(ownerKey, 42, 1, 1, uint256_t(1'000'000'000'000'000'000),
+                             1, 1, {upstream.endpoint()});
+  CHECK_THROWS_AS(simulator.run(), std::logic_error);
+  CHECK(upstream.submissions().empty());
+  upstream.rejectReceipts();
+  CHECK_THROWS_AS(simulator.setup(), std::runtime_error);
+  REQUIRE(upstream.submissions().size() == 1);
+  CHECK(upstream.confirmations().empty());
+  CHECK_THROWS_AS(simulator.run(), std::logic_error);
+  CHECK_THROWS_AS(simulator.setup(), std::logic_error);
+  CHECK(upstream.submissions().size() == 1);
+}
+
+TEST_CASE("Simulator worker packets use the configured chain and fixed fee cap", "[sim-funding-guard]") {
+  std::vector<WorkerAccount> accounts{WorkerAccount(PrivKey(Hash(uint256_t(7))))};
+  const auto recipient = Secp256k1::toAddress(Secp256k1::toUPub(PrivKey(Hash(uint256_t(8)))));
+  const auto packet = SimulatorWorker::createTransactions(accounts, 1, 42, recipient);
+  REQUIRE(packet.size() == 1);
+  const auto raw = json::parse(packet.front()).at("params").at(0).get<std::string>();
+  const TxBlock tx(Hex::toBytes(raw), 42);
+  CHECK(tx.getTo() == recipient);
+  CHECK(tx.getNonce() == 0);
+  CHECK(FeeProfile::checkAdmission(tx).has_value());
 }

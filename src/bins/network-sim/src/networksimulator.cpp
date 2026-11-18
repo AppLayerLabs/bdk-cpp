@@ -1,5 +1,7 @@
 #include "networksimulator.h"
 
+#include "core/feeprofile.h"
+
 #include <algorithm>
 #include <cerrno>
 #include <fcntl.h>
@@ -114,6 +116,10 @@ NetworkSimulator::NetworkSimulator(
 
 
 void NetworkSimulator::setup(const std::filesystem::path& keyOutput) {
+  auto expected = SetupState::idle;
+  if (!setupState_.compare_exchange_strong(expected, SetupState::started)) {
+    throw std::logic_error("Simulator setup has already started");
+  }
   std::cout << "Setting up the network simulator..." << std::endl;
   std::cout << "Creating accounts for each worker..." << std::endl;
   for (uint64_t i = 0; i < workerThreads_; i++) {
@@ -160,7 +166,7 @@ void NetworkSimulator::setup(const std::filesystem::path& keyOutput) {
     createTxAccounts.emplace_back(chainOwnerAccount[0]);
 
     uint64_t currentTo = 0;
-    while (createTxAccounts.size() < allAccounts.size()) {
+    while (currentTo < allAccounts.size()) {
       std::vector<std::string> packet;
       auto currentCreateTxAccounts = createTxAccounts;
       for (auto& account : currentCreateTxAccounts) {
@@ -177,8 +183,8 @@ void NetworkSimulator::setup(const std::filesystem::path& keyOutput) {
                 this->chainId_,
                 account.get().nonce,
                 txValue,
-                1000000000,
-                1000000000,
+                0,
+                FeeProfile::price,
                 21000,
                 account.get().privKey).rlpSerialize()
               ,true).forRPC()})));
@@ -214,10 +220,14 @@ void NetworkSimulator::setup(const std::filesystem::path& keyOutput) {
     auto endTime = std::chrono::high_resolution_clock::now();
     std::cout << "Time taken: " << std::chrono::duration_cast<std::chrono::milliseconds>(endTime - startTime).count() << " ms" << std::endl;
   }
+  setupState_ = SetupState::ready;
   std::cout << "Setup complete!" << std::endl;
 }
 
 void NetworkSimulator::run() {
+  if (setupState_ != SetupState::ready) {
+    throw std::logic_error("Simulator funding has not completed");
+  }
   std::vector<std::unique_ptr<SimulatorWorker>> workers;
   std::cout << "Creating worker threads..." << std::endl;
   for (uint64_t i = 0; i < workerThreads_; i++) {
