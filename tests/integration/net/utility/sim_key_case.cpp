@@ -1,0 +1,147 @@
+#include "bins/network-sim/src/networksimulator.h"
+#include "libs/catch2/catch_amalgamated.hpp"
+
+#include <cerrno>
+#include <chrono>
+#include <csignal>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <spawn.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <thread>
+
+extern char** environ;
+
+namespace {
+
+using namespace std::chrono_literals;
+namespace fs = std::filesystem;
+
+class SimFixture {
+public:
+  SimFixture() {
+    auto name = (fs::temp_directory_path() / "bdk-sim-key-XXXXXX").string();
+    if (::mkdtemp(name.data()) == nullptr) throw std::runtime_error("Cannot create simulator fixture directory");
+    directory = name;
+    std::ofstream(directory / "owner.key") << dummyKey << '\n';
+  }
+
+  ~SimFixture() {
+    std::error_code ignored;
+    fs::remove_all(directory, ignored);
+  }
+
+  const std::string dummyKey = PrivKey(Hash(uint256_t(7))).hex(true).get();
+  fs::path directory;
+};
+
+struct ChildResult {
+  int status;
+  std::string console;
+};
+
+ChildResult runSimulator(const fs::path& directory, const std::string& input) {
+  const auto executable = fs::read_symlink("/proc/self/exe").parent_path() / "src/bins/network-sim/network-sim";
+  const auto stdinPath = directory / "stdin.txt";
+  const auto outputPath = directory / "console.txt";
+  std::ofstream(stdinPath) << input;
+
+  posix_spawn_file_actions_t files;
+  REQUIRE(posix_spawn_file_actions_init(&files) == 0);
+  REQUIRE(posix_spawn_file_actions_addchdir_np(&files, directory.c_str()) == 0);
+  REQUIRE(posix_spawn_file_actions_addopen(&files, STDIN_FILENO, stdinPath.c_str(), O_RDONLY, 0) == 0);
+  REQUIRE(posix_spawn_file_actions_addopen(&files, STDOUT_FILENO, outputPath.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600) == 0);
+  REQUIRE(posix_spawn_file_actions_adddup2(&files, STDOUT_FILENO, STDERR_FILENO) == 0);
+  auto path = executable.string();
+  char* args[]{path.data(), nullptr};
+  pid_t child{};
+  const auto spawned = posix_spawn(&child, path.c_str(), &files, nullptr, args, environ);
+  posix_spawn_file_actions_destroy(&files);
+  REQUIRE(spawned == 0);
+
+  int status{};
+  const auto deadline = std::chrono::steady_clock::now() + 5s;
+  while (std::chrono::steady_clock::now() < deadline) {
+    const auto waited = waitpid(child, &status, WNOHANG);
+    if (waited == child) {
+      REQUIRE(WIFEXITED(status));
+      std::ifstream console(outputPath);
+      return {WEXITSTATUS(status), std::string(std::istreambuf_iterator<char>(console), {})};
+    }
+    REQUIRE((waited == 0 || errno == EINTR));
+    std::this_thread::sleep_for(10ms);
+  }
+  kill(child, SIGKILL);
+  while (waitpid(child, &status, 0) < 0 && errno == EINTR) {}
+  FAIL("Simulator did not exit at the local setup boundary");
+  return {};
+}
+
+std::string setupInput(unsigned short port, const std::string& exportPath) {
+  return "owner.key\n42\n1\n1\n1\n1\n1\n127.0.0.1:" + std::to_string(port) + "\n" + exportPath + "\n";
+}
+
+} // namespace
+
+TEST_CASE("Simulator requires an explicit owner key file", "[sim-key-handling]") {
+  SimFixture fixture;
+  const auto result = runSimulator(fixture.directory, "\n");
+  CHECK(result.status == 1);
+  CHECK(result.console.find("An owner key file is required") != std::string::npos);
+  CHECK(result.console.find("Setting up the network simulator") == std::string::npos);
+  CHECK_FALSE(fs::exists(fixture.directory / "privkeys.txt"));
+}
+
+TEST_CASE("Simulator rejects malformed owner key files without echoing content", "[sim-key-handling]") {
+  SimFixture fixture;
+  std::ofstream(fixture.directory / "owner.key") << fixture.dummyKey << '\n' << "unexpected second line\n";
+  const auto result = runSimulator(fixture.directory, "owner.key\n");
+  CHECK(result.status == 1);
+  CHECK(result.console.find("Invalid owner key file") != std::string::npos);
+  CHECK(result.console.find(fixture.dummyKey) == std::string::npos);
+  CHECK(result.console.find("unexpected second line") == std::string::npos);
+}
+
+TEST_CASE("Simulator exports generated keys only to an explicit new owner-only file", "[sim-key-handling]") {
+  SimFixture fixture;
+  net::io_context io;
+  tcp::socket reserved(io, tcp::v4());
+  reserved.bind({net::ip::address_v4::loopback(), 0});
+  const auto port = reserved.local_endpoint().port();
+  const auto result = runSimulator(fixture.directory, setupInput(port, "generated.keys"));
+  CHECK(result.status == 1);
+  CHECK(result.console.find("Starting the BDK Network Simulator") != std::string::npos);
+  CHECK(result.console.find(fixture.dummyKey) == std::string::npos);
+
+  const auto path = fixture.directory / "generated.keys";
+  struct stat details{};
+  REQUIRE(stat(path.c_str(), &details) == 0);
+  CHECK((details.st_mode & 0777) == 0600);
+  std::ifstream keyFile(path);
+  std::string line;
+  REQUIRE(static_cast<bool>(std::getline(keyFile, line)));
+  CHECK(line.size() == 64);
+  CHECK(Hex::isValid(line));
+  CHECK(line != fixture.dummyKey.substr(2));
+  CHECK_FALSE(static_cast<bool>(std::getline(keyFile, line)));
+  CHECK_FALSE(fs::exists(fixture.directory / "privkeys.txt"));
+
+  const auto existing = runSimulator(fixture.directory, setupInput(port, "generated.keys"));
+  CHECK(existing.status == 1);
+  CHECK(existing.console.find("Cannot publish generated keys") != std::string::npos);
+  std::ifstream retained(path);
+  CHECK(static_cast<bool>(std::getline(retained, line)));
+  CHECK_FALSE(static_cast<bool>(std::getline(retained, line)));
+
+  const auto missingParent = runSimulator(fixture.directory, setupInput(port, "missing/key"));
+  CHECK(missingParent.status == 1);
+  CHECK(missingParent.console.find("Cannot create generated-key output") != std::string::npos);
+  CHECK_FALSE(fs::exists(fixture.directory / "missing"));
+  const auto skipped = runSimulator(fixture.directory, setupInput(port, ""));
+  CHECK(skipped.status == 1);
+  CHECK(skipped.console.find(fixture.dummyKey) == std::string::npos);
+  CHECK_FALSE(fs::exists(fixture.directory / "privkeys.txt"));
+}
