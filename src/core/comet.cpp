@@ -8,6 +8,7 @@ See the LICENSE.txt file in the project root for more information.
 */
 
 #include "comet.h"
+#include "comet-rpc-deadline.h"
 
 #include "../libs/toml.hpp"
 #include "../libs/base64.hpp"
@@ -510,19 +511,10 @@ bool WebsocketRPCConnection<T>::rpcDoStart(std::unique_lock<std::mutex>& stateLo
     boost::asio::ip::tcp::endpoint endpoint(LOCALHOST, rpcServerPort_);
     rpcWs_ = std::make_unique<boost::beast::websocket::stream<boost::asio::ip::tcp::socket>>(rpcIoc_);
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-    const auto completeStartupOperation = [this, deadline](std::future<void> completion) {
-      // The caller owns the context until rpcThread_ starts. On timeout,
-      // rpcDoReset closes the socket and drains operations before destroying it.
-      rpcIoc_.run_until(deadline);
-      rpcIoc_.restart();
-      if (completion.wait_until(deadline) != std::future_status::ready) {
-        throw std::system_error(std::make_error_code(std::errc::timed_out), "Comet RPC connection");
-      }
-      completion.get();
-    };
-    completeStartupOperation(rpcWs_->next_layer().async_connect(endpoint, boost::asio::use_future));
-    completeStartupOperation(rpcWs_->async_handshake(endpoint.address().to_string(), "/websocket",
-                                                     boost::asio::use_future));
+    bdk::completeCometRpcOperation(rpcIoc_, deadline,
+      rpcWs_->next_layer().async_connect(endpoint, boost::asio::use_future));
+    bdk::completeCometRpcOperation(rpcIoc_, deadline,
+      rpcWs_->async_handshake(endpoint.address().to_string(), "/websocket", boost::asio::use_future));
     rpcAsyncRead(); // Post the first async_read operation
     rpcThread_ = std::thread([this]() {
       try {

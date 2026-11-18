@@ -1,6 +1,10 @@
 #include "entry-binary-fixture.h"
 
 #include "../sdktestsuite.hpp"
+#include "src/core/comet-rpc-deadline.h"
+
+#include <boost/asio/steady_timer.hpp>
+#include <boost/asio/use_future.hpp>
 
 namespace {
 
@@ -90,6 +94,31 @@ exit "$status"
 }
 
 } // namespace
+
+TEST_CASE("Comet RPC deadline permits cancellation and I/O context reuse",
+          "[daemon-rpc-startup-deadline]") {
+  using Clock = std::chrono::steady_clock;
+  boost::asio::io_context context;
+  const auto deadline = Clock::now() + 50ms;
+  boost::asio::steady_timer completed(context, Clock::now());
+  REQUIRE_NOTHROW(bdk::completeCometRpcOperation(context, deadline,
+    completed.async_wait(boost::asio::use_future)));
+
+  boost::asio::steady_timer pending(context, deadline + 5s);
+  try {
+    bdk::completeCometRpcOperation(context, deadline, pending.async_wait(boost::asio::use_future));
+    FAIL("Pending I/O completed beyond its deadline");
+  } catch (const std::system_error& error) {
+    CHECK(error.code() == std::errc::timed_out);
+  }
+  REQUIRE(pending.cancel() == 1);
+  context.run();
+  context.restart();
+
+  boost::asio::steady_timer retry(context, Clock::now());
+  REQUIRE_NOTHROW(bdk::completeCometRpcOperation(context, Clock::now() + 2s,
+    retry.async_wait(boost::asio::use_future)));
+}
 
 TEST_CASE("Both daemons exit normally when an operator stops startup",
           "[.][daemon-signal-lifecycle]") {
