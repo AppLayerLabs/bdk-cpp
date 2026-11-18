@@ -13,10 +13,8 @@ See the LICENSE.txt file in the project root for more information.
 #include "utils/utils.h"
 #include "utils/tx.h"
 #include <boost/algorithm/string.hpp>
-#include "libs/BS_thread_pool_light.hpp"
-#include <shared_mutex>
+#include <deque>
 #include <mutex>
-#include "utils/safehash.h"
 
 /// Helper struct that abstracts a worker account.
 struct WorkerAccount {
@@ -40,10 +38,25 @@ namespace Faucet {
   // Forward declaration.
   class Manager;
 
+  /// FIFO admission and in-flight accounting for a single faucet worker.
+  class DripQueue {
+    std::mutex mutex_;
+    std::deque<Address> pending_;
+    std::size_t inFlight_ = 0;
+
+  public:
+    // 256 recipients hold 5 KiB of address payload. The same budget also
+    // bounds the batch of signed requests and receipts owned by the worker.
+    static constexpr std::size_t maxPending = 256;
+
+    bool tryPush(const Address& address);
+    std::vector<Address> takeBatch(std::size_t limit);
+    void complete(std::size_t count);
+  };
+
   /**
    * Helper worker class for the faucet.
-   * Consumes Manager::dripQueue_, setting it to nullptr after copying it.
-   * Locks dripMutex_ to get the next list to drip to.
+   * Takes bounded batches from Manager::dripQueue_ and retires them after processing.
    */
   class FaucetWorker {
     private:
@@ -82,14 +95,8 @@ namespace Faucet {
       HTTPServer server_; ///< HTTP server object.
       const std::pair<net::ip::address_v4, uint16_t> httpEndpoint_; ///< HTTP endpoint to be used for the client
       const uint16_t port_; ///< Port to be used for the server
-      std::mutex dripMutex_;  ///< Mutex for managing read/write access to the drip list.
-      std::unique_ptr<std::vector<Address>> dripQueue_; ///< List of drip addresses to iterate on.
-      std::mutex lastIndexMutex_; ///< Mutex for managing read/write access to the last index.
-      uint64_t lastIndex_ = 0;  ///< Last index.
-      std::shared_mutex accountsMutex_; ///< Mutex for managing read/write access to the accounts list.
-      std::unordered_set<Address, SafeHash> accounts_;  ///< List of accounts.
-      // Join both workers before destroying the queue and account state they use.
-      BS::thread_pool_light threadPool_;
+      DripQueue dripQueue_;
+      // Join the worker before destroying its queue and account state.
       FaucetWorker faucetWorker_;
 
     public:
@@ -111,7 +118,6 @@ namespace Faucet {
           server_(port, *this),
           httpEndpoint_(httpEndpoint),
           port_(port),
-          threadPool_(8),
           faucetWorker_(*this, httpEndpoint) {}
 
       Manager(const Manager& other) = delete; ///< Copy constructor (deleted, Rule of Zero).
@@ -142,17 +148,8 @@ namespace Faucet {
       void setup(); ///< Setup the faucet.
       void run(); ///< Run the faucet.
 
-      /**
-       * Process the next drip request in the queue for a given address.
-       * @param address The address to process the drip request of.
-       */
-      void processDripToAddress(const Address& address);
-
-      /**
-       * Execute the drip request to a given address.
-       * @param address The address to execute the drip on.
-       */
-      void dripToAddress(const Address& address);
+      /// Enqueue a recipient and return false if the outstanding-work limit is reached.
+      bool dripToAddress(const Address& address);
 
       friend class FaucetWorker;
   };

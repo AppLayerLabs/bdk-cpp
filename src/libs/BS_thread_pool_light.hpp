@@ -139,8 +139,8 @@ public:
         {
             const std::scoped_lock tasks_lock(tasks_mutex);
             tasks.push(task_function);
+            ++tasks_total;
         }
-        ++tasks_total;
         task_available_cv.notify_one();
     }
 
@@ -193,10 +193,8 @@ public:
      */
     void wait_for_tasks()
     {
-        waiting = true;
         std::unique_lock<std::mutex> tasks_lock(tasks_mutex);
         task_done_cv.wait(tasks_lock, [this] { return (tasks_total == 0); });
-        waiting = false;
     }
 
 private:
@@ -221,7 +219,10 @@ private:
      */
     void destroy_threads()
     {
-        running = false;
+        {
+            const std::scoped_lock tasks_lock(tasks_mutex);
+            running = false;
+        }
         task_available_cv.notify_all();
         for (concurrency_t i = 0; i < thread_count; ++i)
         {
@@ -265,9 +266,8 @@ private:
                 tasks_lock.unlock();
                 task();
                 tasks_lock.lock();
-                --tasks_total;
-                if (waiting)
-                    task_done_cv.notify_one();
+                if (--tasks_total == 0)
+                    task_done_cv.notify_all();
             }
         }
     }
@@ -297,9 +297,9 @@ private:
     std::queue<std::function<void()>> tasks = {};
 
     /**
-     * @brief An atomic variable to keep track of the total number of unfinished tasks - either still in the queue, or running in a thread.
+     * @brief Total unfinished tasks, queued or running. Protected by tasks_mutex.
      */
-    std::atomic<size_t> tasks_total = 0;
+    size_t tasks_total = 0;
 
     /**
      * @brief A mutex to synchronize access to the task queue by different threads.
@@ -316,10 +316,6 @@ private:
      */
     std::unique_ptr<std::thread[]> threads = nullptr;
 
-    /**
-     * @brief An atomic variable indicating that wait_for_tasks() is active and expects to be notified whenever a task is done.
-     */
-    std::atomic<bool> waiting = false;
 };
 
 } // namespace BS

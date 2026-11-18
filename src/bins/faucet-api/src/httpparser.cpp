@@ -16,10 +16,10 @@ namespace Faucet {
   }
 
   std::string parseJsonRpcRequest(const std::string& body, Manager& faucet) {
-    return parseJsonRpcRequest(body, [&faucet](const Address& address) { faucet.dripToAddress(address); });
+    return parseJsonRpcRequest(body, [&faucet](const Address& address) { return faucet.dripToAddress(address); });
   }
 
-  std::string parseJsonRpcRequest(const std::string& body, const std::function<void(const Address&)>& enqueueDrip) {
+  std::string parseJsonRpcRequest(const std::string& body, const std::function<bool(const Address&)>& enqueueDrip) {
     const auto request = json::parse(body, nullptr, false);
     if (request.is_discarded()) return rpcError(-32700, "Parse error");
     if (!JsonRPC::Decoding::checkJsonRPCSpec(request)) return rpcError(-32600, "Invalid request");
@@ -34,12 +34,14 @@ namespace Faucet {
     auto response = JsonRPC::Encoding::dripToAddress();
     response["id"] = id;
     auto encodedResponse = response.dump();
+    bool admitted;
     try {
-      enqueueDrip(*recipient);
+      admitted = enqueueDrip(*recipient);
     } catch (const std::exception& error) {
       SLOGERROR(std::string("Error while queuing faucet request: ") + error.what());
       return rpcError(-32603, "Internal error", id);
     }
+    if (!admitted) return rpcError(-32000, "Faucet queue is full", id);
     return encodedResponse;
   }
 }

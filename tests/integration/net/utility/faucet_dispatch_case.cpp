@@ -20,7 +20,10 @@ TEST_CASE("Faucet dispatch preserves the validated identifier and queues once", 
   const auto id = GENERATE(json(nullptr), json("fixture"), json(0), json(std::numeric_limits<uint64_t>::max()));
   std::vector<Address> queued;
   const auto response = json::parse(Faucet::parseJsonRpcRequest(requestWithRecipient(id).dump(),
-    [&](const Address& recipient) { queued.push_back(recipient); }));
+    [&](const Address& recipient) {
+      queued.push_back(recipient);
+      return true;
+    }));
   CHECK(response.at("id") == id);
   CHECK(response.at("result") == "0x1");
   CHECK(queued == std::vector<Address>{Address(Hex::toBytes(recipientHex))});
@@ -33,7 +36,10 @@ TEST_CASE("Faucet dispatch returns errors without calling its queue", "[faucet-d
   request["params"] = params;
   size_t calls = 0;
   const auto dispatch = [&](const std::string& body) {
-    return json::parse(Faucet::parseJsonRpcRequest(body, [&](const Address&) { ++calls; }));
+    return json::parse(Faucet::parseJsonRpcRequest(body, [&](const Address&) {
+      ++calls;
+      return true;
+    }));
   };
   const auto badParams = dispatch(request.dump());
   CHECK(badParams.at("error").at("code") == -32602);
@@ -50,7 +56,10 @@ TEST_CASE("Faucet dispatch returns errors without calling its queue", "[faucet-d
 TEST_CASE("A valid loopback HTTP request reaches the faucet queue boundary once", "[faucet-dispatch-validation]") {
   std::vector<Address> queued;
   utility_test::LoopbackSpy spy([&](const auto& request) {
-    return Faucet::parseJsonRpcRequest(request.body(), [&](const Address& recipient) { queued.push_back(recipient); });
+    return Faucet::parseJsonRpcRequest(request.body(), [&](const Address& recipient) {
+      queued.push_back(recipient);
+      return true;
+    });
   });
   const auto request = requestWithRecipient("loopback");
   json response;

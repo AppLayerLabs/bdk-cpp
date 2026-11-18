@@ -1,4 +1,7 @@
 #include "faucetmanager.h"
+
+#include <cassert>
+
 template <typename T>
 std::string makeRequestMethod(const std::string& method, const T& params) {
   return json({
@@ -11,6 +14,29 @@ std::string makeRequestMethod(const std::string& method, const T& params) {
 
 
 namespace Faucet {
+  bool DripQueue::tryPush(const Address& address) {
+    std::lock_guard lock(mutex_);
+    if (pending_.size() + inFlight_ >= maxPending) return false;
+    pending_.push_back(address);
+    return true;
+  }
+
+  std::vector<Address> DripQueue::takeBatch(std::size_t limit) {
+    std::lock_guard lock(mutex_);
+    const auto count = std::min(limit, pending_.size());
+    const auto end = pending_.begin() + static_cast<std::ptrdiff_t>(count);
+    std::vector<Address> batch(pending_.begin(), end);
+    pending_.erase(pending_.begin(), end);
+    inFlight_ += count;
+    return batch;
+  }
+
+  void DripQueue::complete(std::size_t count) {
+    std::lock_guard lock(mutex_);
+    assert(count <= inFlight_);
+    inFlight_ -= count;
+  }
+
   FaucetWorker::~FaucetWorker() noexcept {
     if (!this->runFuture_.valid()) return;
     this->stop_ = true;
@@ -21,38 +47,26 @@ namespace Faucet {
   bool FaucetWorker::run() {
     bool log = true;
     while(!this->stop_) {
+      std::size_t outstanding = 0;
       try {
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
         if (this->stop_) break;
-        std::unique_ptr<std::vector<Address>> dripQueue;
-        {
-          std::unique_lock lock(this->manager_.dripMutex_);
-          if (this->manager_.dripQueue_ == nullptr) {
-            if (log) {
-              Utils::safePrint("No more addresses to drip to, sleeping for 100ms");
-              log = false;
-            }
-            continue;
+        const auto batch = this->manager_.dripQueue_.takeBatch(this->manager_.faucetWorkers_.size());
+        if (batch.empty()) {
+          if (log) {
+            Utils::safePrint("No more addresses to drip to, sleeping for 100ms");
+            log = false;
           }
-          log = true;
-          dripQueue = std::move(this->manager_.dripQueue_);
-          // If the dripQueue is bigger than the number of accounts
-          // We can only process the amount of accounts available in the Manager::faucetWorkers_.size()
-          // Meaning the remaining accounts needs to be replaced back into the queue.
-          if (dripQueue->size() > this->manager_.faucetWorkers_.size()) {
-            this->manager_.dripQueue_ = std::make_unique<std::vector<Address>>(dripQueue->begin() + this->manager_.faucetWorkers_.size(), dripQueue->end());
-            // Resize the dripQueue to the size of the number of accounts
-            dripQueue->resize(this->manager_.faucetWorkers_.size());
-          } else {
-            this->manager_.dripQueue_ = nullptr;
-          }
-          Utils::safePrint("Dripping to " + std::to_string(dripQueue->size()) + " addresses");
+          continue;
         }
+        outstanding = batch.size();
+        log = true;
+        Utils::safePrint("Dripping to " + std::to_string(batch.size()) + " addresses");
 
         std::vector<std::string> sendTxPackets;
         std::vector<std::pair<Hash, bool>> sendTxHashes;
-        for (uint64_t i = 0; i < dripQueue->size(); ++i) {
-          const auto& address = dripQueue->at(i);
+        for (std::size_t i = 0; i < batch.size(); ++i) {
+          const auto& address = batch[i];
           Utils::safePrint("Dripping to address: " + address.hex(true).get());
           sendTxPackets.emplace_back(this->manager_.createTransactions(
             this->manager_.faucetWorkers_[i],
@@ -66,6 +80,7 @@ namespace Faucet {
         Utils::safePrint("Sending " + std::to_string(sendTxPackets.size()) + " faucet transactions to the network");
 
         for (auto& tx : sendTxPackets) {
+          if (this->stop_) break;
           std::this_thread::sleep_for(std::chrono::microseconds(3));
           auto response = this->client_.makeHTTPRequest(tx);
           auto json = json::parse(response);
@@ -77,8 +92,8 @@ namespace Faucet {
 
         Utils::safePrint("Confirming " + std::to_string(sendTxHashes.size()) + " faucet transactions to the network");
 
-        for (uint64_t i = 0; i < sendTxHashes.size(); ++i) {
-          while (sendTxHashes[i].second == false) {
+        for (std::size_t i = 0; i < sendTxHashes.size() && !this->stop_; ++i) {
+          while (!sendTxHashes[i].second && !this->stop_) {
             std::this_thread::sleep_for(std::chrono::microseconds(3));
             auto response = this->client_.makeHTTPRequest(makeRequestMethod("eth_getTransactionReceipt", json::array({sendTxHashes[i].first.hex(true).get()})));
             auto json = json::parse(response);
@@ -90,12 +105,17 @@ namespace Faucet {
             }
             sendTxHashes[i].second = true;
             this->manager_.faucetWorkers_[i].nonce += 1;
+            this->manager_.dripQueue_.complete(1);
+            --outstanding;
           }
         }
         // Update nonce
-      } catch (std::exception& e) {
+      } catch (const std::exception& e) {
+        this->manager_.dripQueue_.complete(outstanding);
         LOGERRORP(std::string("Error while processing dripToAddress: ") + e.what());
+        continue;
       }
+      if (outstanding != 0) this->manager_.dripQueue_.complete(outstanding);
     }
     return true;
   }
@@ -165,16 +185,7 @@ namespace Faucet {
             ,true).forRPC()}));
   }
 
-  void Manager::processDripToAddress(const Address& address) {
-    // Firstly, lock the current state and check if existed, then grab the current worker account and move the index.
-    std::unique_lock lock(this->dripMutex_);
-    if (this->dripQueue_ == nullptr) {
-      this->dripQueue_ = std::make_unique<std::vector<Address>>();
-    }
-    this->dripQueue_->emplace_back(address);
-  }
-
-  void Manager::dripToAddress(const Address& address) {
-    this->threadPool_.push_task(&Manager::processDripToAddress, this, address);
+  bool Manager::dripToAddress(const Address& address) {
+    return this->dripQueue_.tryPush(address);
   }
 }

@@ -68,8 +68,8 @@ namespace Faucet {
     const std::string& body, Manager& faucet
   );
 
-  /// Dispatch a validated recipient to the queue supplied by the caller.
-  std::string parseJsonRpcRequest(const std::string& body, const std::function<void(const Address&)>& enqueueDrip);
+  /// Dispatch a validated recipient. The caller returns false when its queue is full.
+  std::string parseJsonRpcRequest(const std::string& body, const std::function<bool(const Address&)>& enqueueDrip);
 
   /**
    * Produce an HTTP response for a given request.
