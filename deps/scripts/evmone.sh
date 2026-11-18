@@ -1,6 +1,6 @@
 #!/bin/bash -e
 
-EVMONE_VERSION="0.18.0"
+EVMONE_VERSION="0.24.0"
 EVMONE_ROOT="${DEPS_SRC}/evmone"
 
 fetch_evmone() {
