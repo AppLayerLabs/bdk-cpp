@@ -405,10 +405,11 @@ namespace TEvmCallKindTotality {
 }
 
 TEST_CASE(
-  "EVM host rejects EOFCREATE without effects",
+  "EVM host rejects the retired EOFCREATE kind without effects",
   "[unit][contract][evmcontractexecutor][evmc-kind-totality]"
 ) {
-  TEvmCallKindTotality::requireRejectedInChild(EVMC_EOFCREATE);
+  constexpr auto retiredEofCreate = static_cast<evmc_call_kind>(5);
+  TEvmCallKindTotality::requireRejectedInChild(retiredEofCreate);
 }
 
 TEST_CASE(
