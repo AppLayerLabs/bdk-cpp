@@ -128,9 +128,6 @@ inline ChildResult runProcess(const fs::path& program, const fs::path& directory
   do { waited = waitpid(child, &status, 0); } while (waited < 0 && errno == EINTR);
   REQUIRE(waited == child);
   REQUIRE(waitError == 0);
-  errno = 0;
-  REQUIRE(::kill(-child, 0) == -1);
-  CHECK(errno == ESRCH);
 
   REQUIRE(fs::file_size(log) <= 64 * 1024);
   std::ifstream console(log);
@@ -138,6 +135,11 @@ inline ChildResult runProcess(const fs::path& program, const fs::path& directory
   std::string output(std::istreambuf_iterator<char>(console), std::istreambuf_iterator<char>{});
   INFO(output);
   CAPTURE(status, timeout.count());
+  errno = 0;
+  const int group = ::kill(-child, 0);
+  const int groupError = errno;
+  REQUIRE(group == -1);
+  CHECK(groupError == ESRCH);
   REQUIRE(exited);
   REQUIRE(WIFEXITED(status));
   return {WEXITSTATUS(status), std::move(output)};

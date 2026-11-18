@@ -135,7 +135,7 @@ TEST_CASE("Both healthy daemons close HTTP and ABCI on SIGTERM and restart",
   for (int attempt = 1; attempt <= 2; ++attempt) {
     CAPTURE(name, attempt);
     const auto result = entry_test::runProcess("/usr/bin/bwrap", root.path,
-      {"--unshare-net", "--unshare-pid", "--die-with-parent", "--ro-bind", "/", "/",
+      {"--unshare-net", "--unshare-pid", "--new-session", "--die-with-parent", "--ro-bind", "/", "/",
        "--dev", "/dev", "--proc", "/proc", "--bind", root.path.string(), "/tmp",
        "--tmpfs", "/run", "--tmpfs", "/var", "--chdir", "/tmp", "--setenv", "HOME", "/tmp",
        "--setenv", "TMPDIR", "/tmp", "--", "/bin/sh", "/tmp/controller.sh", daemon.string()},
