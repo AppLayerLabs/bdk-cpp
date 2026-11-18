@@ -1,4 +1,5 @@
 #include "bins/faucet-api/src/faucetmanager.h"
+#include "core/feeprofile.h"
 #include "libs/catch2/catch_amalgamated.hpp"
 
 #include <chrono>
@@ -42,6 +43,8 @@ public:
     Address recipient;
     uint64_t nonce;
     Hash hash;
+    bool feeAdmitted;
+    uint256_t value;
   };
 
   FaucetRpcStub() {
@@ -52,8 +55,7 @@ public:
   ~FaucetRpcStub() { io_.stop(); }
 
   auto endpoint() const {
-    const auto address = acceptor_.local_endpoint();
-    return std::pair{address.address().to_v4(), address.port()};
+    return std::pair{net::ip::address_v4::loopback(), port_};
   }
 
   bool waitForSubmissions(std::size_t count) {
@@ -102,7 +104,8 @@ private:
       response["result"] = Hex::fromBytes(Utils::uintToBytes(nonces_[parameter]), true).forRPC();
     } else if (method == "eth_sendRawTransaction") {
       const TxBlock tx(Hex::toBytes(parameter), fixtureChain);
-      sent_.push_back({tx.getFrom(), tx.getTo(), static_cast<uint64_t>(tx.getNonce()), tx.hash()});
+      sent_.push_back({tx.getFrom(), tx.getTo(), static_cast<uint64_t>(tx.getNonce()), tx.hash(),
+                       FeeProfile::checkAdmission(tx).has_value(), tx.getValue()});
       ready_.notify_all();
       if (sent_.size() == 2) {
         response["error"] = {{"code", -32000}, {"message", "Submission outcome unavailable"}};
@@ -125,6 +128,7 @@ private:
 
   net::io_context io_;
   tcp::acceptor acceptor_{io_, {net::ip::address_v4::loopback(), 0}};
+  const unsigned short port_ = acceptor_.local_endpoint().port();
   std::mutex mutex_;
   std::condition_variable ready_;
   std::map<std::string, uint64_t> nonces_;
@@ -181,6 +185,10 @@ TEST_CASE("Faucet retains each signing decision through ambiguous delivery and r
 
   const auto after = upstream.submissions();
   REQUIRE(after.size() == 5);
+  for (const auto& tx : after) {
+    CHECK(tx.feeAdmitted);
+    CHECK(tx.value == uint256_t(1'000'000'000'000'000'000));
+  }
   CHECK(after[3].recipient == recipient(4));
   CHECK(after[4].recipient == recipient(5));
   for (std::size_t i = 3; i < after.size(); ++i) {

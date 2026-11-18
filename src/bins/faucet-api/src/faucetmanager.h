@@ -13,14 +13,24 @@ See the LICENSE.txt file in the project root for more information.
 #include "utils/utils.h"
 #include "utils/tx.h"
 #include <boost/algorithm/string.hpp>
+#include <atomic>
 #include <deque>
+#include <filesystem>
 #include <mutex>
 
 /// Helper struct that abstracts a worker account.
 struct WorkerAccount {
+  struct Drip {
+    Address recipient;
+    std::optional<Hash> hash;
+    bool sendAcknowledged = false;
+    bool errorReported = false;
+  };
+
   const PrivKey privKey;  ///< Private key of the account.
   const Address address;  ///< Address of the account.
-  uint256_t nonce;  ///< Current nonce of the account.
+  uint64_t nonce;  ///< Nonce reserved by the current drip, or the next confirmed nonce.
+  std::optional<Drip> drip; ///< Work assigned to this key until its receipt is reconciled.
   std::mutex inUse_;  ///< Mutex for when the account is in use.
 
   /**
@@ -35,8 +45,8 @@ struct WorkerAccount {
 
 /// Namespace for faucet-related functionalities.
 namespace Faucet {
-  // Forward declaration.
   class Manager;
+  class NonceJournal;
 
   /// FIFO admission and in-flight accounting for a single faucet worker.
   class DripQueue {
@@ -51,6 +61,7 @@ namespace Faucet {
 
     bool tryPush(const Address& address);
     std::vector<Address> takeBatch(std::size_t limit);
+    void restoreInFlight(std::size_t count);
     void complete(std::size_t count);
   };
 
@@ -61,10 +72,15 @@ namespace Faucet {
   class FaucetWorker {
     private:
       Manager& manager_; ///< Reference to the manager.
-      HTTPSyncClient client_; ///< Reference to the HTTP sync client.
+      const std::pair<net::ip::address_v4, uint16_t> endpoint_;
+      std::mutex clientMutex_; ///< Protects publication of the connection across shutdown.
+      std::shared_ptr<HTTPSyncClient> client_;
       std::future<bool> runFuture_; ///< Future for the run function so we know when it should stop.
       std::atomic<bool> stop_ = false; ///< Flag that tells the worker to stop.
       bool run(); ///< Start the worker loop.
+      void advance(WorkerAccount& account);
+      json request(const std::string& body);
+      void interrupt() noexcept;
 
     public:
       /**
@@ -73,7 +89,8 @@ namespace Faucet {
        * @param httpEndpoint The endpoint to operate on.
        */
       FaucetWorker(Manager& manager, const std::pair<net::ip::address_v4, uint16_t>& httpEndpoint)
-        : manager_(manager), client_(httpEndpoint.first.to_string(), std::to_string(httpEndpoint.second)) {}
+        : manager_(manager), endpoint_(httpEndpoint),
+          client_(std::make_shared<HTTPSyncClient>(httpEndpoint.first.to_string(), std::to_string(httpEndpoint.second))) {}
 
       /// Destructor.
       ~FaucetWorker() noexcept;
@@ -95,7 +112,9 @@ namespace Faucet {
       HTTPServer server_; ///< HTTP server object.
       const std::pair<net::ip::address_v4, uint16_t> httpEndpoint_; ///< HTTP endpoint to be used for the client
       const uint16_t port_; ///< Port to be used for the server
+      const std::filesystem::path nonceJournalPath_;
       DripQueue dripQueue_;
+      std::unique_ptr<NonceJournal> journal_;
       // Join the worker before destroying its queue and account state.
       FaucetWorker faucetWorker_;
 
@@ -107,18 +126,16 @@ namespace Faucet {
        * @param chainId Chain ID that the faucet will operate on.
        * @param httpEndpoint Endpoint that the faucet will iterate on.
        * @param port Port that the faucet will operate on.
+       * @param nonceJournalPath Local state for exclusive signer keys. Reopen the same journal on restart.
        */
       Manager(
         const std::vector<WorkerAccount>& faucetWorkers,
         const uint64_t& chainId,
         const std::pair<net::ip::address_v4, uint16_t>& httpEndpoint,
-        const uint16_t& port
-      ) : faucetWorkers_(faucetWorkers),
-          chainId_(chainId),
-          server_(port, *this),
-          httpEndpoint_(httpEndpoint),
-          port_(port),
-          faucetWorker_(*this, httpEndpoint) {}
+        const uint16_t& port,
+        std::filesystem::path nonceJournalPath = "faucet-inflight.sqlite3"
+      );
+      ~Manager();
 
       Manager(const Manager& other) = delete; ///< Copy constructor (deleted, Rule of Zero).
       Manager& operator=(const Manager& other) = delete; ///< Copy assignment operator (deleted, Rule of Zero).
@@ -132,23 +149,11 @@ namespace Faucet {
        */
       static std::string makeDripToAddress(const Address& address);
 
-      /**
-       * Make a new "send" transaction (eth_sendRawTransaction).
-       * @param account The account to be used.
-       * @param txNativeBalance The transaction native balance to be used.
-       * @param chainId The chain ID to be used.
-       * @param to The address to send the transaction(s) to.
-       * @return The resulting json string of the eth_sendRawTransaction operation.
-       */
-      static std::string createTransactions(
-        WorkerAccount& account, const uint256_t& txNativeBalance,
-        const uint64_t& chainId, const Address& to
-      );
-
       void setup(); ///< Setup the faucet.
       void run(); ///< Run the faucet.
 
-      /// Enqueue a recipient and return false if the outstanding-work limit is reached.
+      /// Admit to the current process queue. Unsent acknowledgements expire on process exit.
+      /// Return false if the outstanding-work limit is reached.
       bool dripToAddress(const Address& address);
 
       friend class FaucetWorker;
