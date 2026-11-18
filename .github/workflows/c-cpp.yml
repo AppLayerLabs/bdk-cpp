@@ -37,7 +37,7 @@ jobs:
       - name: Stage the image dependency prefix
         run: >-
           git rev-parse HEAD &&
-          ./scripts/auto.sh -s bdk exec 'cmake -E copy_directory /opt/bdk-deps/target deps/target'
+          ln -s /opt/bdk-deps/target deps/target
       - name: Clean previous build (if there is one)
         run: git rev-parse HEAD && ./scripts/auto.sh -s bdk exec 'make -C build clean' || true
       - name: Configure MOLD linker
