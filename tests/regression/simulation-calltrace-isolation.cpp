@@ -12,6 +12,7 @@ Distributed under the MIT License.
 #include "contract/trace/call.h"
 #include "core/blockchain.h"
 #include "core/comet.h"
+#include "core/feeprofile.h"
 #include "core/state.h"
 #include "core/storage.h"
 #include "utils/db.h"
@@ -30,6 +31,7 @@ Distributed under the MIT License.
 
 namespace TSimulationCalltraceIsolation {
 struct Harness {
+  static constexpr uint64_t gasLimit = 1'000'000;
   const std::string root;
   const Options options;
   const PrivKey signerKey;
@@ -50,7 +52,7 @@ struct Harness {
   Receipt apply(Blockchain& chain, std::optional<Address> to, const Bytes& input,
                 uint64_t nonce, uint64_t height, uint256_t value = 0) const {
     TxBlock signedTx(to, signer, input, options.getChainID(), uint256_t(nonce),
-      value, uint256_t(1), uint256_t(1), uint256_t(1'000'000), signerKey, {});
+      value, uint256_t(0), FeeProfile::price, uint256_t(gasLimit), signerKey, {});
     const Hash hash = signedTx.hash();
     std::vector<std::shared_ptr<TxBlock>> txs;
     txs.push_back(std::make_shared<TxBlock>(signedTx.rlpSerialize(), options.getChainID()));
@@ -177,7 +179,8 @@ TEST_CASE("RPC_TRACE simulations preserve a sentinel and genuine included traces
       {
         Blockchain chain(harness.options, name);
         chain.state().initChain(9, 1'700'000'000ULL, {{harness.validatorPub, 10}});
-        chain.state().setBalance(harness.signer, uint256_t(1'000'000'000));
+        // Fund all three included transactions and leave value for the simulations.
+        chain.state().setBalance(harness.signer, FeeProfile::price * Harness::gasLimit * 4);
         REQUIRE(chain.storage().getIndexingMode() == IndexingMode::RPC_TRACE);
         REQUIRE_FALSE(chain.storage().getCallTrace(Hash{}).has_value());
         const auto deployedStop = harness.apply(chain, std::nullopt,
