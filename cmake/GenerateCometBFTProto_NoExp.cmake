@@ -64,248 +64,37 @@ list(APPEND PROTO_SOURCES "${PROTO_ROOT_DIR}/tendermint/types/validator.pb.cc")
 list(APPEND PROTO_SOURCES "${PROTO_ROOT_DIR}/tendermint/version/types.pb.cc")
 list(APPEND PROTO_SOURCES "${PROTO_ROOT_DIR}/gogoproto/gogo.pb.cc")
 
-# Create the list of .proto generated headers (.pb.h)
-foreach(source ${PROTO_SOURCES})
-  string(REPLACE ".cc" ".h" header ${source})
-  list(APPEND PROTO_HEADERS ${header})
+# Each command tracks imports through a depfile written by the same protoc
+# invocation that generates the C++ pair.
+foreach(source IN LISTS PROTO_SOURCES)
+  string(REGEX REPLACE "[.]pb[.]cc$" "" schema_base "${source}")
+  set(schema "${schema_base}.proto")
+  set(header "${schema_base}.pb.h")
+  list(APPEND PROTO_HEADERS "${header}")
+
+  file(RELATIVE_PATH schema_path "${PROTO_ROOT_DIR}" "${schema}")
+  set(depfile "${CMAKE_CURRENT_BINARY_DIR}/proto-deps/${schema_path}.d")
+  get_filename_component(depfile_dir "${depfile}" DIRECTORY)
+  file(MAKE_DIRECTORY "${depfile_dir}")
+
+  unset(postprocess_command)
+  unset(postprocess_inputs)
+  if(schema_path STREQUAL "tendermint/consensus/types.proto")
+    set(postprocess_inputs "${PROTO_ROOT_DIR}/tendermint/consensus/fix.sh")
+    set(postprocess_command COMMAND bash "${postprocess_inputs}")
+  endif()
+
+  add_custom_command(
+    OUTPUT "${source}" "${header}"
+    COMMAND "${PROTOC_CMD}" "--cpp_out=lite:${PROTO_ROOT_DIR}"
+            "--proto_path=${PROTO_ROOT_DIR}" "--dependency_out=${depfile}" "${schema}"
+    ${postprocess_command}
+    DEPENDS "${schema}" "${PROTOC_CMD}" ${postprocess_inputs}
+    DEPFILE "${depfile}"
+    VERBATIM
+  )
 endforeach()
-list(APPEND PROTO_SOURCES ${PROTO_HEADERS})
 
-# ---------------------------------------------------------------------------
-# Codegen commands (same style as yours; only file list changed + rpc/grpc)
-# ---------------------------------------------------------------------------
-
-add_custom_command(
-  OUTPUT "${PROTO_ROOT_DIR}/tendermint/abci/types.pb.cc"
-  "${PROTO_ROOT_DIR}/tendermint/abci/types.pb.h"
-  COMMAND ${PROTOC_CMD}
-  ARGS --cpp_out=lite:${PROTO_ROOT_DIR}
-  --proto_path=${PROTO_ROOT_DIR}
-  "${PROTO_ROOT_DIR}/tendermint/abci/types.proto"
-)
-
-add_custom_command(
-  OUTPUT "${PROTO_ROOT_DIR}/tendermint/blocksync/types.pb.cc"
-  "${PROTO_ROOT_DIR}/tendermint/blocksync/types.pb.h"
-  COMMAND ${PROTOC_CMD}
-  ARGS --cpp_out=lite:${PROTO_ROOT_DIR}
-  --proto_path=${PROTO_ROOT_DIR}
-  "${PROTO_ROOT_DIR}/tendermint/blocksync/types.proto"
-)
-
-add_custom_command(
-  OUTPUT "${PROTO_ROOT_DIR}/tendermint/consensus/types.pb.cc"
-  "${PROTO_ROOT_DIR}/tendermint/consensus/types.pb.h"
-  COMMAND ${PROTOC_CMD}
-  ARGS --cpp_out=lite:${PROTO_ROOT_DIR}
-  --proto_path=${PROTO_ROOT_DIR}
-  "${PROTO_ROOT_DIR}/tendermint/consensus/types.proto"
-  # Fix hasVote
-  COMMAND bash "${PROTO_ROOT_DIR}/tendermint/consensus/fix.sh"
-  DEPENDS "${PROTO_ROOT_DIR}/tendermint/consensus/types.proto"
-  COMMENT "Generating C++ source files and applying fixes with fix.sh"
-)
-
-add_custom_command(
-  OUTPUT "${PROTO_ROOT_DIR}/tendermint/consensus/wal.pb.cc"
-  "${PROTO_ROOT_DIR}/tendermint/consensus/wal.pb.h"
-  COMMAND ${PROTOC_CMD}
-  ARGS --cpp_out=lite:${PROTO_ROOT_DIR}
-  --proto_path=${PROTO_ROOT_DIR}
-  "${PROTO_ROOT_DIR}/tendermint/consensus/wal.proto"
-)
-
-add_custom_command(
-  OUTPUT "${PROTO_ROOT_DIR}/tendermint/crypto/keys.pb.cc"
-  "${PROTO_ROOT_DIR}/tendermint/crypto/keys.pb.h"
-  COMMAND ${PROTOC_CMD}
-  ARGS --cpp_out=lite:${PROTO_ROOT_DIR}
-  --proto_path=${PROTO_ROOT_DIR}
-  "${PROTO_ROOT_DIR}/tendermint/crypto/keys.proto"
-)
-
-add_custom_command(
-  OUTPUT "${PROTO_ROOT_DIR}/tendermint/crypto/proof.pb.cc"
-  "${PROTO_ROOT_DIR}/tendermint/crypto/proof.pb.h"
-  COMMAND ${PROTOC_CMD}
-  ARGS --cpp_out=lite:${PROTO_ROOT_DIR}
-  --proto_path=${PROTO_ROOT_DIR}
-  "${PROTO_ROOT_DIR}/tendermint/crypto/proof.proto"
-)
-
-add_custom_command(
-  OUTPUT "${PROTO_ROOT_DIR}/tendermint/libs/bits/types.pb.cc"
-  "${PROTO_ROOT_DIR}/tendermint/libs/bits/types.pb.h"
-  COMMAND ${PROTOC_CMD}
-  ARGS --cpp_out=lite:${PROTO_ROOT_DIR}
-  --proto_path=${PROTO_ROOT_DIR}
-  "${PROTO_ROOT_DIR}/tendermint/libs/bits/types.proto"
-)
-
-add_custom_command(
-  OUTPUT "${PROTO_ROOT_DIR}/tendermint/mempool/types.pb.cc"
-  "${PROTO_ROOT_DIR}/tendermint/mempool/types.pb.h"
-  COMMAND ${PROTOC_CMD}
-  ARGS --cpp_out=lite:${PROTO_ROOT_DIR}
-  --proto_path=${PROTO_ROOT_DIR}
-  "${PROTO_ROOT_DIR}/tendermint/mempool/types.proto"
-)
-
-add_custom_command(
-  OUTPUT "${PROTO_ROOT_DIR}/tendermint/p2p/conn.pb.cc"
-  "${PROTO_ROOT_DIR}/tendermint/p2p/conn.pb.h"
-  COMMAND ${PROTOC_CMD}
-  ARGS --cpp_out=lite:${PROTO_ROOT_DIR}
-  --proto_path=${PROTO_ROOT_DIR}
-  "${PROTO_ROOT_DIR}/tendermint/p2p/conn.proto"
-)
-
-add_custom_command(
-  OUTPUT "${PROTO_ROOT_DIR}/tendermint/p2p/pex.pb.cc"
-  "${PROTO_ROOT_DIR}/tendermint/p2p/pex.pb.h"
-  COMMAND ${PROTOC_CMD}
-  ARGS --cpp_out=lite:${PROTO_ROOT_DIR}
-  --proto_path=${PROTO_ROOT_DIR}
-  "${PROTO_ROOT_DIR}/tendermint/p2p/pex.proto"
-)
-
-add_custom_command(
-  OUTPUT "${PROTO_ROOT_DIR}/tendermint/p2p/types.pb.cc"
-  "${PROTO_ROOT_DIR}/tendermint/p2p/types.pb.h"
-  COMMAND ${PROTOC_CMD}
-  ARGS --cpp_out=lite:${PROTO_ROOT_DIR}
-  --proto_path=${PROTO_ROOT_DIR}
-  "${PROTO_ROOT_DIR}/tendermint/p2p/types.proto"
-)
-
-add_custom_command(
-  OUTPUT "${PROTO_ROOT_DIR}/tendermint/privval/types.pb.cc"
-  "${PROTO_ROOT_DIR}/tendermint/privval/types.pb.h"
-  COMMAND ${PROTOC_CMD}
-  ARGS --cpp_out=lite:${PROTO_ROOT_DIR}
-  --proto_path=${PROTO_ROOT_DIR}
-  "${PROTO_ROOT_DIR}/tendermint/privval/types.proto"
-)
-
-# NEW: tendermint/rpc/grpc/types.proto
-add_custom_command(
-  OUTPUT "${PROTO_ROOT_DIR}/tendermint/rpc/grpc/types.pb.cc"
-  "${PROTO_ROOT_DIR}/tendermint/rpc/grpc/types.pb.h"
-  COMMAND ${PROTOC_CMD}
-  ARGS --cpp_out=lite:${PROTO_ROOT_DIR}
-  --proto_path=${PROTO_ROOT_DIR}
-  "${PROTO_ROOT_DIR}/tendermint/rpc/grpc/types.proto"
-)
-
-add_custom_command(
-  OUTPUT "${PROTO_ROOT_DIR}/tendermint/state/types.pb.cc"
-  "${PROTO_ROOT_DIR}/tendermint/state/types.pb.h"
-  COMMAND ${PROTOC_CMD}
-  ARGS --cpp_out=lite:${PROTO_ROOT_DIR}
-  --proto_path=${PROTO_ROOT_DIR}
-  "${PROTO_ROOT_DIR}/tendermint/state/types.proto"
-)
-
-add_custom_command(
-  OUTPUT "${PROTO_ROOT_DIR}/tendermint/statesync/types.pb.cc"
-  "${PROTO_ROOT_DIR}/tendermint/statesync/types.pb.h"
-  COMMAND ${PROTOC_CMD}
-  ARGS --cpp_out=lite:${PROTO_ROOT_DIR}
-  --proto_path=${PROTO_ROOT_DIR}
-  "${PROTO_ROOT_DIR}/tendermint/statesync/types.proto"
-)
-
-add_custom_command(
-  OUTPUT "${PROTO_ROOT_DIR}/tendermint/store/types.pb.cc"
-  "${PROTO_ROOT_DIR}/tendermint/store/types.pb.h"
-  COMMAND ${PROTOC_CMD}
-  ARGS --cpp_out=lite:${PROTO_ROOT_DIR}
-  --proto_path=${PROTO_ROOT_DIR}
-  "${PROTO_ROOT_DIR}/tendermint/store/types.proto"
-)
-
-add_custom_command(
-  OUTPUT "${PROTO_ROOT_DIR}/tendermint/types/block.pb.cc"
-  "${PROTO_ROOT_DIR}/tendermint/types/block.pb.h"
-  COMMAND ${PROTOC_CMD}
-  ARGS --cpp_out=lite:${PROTO_ROOT_DIR}
-  --proto_path=${PROTO_ROOT_DIR}
-  "${PROTO_ROOT_DIR}/tendermint/types/block.proto"
-)
-
-add_custom_command(
-  OUTPUT "${PROTO_ROOT_DIR}/tendermint/types/canonical.pb.cc"
-  "${PROTO_ROOT_DIR}/tendermint/types/canonical.pb.h"
-  COMMAND ${PROTOC_CMD}
-  ARGS --cpp_out=lite:${PROTO_ROOT_DIR}
-  --proto_path=${PROTO_ROOT_DIR}
-  "${PROTO_ROOT_DIR}/tendermint/types/canonical.proto"
-)
-
-add_custom_command(
-  OUTPUT "${PROTO_ROOT_DIR}/tendermint/types/events.pb.cc"
-  "${PROTO_ROOT_DIR}/tendermint/types/events.pb.h"
-  COMMAND ${PROTOC_CMD}
-  ARGS --cpp_out=lite:${PROTO_ROOT_DIR}
-  --proto_path=${PROTO_ROOT_DIR}
-  "${PROTO_ROOT_DIR}/tendermint/types/events.proto"
-)
-
-add_custom_command(
-  OUTPUT "${PROTO_ROOT_DIR}/tendermint/types/evidence.pb.cc"
-  "${PROTO_ROOT_DIR}/tendermint/types/evidence.pb.h"
-  COMMAND ${PROTOC_CMD}
-  ARGS --cpp_out=lite:${PROTO_ROOT_DIR}
-  --proto_path=${PROTO_ROOT_DIR}
-  "${PROTO_ROOT_DIR}/tendermint/types/evidence.proto"
-)
-
-add_custom_command(
-  OUTPUT "${PROTO_ROOT_DIR}/tendermint/types/params.pb.cc"
-  "${PROTO_ROOT_DIR}/tendermint/types/params.pb.h"
-  COMMAND ${PROTOC_CMD}
-  ARGS --cpp_out=lite:${PROTO_ROOT_DIR}
-  --proto_path=${PROTO_ROOT_DIR}
-  "${PROTO_ROOT_DIR}/tendermint/types/params.proto"
-)
-
-add_custom_command(
-  OUTPUT "${PROTO_ROOT_DIR}/tendermint/types/types.pb.cc"
-  "${PROTO_ROOT_DIR}/tendermint/types/types.pb.h"
-  COMMAND ${PROTOC_CMD}
-  ARGS --cpp_out=lite:${PROTO_ROOT_DIR}
-  --proto_path=${PROTO_ROOT_DIR}
-  "${PROTO_ROOT_DIR}/tendermint/types/types.proto"
-)
-
-add_custom_command(
-  OUTPUT "${PROTO_ROOT_DIR}/tendermint/types/validator.pb.cc"
-  "${PROTO_ROOT_DIR}/tendermint/types/validator.pb.h"
-  COMMAND ${PROTOC_CMD}
-  ARGS --cpp_out=lite:${PROTO_ROOT_DIR}
-  --proto_path=${PROTO_ROOT_DIR}
-  "${PROTO_ROOT_DIR}/tendermint/types/validator.proto"
-)
-
-add_custom_command(
-  OUTPUT "${PROTO_ROOT_DIR}/tendermint/version/types.pb.cc"
-  "${PROTO_ROOT_DIR}/tendermint/version/types.pb.h"
-  COMMAND ${PROTOC_CMD}
-  ARGS --cpp_out=lite:${PROTO_ROOT_DIR}
-  --proto_path=${PROTO_ROOT_DIR}
-  "${PROTO_ROOT_DIR}/tendermint/version/types.proto"
-)
-
-add_custom_command(
-  OUTPUT "${PROTO_ROOT_DIR}/gogoproto/gogo.pb.cc"
-  "${PROTO_ROOT_DIR}/gogoproto/gogo.pb.h"
-  COMMAND ${PROTOC_CMD}
-  ARGS --cpp_out=lite:${PROTO_ROOT_DIR}
-  --proto_path=${PROTO_ROOT_DIR}
-  "${PROTO_ROOT_DIR}/gogoproto/gogo.proto"
-)
-
-# Create a static library that holds all of the generated proto files
 add_library(gen-proto STATIC ${PROTO_SOURCES} ${PROTO_HEADERS})
 
 # Include the proto directories so subsequent includes work during compilation
