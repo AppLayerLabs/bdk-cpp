@@ -130,10 +130,21 @@ TEST_CASE("Simulator exports generated keys only to an explicit new owner-only f
   const bool generated = line != fixture.dummyKey.substr(2);
   CHECK(generated);
   const auto firstKey = line;
+  CHECK(result.console.find(firstKey) == std::string::npos);
   CHECK_FALSE(static_cast<bool>(std::getline(keyFile, line)));
   CHECK_FALSE(fs::exists(fixture.directory / "privkeys.txt"));
 
-  const auto existing = runSimulator(fixture.directory, setupInput(port, "generated.keys"));
+  tcp::acceptor upstream(io, {net::ip::address_v4::loopback(), 0});
+  upstream.non_blocking(true);
+  const auto upstreamPort = upstream.local_endpoint().port();
+  const auto checkNoUpstreamConnection = [&] {
+    tcp::socket incoming(io);
+    boost::system::error_code error;
+    upstream.accept(incoming, error);
+    CHECK((error == net::error::would_block || error == net::error::try_again));
+  };
+
+  const auto existing = runSimulator(fixture.directory, setupInput(upstreamPort, "generated.keys"));
   CHECK(existing.status == 1);
   CHECK(existing.console.find("Cannot publish generated keys") != std::string::npos);
   std::ifstream retained(path);
@@ -141,11 +152,13 @@ TEST_CASE("Simulator exports generated keys only to an explicit new owner-only f
   const bool unchanged = line == firstKey;
   CHECK(unchanged);
   CHECK_FALSE(static_cast<bool>(std::getline(retained, line)));
+  checkNoUpstreamConnection();
 
-  const auto missingParent = runSimulator(fixture.directory, setupInput(port, "missing/key"));
+  const auto missingParent = runSimulator(fixture.directory, setupInput(upstreamPort, "missing/key"));
   CHECK(missingParent.status == 1);
   CHECK(missingParent.console.find("Cannot create generated-key output") != std::string::npos);
   CHECK_FALSE(fs::exists(fixture.directory / "missing"));
+  checkNoUpstreamConnection();
   const auto skipped = runSimulator(fixture.directory, setupInput(port, ""));
   CHECK(skipped.status == 1);
   CHECK(skipped.console.find(fixture.dummyKey) == std::string::npos);
