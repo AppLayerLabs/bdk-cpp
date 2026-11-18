@@ -1,4 +1,4 @@
-#include <catch2/catch_test_macros.hpp>
+#include "libs/catch2/catch_amalgamated.hpp"
 #include <evmc/evmc.hpp>
 #include <evmone/evmone.h>
 
