@@ -509,7 +509,9 @@ SnailTracerOptimized::Vector SnailTracerOptimized::refractive(
 }
 
 std::tuple<int136_t, SnailTracerOptimized::Primitive, uint136_t> SnailTracerOptimized::traceray(const Ray& ray) {
-  int136_t dist = 0; Primitive p; uint136_t id;
+  int136_t dist = 0;
+  Primitive p = Primitive::PSphere;
+  uint136_t id = 0;
 
   // Intersect the ray with all the spheres
   for (std::size_t i = 0; i < spheres_.size(); i++) { // NOTE: original code uses int for i
