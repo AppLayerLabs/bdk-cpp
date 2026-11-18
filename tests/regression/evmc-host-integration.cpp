@@ -38,8 +38,26 @@ touch "$DEPS_INSTALL/include/evmc/"{instructions.h,loader.h,tooling.hpp} \
   "$DEPS_INSTALL/lib/libkeccak.a"
 
 git() {
-  [[ $# == 4 && $1 == -C && $2 == "$EVMONE_ROOT" && $3 == rev-parse && $4 == HEAD ]] || return 90
-  printf '%s\n' "$fixture_revision"
+  [[ $# -ge 4 && $1 == -C && $2 == "$EVMONE_ROOT" ]] || return 90
+  shift 2
+  case "$*" in
+    'rev-parse HEAD')
+      printf '%s\n' "$fixture_revision"
+      ;;
+    'status --porcelain=v1 --untracked-files=no --ignore-submodules=none')
+      if [[ $fixture_state == tracked-change ]]; then
+        printf ' M lib/evmone/evmone.cpp\n'
+      fi
+      ;;
+    'submodule status --recursive')
+      if [[ $fixture_state == recursive-mismatch ]]; then
+        printf '+0000000000000000000000000000000000000000 evmc/nested\n'
+      else
+        printf ' 1111111111111111111111111111111111111111 evmc\n'
+      fi
+      ;;
+    *) return 90 ;;
+  esac
 }
 cmake() {
   [[ $# == 2 && $1 == --install && $2 == . && $PWD == "$EVMONE_ROOT/build" ]] || return 91
@@ -48,25 +66,29 @@ cmake() {
   printf 'standalone\n' > "$DEPS_INSTALL/lib/libevmone-standalone.a"
 }
 fixture_revision=$3
+fixture_state=$5
 install_evmone
 )BASH";
 
   const auto pinned = "2a4decd05b7e088b2da0e1f1924f8968e14e3586";
   std::string revision = pinned;
   std::string abi = "19";
+  std::string sourceState = "clean";
   SECTION("expected checkout replaces obsolete EVMC files") {}
   SECTION("another checkout cannot install") { revision = std::string(40, '0'); }
   SECTION("an incompatible vendored header cannot install") { abi = "12"; }
+  SECTION("modified tracked files at the pinned commit cannot install") { sourceState = "tracked-change"; }
+  SECTION("a mismatched recursive submodule cannot install") { sourceState = "recursive-mismatch"; }
 
   namespace fs = std::filesystem;
-  auto root = (fs::current_path() / ("legacy-evmone-" + revision + "-" + abi)).string();
+  auto root = (fs::current_path() / ("legacy-evmone-" + revision + "-" + abi + "-" + sourceState)).string();
   auto script = (fs::path(__FILE__).parent_path().parent_path().parent_path() / "deps/scripts/evmone.sh").string();
   REQUIRE(fs::is_regular_file(script));
   char shell[] = "bash";
   char command[] = "-c";
   char name[] = "evmone-install-fixture";
   char* argv[]{shell, command, const_cast<char*>(fixture), name, root.data(), script.data(),
-               revision.data(), abi.data(), nullptr};
+               revision.data(), abi.data(), sourceState.data(), nullptr};
   pid_t child{};
   REQUIRE(posix_spawn(&child, "/bin/bash", nullptr, nullptr, argv, environ) == 0);
   int status{};
@@ -77,7 +99,7 @@ install_evmone
 
   const auto prefix = fs::path(root) / "target";
   CHECK(fs::is_regular_file(prefix / "lib/libkeccak.a"));
-  if (revision != pinned || abi != "19") {
+  if (revision != pinned || abi != "19" || sourceState != "clean") {
     CHECK(WEXITSTATUS(status) == 1);
     CHECK_FALSE(fs::exists(fs::path(root) / "install-started"));
     CHECK(fs::is_regular_file(prefix / "include/evmc/instructions.h"));
