@@ -182,3 +182,15 @@ TEST_CASE("The ABI generator writes parseable native ABIs in its disposable root
   CHECK(hasFunction(readAbi(root / "ABI/ERC20.json"), "transfer"));
   CHECK(hasFunction(readAbi(root / "ABI/ContractManager.json"), "createNewERC20Contract"));
 }
+
+TEST_CASE("Entry binary smoke cases require an explicit Catch2 selection",
+          "[entry-binary-selection]") {
+  bool found = false;
+  for (const auto* test : Catch::getRegistryHub().getTestCaseRegistry().getAllInfos()) {
+    if (std::ranges::find(test->tags, Catch::Tag("entry-binary-smoke")) == test->tags.end()) continue;
+    CAPTURE(test->name);
+    CHECK(test->isHidden());
+    found = true;
+  }
+  CHECK(found);
+}
