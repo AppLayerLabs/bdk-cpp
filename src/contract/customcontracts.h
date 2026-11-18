@@ -34,21 +34,47 @@ See the LICENSE.txt file in the project root for more information.
 
 using InterfaceTypes = std::tuple<IERC721Receiver>;
 
-/// Typedef for the blockchain's registered contracts.
-#ifdef BUILD_TESTNET
-/// Typedef for the blockchain's registered contracts in TESTNET mode.
-using ContractTypes = std::tuple<
-  ERC20, NativeWrapper, DEXV2Pair, DEXV2Factory, DEXV2Router02, ERC721, ERC721URIStorage,
-  Ownable, Pebble, ERC20Mintable
->;
+namespace NativeRegistry {
+
+struct TestnetV1 {
+  using Creation = std::tuple<
+    ERC20, NativeWrapper, DEXV2Pair, DEXV2Factory, DEXV2Router02, ERC721, ERC721URIStorage,
+    Ownable, Pebble, ERC20Mintable
+  >;
+  using Historical = Creation;
+};
+
+struct WorkloadV1 {
+  using Creation = std::tuple<
+    ERC20, ERC20Wrapper, NativeWrapper, SimpleContract, DEXV2Pair, DEXV2Factory,
+    DEXV2Router02, ERC721, ThrowTestA, ThrowTestB, ThrowTestC, ERC721Test, TestThrowVars,
+    RandomnessTest, SnailTracer, SnailTracerOptimized, Pebble, OrderBook, ERC20Mintable
+  >;
+  using Historical = Creation;
+};
+
+struct ReleaseV1 {
+  using Creation = std::tuple<
+    ERC20, ERC20Wrapper, NativeWrapper, DEXV2Pair, DEXV2Factory, DEXV2Router02,
+    ERC721, Pebble, OrderBook, ERC20Mintable
+  >;
+  // Release binaries retain the normal-build snapshot schema and factories
+  // for demo contracts already present in a workload snapshot.
+  using Historical = WorkloadV1::Historical;
+};
+
+} // namespace NativeRegistry
+
+#if defined(BDK_NATIVE_RELEASE_V1)
+using ActiveNativeRegistry = NativeRegistry::ReleaseV1;
+#elif defined(BUILD_TESTNET)
+using ActiveNativeRegistry = NativeRegistry::TestnetV1;
 #else
-/// Typedef for the blockchain's registered contracts in normal mode.
-using ContractTypes = std::tuple<
-  ERC20, ERC20Wrapper, NativeWrapper, SimpleContract, DEXV2Pair, DEXV2Factory,
-  DEXV2Router02, ERC721, ThrowTestA, ThrowTestB, ThrowTestC, ERC721Test, TestThrowVars,
-  RandomnessTest, SnailTracer, SnailTracerOptimized, Pebble, OrderBook, ERC20Mintable
->;
+using ActiveNativeRegistry = NativeRegistry::WorkloadV1;
 #endif
+
+/// Types exposed by the manager's creation dispatch and generated ABI.
+using ContractTypes = ActiveNativeRegistry::Creation;
 
 /// Typedef for all protocol contracts that have state to persist.
 using StatefulProtocolContractTypes = std::tuple<
@@ -58,13 +84,15 @@ using StatefulProtocolContractTypes = std::tuple<
 /// Typedef for all contracts (protocol or not) with state to persist.
 using PersistedContractTypes = decltype(
   std::tuple_cat(
-    std::declval<ContractTypes>(),
+    std::declval<ActiveNativeRegistry::Historical>(),
     std::declval<StatefulProtocolContractTypes>()
   )
 );
 
 static_assert(NativeIdentity::validRegistry(static_cast<PersistedContractTypes*>(nullptr)),
   "Every persisted native type needs a unique explicit historical identity");
+static_assert(NativeIdentity::validRegistry(static_cast<ContractTypes*>(nullptr)),
+  "Every creatable native type needs a unique explicit historical identity");
 static_assert(NativeIdentity::validRegistry(static_cast<InterfaceTypes*>(nullptr)),
   "Every native interface needs a unique explicit historical identity");
 

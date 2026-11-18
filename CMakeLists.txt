@@ -41,6 +41,31 @@ set(BUILD_BENCHMARK_TESTS OFF CACHE BOOL "Build tests for benchmarks - requires 
 set(BUILD_DISCOVERY ON CACHE BOOL "Build helper discovery node program")
 set(BUILD_TOOLS OFF CACHE BOOL "Build tools related to subnet")
 set(BUILD_TESTNET OFF CACHE BOOL "Build the project for testnet")
+set(BDK_NATIVE_REGISTRY "legacy" CACHE STRING "Native creation registry: legacy, workload-v1, testnet-v1, release-v1")
+set_property(CACHE BDK_NATIVE_REGISTRY PROPERTY STRINGS legacy workload-v1 testnet-v1 release-v1)
+
+if(BDK_NATIVE_REGISTRY STREQUAL "legacy")
+  if(BUILD_TESTNET)
+    set(bdk_native_registry testnet-v1)
+  else()
+    set(bdk_native_registry workload-v1)
+  endif()
+elseif(BDK_NATIVE_REGISTRY STREQUAL "testnet-v1")
+  set(bdk_native_registry testnet-v1)
+  set(BUILD_TESTNET ON)
+elseif(BDK_NATIVE_REGISTRY STREQUAL "workload-v1" OR BDK_NATIVE_REGISTRY STREQUAL "release-v1")
+  if(BUILD_TESTNET)
+    message(FATAL_ERROR "BDK_NATIVE_REGISTRY=${BDK_NATIVE_REGISTRY} requires BUILD_TESTNET=OFF")
+  endif()
+  set(bdk_native_registry "${BDK_NATIVE_REGISTRY}")
+else()
+  message(FATAL_ERROR "Unknown BDK_NATIVE_REGISTRY: ${BDK_NATIVE_REGISTRY}")
+endif()
+
+if(bdk_native_registry STREQUAL "release-v1")
+  add_compile_definitions(BDK_NATIVE_RELEASE_V1)
+endif()
+message(STATUS "Native creation registry: ${bdk_native_registry}")
 
 # CMake compiler params and flags
 # TODO: -Wno-c++26-extensions is included because zpp_libs uses name-independent declarations (vars named "_").
