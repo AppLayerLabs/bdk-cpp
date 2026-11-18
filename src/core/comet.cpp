@@ -1333,12 +1333,15 @@ CometState CometImpl::getPauseState() {
 std::string CometImpl::waitPauseState(uint64_t timeoutMillis) {
   auto timeoutTime = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMillis);
   while (timeoutMillis == 0 || std::chrono::steady_clock::now() < timeoutTime) {
+    // A terminal state published by the worker follows publication of any
+    // failure. Observe the state first so its error cannot look like a timeout.
+    const auto state = this->state_.load(std::memory_order_acquire);
     if (!this->status_.load(std::memory_order_acquire)) {
       return this->errorStr_;
-    } else if (this->pauseState_ == this->state_ || this->pauseState_ == CometState::NONE) {
+    } else if (this->pauseState_ == state || this->pauseState_ == CometState::NONE) {
       return ""; // succeed if the pause state is reached or if pause is disabled (set to NONE)
     }
-    if (this->state_ >= CometState::FINISHED) {
+    if (state >= CometState::FINISHED) {
       // FINISHED or TERMINATED state
       // worker thread is done, no other state will be achieved in this start/stop cycle
       // so that's a "timeout" even if timeoutMillis is set to 0 (wait forever).
