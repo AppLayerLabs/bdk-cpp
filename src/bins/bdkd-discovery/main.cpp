@@ -8,6 +8,9 @@ See the LICENSE.txt file in the project root for more information.
 #include "src/core/blockchain.h"
 #include "src/utils/clargs.h"
 
+#include <cstdlib>
+#include <iostream>
+
 std::mutex cv_m;
 std::condition_variable cv;
 int signalCaught = 0;
@@ -45,14 +48,23 @@ int main(int argc, char* argv[]) {
   // Apply selected process options
   if (!applyProcessOptions(opt)) return 1;
 
-  // Check cometbft engine
-  Comet::checkCometBFT();
+  try {
+    Comet::checkCometBFT();
+  } catch (const std::exception& error) {
+    std::cerr << "CometBFT precheck failed. " << error.what() << '\n';
+    return EXIT_FAILURE;
+  }
 
   // Create Blockchain
-  std::string blockchainPath = std::filesystem::current_path().string() + "/" + opt.rootPath;
-  SLOGINFOP("Main thread creating blockchain");
-  SLOGINFOP("RootPath: " + blockchainPath);
-  blockchain = std::make_unique<Blockchain>(blockchainPath, "", true); // Force CometBFT option p2p.seed_mode = true
+  try {
+    const auto blockchainPath = std::filesystem::current_path().string() + "/" + opt.rootPath;
+    SLOGINFOP("Main thread creating blockchain");
+    SLOGINFOP("RootPath: " + blockchainPath);
+    blockchain = std::make_unique<Blockchain>(blockchainPath, "", true); // Force CometBFT option p2p.seed_mode = true
+  } catch (const std::exception& error) {
+    std::cerr << "Blockchain construction failed. " << error.what() << '\n';
+    return EXIT_FAILURE;
+  }
 
   // Install signal handlers *after* blockchain var is set
   std::signal(SIGINT, signalHandler);
@@ -62,8 +74,10 @@ int main(int argc, char* argv[]) {
   try {
     SLOGINFOP("Starting blockchain...");
     blockchain->start();
-  } catch (const std::exception& ex) {
-    SLOGINFOP("Blockchain start failed: " + std::string(ex.what()));
+  } catch (const std::exception& error) {
+    std::cerr << "Blockchain start failed. " << error.what() << '\n';
+    blockchain.reset();
+    return EXIT_FAILURE;
   }
 
   // Main thread waits for a non-zero signal code to be raised and caught
