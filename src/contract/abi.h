@@ -1487,8 +1487,7 @@ namespace ABI {
     // General template for bytes to type decoding
     template<typename T, typename Enable = void> struct TypeDecoder {
       static T decode(const View<Bytes>&, uint64_t&, DecodeContext&) {
-        static_assert(always_false<T>, "TypeName specialization for this type is not defined");
-        return T();
+        static_assert(always_false<T>(), "TypeName specialization for this type is not defined");
       }
     };
 
@@ -2045,8 +2044,7 @@ namespace ABI {
     template<typename T> struct decodeDataAsTuple {
       /// Decode the tuple.
       static T decode(const View<Bytes>&) {
-        static_assert(always_false<T>, "Can't use decodeDataAsTuple with a non-tuple type");
-        return T();
+        static_assert(always_false<T>(), "Can't use decodeDataAsTuple with a non-tuple type");
       }
     };
 
