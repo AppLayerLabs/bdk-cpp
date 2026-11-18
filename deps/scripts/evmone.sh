@@ -1,7 +1,7 @@
 #!/bin/bash -e
 
 EVMONE_VERSION="0.24.0"
-EVMONE_ROOT="${DEPS_SRC}/evmone"
+EVMONE_ROOT="${DEPS_SRC}/evmone-v${EVMONE_VERSION}"
 
 fetch_evmone() {
   echo "-- Fetching EVMOne..."
@@ -9,18 +9,12 @@ fetch_evmone() {
   echo "-- EVMOne fetched"
 }
 
-# HACK: EVMOne can't build both static and shared libs at the same time, and its testing suite requires shared libs for some reason.
-# We're "forced" to configure and compile this thing twice: once for testing, and another for the build itself that will be used in BDK.
-# So the testing compile (and running the tests in itself) is done as a "config" command. Sloppy, but it works.
-
 config_evmone() {
   echo "-- Configuring EVMOne..."
-  if [ ! -d "${EVMONE_ROOT}/build" ]; then mkdir "${EVMONE_ROOT}/build"; fi
-  cd "${EVMONE_ROOT}/build"
-  cmake -DCMAKE_INSTALL_PREFIX="${DEPS_INSTALL}" -DCMAKE_INSTALL_LIBDIR="${DEPS_INSTALL}/lib" \
-    -DBUILD_SHARED_LIBS=ON -DEVMC_INSTALL=ON -DEVMONE_TESTING=ON ..
-  cmake --build . -- -j$(nproc)
-  ./bin/evmc-vmtester ./lib64/libevmone.so && ./bin/evmone-unittests
+  cmake -S "${EVMONE_ROOT}" -B "${EVMONE_ROOT}/build-tests" \
+    -DCMAKE_INSTALL_LIBDIR=lib -DBUILD_SHARED_LIBS=ON -DEVMONE_TOOLS=ON -DEVMONE_TESTING=ON
+  cmake --build "${EVMONE_ROOT}/build-tests" --target evmone-unittests --parallel "$(nproc)"
+  "${EVMONE_ROOT}/build-tests/bin/evmone-unittests"
   cd "${DEPS_ROOT}"
   echo "-- EVMOne configured"
 }
@@ -29,8 +23,8 @@ build_evmone() {
   echo "-- Building EVMOne..."
   if [ ! -d "${EVMONE_ROOT}/build" ]; then mkdir "${EVMONE_ROOT}/build"; fi
   cd "${EVMONE_ROOT}/build"
-  cmake -DCMAKE_INSTALL_PREFIX="${DEPS_INSTALL}" -DCMAKE_INSTALL_LIBDIR="${DEPS_INSTALL}/lib" \
-    -DBUILD_SHARED_LIBS=OFF -DEVMC_INSTALL=ON ..
+  cmake -DCMAKE_INSTALL_PREFIX="${DEPS_INSTALL}" -DCMAKE_INSTALL_LIBDIR=lib \
+    -DBUILD_SHARED_LIBS=OFF -DEVMONE_TOOLS=OFF -DEVMONE_TESTING=OFF ..
   cmake --build . -- -j$(nproc)
   cd "${DEPS_ROOT}"
   echo "-- EVMOne built"
@@ -41,6 +35,9 @@ install_evmone() {
   if [ ! -d "${EVMONE_ROOT}/build" ]; then mkdir "${EVMONE_ROOT}/build"; fi
   cd "${EVMONE_ROOT}/build"
   cmake --install .
+  cp -a "${EVMONE_ROOT}/evmc/include/evmc" "${DEPS_INSTALL}/include/"
+  cp "${DEPS_INSTALL}/lib/libevmone.a" "${DEPS_INSTALL}/lib/libevmone-core.a"
+  cp "${DEPS_INSTALL}/lib/libevmone-standalone.a" "${DEPS_INSTALL}/lib/libevmone.a"
   cd "${DEPS_ROOT}"
   echo "-- EVMOne installed"
 }

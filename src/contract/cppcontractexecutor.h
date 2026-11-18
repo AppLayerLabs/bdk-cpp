@@ -86,7 +86,6 @@ private:
       .input_data = msg.input().data(),
       .input_size = msg.input().size(),
       .value = EVMCConv::uint256ToEvmcUint256(value),
-      .create2_salt = evmc_bytes32{},
       .code_address = bytes::cast<evmc_address>(msg.to())
     };
 
@@ -146,7 +145,6 @@ private:
       .input_data = fullData.data(),
       .input_size = fullData.size(),
       .value = EVMCConv::uint256ToEvmcUint256(msg.value()),
-      .create2_salt{},
       .code_address = bytes::cast<evmc_address>(to)
     };
 

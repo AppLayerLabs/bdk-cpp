@@ -2,6 +2,7 @@
 #define BDK_MESSAGES_EVMCONTRACTEXECUTOR_H
 
 #include <evmc/evmc.hpp>
+#include <optional>
 #include <string_view>
 #include "utils/hash.h"
 #include "utils/contractreflectioninterface.h"
@@ -105,6 +106,8 @@ public:
 
   evmc::uint256be get_balance(const evmc::address& addr) const noexcept override final;
 
+  uint64_t get_nonce(const evmc::address& addr) const noexcept override final;
+
   size_t get_code_size(const evmc::address& addr) const noexcept override final;
 
   evmc::bytes32 get_code_hash(const evmc::address& addr) const noexcept override final;
@@ -176,15 +179,13 @@ private:
   std::unique_ptr<VMExecutionError> deepestError_;
   bool* staticViolation_ = nullptr;
   uint64_t nativeParticipation_ = 0;
-  // The pre-bump creator nonce captured by a host-reached CREATE/CREATE2 in
-  // call(). It is consumed by the immediately following execute() so CREATE
-  // derives its address from the pre-bump nonce while the bump itself has
-  // already been applied outside the child creation checkpoint.
-  uint64_t pendingCreateNonce_ = 0;
-  bool hasPendingCreateNonce_ = false;
-  bool bodyAbort_ = false;
+  // For a VM-created child, ABI 19 supplies the destination before call()
+  // journals the creator's nonce increment. The child consumes this address
+  // once. A direct creation derives its own destination.
+  std::optional<Address> pendingCreateAddress_;
+  mutable bool bodyAbort_ = false;
   bool selfdestructFault_ = false;
-  Bytes executeEvmcMessage(evmc_vm* vm, const evmc_host_interface* host, evmc_host_context* context, const evmc_message& msg, Gas& gas, View<Bytes> code);
+  Bytes executeEvmcMessage(evmc_vm* vm, const evmc_host_interface* host, evmc_host_context* context, evmc_message msg, Gas& gas, View<Bytes> code);
   void createContractImpl(auto& msg, ExecutionContext& context, View<Address> contractAddress, evmc_vm *vm, evmc::Host& host, uint64_t depth);
 };
 

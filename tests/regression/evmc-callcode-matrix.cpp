@@ -18,7 +18,6 @@ struct Observed {
   Address from{},to{},code{};
   uint256_t value=0;
   Bytes input;
-  Hash salt{};
   bool readOnly=false;
 };
 struct Fixture {
@@ -59,7 +58,6 @@ struct Fixture {
     if constexpr (std::is_same_v<M,EncodedCreateMessage>) seen.kind=4;
     if constexpr (std::is_same_v<M,EncodedSaltCreateMessage>) seen.kind=5;
     seen.from=Address(msg.from()); seen.value=msg.value(); seen.input=Bytes(msg.code());
-    if constexpr (std::is_same_v<M,EncodedSaltCreateMessage>) seen.salt=Hash(msg.salt());
     seen.readOnly=context.isReadOnly();
     msg.gas().use(7);
     return created;
@@ -106,7 +104,7 @@ TEST_CASE("Independent EVMC frame mapping covers every supported kind and inheri
           "[regression][callcode-edge]") {
   using namespace TCallCodeEdge;
   // Literal expected encoded kind, value and code target. No production mapping
-  // helper supplies the expected row. CREATE's recipient is intentionally absent.
+  // helper supplies the expected row. CREATE and CREATE2 supply a VM destination.
   struct Row { evmc_call_kind kind; bool flag; int encoded; bool creating; uint64_t value; Address code; };
   const std::array<Row,7> rows{{
     {EVMC_CALL,false,0,false,9,recipient},{EVMC_CALL,true,1,false,0,recipient},
@@ -120,9 +118,10 @@ TEST_CASE("Independent EVMC frame mapping covers every supported kind and inheri
       Fixture env; env.probe=true;
       env.context.createAccount(origin).setNonce(11); env.context.commit();
       evmc_message msg{}; msg.kind=row.kind; msg.flags=row.flag?EVMC_STATIC:0; msg.depth=17; msg.gas=123456;
-      msg.sender=bytes::cast<evmc_address>(origin); msg.recipient=bytes::cast<evmc_address>(recipient);
+      msg.sender=bytes::cast<evmc_address>(origin);
+      msg.recipient=bytes::cast<evmc_address>(row.creating ? created : recipient);
       msg.code_address=bytes::cast<evmc_address>(owner); msg.value.bytes[31]=9;
-      msg.create2_salt.bytes[31]=0x7b; msg.input_data=input.data(); msg.input_size=input.size();
+      msg.input_data=input.data(); msg.input_size=input.size();
       {
         ExecutionContext::ReadOnlyFrame readOnly(env.context,inherited);
         const auto result=env.executor.call(msg);
@@ -135,9 +134,8 @@ TEST_CASE("Independent EVMC frame mapping covers every supported kind and inheri
           CHECK(env.seen.value==row.value); CHECK(env.seen.input==input);
           CHECK(env.seen.readOnly==(inherited||row.flag));
           if (row.creating) {
-            CHECK(Address(result.create_address)==created); CHECK(result.output_size==0);
+            CHECK(result.output_size==0);
             CHECK(env.context.getAccount(origin).getNonce()==12);
-            CHECK(env.seen.salt==word(row.kind==EVMC_CREATE2?0x7b:0));
           } else {
             CHECK(env.seen.to==recipient); CHECK(env.seen.code==row.code);
             REQUIRE(result.output_size==3); CHECK(Bytes(result.output_data,result.output_data+result.output_size)==Bytes{0xa1,0x00,0xff});
@@ -234,7 +232,7 @@ TEST_CASE("Inherited static CALLCODE allows identity reads but rejects all child
   }
 }
 
-TEST_CASE("CREATE2 preserves its nonzero salt at the VM message boundary",
+TEST_CASE("CREATE2 resolves its nonzero salt into the VM message recipient",
           "[regression][callcode-edge]") {
   using namespace TCallCodeEdge;
   struct CaptureVM : evmc_vm {
@@ -255,7 +253,6 @@ TEST_CASE("CREATE2 preserves its nonzero salt at the VM message boundary",
   EncodedSaltCreateMessage message(origin,gas,uint256_t(0),initcode,salt);
   REQUIRE_NOTHROW(executor.execute(message));
   REQUIRE(vm.calls==1); CHECK(vm.seen.kind==EVMC_CREATE2);
-  CHECK(Hash(vm.seen.create2_salt)==salt);
   CHECK(Address(vm.seen.sender)==origin); CHECK(vm.seen.depth==1);
   CHECK(Address(vm.seen.recipient)==generateContractAddress(origin,salt,initcode));
 }

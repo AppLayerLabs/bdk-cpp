@@ -2696,7 +2696,7 @@ namespace TCreationBoundaryEdge {
     msg.kind = EVMC_CREATE2;
     msg.gas = gas;
     msg.sender = bytes::cast<evmc_address>(creator);
-    msg.create2_salt = bytes::cast<evmc_bytes32>(salt);
+    msg.recipient = bytes::cast<evmc_address>(generateContractAddress(creator, salt, initcode));
     msg.input_data = initcode.data();
     msg.input_size = initcode.size();
     msg.value = EVMCConv::uint256ToEvmcUint256(value);
@@ -2732,7 +2732,6 @@ TEST_CASE("CREATE2 deposit gas boundary rolls back a prefunded empty-code destin
   CHECK(failed.status_code == EVMC_OUT_OF_GAS);
   CHECK(failed.gas_left == 0);
   CHECK(failed.output_size == 0);
-  CHECK(Address(failed.create_address) == Address{});
   CHECK_FALSE(insufficient.executor.hasBodyAbort());
   CHECK(insufficient.accounts.at(creator)->nonce == 5);
   CHECK(insufficient.accounts.at(creator)->balance == uint256_t(100));
@@ -2779,7 +2778,6 @@ TEST_CASE("CREATE2 collision admission precedes initcode and endowment at distan
     CHECK(result.status_code == EVMC_INVALID_INSTRUCTION);
     CHECK(result.gas_left == 0);
     CHECK(result.output_size == 0);
-    CHECK(Address(result.create_address) == Address{});
     CHECK_FALSE(env.executor.hasBodyAbort());
     CHECK(env.accounts.at(creator)->nonce == 5);
     CHECK(env.accounts.at(creator)->balance == uint256_t(100));
@@ -2809,7 +2807,6 @@ TEST_CASE("CREATE2 collision admission precedes initcode and endowment at distan
     CHECK(result.status_code == EVMC_INVALID_INSTRUCTION);
     CHECK(result.gas_left == 0);
     CHECK(result.output_size == 0);
-    CHECK(Address(result.create_address) == Address{});
     CHECK_FALSE(env.executor.hasBodyAbort());
     CHECK(env.accounts.at(creator)->nonce == 6);
     CHECK(env.accounts.at(creator)->balance == uint256_t(89));

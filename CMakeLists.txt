@@ -159,7 +159,11 @@ find_package(OpenSSL 1.1.1 REQUIRED)
 find_package(RocksDB REQUIRED)
 find_package(SQLiteCpp REQUIRED)
 find_package(ethash REQUIRED)
-find_package(evmc REQUIRED)
+# evmone 0.24 vendors the EVMC headers and no longer installs an EVMC package.
+set(EVMC_INCLUDE_DIR "${CMAKE_PREFIX_PATH}/include")
+if(NOT EXISTS "${EVMC_INCLUDE_DIR}/evmc/evmc.h")
+  message(FATAL_ERROR "Install the pinned evmone dependency with vendored EVMC headers")
+endif()
 find_package(libsecp256k1 REQUIRED)
 find_package(protobuf REQUIRED PATHS "${CMAKE_PREFIX_PATH}" NO_DEFAULT_PATH)
 
@@ -226,14 +230,14 @@ add_library(bdk_lib STATIC
 
 target_include_directories(bdk_lib PRIVATE
   ${OPENSSL_INCLUDE_DIR} ${ETHASH_INCLUDE_DIR} ${KECCAK_INCLUDE_DIR}
-  ${EVMC_INCLUDE_DIR} ${EVMONE_INCLUDE_DIR} ${ROCKSDB_INCLUDE_DIR} ${SECP256K1_INCLUDE_DIR}
+  ${EVMONE_INCLUDE_DIR} ${ROCKSDB_INCLUDE_DIR} ${SECP256K1_INCLUDE_DIR}
 )
+target_include_directories(bdk_lib PUBLIC "${EVMC_INCLUDE_DIR}")
 
 # gen-proto contains all the generated .proto headers and sources
 target_link_libraries(bdk_lib
   PRIVATE
     Boost::headers Boost::chrono Boost::container Boost::filesystem Boost::nowide Boost::program_options Boost::thread
-    evmc::instructions evmc::loader
     ${CRYPTOPP_LIBRARIES}
     libsecp256k1::secp256k1
     ethash::ethash ethash::keccak

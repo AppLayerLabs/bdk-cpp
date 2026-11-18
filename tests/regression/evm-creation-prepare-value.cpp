@@ -58,21 +58,25 @@ struct Fixture {
 inline Fixture::Fixture()
   : executor(AnyEncodedMessageHandler::from(*this), context, vm.get(), IndexingMode::RPC_TRACE) {}
 
-inline evmc_message makeCreateMessage(const Address& creator, const Bytes& initcode) {
+inline evmc_message makeCreateMessage(const Address& creator, const Bytes& initcode,
+                                      const Address& destination, evmc_call_kind kind = EVMC_CREATE) {
   evmc_message msg{};
-  msg.kind = EVMC_CREATE;
+  msg.kind = kind;
   msg.gas = 1'000'000;
   msg.sender = bytes::cast<evmc_address>(creator);
+  msg.recipient = bytes::cast<evmc_address>(destination);
   msg.input_data = initcode.data();
   msg.input_size = initcode.size();
   return msg;
 }
 
+inline evmc_message makeCreateMessage(const Address& creator, const Bytes& initcode, uint64_t nonce) {
+  return makeCreateMessage(creator, initcode, generateContractAddress(nonce, creator));
+}
+
 inline evmc_message makeCreate2Message(const Address& creator, const Bytes& initcode, const Hash& salt) {
-  evmc_message msg = makeCreateMessage(creator, initcode);
-  msg.kind = EVMC_CREATE2;
-  msg.create2_salt = bytes::cast<evmc_bytes32>(salt);
-  return msg;
+  return makeCreateMessage(creator, initcode,
+                           generateContractAddress(creator, salt, initcode), EVMC_CREATE2);
 }
 }
 
@@ -106,14 +110,13 @@ TEST_CASE("Sparse high-key destination storage blocks creation before value and 
       rejected.storage.emplace(decoy, Hash(uint256_t(44)));
       auto parent = rejected.context.checkpoint();
       auto blocked = create2 ? makeCreate2Message(creator, initcode, salt)
-                             : makeCreateMessage(creator, initcode);
+                             : makeCreateMessage(creator, initcode, nonce);
       blocked.value = EVMCConv::uint256ToEvmcUint256(uint256_t(11));
       const auto failure = rejected.executor.call(blocked);
       // EIP-7610 makes this collision fail as invalid initcode opcode:
       // the child cannot retain any of its forwarded gas.
       CHECK(failure.status_code == EVMC_INVALID_INSTRUCTION);
       CHECK(failure.gas_left == 0);
-      CHECK(Address(failure.create_address) == Address{});
       CHECK(failure.output_size == 0);
       CHECK(rejected.accounts.at(creator)->nonce == nonce + 1);
       CHECK(rejected.accounts.at(creator)->balance == uint256_t(100));
@@ -139,7 +142,7 @@ TEST_CASE("Sparse high-key destination storage blocks creation before value and 
       admitted.storage.emplace(zeroRow, Hash{});
       admitted.storage.emplace(decoy, Hash(uint256_t(44)));
       auto allowed = create2 ? makeCreate2Message(creator, initcode, salt)
-                             : makeCreateMessage(creator, initcode);
+                             : makeCreateMessage(creator, initcode, nonce);
       allowed.value = EVMCConv::uint256ToEvmcUint256(uint256_t(11));
       const auto success = admitted.executor.call(allowed);
       REQUIRE(success.status_code == EVMC_SUCCESS);
@@ -165,7 +168,7 @@ TEST_CASE("Host-reached CREATE and CREATE2 consume the creator nonce exactly onc
     Fixture fixture;
     fixture.accounts.emplace(creator, Account(1000, initialNonce));
     const size_t accountCount = fixture.accounts.size();
-    auto msg = makeCreateMessage(creator, revertingInitcode);
+    auto msg = makeCreateMessage(creator, revertingInitcode, initialNonce);
     const auto result = fixture.executor.call(msg);
     CHECK(result.status_code == EVMC_REVERT);
     CHECK(fixture.accounts.at(creator)->nonce == initialNonce + 1);
@@ -197,7 +200,7 @@ TEST_CASE("Host-reached CREATE and CREATE2 consume the creator nonce exactly onc
     Fixture fixture;
     fixture.accounts.emplace(creator, Account(1000, initialNonce));
     const Bytes returningInitcode{0x60, 0x00, 0x60, 0x00, 0xf3};
-    auto msg = makeCreateMessage(creator, returningInitcode);
+    auto msg = makeCreateMessage(creator, returningInitcode, initialNonce);
     const auto result = fixture.executor.call(msg);
     CHECK(result.status_code == EVMC_SUCCESS);
     CHECK(fixture.accounts.at(creator)->nonce == initialNonce + 1);
@@ -214,7 +217,7 @@ TEST_CASE("Host-reached CREATE and CREATE2 consume the creator nonce exactly onc
     Fixture fixture;
     fixture.accounts.emplace(creator, Account(1000, initialNonce));
     auto parent = fixture.context.checkpoint();
-    auto msg = makeCreateMessage(creator, revertingInitcode);
+    auto msg = makeCreateMessage(creator, revertingInitcode, initialNonce);
     CHECK(fixture.executor.call(msg).status_code == EVMC_REVERT);
     CHECK(fixture.accounts.at(creator)->nonce == initialNonce + 1);
     parent.revert();
@@ -233,7 +236,7 @@ TEST_CASE("A failed creator nonce journal is atomic at the EVMC CREATE boundary"
       Fixture fixture;
       const Hash salt(uint256_t(8));
       auto msg = create2 ? makeCreate2Message(creator, initcode, salt)
-                         : makeCreateMessage(creator, initcode);
+                         : makeCreateMessage(creator, initcode, uint64_t(0));
       fixture.context.armPublicationFault(ExecutionContext::PublicationFaultPoint::NonceJournal);
       const auto result = fixture.executor.call(msg);
       CHECK(result.status_code == EVMC_FAILURE);
@@ -266,7 +269,7 @@ TEST_CASE("A CREATE destination publication allocation fault poisons the enclosi
         : generateContractAddress(initialNonce, creator);
       auto enclosing = fixture.context.checkpoint();
       auto msg = create2 ? makeCreate2Message(creator, initcode, salt)
-                         : makeCreateMessage(creator, initcode);
+                         : makeCreateMessage(creator, initcode, initialNonce);
       msg.value = EVMCConv::uint256ToEvmcUint256(uint256_t(11));
       fixture.context.armPublicationFault(ExecutionContext::PublicationFaultPoint::ContractTypeJournal);
       const auto result = fixture.executor.call(msg);
@@ -277,7 +280,6 @@ TEST_CASE("A CREATE destination publication allocation fault poisons the enclosi
       CHECK(result.status_code == EVMC_FAILURE);
       CHECK(result.gas_left == 0);
       CHECK(result.output_size == 0);
-      CHECK(Address(result.create_address) == Address{});
       CHECK(fixture.executor.hasBodyAbort());
       CHECK(fixture.accounts.at(creator)->nonce == initialNonce + 1);
       CHECK(fixture.accounts.at(creator)->balance == uint256_t(1000));
@@ -307,7 +309,7 @@ TEST_CASE("Host CREATE nonce increment stops at UINT64_MAX without wrapping",
       Fixture nearMax;
       nearMax.accounts.emplace(creator, Account(1000, maxNonce - 1));
       auto nearMaxMsg = create2 ? makeCreate2Message(creator, revertingInitcode, salt)
-                                : makeCreateMessage(creator, revertingInitcode);
+                                : makeCreateMessage(creator, revertingInitcode, maxNonce - 1);
       CHECK(nearMax.executor.call(nearMaxMsg).status_code == EVMC_REVERT);
       CHECK(nearMax.accounts.at(creator)->nonce == maxNonce);
       CHECK_FALSE(nearMax.executor.hasBodyAbort());
@@ -315,7 +317,7 @@ TEST_CASE("Host CREATE nonce increment stops at UINT64_MAX without wrapping",
       Fixture atMax;
       atMax.accounts.emplace(creator, Account(1000, maxNonce));
       auto atMaxMsg = create2 ? makeCreate2Message(creator, revertingInitcode, salt)
-                              : makeCreateMessage(creator, revertingInitcode);
+                              : makeCreateMessage(creator, revertingInitcode, maxNonce);
       const auto result = atMax.executor.call(atMaxMsg);
       CHECK(result.status_code == EVMC_FAILURE);
       CHECK_FALSE(atMax.executor.hasBodyAbort());
@@ -340,13 +342,12 @@ TEST_CASE("Static CREATE and pre-dispatch out-of-gas leave no stale address hint
       Fixture staticFixture;
       staticFixture.accounts.emplace(creator, Account(1000, nonce));
       auto staticMsg = create2 ? makeCreate2Message(creator, returningInitcode, salt)
-                               : makeCreateMessage(creator, returningInitcode);
+                               : makeCreateMessage(creator, returningInitcode, nonce);
       staticMsg.flags = EVMC_STATIC;
       const auto staticResult = staticFixture.executor.call(staticMsg);
       CHECK(staticResult.status_code == EVMC_STATIC_MODE_VIOLATION);
       CHECK(staticResult.gas_left == 0);
       CHECK(staticResult.output_size == 0);
-      CHECK(Address(staticResult.create_address) == Address{});
       CHECK_FALSE(staticFixture.executor.hasBodyAbort());
       CHECK(staticFixture.accounts.at(creator)->nonce == nonce);
       CHECK(staticFixture.accounts.at(creator)->balance == uint256_t(1000));
@@ -354,7 +355,7 @@ TEST_CASE("Static CREATE and pre-dispatch out-of-gas leave no stale address hint
       CHECK(staticFixture.code.empty());
       // The read-only frame must unwind cleanly: the next sibling may create.
       auto writableMsg = create2 ? makeCreate2Message(creator, returningInitcode, salt)
-                                 : makeCreateMessage(creator, returningInitcode);
+                                 : makeCreateMessage(creator, returningInitcode, nonce);
       CHECK(staticFixture.executor.call(writableMsg).status_code == EVMC_SUCCESS);
       CHECK_FALSE(staticFixture.executor.hasBodyAbort());
       CHECK(staticFixture.accounts.at(creator)->nonce == nonce + 1);
@@ -362,7 +363,7 @@ TEST_CASE("Static CREATE and pre-dispatch out-of-gas leave no stale address hint
       Fixture outOfGas;
       outOfGas.accounts.emplace(creator, Account(1000, nonce));
       auto lowGasMsg = create2 ? makeCreate2Message(creator, returningInitcode, salt)
-                               : makeCreateMessage(creator, returningInitcode);
+                               : makeCreateMessage(creator, returningInitcode, nonce);
       lowGasMsg.gas = 0;
       CHECK(outOfGas.executor.call(lowGasMsg).status_code == EVMC_OUT_OF_GAS);
       CHECK(outOfGas.accounts.at(creator)->nonce == nonce + 1);
@@ -398,7 +399,7 @@ TEST_CASE("CREATE and CREATE2 conserve endowment and expose prefund to initcode"
       fixture.accounts.emplace(creator, Account(creatorBefore, nonce));
       fixture.accounts.emplace(destination, Account(prefund, 0));
       auto msg = create2 ? makeCreate2Message(creator, initcode, salt)
-                         : makeCreateMessage(creator, initcode);
+                         : makeCreateMessage(creator, initcode, nonce);
       msg.value = EVMCConv::uint256ToEvmcUint256(endowment);
 
       const auto result = fixture.executor.call(msg);
@@ -431,7 +432,7 @@ TEST_CASE("Admitted prefunded empty-code destination is canonicalized before ini
   fixture.accounts.at(destination)->code = std::make_shared<Bytes>();
   fixture.accounts.at(destination)->codeHash = Hash(uint256_t(9));
   const Bytes emptyRuntimeInitcode{0x60, 0x00, 0x60, 0x00, 0xf3};
-  auto msg = makeCreateMessage(creator, emptyRuntimeInitcode);
+  auto msg = makeCreateMessage(creator, emptyRuntimeInitcode, nonce);
   msg.value = EVMCConv::uint256ToEvmcUint256(uint256_t(11));
   const auto result = fixture.executor.call(msg);
   REQUIRE(result.status_code == EVMC_SUCCESS);
@@ -462,13 +463,12 @@ TEST_CASE("Creation validates reserved runtime and charges proportional deposit 
     const Address destination = generateContractAddress(nonce, creator);
     fixture.accounts.emplace(creator, Account(100, nonce));
     fixture.accounts.emplace(destination, Account(7, 0));
-    auto msg = makeCreateMessage(creator, initcode);
+    auto msg = makeCreateMessage(creator, initcode, nonce);
     msg.value = EVMCConv::uint256ToEvmcUint256(uint256_t(11));
     const auto result = fixture.executor.call(msg);
     CHECK(result.status_code == EVMC_CONTRACT_VALIDATION_FAILURE);
     CHECK(result.gas_left == 0);
     CHECK(result.output_size == 0);
-    CHECK(Address(result.create_address) == Address{});
     CHECK(fixture.accounts.at(creator)->nonce == nonce + 1);
     CHECK(fixture.accounts.at(creator)->balance == uint256_t(100));
     CHECK(fixture.accounts.at(destination)->balance == uint256_t(7));
@@ -481,7 +481,7 @@ TEST_CASE("Creation validates reserved runtime and charges proportional deposit 
     Fixture oneByte;
     oneByte.accounts.emplace(creator, Account(100, nonce));
     const Bytes oneInitcode = returningByte(0xfe, 1);
-    auto oneMsg = makeCreateMessage(creator, oneInitcode);
+    auto oneMsg = makeCreateMessage(creator, oneInitcode, nonce);
     const auto oneResult = oneByte.executor.call(oneMsg);
     REQUIRE(oneResult.status_code == EVMC_SUCCESS);
     const Address oneDestination = generateContractAddress(nonce, creator);
@@ -491,7 +491,7 @@ TEST_CASE("Creation validates reserved runtime and charges proportional deposit 
     Fixture twoBytes;
     twoBytes.accounts.emplace(creator, Account(100, nonce));
     const Bytes twoInitcode = returningByte(0xfe, 2);
-    auto twoMsg = makeCreateMessage(creator, twoInitcode);
+    auto twoMsg = makeCreateMessage(creator, twoInitcode, nonce);
     const auto twoResult = twoBytes.executor.call(twoMsg);
     REQUIRE(twoResult.status_code == EVMC_SUCCESS);
     const Address twoDestination = generateContractAddress(nonce, creator);
@@ -508,7 +508,7 @@ TEST_CASE("Creation validates reserved runtime and charges proportional deposit 
     Fixture atLimit;
     atLimit.accounts.emplace(creator, Account(100, nonce));
     const Bytes allowedInitcode = returningZeros(24576);
-    auto allowedMsg = makeCreateMessage(creator, allowedInitcode);
+    auto allowedMsg = makeCreateMessage(creator, allowedInitcode, nonce);
     allowedMsg.gas = 10'000'000;
     const auto allowedResult = atLimit.executor.call(allowedMsg);
     REQUIRE(allowedResult.status_code == EVMC_SUCCESS);
@@ -519,14 +519,13 @@ TEST_CASE("Creation validates reserved runtime and charges proportional deposit 
     Fixture overLimit;
     overLimit.accounts.emplace(creator, Account(100, nonce));
     const Bytes rejectedInitcode = returningZeros(24577);
-    auto rejectedMsg = makeCreateMessage(creator, rejectedInitcode);
+    auto rejectedMsg = makeCreateMessage(creator, rejectedInitcode, nonce);
     rejectedMsg.gas = 10'000'000;
     const auto rejectedResult = overLimit.executor.call(rejectedMsg);
     // EIP-170 classifies an oversized returned runtime as out of gas.
     CHECK(rejectedResult.status_code == EVMC_OUT_OF_GAS);
     CHECK(rejectedResult.gas_left == 0);
     CHECK(rejectedResult.output_size == 0);
-    CHECK(Address(rejectedResult.create_address) == Address{});
     CHECK(overLimit.accounts.at(creator)->nonce == nonce + 1);
     CHECK_FALSE(overLimit.accounts.contains(destination));
     CHECK(overLimit.code.empty());
@@ -552,14 +551,13 @@ TEST_CASE("CREATE collision at a distant storage key has invalid-opcode gas and 
   // STOP would otherwise create a valid empty-runtime account; the exceptional
   // result therefore comes from destination admission, not the initcode.
   const Bytes validInitcode{0x00};
-  auto msg = makeCreateMessage(creator, validInitcode);
+  auto msg = makeCreateMessage(creator, validInitcode, nonce);
   msg.value = EVMCConv::uint256ToEvmcUint256(uint256_t(11));
 
   const auto result = fixture.executor.call(msg);
   CHECK(result.status_code == EVMC_INVALID_INSTRUCTION);
   CHECK(result.gas_left == 0);
   CHECK(result.output_size == 0);
-  CHECK(Address(result.create_address) == Address{});
   CHECK_FALSE(fixture.executor.hasBodyAbort());
   CHECK(fixture.accounts.at(creator)->nonce == nonce + 1);
   CHECK(fixture.accounts.at(creator)->balance == uint256_t(100));

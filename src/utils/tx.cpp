@@ -520,27 +520,12 @@ TxGas::Admission TxGas::checkAdmission(
 }
 
 evmc_message TxBlock::txToMessage() const {
-  // evmc_message:
-  // struct evmc_message
-  // {
-  //   enum evmc_call_kind kind;
-  //   uint32_t flags;
-  //   int32_t depth;
-  //   int64_t gas;
-  //   evmc_address recipient;
-  //   evmc_address sender;
-  //   const uint8_t* input_data;
-  //   size_t input_size;
-  //   evmc_uint256be value;
-  //   evmc_bytes32 create2_salt;
-  //   evmc_address code_address;
-  // };
   if (this->gasLimit_ > uint256_t(TxGas::maxRepresentableGasLimit)) {
     throw DynamicException(
       "TxBlock::txToMessage(): gasLimit does not fit the EVMC int64 gas field"
     );
   }
-  evmc_message msg;
+  evmc_message msg{};
   msg.kind = this->toPresent_ ? EVMC_CALL : EVMC_CREATE;
   msg.flags = 0;
   msg.depth = 1;
@@ -550,7 +535,6 @@ evmc_message TxBlock::txToMessage() const {
   msg.input_data = (this->data_.empty()) ? nullptr : this->data_.data();
   msg.input_size = this->data_.size();
   msg.value = EVMCConv::uint256ToEvmcUint256(this->value_);
-  msg.create2_salt = {};
   msg.code_address = bytes::cast<evmc_address>(this->to_);
   return msg;
 }

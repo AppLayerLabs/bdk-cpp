@@ -16,6 +16,7 @@
 #include <string>
 #include <utility>
 
+static_assert(EVMC_ABI_VERSION == 19);
 static_assert(static_cast<int>(ExecutionContext::StorageStatus::Assigned) == EVMC_STORAGE_ASSIGNED);
 static_assert(static_cast<int>(ExecutionContext::StorageStatus::Added) == EVMC_STORAGE_ADDED);
 static_assert(static_cast<int>(ExecutionContext::StorageStatus::Deleted) == EVMC_STORAGE_DELETED);
@@ -145,7 +146,6 @@ constexpr evmc_message makeEvmcMessage(const M& msg, uint64_t depth, bool readOn
     .input_data = msg.input().data(),
     .input_size = msg.input().size(),
     .value = EVMCConv::uint256ToEvmcUint256(messageValueOrZero(msg)),
-    .create2_salt = evmc_bytes32{},
     .code_address = bytes::cast<evmc_address>(messageCodeAddress(msg))
   };
 }
@@ -162,12 +162,11 @@ constexpr evmc_message makeEvmcMessage(const M& msg, uint64_t depth, View<Addres
     .input_data = nullptr,
     .input_size = 0,
     .value = EVMCConv::uint256ToEvmcUint256(messageValueOrZero(msg)),
-    .create2_salt = bytes::cast<evmc_bytes32>(messageSaltOrDefault(msg)),
     .code_address = evmc_address{}
   };
 }
 
-Bytes EvmContractExecutor::executeEvmcMessage(evmc_vm* vm, const evmc_host_interface* host, evmc_host_context* context, const evmc_message& msg, Gas& gas, View<Bytes> code) {
+Bytes EvmContractExecutor::executeEvmcMessage(evmc_vm* vm, const evmc_host_interface* host, evmc_host_context* context, evmc_message msg, Gas& gas, View<Bytes> code) {
   StaticViolationFrame violation(*this);
   MixedScopeFrame mixedScope(*this);
 
@@ -177,6 +176,8 @@ Bytes EvmContractExecutor::executeEvmcMessage(evmc_vm* vm, const evmc_host_inter
   // commit the journal when the frame reports success; exceptions and
   // EVMC_OUT_OF_GAS unwind through ~Checkpoint and restore the pre-frame state.
   auto checkpoint = context_.checkpoint();
+  msg.code = code.data();
+  msg.code_size = code.size();
   evmc::Result result(::evmc_execute(
     vm,
     host,
@@ -212,9 +213,13 @@ Bytes EvmContractExecutor::executeEvmcMessage(evmc_vm* vm, const evmc_host_inter
   }
 
   if (result.status_code == EVMC_SUCCESS) {
+    Bytes output;
+    if (result.output_size != 0) {
+      output.assign(result.output_data, result.output_data + result.output_size);
+    }
     mixedScope.commit();
     checkpoint.commit();
-    return Bytes(result.output_data, result.output_data + result.output_size);
+    return output;
   } else if (result.status_code == EVMC_OUT_OF_GAS) {
     throw OutOfGas();
   } else {
@@ -399,16 +404,9 @@ Address EvmContractExecutor::execute(EncodedCreateMessage& msg) {
   context_.requireMutable();
   msg.gas().use(EVM_CONTRACT_CREATION_COST);
   auto depthGuard = transactional::copy(depth_);
-  // A host-reached internal CREATE has already advanced the creator nonce in
-  // call(); derive the address from the pre-bump nonce it recorded. A direct
-  // top-level execution owns no such transition here: State settles the
-  // transaction sender separately, so the current nonce is the pre-bump one.
-  uint64_t creatorNonce = context_.getAccount(msg.from()).getNonce();
-  if (hasPendingCreateNonce_) {
-    creatorNonce = pendingCreateNonce_;
-    hasPendingCreateNonce_ = false;
-  }
-  const Address contractAddress = generateContractAddress(creatorNonce, msg.from());
+  const auto vmAddress = std::exchange(pendingCreateAddress_, std::nullopt);
+  const Address contractAddress = vmAddress ? *vmAddress :
+    generateContractAddress(context_.getAccount(msg.from()).getNonce(), msg.from());
   if (context_.inspectCreationDestination(contractAddress).collision()) {
     msg.gas().use(static_cast<uint256_t>(msg.gas()));
     throw ContractCollisionFailure{};
@@ -424,8 +422,9 @@ Address EvmContractExecutor::execute(EncodedSaltCreateMessage& msg) {
   // CREATE2 is nonce-independent for its address but still advances the
   // creator exactly once; call() already performed that host-reached bump.
   // A direct top-level execution must not double State's sender settlement.
-  hasPendingCreateNonce_ = false;
-  const Address contractAddress = generateContractAddress(msg.from(), msg.salt(), msg.code());
+  const auto vmAddress = std::exchange(pendingCreateAddress_, std::nullopt);
+  const Address contractAddress = vmAddress ? *vmAddress :
+    generateContractAddress(msg.from(), msg.salt(), msg.code());
   if (context_.inspectCreationDestination(contractAddress).collision()) {
     msg.gas().use(static_cast<uint256_t>(msg.gas()));
     throw ContractCollisionFailure{};
@@ -464,6 +463,15 @@ evmc::uint256be EvmContractExecutor::get_balance(const evmc::address& addr) cons
     return EVMCConv::uint256ToEvmcUint256(context_.getAccount(addr).getBalance());
   } catch (const std::exception&) {
     return evmc::uint256be{};
+  }
+}
+
+uint64_t EvmContractExecutor::get_nonce(const evmc::address& addr) const noexcept {
+  try {
+    return context_.getAccount(addr).getNonce();
+  } catch (...) {
+    bodyAbort_ = true;
+    return std::numeric_limits<uint64_t>::max();
   }
 }
 
@@ -535,8 +543,7 @@ evmc_tx_context EvmContractExecutor::get_tx_context() const noexcept {
     .blob_base_fee = {},
     .blob_hashes = nullptr,
     .blob_hashes_count = 0,
-    .initcodes = nullptr,
-    .initcodes_count = 0
+    .block_slot_number = 0
   };
 }
 
@@ -611,6 +618,10 @@ void EvmContractExecutor::set_transient_storage(const evmc::address &addr, const
 
 evmc::Result EvmContractExecutor::call(const evmc_message& msg) noexcept {
   try {
+  if (msg.state_gas != 0) {
+    // The selected Prague revision has no state-gas budget.
+    return evmc::Result(EVMC_FAILURE, evmc::StateGas{.left = msg.state_gas});
+  }
   MixedScopeFrame mixedScope(*this);
   ExecutionContext::ReadOnlyFrame readOnlyFrame(context_, (msg.flags & EVMC_STATIC) != 0);
   // Reject kinds without a supported message mapping before constructing a
@@ -664,8 +675,7 @@ evmc::Result EvmContractExecutor::call(const evmc_message& msg) noexcept {
       auto nonceCheckpoint = context_.checkpoint();
       context_.createAccount(creator).setNonce(creatorNonce + 1);
       nonceCheckpoint.commit();
-      pendingCreateNonce_ = creatorNonce;
-      hasPendingCreateNonce_ = true;
+      pendingCreateAddress_ = Address(msg.recipient);
     } catch (...) {
       // Journal/allocation faults are native failures. The child result cannot
       // throw through EVMC, but its enclosing body must not catch and commit.
@@ -684,7 +694,7 @@ evmc::Result EvmContractExecutor::call(const evmc_message& msg) noexcept {
   evmc::Result result = [&] () -> evmc::Result {
     const auto process = [&] (auto& msg) -> evmc::Result {
       try {
-        const auto output = messageHandler_.onMessage(msg);
+        [[maybe_unused]] const auto output = messageHandler_.onMessage(msg);
 
         // Advance the monotonic native-participation counter only after native
         // code actually returned successfully. Precompiles and pure EVM targets
@@ -696,7 +706,7 @@ evmc::Result EvmContractExecutor::call(const evmc_message& msg) noexcept {
         // Child callbacks expose zero refund under the same permanent BDK
         // gross-only rule, for EVM, native and precompile execution alike.
         if constexpr (concepts::CreateMessage<decltype(msg)>) {
-          return evmc::Result(EVMC_SUCCESS, int64_t(gas), 0, bytes::cast<evmc_address>(output));
+          return evmc::Result(EVMC_SUCCESS, int64_t(gas), 0);
         } else {
           return evmc::Result(EVMC_SUCCESS, int64_t(gas), 0, output.data(), output.size());
         }
@@ -764,7 +774,10 @@ evmc::Result EvmContractExecutor::call(const evmc_message& msg) noexcept {
       EncodedCreateMessage encodedMessage(msg.sender, gas, value, View<Bytes>(msg.input_data, msg.input_size));
       return process(encodedMessage);
     } else if (msg.kind == EVMC_CREATE2) {
-      EncodedSaltCreateMessage encodedMessage(msg.sender, gas, value, View<Bytes>(msg.input_data, msg.input_size), msg.create2_salt);
+      // The VM already resolved the salt into recipient. The placeholder is
+      // unused because execute() consumes the pending VM address first.
+      const Hash unusedSalt{};
+      EncodedSaltCreateMessage encodedMessage(msg.sender, gas, value, View<Bytes>(msg.input_data, msg.input_size), unusedSalt);
       return process(encodedMessage);
     }
 
@@ -777,11 +790,11 @@ evmc::Result EvmContractExecutor::call(const evmc_message& msg) noexcept {
   } else {
     checkpoint.revert();
   }
-  // The pre-bump address hint belongs to this one host callback. In
+  // The VM address belongs to this one host callback. In
   // particular, the fixed creation surcharge can run out of gas before
   // execute() consumes it; a later direct top-level creation must not reuse it.
   if (msg.kind == EVMC_CREATE || msg.kind == EVMC_CREATE2) {
-    hasPendingCreateNonce_ = false;
+    pendingCreateAddress_.reset();
   }
   return result;
   } catch (...) {
@@ -789,7 +802,7 @@ evmc::Result EvmContractExecutor::call(const evmc_message& msg) noexcept {
     // failure encoding paths. An unexpected native fault must poison the
     // enclosing body, and no address hint may leak into a later creation.
     if (msg.kind == EVMC_CREATE || msg.kind == EVMC_CREATE2) {
-      hasPendingCreateNonce_ = false;
+      pendingCreateAddress_.reset();
     }
     latchBodyAbort();
     return evmc::Result(EVMC_FAILURE);

@@ -77,10 +77,12 @@ struct Fixture {
     msg.input_data = init.data();
     msg.input_size = init.size();
     msg.value = EVMCConv::uint256ToEvmcUint256(uint256_t(balance));
-    msg.create2_salt = bytes::cast<evmc_bytes32>(salt);
+    const Address destination = kind == EVMC_CREATE2 ? generateContractAddress(owner, salt, init) :
+      generateContractAddress(context.getAccount(owner).getNonce(), owner);
+    msg.recipient = bytes::cast<evmc_address>(destination);
     const auto result = executor.call(msg);
     REQUIRE(result.status_code == EVMC_SUCCESS);
-    return Address(result.create_address);
+    return destination;
   }
 
   bool destroy(const Address& source, const Address& beneficiary) {
