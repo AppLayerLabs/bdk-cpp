@@ -21,6 +21,74 @@ void createStartupCompanion(const fs::path& root) {
   fs::permissions(path, fs::perms::owner_read | fs::perms::owner_write | fs::perms::owner_exec);
 }
 
+void prepareHealthyRoot(const fs::path& root) {
+  const auto test = fs::read_symlink("/proc/self/exe");
+  REQUIRE(fs::copy_file(test.parent_path() / "cometbft-bdk", root / "cometbft-bdk"));
+  REQUIRE(::access((root / "cometbft-bdk").c_str(), X_OK) == 0);
+  const json comet = {{"config.toml", {
+    {"p2p", {{"laddr", "tcp://127.0.0.1:12656"}, {"seeds", ""},
+             {"persistent_peers", ""}, {"pex", false}}},
+    {"rpc", {{"laddr", "tcp://127.0.0.1:12657"}}}
+  }}};
+  const auto node = root / "node";
+  auto options = SDKTestSuite::getOptionsForTest(node.string(), true, "", 12656, 12657,
+    0, 1, {}, 0, 0, "250ms", "250ms", 12658, {}, "", "", comet);
+  REQUIRE(options.toFile());
+  const auto optionsPath = node / "options.json";
+  json config;
+  {
+    std::ifstream input(optionsPath);
+    REQUIRE(input.good());
+    input >> config;
+  }
+  config["rootPath"] = "/tmp/node";
+  std::ofstream output(optionsPath);
+  output << config;
+  output.close();
+  REQUIRE(output.good());
+
+  std::ofstream controller(root / "controller.sh");
+  controller << R"SCRIPT(
+set -eu
+awk 'NR > 2 && $1 != "lo:" {exit 1}' /proc/net/dev
+tcp_listening() {
+  awk '$2 ~ /:3172$/ && $4 == "0A" {found=1} END {exit !found}' /proc/net/tcp
+}
+abci_listening() {
+  awk '$4 == "00010000" && $8 == "/tmp/node/comet/abci.sock" {found=1} END {exit !found}' /proc/net/unix
+}
+"$1" --rootpath node > daemon-console.txt 2>&1 &
+child=$!
+attempt=0
+while ! grep -Fq 'Main thread waiting for interrupt signal' daemon-console.txt; do
+  if ! kill -0 "$child" 2>/dev/null || [ "$attempt" -ge 300 ]; then
+    cat daemon-console.txt
+    exit 40
+  fi
+  attempt=$((attempt+1))
+  sleep 0.05
+done
+if ! tcp_listening || ! abci_listening; then
+  cat daemon-console.txt
+  echo "HTTP or ABCI was not listening at readiness"
+  exit 41
+fi
+kill -s TERM "$child"
+kill -s TERM "$child" 2>/dev/null || :
+status=0
+wait "$child" || status=$?
+cat daemon-console.txt
+if tcp_listening || abci_listening; then
+  echo "HTTP or ABCI still listening after daemon exit"
+  exit 42
+fi
+echo "Private HTTP and ABCI listeners closed"
+exit "$status"
+)SCRIPT";
+  controller.close();
+  REQUIRE(controller.good());
+}
+
 } // namespace
 
 TEST_CASE("Both daemons exit normally when an operator stops startup",
@@ -55,4 +123,27 @@ TEST_CASE("Both daemons exit normally when an operator stops startup",
   CHECK(result.output.find("waiting for interrupt signal") == std::string::npos);
   CHECK(fs::is_regular_file(node / "options.json"));
   CHECK_FALSE(fs::exists(node / "comet"));
+}
+
+TEST_CASE("Both healthy daemons close HTTP and ABCI on SIGTERM and restart",
+          "[.][daemon-signal-running]") {
+  const std::string name = GENERATE(std::string("bdkd"), std::string("bdkd-discovery"));
+  const entry_test::TemporaryRoot root;
+  prepareHealthyRoot(root.path);
+  const auto daemon = entry_test::entryExecutable(name);
+
+  for (int attempt = 1; attempt <= 2; ++attempt) {
+    CAPTURE(name, attempt);
+    const auto result = entry_test::runProcess("/usr/bin/bwrap", root.path,
+      {"--unshare-net", "--unshare-pid", "--die-with-parent", "--ro-bind", "/", "/",
+       "--dev", "/dev", "--proc", "/proc", "--bind", root.path.string(), "/tmp",
+       "--tmpfs", "/run", "--tmpfs", "/var", "--chdir", "/tmp", "--setenv", "HOME", "/tmp",
+       "--setenv", "TMPDIR", "/tmp", "--", "/bin/sh", "/tmp/controller.sh", daemon.string()},
+      22s);
+    INFO(result.output);
+    REQUIRE(result.exitCode == SIGTERM);
+    CHECK(result.output.find("Main thread stopping due to interrupt signal") != std::string::npos);
+    CHECK(result.output.find("Private HTTP and ABCI listeners closed") != std::string::npos);
+    CHECK(fs::is_regular_file(root.path / "node/comet/config/genesis.json"));
+  }
 }

@@ -81,13 +81,13 @@ struct ChildResult {
   std::string output;
 };
 
-inline ChildResult runEntry(const std::string& name, const fs::path& directory,
-                            std::vector<std::string> arguments = {},
-                            std::chrono::milliseconds timeout = 10s,
-                            const std::function<void(pid_t)>& observe = {}) {
-  auto executable = entryExecutable(name).string();
+inline ChildResult runProcess(const fs::path& program, const fs::path& directory,
+                              std::vector<std::string> arguments,
+                              std::chrono::milliseconds timeout,
+                              const std::function<void(pid_t)>& observe = {}) {
+  auto executable = program.string();
   const auto log = directory / "console.txt";
-  CAPTURE(name, directory);
+  CAPTURE(program, directory);
   SpawnOptions spawn;
   REQUIRE(posix_spawn_file_actions_addchdir_np(&spawn.files, directory.c_str()) == 0);
   REQUIRE(posix_spawn_file_actions_addopen(&spawn.files, STDIN_FILENO, "/dev/null", O_RDONLY, 0) == 0);
@@ -141,6 +141,13 @@ inline ChildResult runEntry(const std::string& name, const fs::path& directory,
   REQUIRE(exited);
   REQUIRE(WIFEXITED(status));
   return {WEXITSTATUS(status), std::move(output)};
+}
+
+inline ChildResult runEntry(const std::string& name, const fs::path& directory,
+                            std::vector<std::string> arguments = {},
+                            std::chrono::milliseconds timeout = 10s,
+                            const std::function<void(pid_t)>& observe = {}) {
+  return runProcess(entryExecutable(name), directory, std::move(arguments), timeout, observe);
 }
 
 } // namespace entry_test
