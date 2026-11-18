@@ -6,6 +6,7 @@
 
 #include <cerrno>
 #include <filesystem>
+#include <limits>
 #include <memory>
 #include <spawn.h>
 #include <string_view>
@@ -119,6 +120,7 @@ install_evmone
 
 namespace {
 struct PragueCreationFixture {
+  const int64_t height = 1;
   std::unique_ptr<evmc_vm, decltype(&evmc_destroy)> vm{evmc_create_evmone(), evmc_destroy};
   ExecutionContext::Accounts accounts;
   ExecutionContext::Storage storage;
@@ -128,7 +130,7 @@ struct PragueCreationFixture {
   ExecutionContext context = ExecutionContext::Builder()
     .accounts(accounts).storage(storage).storageOccupancy(occupancy)
     .contracts(nativeContracts).evmContracts(evmContracts).blockGasLimit(1'000'000)
-    .blockNumber(1).blockTimestamp(0).txIndex(0).blockCoinbase(Address{}).txOrigin(Address{})
+    .blockNumber(height).blockTimestamp(0).txIndex(0).blockCoinbase(Address{}).txOrigin(Address{})
     .blockHash(Hash{}).txHash(Hash{}).chainId(uint256_t(1)).txGasPrice(uint256_t(0)).build();
   EvmContractExecutor executor{
     AnyEncodedMessageHandler::from(*this), context, vm.get(), IndexingMode::RPC_TRACE};
@@ -139,19 +141,11 @@ struct PragueCreationFixture {
   template<concepts::CallMessage M>
   Bytes onMessage(M& message) { return executor.execute(message); }
 };
-}
 
-TEST_CASE("Prague CREATE opcodes preserve address, nonce and gross gas across evmone versions",
-          "[evmone-024-prague-parity]") {
-  PragueCreationFixture fixture;
-  REQUIRE(fixture.vm);
-  const Address creator{};
+Bytes createAndReturnAddress(bool salted) {
   // Write a single STOP byte as the initcode, then pass size 1 and zero offset
   // and value. Both constructors return an empty runtime.
   Bytes parent{0x5f, 0x5f, 0x53};
-  bool salted = false;
-  SECTION("CREATE") {}
-  SECTION("CREATE2 with zero salt") { salted = true; }
   if (salted) {
     parent.push_back(0x5f);
   }
@@ -159,6 +153,19 @@ TEST_CASE("Prague CREATE opcodes preserve address, nonce and gross gas across ev
   parent.insert(parent.end(), invoke.begin(), invoke.end());
   const Bytes returnAddress{0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3};
   parent.insert(parent.end(), returnAddress.begin(), returnAddress.end());
+  return parent;
+}
+}
+
+TEST_CASE("Prague CREATE opcodes preserve address, nonce and gross gas across evmone versions",
+          "[evmone-024-prague-parity]") {
+  PragueCreationFixture fixture;
+  REQUIRE(fixture.vm);
+  const Address creator{};
+  bool salted = false;
+  SECTION("CREATE") {}
+  SECTION("CREATE2 with zero salt") { salted = true; }
+  const auto parent = createAndReturnAddress(salted);
 
   const auto hash = Utils::sha3(parent);
   auto account = fixture.context.createAccount(creator);
@@ -181,4 +188,39 @@ TEST_CASE("Prague CREATE opcodes preserve address, nonce and gross gas across ev
   REQUIRE(fixture.context.accountExists(expected));
   CHECK(fixture.context.getAccount(expected).getNonce() == 1);
   CHECK(fixture.context.getAccount(expected).getCode().empty());
+}
+
+TEST_CASE("Prague terminal creator nonce preserves the height-ten gas boundary",
+          "[evmone-024-terminal-nonce]") {
+  const int64_t height = GENERATE(10, 11);
+  const bool salted = GENERATE(false, true);
+  CAPTURE(height, salted);
+  PragueCreationFixture fixture{.height = height};
+  REQUIRE(fixture.vm);
+
+  constexpr auto terminal = std::numeric_limits<uint64_t>::max();
+  constexpr uint64_t initialGas = 1'000'000;
+  const Address creator{};
+  const Address sender = bytes::hex("0xba00000000000000000000000000000000000001");
+  const auto parent = createAndReturnAddress(salted);
+  const auto hash = Utils::sha3(parent);
+  auto account = fixture.context.createAccount(creator);
+  account.setNonce(terminal);
+  account.setCode(fixture.context.checkEVMContract(hash, parent), hash);
+  account.setContractType(ContractType::EVM);
+  fixture.context.commit();
+
+  const auto accountCount = fixture.accounts.size();
+  Gas gas(initialGas);
+  EncodedCallMessage message(sender, creator, gas, uint256_t(0), View<Bytes>{});
+  CHECK(fixture.executor.execute(message) == Bytes(32, 0));
+  // CREATE starts after 19 gas of setup and initcode metering plus its
+  // 32,000 base charge. CREATE2 adds 8 for salt and hashing. The two
+  // paths then spend 10 returning the zero result.
+  const uint64_t afterCreateCharge = initialGas - (salted ? 32'027 : 32'019);
+  const uint64_t expectedGas = (height == 10 ? afterCreateCharge / 64 : afterCreateCharge) - 10;
+  CHECK(static_cast<uint64_t>(gas) == expectedGas);
+  CHECK(fixture.context.getAccount(creator).getNonce() == terminal);
+  CHECK(fixture.accounts.size() == accountCount);
+  CHECK_FALSE(fixture.executor.hasBodyAbort());
 }
