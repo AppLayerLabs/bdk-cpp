@@ -5,10 +5,20 @@ EVMONE_SOURCE_COMMIT="2a4decd05b7e088b2da0e1f1924f8968e14e3586"
 EVMONE_ROOT="${DEPS_SRC}/evmone-v${EVMONE_VERSION}"
 
 verify_evmone_source() {
-  local commit
+  local commit tracked_changes submodules
   commit=$(git -C "${EVMONE_ROOT}" rev-parse HEAD) || return
   if [[ "$commit" != "$EVMONE_SOURCE_COMMIT" ]]; then
     printf 'EVMOne source commit must be %s (found %s)\n' "$EVMONE_SOURCE_COMMIT" "$commit" >&2
+    return 1
+  fi
+  tracked_changes=$(git -C "${EVMONE_ROOT}" status --porcelain=v1 --untracked-files=no --ignore-submodules=none) || return
+  if [[ -n "$tracked_changes" ]]; then
+    printf 'EVMOne source has modified tracked files\n' >&2
+    return 1
+  fi
+  submodules=$(git -C "${EVMONE_ROOT}" submodule status --recursive) || return
+  if grep -Eq '^[-+U]' <<< "$submodules"; then
+    printf 'EVMOne submodules must match their recorded commits\n' >&2
     return 1
   fi
   if ! grep -Eq 'EVMC_ABI_VERSION[[:space:]]*=[[:space:]]*19([^0-9]|$)' \
