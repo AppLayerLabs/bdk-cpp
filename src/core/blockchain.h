@@ -10,6 +10,7 @@ See the LICENSE.txt file in the project root for more information.
 
 #include <atomic>
 #include <functional>
+#include <stop_token>
 
 #include "../utils/options.h"
 #include "../utils/bucketcache.h"
@@ -355,6 +356,7 @@ class Blockchain : public CometListener, public NodeRPCInterface, public Log::Lo
      * @throws DynamicException if the node fails to start for whatever reason.
      */
     void start();
+    void start(std::stop_token cancellation);
 
     /**
      * Stop the blockchain node. If not running, does nothing.

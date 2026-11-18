@@ -291,6 +291,10 @@ void Blockchain::cleanup() {
 }
 
 void Blockchain::start() {
+  start(std::stop_token{});
+}
+
+void Blockchain::start(std::stop_token cancellation) {
   // Simple state transition checker
   if (started_) {
     LOGWARNINGP("Blockchain::start(): BDK node is already started.");
@@ -299,7 +303,11 @@ void Blockchain::start() {
   started_ = true;
   LOGINFOP("Starting BDK node...");
 
+  const auto requireStartup = [&] {
+    if (cancellation.stop_requested()) throw DynamicException("Blockchain startup interrupted");
+  };
   try {
+    requireStartup();
     // Blockchain state should already be reset, but ensure
     cleanup();
 
@@ -316,22 +324,28 @@ void Blockchain::start() {
     // for e.g. Comet::sendTransaction() to succeed.
     this->comet_.setPauseState(CometState::RUNNING);
     this->comet_.start();
+    // Register after Comet initializes its stop state. Registration also
+    // handles a shutdown request already received during that initialization.
+    std::stop_callback interruptOnStop(cancellation, [this] { this->comet_.interrupt(); });
     // NOTE: We must wait forever (0) since we don't know how long it takes to load
     //       snapshots, for example.
     //       That also means the driver must throw an error if CometBFT fails or
     //       any other failure happens before the RUNNING state is reached, since
     //       an error condition raised by the driver will interrupt waitPauseState(0).
     std::string cometErr = this->comet_.waitPauseState(0);
+    requireStartup();
     if (cometErr != "") {
       throw DynamicException("Error while waiting for CometBFT: " + cometErr);
     }
     this->comet_.setPauseState();
+    requireStartup();
 
     // Start RPC. A listener that cannot open/option/bind/listen/accept must
     // abort startup instead of leaving the node half-started.
     if (!this->http_.start()) {
       throw DynamicException("Failed to start the HTTP server");
     }
+    requireStartup();
   } catch (...) {
     // Roll the start()/stop() cycle back so the caller can retry or exit cleanly.
     this->http_.stop();
