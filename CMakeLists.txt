@@ -252,6 +252,13 @@ target_link_libraries(bdk_lib
 
 add_subdirectory(src/bins)
 
+if(BUILD_TESTS AND BUILD_FAUCET AND BUILD_NETWORK_SIM)
+  file(GLOB utility_test_cases CONFIGURE_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests/integration/net/utility/*_case.cpp")
+  add_executable(utility-tests tests/integration/net/utility/utility_main.cpp ${utility_test_cases})
+  target_link_libraries(utility-tests PRIVATE rollup_faucet_lib network_sim_lib bdk_lib catch2)
+endif()
+
 # ---------------------------------------------------------------------------
 # Test-only native fixture wiring.
 #
