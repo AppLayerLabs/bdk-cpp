@@ -59,8 +59,10 @@ void addEventToBloom(LogsBloom& bloom, const Event& event) {
 }
 
 TxAdditionalData accountTransactionGas(const Storage& storage, const TxBlock& tx, uint64_t& cumulativeGas) {
-  const auto data = storage.getTxAdditionalData(tx.hash());
+  const auto& hash = tx.hash();
+  const auto data = storage.getTxAdditionalData(hash);
   if (!data) throw DynamicException("Block transaction gas accounting is missing");
+  if (data->hash != hash) throw DynamicException("Block transaction gas accounting hash does not match");
   if (uint256_t(data->gasUsed) > tx.getGasLimit()) {
     throw DynamicException("Block transaction gas accounting exceeds its gas limit");
   }
