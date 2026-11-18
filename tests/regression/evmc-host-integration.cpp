@@ -4,8 +4,14 @@
 #include <evmc/evmc.hpp>
 #include <evmone/evmone.h>
 
+#include <cerrno>
+#include <filesystem>
 #include <memory>
+#include <spawn.h>
 #include <string_view>
+#include <sys/wait.h>
+
+extern char** environ;
 
 TEST_CASE("The linked evmone VM implements the pinned EVMC ABI",
           "[evmone-024-host]") {
@@ -14,6 +20,79 @@ TEST_CASE("The linked evmone VM implements the pinned EVMC ABI",
   CHECK(vm.is_abi_compatible());
   CHECK(std::string_view{vm.version()} == "0.24.0");
   CHECK(EVMC_ABI_VERSION == 19);
+}
+
+TEST_CASE("Legacy evmone installation preserves the expected source and ABI boundary",
+          "[evmone-024-legacy-install]") {
+  constexpr char fixture[] = R"BASH(
+set -euo pipefail
+DEPS_ROOT=$1
+DEPS_SRC=$DEPS_ROOT/src
+DEPS_INSTALL=$DEPS_ROOT/target
+source "$2"
+mkdir -p "$EVMONE_ROOT/build" "$EVMONE_ROOT/evmc/include/evmc" \
+  "$DEPS_INSTALL/include/evmc" "$DEPS_INSTALL/lib/cmake/evmc"
+printf 'enum { EVMC_ABI_VERSION = %s };\n' "$4" > "$EVMONE_ROOT/evmc/include/evmc/evmc.h"
+touch "$DEPS_INSTALL/include/evmc/"{instructions.h,loader.h,tooling.hpp} \
+  "$DEPS_INSTALL/lib/libevmc-instructions.a" "$DEPS_INSTALL/lib/cmake/evmc/evmcConfig.cmake" \
+  "$DEPS_INSTALL/lib/libkeccak.a"
+
+git() {
+  [[ $# == 4 && $1 == -C && $2 == "$EVMONE_ROOT" && $3 == rev-parse && $4 == HEAD ]] || return 90
+  printf '%s\n' "$fixture_revision"
+}
+cmake() {
+  [[ $# == 2 && $1 == --install && $2 == . && $PWD == "$EVMONE_ROOT/build" ]] || return 91
+  touch "$DEPS_ROOT/install-started"
+  printf 'core\n' > "$DEPS_INSTALL/lib/libevmone.a"
+  printf 'standalone\n' > "$DEPS_INSTALL/lib/libevmone-standalone.a"
+}
+fixture_revision=$3
+install_evmone
+)BASH";
+
+  const auto pinned = "2a4decd05b7e088b2da0e1f1924f8968e14e3586";
+  std::string revision = pinned;
+  std::string abi = "19";
+  SECTION("expected checkout replaces obsolete EVMC files") {}
+  SECTION("another checkout cannot install") { revision = std::string(40, '0'); }
+  SECTION("an incompatible vendored header cannot install") { abi = "12"; }
+
+  namespace fs = std::filesystem;
+  auto root = (fs::current_path() / ("legacy-evmone-" + revision + "-" + abi)).string();
+  auto script = (fs::path(__FILE__).parent_path().parent_path().parent_path() / "deps/scripts/evmone.sh").string();
+  REQUIRE(fs::is_regular_file(script));
+  char shell[] = "bash";
+  char command[] = "-c";
+  char name[] = "evmone-install-fixture";
+  char* argv[]{shell, command, const_cast<char*>(fixture), name, root.data(), script.data(),
+               revision.data(), abi.data(), nullptr};
+  pid_t child{};
+  REQUIRE(posix_spawn(&child, "/bin/bash", nullptr, nullptr, argv, environ) == 0);
+  int status{};
+  pid_t waited;
+  do { waited = waitpid(child, &status, 0); } while (waited == -1 && errno == EINTR);
+  REQUIRE(waited == child);
+  REQUIRE(WIFEXITED(status));
+
+  const auto prefix = fs::path(root) / "target";
+  CHECK(fs::is_regular_file(prefix / "lib/libkeccak.a"));
+  if (revision != pinned || abi != "19") {
+    CHECK(WEXITSTATUS(status) == 1);
+    CHECK_FALSE(fs::exists(fs::path(root) / "install-started"));
+    CHECK(fs::is_regular_file(prefix / "include/evmc/instructions.h"));
+    return;
+  }
+
+  REQUIRE(WEXITSTATUS(status) == 0);
+  CHECK(fs::is_regular_file(prefix / "include/evmc/evmc.h"));
+  CHECK(fs::is_regular_file(prefix / "lib/libevmone-core.a"));
+  CHECK(fs::is_regular_file(prefix / "lib/libevmone-standalone.a"));
+  CHECK_FALSE(fs::exists(prefix / "include/evmc/instructions.h"));
+  CHECK_FALSE(fs::exists(prefix / "include/evmc/loader.h"));
+  CHECK_FALSE(fs::exists(prefix / "include/evmc/tooling.hpp"));
+  CHECK_FALSE(fs::exists(prefix / "lib/libevmc-instructions.a"));
+  CHECK_FALSE(fs::exists(prefix / "lib/cmake/evmc/evmcConfig.cmake"));
 }
 
 namespace {
