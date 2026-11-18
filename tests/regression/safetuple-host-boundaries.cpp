@@ -167,7 +167,8 @@ struct Fixture {
     const auto number = snapshot.find(fullKey(prefix, StrConv::stringToBytes("tuple_number")));
     REQUIRE(name != snapshot.end()); REQUIRE(number != snapshot.end());
     CHECK(name->second == StrConv::stringToBytes(std::get<0>(expected)));
-    CHECK(number->second == UintConv::uint256ToBytes(std::get<1>(expected)));
+    const auto expectedNumber = UintConv::uint256ToBytes(std::get<1>(expected));
+    CHECK(number->second == Bytes(expectedNumber.begin(), expectedNumber.end()));
   }
   template<class Operation> void discarded(Operation op) {
     const auto state = snapshotRows(), db = durable(); const auto logs = events();
@@ -212,7 +213,7 @@ TEST_CASE("Admitted SimpleContract tuple mutation is undone by an outer native f
   "[regression][tuple-host]") {
   Fixture actual("tupleNativeFailure"); actual.checkTuple(initial); actual.checkStored(initial);
   const auto origin = actual.root + "/origin"; actual.chain.state().saveSnapshot(origin);
-  const auto logs = actual.events(), durable = actual.durable();
+  const auto logs = actual.events(); const auto durable = actual.durable();
   const auto balance = actual.chain.state().getNativeBalance(sender);
   const auto nonce = actual.chain.state().getNativeNonce(sender);
   const auto inventory = actual.chain.state().simulationInventoryForTest();
