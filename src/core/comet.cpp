@@ -1321,17 +1321,8 @@ CometState CometImpl::getPauseState() {
 std::string CometImpl::waitPauseState(uint64_t timeoutMillis) {
   auto timeoutTime = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMillis);
   while (timeoutMillis == 0 || std::chrono::steady_clock::now() < timeoutTime) {
-    if (!this->status_) {
-      // A worker records its error code immediately before throwing, but the
-      // outer catch block only stores the human-readable message afterwards.
-      // Returning the empty success sentinel in that window made a failed start
-      // (for example a rejected config override) look like a successful pause.
-      // Wait for the message; state_ only reaches FINISHED/TERMINATED after the
-      // catch block has called setError(), so this wait is bounded by the worker
-      // completing its cleanup and by the caller's timeout.
-      if (!this->errorStr_.empty()) {
-        return this->errorStr_;
-      }
+    if (!this->status_.load(std::memory_order_acquire)) {
+      return this->errorStr_;
     } else if (this->pauseState_ == this->state_ || this->pauseState_ == CometState::NONE) {
       return ""; // succeed if the pause state is reached or if pause is disabled (set to NONE)
     }
@@ -1552,13 +1543,13 @@ void CometImpl::setError(const std::string& errorStr) {
   if (this->errorCode_ == CometError::NONE) {
     this->errorCode_ = CometError::ERROR;
   }
-  this->status_ = false;
+  // Publish the error code and message together to startup waiters.
+  this->status_.store(false, std::memory_order_release);
 }
 
 void CometImpl::setErrorCode(CometError errorCode) {
   LOGDEBUG("Comet ERROR raised (code): " + std::to_string(static_cast<int>(errorCode)));
   this->errorCode_ = errorCode;
-  this->status_ = false;
 }
 
 void CometImpl::resetError() {
