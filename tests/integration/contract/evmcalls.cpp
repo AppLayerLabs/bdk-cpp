@@ -9,6 +9,7 @@
 #include "contract/variables/safeuint.h"
 #include "contract/variables/safevector.h"
 #include "core/blockchain.h"
+#include "core/feeprofile.h"
 #include "evmone/evmone.h"
 #include "../../src/contract/common.h"
 #include "../../src/contract/packedmessages.h"
@@ -1372,8 +1373,8 @@ namespace TStaticCapabilityChain {
     const auto& owner = sdk.getChainOwnerAccount();
     // Construct directly: estimating gas would add an unrelated simulation.
     TxBlock tx(target, owner.address, Bytes{}, sdk.getOptions().getChainID(),
-               sdk.getNativeNonce(owner.address), 0, 1'000'000'000,
-               1'000'000'000, 2'000'000, owner.privKey);
+               sdk.getNativeNonce(owner.address), 0, 0,
+               FeeProfile::price, 2'000'000, owner.privKey);
     const Hash hash = tx.hash();
     sdk.advanceChain({tx});
     const auto receipt = sdk.getStorage().getTxAdditionalData(hash);
