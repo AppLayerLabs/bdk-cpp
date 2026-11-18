@@ -7,13 +7,21 @@ See the LICENSE.txt file in the project root for more information.
 
 #include "libs/catch2/catch_amalgamated.hpp"
 
+#include "contract/contracthost.h"
+#include "contract/encodedmessages.h"
+#include "contract/packedmessages.h"
 #include "contract/templates/snailtracer.h"
 #include "contract/templates/snailtraceroptimized.h"
+#include "core/blockchain.h"
+#include "evmone/evmone.h"
 #include "utils/db.h"
 #include "utils/hex.h"
 
+#include "../../sdktestsuite.hpp"
+
 #include <filesystem>
 #include <limits>
+#include <memory>
 #include <unistd.h>
 
 namespace {
@@ -261,5 +269,88 @@ TEST_CASE("SnailTracer cosine restores quadrant signs", "[snailtracer-cos-quadra
     REQUIRE(tracer.TraceImage(spp) == first);
     SnailTracer control(width, height, address, creator, chainId);
     REQUIRE(control.TraceImage(spp) == first);
+  }
+}
+
+namespace {
+
+struct OfflineTracerChain final : Blockchain {
+  using Blockchain::Blockchain;
+  Storage& storage() { return storage_; }
+};
+
+template<typename Tracer, typename Int>
+void requireTracerayResults(const std::string& fixture) {
+  using Vector = std::tuple<Int, Int, Int>;
+  using Ray = std::tuple<Vector, Vector, Int, bool>;
+  const Vector direction(Int(1'000'000), Int(0), Int(0));
+  // The first ray leaves the reflective sphere from its exact center. The
+  // second runs parallel to the scene at a height beyond every primitive.
+  const Ray hit(Vector(Int(27'000'000), Int(16'500'000), Int(47'000'000)), direction, Int(0), false);
+  const Ray miss(Vector(Int(0), Int(1'000'000'000'000LL), Int(0)), direction, Int(0), false);
+  using Result = decltype(std::declval<Tracer&>().traceray(hit));
+  using Primitive = std::tuple_element_t<1, Result>;
+  using Id = std::tuple_element_t<2, Result>;
+  const Result sphereHit(Int(16'500'000), static_cast<Primitive>(0), Id(6));
+  const Result missSentinel(Int(0), static_cast<Primitive>(0), Id(0));
+
+  const auto root = SDKTestSuite::createTestDumpPath(fixture);
+  const auto options = SDKTestSuite::getOptionsForTest(root);
+  OfflineTracerChain chain(options, fixture);
+  std::unique_ptr<evmc_vm, decltype(&evmc_destroy)> vm(evmc_create_evmone(), evmc_destroy);
+  REQUIRE(vm != nullptr);
+  const Address sender = options.getChainOwner();
+  const Address target = scratchAddress();
+  ExecutionContext::Storage slots;
+  ExecutionContext::Accounts accounts;
+  ExecutionContext::Contracts contracts;
+  ExecutionContext::EVMContracts evmContracts;
+  accounts.emplace(sender, NonNullUniquePtr<Account>(uint256_t(0), uint64_t(0)));
+  auto account = NonNullUniquePtr<Account>(uint256_t(0), uint64_t(1));
+  account->contractType = ContractType::CPP;
+  accounts.emplace(target, std::move(account));
+  contracts.emplace(target, std::make_unique<Tracer>(Int(1), Int(1), target, sender, options.getChainID()));
+  auto context = ExecutionContext::Builder()
+    .storage(slots).accounts(accounts).contracts(contracts).evmContracts(evmContracts)
+    .blockGasLimit(3'000'000).blockNumber(1).blockTimestamp(1).txIndex(0)
+    .blockCoinbase(Address{}).txOrigin(sender).blockHash(Hash{}).txHash(Hash{})
+    .chainId(uint256_t(options.getChainID())).txGasPrice(uint256_t(0)).build();
+  const auto selector = UintConv::uint32ToBytes(ABI::FunctorEncoder::encode<const Ray&>("traceray").value);
+
+  const auto check = [&](const Ray& ray, const Result& expected) {
+    auto& tracer = static_cast<Tracer&>(*contracts.at(target));
+    CHECK(tracer.traceray(ray) == expected);
+    ContractHost host(vm.get(), chain.storage(), Hash{}, context);
+    const Bytes encodedRay = ABI::Encoder::encodeData<const Ray&>(ray);
+    const Bytes input = Utils::makeBytes(bytes::join(selector, encodedRay));
+    Gas packedGas(1'000'000);
+    PackedCallMessage<decltype(&Tracer::traceray), const Ray&> packed(
+      sender, target, packedGas, uint256_t(0), tracer, &Tracer::traceray, ray);
+    CHECK(messageInputEncoded(packed) == input);
+    CHECK(host.execute(packed) == expected);
+    Gas encodedGas(1'000'000);
+    EncodedCallMessage encoded(sender, target, encodedGas, uint256_t(0), input);
+    const Bytes output = ABI::Encoder::encodeData(expected);
+    CHECK_NOTHROW(([&] { CHECK(host.execute(encoded) == output); }()));
+  };
+
+  check(hit, sphereHit);
+  check(miss, missSentinel);
+  check(miss, missSentinel);
+  DB reload(std::filesystem::path(root) / "tracer-reload");
+  REQUIRE(reload.putBatch(contracts.at(target)->dump()));
+  contracts.at(target) = std::make_unique<Tracer>(target, reload);
+  check(hit, sphereHit);
+  check(miss, missSentinel);
+}
+
+} // namespace
+
+TEST_CASE("SnailTracer public ray results survive repeated calls and reload", "[snailtracer-traceray-miss-result]") {
+  SECTION("int256 tracer") {
+    requireTracerayResults<SnailTracer, int256_t>("snailtracer-ray-result");
+  }
+  SECTION("int136 tracer") {
+    requireTracerayResults<SnailTracerOptimized, int136_t>("snailtracer-optimized-ray-result");
   }
 }
