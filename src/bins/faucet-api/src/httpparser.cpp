@@ -6,56 +6,41 @@ See the LICENSE.txt file in the project root for more information.
 */
 
 #include "httpparser.h"
+#include "faucetmanager.h"
 
 namespace Faucet {
-  std::string parseJsonRpcRequest(
-    const std::string& body, Manager& faucet
-  ) {
-    json ret;
-    uint64_t id = 0;
-    try {
-      json request = json::parse(body);
-      if (!JsonRPC::Decoding::checkJsonRPCSpec(request)) {
-        ret["error"]["code"] = -32600;
-        ret["error"]["message"] = "Invalid request - does not conform to JSON-RPC 2.0 spec";
-        return ret.dump();
-      }
-
-      auto RequestMethod = JsonRPC::Decoding::getMethod(request);
-      switch (RequestMethod) {
-        case JsonRPC::Methods::invalid:
-          Utils::safePrint("INVALID METHOD: " + request["method"].get<std::string>());
-          ret["error"]["code"] = -32601;
-          ret["error"]["message"] = "Method not found";
-        break;
-        case JsonRPC::Methods::dripToAddress:
-          JsonRPC::Decoding::dripToAddress(request, faucet);
-          ret = JsonRPC::Encoding::dripToAddress();
-        break;
-        default:
-          ret["error"]["code"] = -32601;
-          ret["error"]["message"] = "Method not found";
-        break;
-      }
-      if (request["id"].is_string()) {
-        ret["id"] = request["id"].get<std::string>();
-      } else if (request["id"].is_number()) {
-        ret["id"] = request["id"].get<uint64_t>();
-      } else if(request["id"].is_null()) {
-        ret["id"] = nullptr;
-      } else {
-        throw DynamicException("Invalid id type");
-      }
-    } catch (std::exception &e) {
-      json error;
-      error["id"] = id;
-      error["jsonrpc"] = 2.0;
-      error["error"]["code"] = -32603;
-      error["error"]["message"] = "Internal error: " + std::string(e.what());
-      return error.dump();
+  namespace {
+    std::string rpcError(int code, const char* message, const json& id = nullptr) {
+      return json{{"id", id}, {"jsonrpc", 2.0}, {"error", {{"code", code}, {"message", message}}}}.dump();
     }
-    // Set back to the original id
-    return ret.dump();
+  }
+
+  std::string parseJsonRpcRequest(const std::string& body, Manager& faucet) {
+    return parseJsonRpcRequest(body, [&faucet](const Address& address) { faucet.dripToAddress(address); });
+  }
+
+  std::string parseJsonRpcRequest(const std::string& body, const std::function<void(const Address&)>& enqueueDrip) {
+    const auto request = json::parse(body, nullptr, false);
+    if (request.is_discarded()) return rpcError(-32700, "Parse error");
+    if (!JsonRPC::Decoding::checkJsonRPCSpec(request)) return rpcError(-32600, "Invalid request");
+
+    const auto& id = request.at("id");
+    if (JsonRPC::Decoding::getMethod(request) != JsonRPC::Methods::dripToAddress) {
+      return rpcError(-32601, "Method not found", id);
+    }
+    const auto recipient = JsonRPC::Decoding::decodeDripAddress(request);
+    if (!recipient) return rpcError(-32602, "Invalid recipient parameters", id);
+
+    auto response = JsonRPC::Encoding::dripToAddress();
+    response["id"] = id;
+    auto encodedResponse = response.dump();
+    try {
+      enqueueDrip(*recipient);
+    } catch (const std::exception& error) {
+      SLOGERROR(std::string("Error while queuing faucet request: ") + error.what());
+      return rpcError(-32603, "Internal error", id);
+    }
+    return encodedResponse;
   }
 }
 

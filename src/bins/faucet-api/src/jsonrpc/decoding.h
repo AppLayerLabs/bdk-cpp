@@ -8,17 +8,13 @@ See the LICENSE.txt file in the project root for more information.
 #ifndef JSONRPC_DECODING_H
 #define JSONRPC_DECODING_H
 
-#include <regex>
+#include <optional>
 
 #include "utils/utils.h"
 
 #include "methods.h"
 
-// Forward declarations.
-class Storage;
-
 namespace Faucet {
-  class Manager;
   /**
    * Namespace for decoding JSON-RPC data.
    * All functions require a JSON object that is the request itself to be operated on.
@@ -39,13 +35,8 @@ namespace Faucet {
      */
     bool checkJsonRPCSpec(const json& request);
 
-    /**
-     * Helper function to check if a given JSON-RPC request is valid.
-     * Does NOT check if the method called is valid, only if the request follows JSON-RPC 2.0 spec.
-     * @param request The request object.
-     * @param faucet Reference to the faucet manager.
-     */
-    void dripToAddress(const json& request, Manager& faucet);
+    /// Decode the single positional recipient without scheduling a drip.
+    std::optional<Address> decodeDripAddress(const json& request);
   }
 }
 #endif /// JSONRPC_DECODING_H
