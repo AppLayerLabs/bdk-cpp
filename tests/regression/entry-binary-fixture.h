@@ -81,7 +81,8 @@ struct ChildResult {
 };
 
 inline ChildResult runEntry(const std::string& name, const fs::path& directory,
-                     std::vector<std::string> arguments = {}) {
+                            std::vector<std::string> arguments = {},
+                            std::chrono::milliseconds timeout = 10s) {
   auto executable = entryExecutable(name).string();
   const auto log = directory / "console.txt";
   CAPTURE(name, directory);
@@ -100,7 +101,7 @@ inline ChildResult runEntry(const std::string& name, const fs::path& directory,
   pid_t child = 0;
   REQUIRE(posix_spawn(&child, executable.c_str(), &spawn.files, &spawn.attributes, argv.data(), environ) == 0);
 
-  const auto deadline = std::chrono::steady_clock::now() + 10s;
+  const auto deadline = std::chrono::steady_clock::now() + timeout;
   bool exited = false;
   int waitError = 0;
   while (std::chrono::steady_clock::now() < deadline) {
@@ -124,8 +125,6 @@ inline ChildResult runEntry(const std::string& name, const fs::path& directory,
   do { waited = waitpid(child, &status, 0); } while (waited < 0 && errno == EINTR);
   REQUIRE(waited == child);
   REQUIRE(waitError == 0);
-  REQUIRE(exited);
-  REQUIRE(WIFEXITED(status));
   errno = 0;
   REQUIRE(::kill(-child, 0) == -1);
   CHECK(errno == ESRCH);
@@ -134,6 +133,10 @@ inline ChildResult runEntry(const std::string& name, const fs::path& directory,
   std::ifstream console(log);
   REQUIRE(console.good());
   std::string output(std::istreambuf_iterator<char>(console), std::istreambuf_iterator<char>{});
+  INFO(output);
+  CAPTURE(status, timeout.count());
+  REQUIRE(exited);
+  REQUIRE(WIFEXITED(status));
   return {WEXITSTATUS(status), std::move(output)};
 }
 
