@@ -11,18 +11,19 @@
 
 #include <initializer_list>
 #include <map>
+#include <mutex>
 #include <string_view>
 
-class DepthReplayContract final : public DynamicContract {
+class DepthReplayProbe final : public DynamicContract {
 public:
   using ConstructorArguments = std::tuple<>;
 
-  DepthReplayContract(const Address& self, const Address& creator, const uint64_t& chain)
-    : DynamicContract("DepthReplayContract", self, creator, chain) {
+  DepthReplayProbe(const Address& self, const Address& creator, const uint64_t& chain)
+    : DynamicContract("DepthReplayProbe", self, creator, chain) {
     initialize();
   }
 
-  DepthReplayContract(const Address& self, const DB& db)
+  DepthReplayProbe(const Address& self, const DB& db)
     : DynamicContract(self, db) {
     visits_ = UintConv::bytesToUint256(db.get(std::string_view("visits"), getDBPrefix()));
     initialize();
@@ -40,21 +41,24 @@ public:
     visits_ += 1;
     if (frames > 1) {
       const uint256_t remaining = frames - 1;
-      callContractFunction(getContractAddress(), &DepthReplayContract::walk, remaining);
+      callContractFunction(getContractAddress(), &DepthReplayProbe::walk, remaining);
     }
   }
 
   static void registerContract() {
-    DynamicContract::registerContractMethods<DepthReplayContract>(
-      std::vector<std::string>{},
-      std::make_tuple("walk", &DepthReplayContract::walk, FunctionTypes::Payable,
-                      std::vector<std::string>{"frames"}));
+    static std::once_flag once;
+    std::call_once(once, [] {
+      DynamicContract::registerContractMethods<DepthReplayProbe>(
+        std::vector<std::string>{},
+        std::make_tuple("walk", &DepthReplayProbe::walk, FunctionTypes::Payable,
+                        std::vector<std::string>{"frames"}));
+    });
   }
 
 protected:
   void registerContractFunctions() override {
     registerMemberFunctions(
-      std::make_tuple("walk", &DepthReplayContract::walk, FunctionTypes::Payable, this));
+      std::make_tuple("walk", &DepthReplayProbe::walk, FunctionTypes::Payable, this));
   }
 
 private:
@@ -84,14 +88,15 @@ Bytes input(const std::string& signature, const Bytes& arguments = {}) {
 }
 
 void install() {
+  DepthReplayProbe::registerContract();
   State::installNativeContractFixture(NativeContractFixture{
-    "DepthReplayContract",
-    &DepthReplayContract::registerContract,
+    "DepthReplayProbe",
+    &DepthReplayProbe::registerContract,
     [](CreateContractFuncsType& functions) {
-      ContractFactory::addAllContractFuncs<std::tuple<DepthReplayContract>>(functions);
+      ContractFactory::addAllContractFuncs<std::tuple<DepthReplayProbe>>(functions);
     },
     [](const Address& address, const DB& db) -> std::unique_ptr<BaseContract> {
-      return std::make_unique<DepthReplayContract>(address, db);
+      return std::make_unique<DepthReplayProbe>(address, db);
     }
   });
 }
@@ -178,7 +183,7 @@ TEST_CASE("Native depth activation preserves signed height ten replay and gross 
   original.state().initChain(8, 1'700'000'000ULL, {{validator, 10}});
   original.state().setBalance(sender, uint256_t("1000000000000000000000"));
   original.apply(*original.block({
-    {ProtocolContractAddresses.at("ContractManager"), input("createNewDepthReplayContract()"), 0}
+    {ProtocolContractAddresses.at("ContractManager"), input("createNewDepthReplayProbeContract()"), 0}
   }), {true});
   const auto base = original.snapshot("before-ten");
 

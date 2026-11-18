@@ -8,8 +8,10 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstdint>
+#include <cstdlib>
 #include <fcntl.h>
 #include <memory>
+#include <sstream>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -166,22 +168,36 @@ struct BoundaryResult {
 BoundaryResult runChild(int64_t height, Transcript trace, const Address& root) {
   int channel[2];
   REQUIRE(pipe(channel) == 0);
+  const int log = open("frame-depth-child.log", O_CREAT | O_WRONLY | O_APPEND, 0600);
+  REQUIRE(log >= 0);
+
+  std::vector<std::string> environment;
+  for (char** entry = environ; *entry != nullptr; ++entry) {
+    environment.emplace_back(*entry);
+  }
+  std::ostringstream specification;
+  specification << "BDK_DEPTH_FIXTURE=" << channel[1] << ' ' << height << ' '
+                << trace.frames << ' ' << static_cast<int>(trace.route) << ' '
+                << static_cast<int>(trace.leaf) << ' ' << (root == native);
+  environment.push_back(specification.str());
+  std::vector<char*> env;
+  for (auto& entry : environment) env.push_back(entry.data());
+  env.push_back(nullptr);
+  char name[] = "bdkd-tests";
+  char filter[] = "[.depth-fixture-child]";
+  char* args[]{name, filter, nullptr};
+
   const pid_t child = fork();
   if (child == 0) {
     close(channel[0]);
-    const int log = open("frame-depth-child.log", O_CREAT | O_WRONLY | O_APPEND, 0600);
-    if (log < 0 || dup2(log, STDOUT_FILENO) < 0 || dup2(log, STDERR_FILENO) < 0) _exit(2);
+    if (dup2(log, STDOUT_FILENO) < 0 || dup2(log, STDERR_FILENO) < 0) _exit(2);
     close(log);
     alarm(20);
-    try {
-      const auto result = run(height, trace, root);
-      const BoundaryResult report{result, trace};
-      _exit(write(channel[1], &report, sizeof(report)) == static_cast<ssize_t>(sizeof(report)) ? 0 : 3);
-    } catch (...) {
-      _exit(4);
-    }
+    execve("/proc/self/exe", args, env.data());
+    _exit(3);
   }
 
+  close(log);
   close(channel[1]);
   BoundaryResult report{};
   ssize_t size;
@@ -199,6 +215,22 @@ BoundaryResult runChild(int64_t height, Transcript trace, const Address& root) {
 }
 
 } // namespace
+
+TEST_CASE("Isolated frame depth fixture", "[.depth-fixture-child]") {
+  const char* specification = std::getenv("BDK_DEPTH_FIXTURE");
+  REQUIRE(specification != nullptr);
+  std::istringstream fields(specification);
+  int channel, route, leaf;
+  bool nativeRoot;
+  int64_t height;
+  unsigned frames;
+  REQUIRE(static_cast<bool>(fields >> channel >> height >> frames >> route >> leaf >> nativeRoot));
+  Transcript transcript{frames, static_cast<Route>(route), static_cast<Leaf>(leaf)};
+  const auto result = run(height, transcript, nativeRoot ? native : evm);
+  const BoundaryResult report{result, transcript};
+  REQUIRE(write(channel, &report, sizeof(report)) == static_cast<ssize_t>(sizeof(report)));
+  close(channel);
+}
 
 TEST_CASE("Native and VM frames expose one depth after the activation height",
           "[regression][mixed-runtime-depth]") {
