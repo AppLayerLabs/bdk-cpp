@@ -232,11 +232,17 @@ namespace Faucet {
     const auto nonce = readNonce(this->request(nonceRequest(account.address)));
     if (nonce <= account.nonce) throw std::runtime_error("Faucet receipt nonce has not advanced");
 
+    const auto description = "Faucet drip to " + drip.recipient.hex(true).get() +
+      " with transaction " + drip.hash->hex(true).get();
     this->manager_.journal_->clear(account.address, *drip.hash);
     account.nonce = nonce;
     account.drip.reset();
     this->manager_.dripQueue_.complete(1);
-    if (status == "0x0") LOGERRORP("Faucet transaction failed for signer " + account.address.hex(true).get());
+    if (status == "0x0") {
+      LOGERRORP(description + " failed");
+    } else {
+      LOGINFO(description + " confirmed");
+    }
   }
 
   bool FaucetWorker::run() {
@@ -252,7 +258,12 @@ namespace Faucet {
           if (account.drip) account.drip->errorReported = true;
           const auto phase = !account.drip || !account.drip->hash ? "preparing drip"
             : account.drip->sendAcknowledged ? "reconciling acknowledged transaction" : "reconciling uncertain submission";
-          LOGERRORP(std::string("Faucet ") + phase + " for signer " + account.address.hex(true).get() + ": " + error.what());
+          auto description = std::string("Faucet ") + phase + " for signer " + account.address.hex(true).get();
+          if (account.drip) {
+            description += " and recipient " + account.drip->recipient.hex(true).get();
+            if (account.drip->hash) description += " with transaction " + account.drip->hash->hex(true).get();
+          }
+          LOGERRORP(description + ". " + error.what());
         }
       }
     }
@@ -306,7 +317,8 @@ namespace Faucet {
       if (!signers.insert(address).second) throw std::runtime_error("Duplicate faucet signing account");
       if (journal->restore(worker)) {
         ++restored;
-        Utils::safePrint("Reconciling outstanding faucet transaction for signer " + address);
+        Utils::safePrint("Reconciling faucet transaction " + worker.drip->hash->hex(true).get() +
+                         " for signer " + address + " and recipient " + worker.drip->recipient.hex(true).get());
         continue;
       }
       if (!client) client.emplace(this->httpEndpoint_.first.to_string(), std::to_string(this->httpEndpoint_.second));
