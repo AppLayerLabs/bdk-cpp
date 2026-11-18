@@ -33,7 +33,8 @@ public:
       std::make_tuple(std::string("first"), uint256_t(7)));
   }
   void change(const std::tuple<std::string, uint256_t>& value, const bool& cancel) {
-    const Address simple = generateContractAddress(uint64_t(0), getContractAddress());
+    // Native contract accounts start at nonce 1 before their first creation.
+    const Address simple = generateContractAddress(uint64_t(1), getContractAddress());
     callContractFunction(simple, &SimpleContract::setTuple, value);
     if (cancel) throw DynamicException("tuple caller cancelled after nested setTuple");
   }
@@ -62,7 +63,7 @@ const PrivKey key(Hash(uint256_t(4)));
 const Address sender = Secp256k1::toAddress(Secp256k1::toUPub(key));
 const Bytes validator = Secp256k1::toPub(PrivKey(Hash(uint256_t(2)))).asBytes();
 const Address callerAddress = generateContractAddress(uint64_t(0), sender);
-const Address simpleAddress = generateContractAddress(uint64_t(0), callerAddress);
+const Address simpleAddress = generateContractAddress(uint64_t(1), callerAddress);
 const Model initial{std::string("first"), uint256_t(7)};
 const Model changed{std::string("second"), uint256_t(29)};
 const Model changedAgain{std::string("third"), uint256_t(51)};
