@@ -2,9 +2,11 @@
 #include "contract/common.h"
 #include "core/blockchain.h"
 #include "core/comet.h"
+#include "libs/base64.hpp"
 #include "net/http/jsonrpc/error.h"
 #include "utils/finalizedblock.h"
 #include "../sdktestsuite.hpp"
+#include <algorithm>
 #include <limits>
 #include <optional>
 
@@ -28,6 +30,26 @@ Options feeOptions(const std::string& root, IndexingMode mode) {
   return Options(root, base.getWeb3ClientVersion(), base.getVersion(), base.getChainID(),
     base.getChainOwner(), base.getChainOwnerInitialBalance(), base.getHttpPort(), base.getEventBlockCap(),
     base.getEventLogCap(), base.getStateDumpTrigger(), mode, base.getCometBFT());
+}
+
+json storedBlockReply(const FinalizedBlock& block) {
+  auto txs = json::array();
+  for (const auto& tx : block.getTxs()) {
+    const auto raw = tx->rlpSerialize();
+    txs.push_back(base64::encode_into<std::string>(raw.begin(), raw.end()));
+  }
+  const auto& randomness = block.getRandomness();
+  txs.push_back(base64::encode_into<std::string>(randomness.begin(), randomness.end()));
+  const json header{
+    {"height", std::to_string(block.getNHeight())},
+    {"time", "2023-11-14T22:13:20.000000000Z"},
+    {"proposer_address", block.getProposerAddr().hex().get()},
+    {"last_block_id", json{{"hash", block.getPrevBlockHash().hex().get()}}},
+  };
+  return json{{"result", json{
+    {"block_id", json{{"hash", block.getHash().hex().get()}}},
+    {"block", json{{"header", header}, {"data", json{{"txs", std::move(txs)}}}}},
+  }}};
 }
 
 struct FeeHistoryChain final : Blockchain {
@@ -74,6 +96,23 @@ struct FeeHistoryChain final : Blockchain {
       ++calls;
       return false;
     };
+  }
+
+  void serveColdHistory(std::vector<std::shared_ptr<const FinalizedBlock>> stored, size_t& calls) {
+    fbCache_.clear();
+    getBlockRpcByHeightForTest_ = [stored = std::move(stored), &calls](uint64_t height, json& reply) {
+      ++calls;
+      const auto block = std::ranges::find_if(stored, [height](const auto& entry) {
+        return entry->getNHeight() == height;
+      });
+      if (block == stored.end()) return false;
+      reply = storedBlockReply(**block);
+      return true;
+    };
+  }
+
+  bool blockIsCached(uint64_t height) {
+    return fbCache_.getByHeight(height) != nullptr;
   }
 };
 
@@ -151,6 +190,13 @@ TEST_CASE("Fixed fee history agrees with actual block gas, charges, and replay",
     CHECK(chain.state().getHeight() == 3);
     CHECK(chain.state().getNativeBalance(sender) == beforeReject);
     CHECK(chain.eth_feeHistory(request(params)) == history);
+
+    size_t coldLookups = 0;
+    chain.serveColdHistory({empty, mixed}, coldLookups);
+    CHECK(chain.eth_feeHistory(request(params)).dump() == history.dump());
+    CHECK(coldLookups == 2);
+    CHECK_FALSE(chain.blockIsCached(2));
+    CHECK_FALSE(chain.blockIsCached(3));
   }
 }
 
