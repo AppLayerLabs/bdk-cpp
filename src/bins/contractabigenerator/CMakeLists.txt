@@ -15,5 +15,6 @@ target_link_libraries(contractabigenerator
   OpenSSL::SSL OpenSSL::Crypto
   libsecp256k1::secp256k1
   ethash::ethash ethash::keccak
+  ${CMAKE_SOURCE_DIR}/deps/target/lib/libevmone.a
 )
 
