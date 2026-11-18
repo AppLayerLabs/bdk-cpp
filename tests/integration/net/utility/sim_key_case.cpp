@@ -226,8 +226,7 @@ TEST_CASE("Simulator worker packets use the configured chain and fixed fee cap",
   const auto recipient = Secp256k1::toAddress(Secp256k1::toUPub(PrivKey(Hash(uint256_t(8)))));
   const auto packet = SimulatorWorker::createTransactions(accounts, 1, 42, recipient);
   REQUIRE(packet.size() == 1);
-  const auto raw = json::parse(packet.front()).at("params").at(0).get<std::string>();
-  const TxBlock tx(Hex::toBytes(raw), 42);
+  const TxBlock tx(packet.front().rlpSerialize(), 42);
   CHECK(tx.getTo() == recipient);
   CHECK(tx.getNonce() == 0);
   CHECK(FeeProfile::checkAdmission(tx).has_value());

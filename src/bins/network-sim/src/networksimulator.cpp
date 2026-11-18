@@ -3,6 +3,7 @@
 #include "core/feeprofile.h"
 
 #include <algorithm>
+#include <bit>
 #include <cerrno>
 #include <fcntl.h>
 #include <limits>
@@ -11,6 +12,8 @@
 #include <utility>
 
 namespace {
+
+const uint256_t fundingFee = simulatorTransferGas * FeeProfile::price;
 
 class ExportDescriptor {
 public:
@@ -82,7 +85,8 @@ void NetworkSimulator::validateDimensions(uint64_t packetSize, uint64_t packetCo
   const auto maxPackets = std::numeric_limits<uint64_t>::max() / packetSize;
   if (packetCount > maxPackets) throw std::overflow_error("Transaction count exceeds uint64 range");
   if (workers > maxPackets) throw std::overflow_error("Account count exceeds uint64 range");
-  if (initialBalance > std::numeric_limits<uint256_t>::max() / (workers * packetSize)) {
+  const uint256_t maxPerAccount = std::numeric_limits<uint256_t>::max() / (workers * packetSize);
+  if (fundingFee > maxPerAccount || initialBalance > maxPerAccount - fundingFee) {
     throw std::overflow_error("Initial funding exceeds uint256 range");
   }
 }
@@ -135,21 +139,7 @@ void NetworkSimulator::setup(const std::filesystem::path& keyOutput) {
   if (!keyOutput.empty()) exportWorkerKeys(keyOutput, accounts_);
 
   std::cout << "Creating the necessary transactions from the chain owner to the workers accounts..." << std::endl;
-  std::vector<std::vector<std::string>> packets;
-
-  // Using only the chainOwnerAccount for now is extremely inefficient as only one transaction (one nonce) can be created at a time from each account.
-  // We must prepare packets in multiples of 2 using the accounts_ themselves.
-  // For this we need to calculate the balance for each packet (initNativeBalance_ * packetSize_ * workerThreads_) and then
-  // Half the value for each packet
-  // Example:
-  // Init balance: 1000000000000000000
-  // 100 Total accounts
-  // First packet  TxValue:  1000000000000000000:   ChainOwner -> Account001
-  // Second Packet TxValue:  500000000000000000:    ChainOwner -> Account002 | Account001 -> Account003
-  // Third Packet: TxValue:  250000000000000000:    ChainOwner -> Account004 | Account001 -> Account005 | Account002 -> Account006 | Account003 -> Account007
-  // Fourth Packet: TxValue: 125000000000000000:    ChainOwner -> Account008 | Account001 -> Account009 | Account002 -> Account010 | Account003 -> Account011
-  //                                             |  Account004 -> Account012 | Account005 -> Account013 | Account006 -> Account014 | Account007 -> Account015
-  // And so on... Until we fill all 100 accounts
+  std::vector<std::vector<TxBlock>> packets;
 
   {
     // Reference wrapper so we can modify the nonce of the accounts within the accounts_ vector
@@ -160,40 +150,30 @@ void NetworkSimulator::setup(const std::filesystem::path& keyOutput) {
         allAccounts.emplace_back(account);
       }
     }
-    std::vector<SimulatorAccount> chainOwnerAccount = { SimulatorAccount(this->chainOwnerPrivKey_) };
-    uint256_t txValue = initNativeBalance_ * packetSize_ * workerThreads_;
-    std::vector<std::reference_wrapper<SimulatorAccount>> createTxAccounts;
-    createTxAccounts.emplace_back(chainOwnerAccount[0]);
+    SimulatorAccount owner(chainOwnerPrivKey_);
+    std::vector<uint256_t> fundingValues(allAccounts.size(), initNativeBalance_);
+    // Position zero is the owner. Each round first funds position 1, 2, 4, ...
+    // from the owner, then uses the earlier recipients in order as senders.
+    // Add the value and fee of each outgoing transfer to its sender's incoming budget.
+    for (std::size_t recipient = fundingValues.size(); recipient > 0; --recipient) {
+      const auto parent = recipient - std::bit_floor(recipient);
+      if (parent != 0) fundingValues[parent - 1] += fundingValues[recipient - 1] + fundingFee;
+    }
 
-    uint64_t currentTo = 0;
-    while (currentTo < allAccounts.size()) {
-      std::vector<std::string> packet;
-      auto currentCreateTxAccounts = createTxAccounts;
-      for (auto& account : currentCreateTxAccounts) {
-        if (currentTo >= allAccounts.size()) {
-          break;
-        }
-        packet.emplace_back(
-          makeRequestMethod("eth_sendRawTransaction",
-            json::array({Hex::fromBytes(
-              TxBlock(
-                allAccounts[currentTo].get().address,
-                account.get().address,
-                {},
-                this->chainId_,
-                account.get().nonce,
-                txValue,
-                0,
-                FeeProfile::price,
-                21000,
-                account.get().privKey).rlpSerialize()
-              ,true).forRPC()})));
-        createTxAccounts.emplace_back(allAccounts[currentTo]);
-        ++account.get().nonce;
-        ++currentTo;
+    std::size_t funded = 0;
+    while (funded < allAccounts.size()) {
+      const auto count = std::min(funded + 1, allAccounts.size() - funded);
+      auto& packet = packets.emplace_back();
+      packet.reserve(count);
+      for (std::size_t sender = 0; sender < count; ++sender) {
+        auto& account = sender == 0 ? owner : allAccounts[sender - 1].get();
+        const auto recipient = funded + sender;
+        packet.emplace_back(allAccounts[recipient].get().address, account.address, Bytes{},
+                            chainId_, account.nonce, fundingValues[recipient], 0,
+                            FeeProfile::price, simulatorTransferGas, account.privKey);
+        ++account.nonce;
       }
-      txValue = txValue / 2;
-      packets.emplace_back(packet);
+      funded += count;
     }
   }
 

@@ -11,6 +11,8 @@ See the LICENSE.txt file in the project root for more information.
 #include "../../../utils/utils.h"
 #include "../../../utils/tx.h"
 
+inline constexpr uint64_t simulatorTransferGas = 21'000;
+
 /// Helper struct for a worker account.
 struct SimulatorAccount {
   const PrivKey privKey;  ///< The account's private key.

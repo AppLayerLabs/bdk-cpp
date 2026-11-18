@@ -2,7 +2,16 @@
 
 #include "core/feeprofile.h"
 
+namespace {
 
+bool matchesTransactionHash(const json& value, const Hash& expected) {
+  if (!value.is_string()) return false;
+  const auto& text = value.get_ref<const std::string&>();
+  return text.size() == 2 + 2 * HASH_SIZE && Hex::isValid(text, true) &&
+         Hash(Hex::toBytes(text)) == expected;
+}
+
+} // namespace
 
 SimulatorWorker::SimulatorWorker(
   const std::pair<net::ip::address_v4, uint16_t>& httpEndpoint,
@@ -15,43 +24,37 @@ SimulatorWorker::SimulatorWorker(
 
 
 /// Create a number of transactions based on the number of accounts
-std::vector<std::string> SimulatorWorker::createTransactions(std::vector<SimulatorAccount>& accounts,
+std::vector<TxBlock> SimulatorWorker::createTransactions(std::vector<SimulatorAccount>& accounts,
                                const uint256_t& txNativeBalance,
                                const uint64_t& chainId,
                                const Address& to) {
-  std::vector<std::string> packet;
+  std::vector<TxBlock> packet;
+  packet.reserve(accounts.size());
   for (auto& account : accounts) {
-    packet.emplace_back(
-      makeRequestMethod("eth_sendRawTransaction",
-        json::array({Hex::fromBytes(
-          TxBlock(
-            to,
-            account.address,
-            {},
-            chainId,
-            account.nonce,
-            txNativeBalance,
-            0,
-            FeeProfile::price,
-            21000,
-            account.privKey).rlpSerialize()
-          ,true).forRPC()})));
+    packet.emplace_back(to, account.address, Bytes{}, chainId, account.nonce, txNativeBalance,
+                        0, FeeProfile::price, simulatorTransferGas, account.privKey);
     ++account.nonce;
   }
   return packet;
 }
 
 /// Send transactions to the HTTP endpoint
-std::vector<std::pair<Hash, bool>> SimulatorWorker::sendTransactions(const std::vector<std::string>& packet,
+std::vector<std::pair<Hash, bool>> SimulatorWorker::sendTransactions(const std::vector<TxBlock>& packet,
                                                            HTTPSyncClient& client) {
   std::vector<std::pair<Hash, bool>> packetHashes;
-  for (auto& tx : packet) {
-    auto response = client.makeHTTPRequest(tx);
-    auto json = json::parse(response);
-    if (json.contains("error")) {
-      throw std::runtime_error("Error while sending transactions: sent: " + tx + " received: " + json.dump());
+  packetHashes.reserve(packet.size());
+  for (const auto& tx : packet) {
+    const auto request = makeRequestMethod("eth_sendRawTransaction",
+      json::array({Hex::fromBytes(tx.rlpSerialize(), true).forRPC()}));
+    const auto response = json::parse(client.makeHTTPRequest(request));
+    if (response.contains("error")) {
+      throw std::runtime_error("Error while sending transactions: " + response.dump());
     }
-    packetHashes.emplace_back(Hex::toBytes(json["result"].get<std::string>()), false);
+    const auto result = response.find("result");
+    if (result == response.end() || !matchesTransactionHash(*result, tx.hash())) {
+      throw std::runtime_error("Submission hash does not match the signed transaction");
+    }
+    packetHashes.emplace_back(tx.hash(), false);
   }
   return packetHashes;
 }
@@ -59,24 +62,26 @@ std::vector<std::pair<Hash, bool>> SimulatorWorker::sendTransactions(const std::
 /// Wait for all transactions to be confirmed
 void SimulatorWorker::confirmTransactions(std::vector<std::pair<Hash, bool>>& packetHashes,
                                 HTTPSyncClient& client) {
-  for (auto& tx : packetHashes) {
-    while (tx.second == false)
-    {
+  for (auto& [hash, confirmed] : packetHashes) {
+    const auto hashText = hash.hex(true).get();
+    while (!confirmed) {
       std::this_thread::sleep_for(std::chrono::microseconds(100));
-      auto response = client.makeHTTPRequest(makeRequestMethod("eth_getTransactionReceipt", json::array({tx.first.hex(true).get() })));
-      auto json = json::parse(response);
-      if (json.contains("error")) {
-        throw std::runtime_error("Error while confirming transactions: sent: " + tx.first.hex(true).get() + " received: " + json.dump());
+      const auto request = makeRequestMethod("eth_getTransactionReceipt", json::array({hashText}));
+      const auto response = json::parse(client.makeHTTPRequest(request));
+      const auto receipt = response.find("result");
+      if (response.contains("error") || receipt == response.end()) {
+        throw std::runtime_error("Error while confirming transaction " + hashText + ": " + response.dump());
       }
-      if (json["result"].is_null()) {
-        tx.second = false;
-      } else {
-        if (json["result"]["status"] == "0x1") {
-          tx.second = true;
-        } else {
-          throw std::runtime_error("Error while confirming transactions: sent: " + tx.first.hex(true).get() + " received: " + json.dump());
-        }
+      if (receipt->is_null()) continue;
+      const auto receiptHash = receipt->find("transactionHash");
+      const auto status = receipt->find("status");
+      if (receiptHash == receipt->end() || !matchesTransactionHash(*receiptHash, hash)) {
+        throw std::runtime_error("Receipt hash does not match transaction " + hashText);
       }
+      if (status == receipt->end() || *status != "0x1") {
+        throw std::runtime_error("Error while confirming transaction " + hashText + ": " + response.dump());
+      }
+      confirmed = true;
     }
   }
 }
