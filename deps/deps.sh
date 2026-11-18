@@ -11,6 +11,22 @@ if [ "${1:-}" == "" ] || [ "${2:-}" == "" ] ; then
   exit
 fi
 
+case "$1" in
+  fetch|config|build|install|clean|remove) ;;
+  *)
+    printf 'Unknown dependency command: %s\n' "$1" >&2
+    exit 2
+    ;;
+esac
+
+case "$2" in
+  all|boost|cometbft|cryptopp|ethash|evmone|openssl|protobuf|rocksdb|secp256k1|sqlitecpp) ;;
+  *)
+    printf 'Unknown dependency module: %s\n' "$2" >&2
+    exit 2
+    ;;
+esac
+
 source "${DEPS_ROOT}/scripts/boost.sh"
 source "${DEPS_ROOT}/scripts/cometbft.sh"
 source "${DEPS_ROOT}/scripts/cryptopp.sh"
