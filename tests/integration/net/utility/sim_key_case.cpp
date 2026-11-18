@@ -82,8 +82,10 @@ ChildResult runSimulator(const fs::path& directory, const std::string& input) {
   return {};
 }
 
-std::string setupInput(unsigned short port, const std::string& exportPath) {
-  return "owner.key\n42\n1\n1\n1\n1\n1\n127.0.0.1:" + std::to_string(port) + "\n" + exportPath + "\n";
+std::string setupInput(unsigned short port, const std::string& exportPath, const std::string& packetSize = "1",
+                       const std::string& packetCount = "1", const std::string& workers = "1") {
+  return "owner.key\n42\n" + packetSize + "\n" + packetCount + "\n1\n1\n" + workers +
+    "\n127.0.0.1:" + std::to_string(port) + "\n" + exportPath + "\n";
 }
 
 } // namespace
@@ -95,6 +97,43 @@ TEST_CASE("Simulator requires an explicit owner key file", "[sim-key-handling]")
   CHECK(result.console.find("An owner key file is required") != std::string::npos);
   CHECK(result.console.find("Setting up the network simulator") == std::string::npos);
   CHECK_FALSE(fs::exists(fixture.directory / "privkeys.txt"));
+}
+
+TEST_CASE("Simulator rejects invalid CLI dimensions before exporting keys or connecting", "[sim-dimensions-cli]") {
+  SimFixture fixture;
+  net::io_context io;
+  tcp::acceptor upstream(io, {net::ip::address_v4::loopback(), 0});
+  upstream.non_blocking(true);
+  const auto port = upstream.local_endpoint().port();
+  const std::string exportPath = "invalid.keys";
+  const std::vector<std::string> invalidInputs{
+    setupInput(port, exportPath, "0"),
+    setupInput(port, exportPath, "1", "0"),
+    setupInput(port, exportPath, "1", "1", "0"),
+    setupInput(port, exportPath, "100001"),
+    setupInput(port, exportPath, "2", "18446744073709551615"),
+    setupInput(port, exportPath, "1", "18446744073709551616"),
+    setupInput(port, exportPath, "2", "1", "18446744073709551615"),
+    "owner.key\n42\n1\n1\n1\n1\n1\n"
+  };
+  for (const auto& input : invalidInputs) {
+    const auto result = runSimulator(fixture.directory, input);
+    CHECK(result.status == 1);
+    CHECK(result.console.find("Setting up the network simulator") == std::string::npos);
+    CHECK_FALSE(fs::exists(fixture.directory / exportPath));
+    tcp::socket incoming(io);
+    boost::system::error_code error;
+    upstream.accept(incoming, error);
+    CHECK((error == net::error::would_block || error == net::error::try_again));
+  }
+
+  const auto tiny = runSimulator(fixture.directory, setupInput(port, ""));
+  CHECK(tiny.status == 0);
+  CHECK(tiny.console.find("Setup complete!") != std::string::npos);
+  tcp::socket incoming(io);
+  boost::system::error_code error;
+  upstream.accept(incoming, error);
+  CHECK_FALSE(error);
 }
 
 TEST_CASE("Simulator rejects malformed owner key files without echoing content", "[sim-key-handling]") {

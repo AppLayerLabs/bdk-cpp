@@ -28,6 +28,10 @@ class NetworkSimulator {
     std::vector<std::vector<WorkerAccount>> accounts_; ///< Vector of accounts for each worker
 
   public:
+    /// Validate dimensions and derived counts before collecting endpoints or allocating accounts.
+    static void validateDimensions(uint64_t packetSize, uint64_t packetCount,
+                                   uint64_t workers, const uint256_t& initialBalance);
+
     /**
      * Constructor.
      * @param chainOwnerPrivKey Private key of the chain owner address.

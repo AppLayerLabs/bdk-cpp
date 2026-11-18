@@ -1,7 +1,9 @@
 #include "networksimulator.h"
 
+#include <algorithm>
 #include <cerrno>
 #include <fcntl.h>
+#include <limits>
 #include <system_error>
 #include <unistd.h>
 #include <utility>
@@ -67,6 +69,22 @@ void exportWorkerKeys(const std::filesystem::path& output, const std::vector<std
 
 } // namespace
 
+void NetworkSimulator::validateDimensions(uint64_t packetSize, uint64_t packetCount,
+                                          uint64_t workers, const uint256_t& initialBalance) {
+  if (packetSize == 0 || packetSize > 100000) {
+    throw std::invalid_argument("Packet size must be between 1 and 100000");
+  }
+  if (packetCount == 0) throw std::invalid_argument("Packet count must be positive");
+  if (workers == 0) throw std::invalid_argument("Worker count must be positive");
+
+  const auto maxPackets = std::numeric_limits<uint64_t>::max() / packetSize;
+  if (packetCount > maxPackets) throw std::overflow_error("Transaction count exceeds uint64 range");
+  if (workers > maxPackets) throw std::overflow_error("Account count exceeds uint64 range");
+  if (initialBalance > std::numeric_limits<uint256_t>::max() / (workers * packetSize)) {
+    throw std::overflow_error("Initial funding exceeds uint256 range");
+  }
+}
+
 NetworkSimulator::NetworkSimulator(
   const PrivKey& chainOwnerPrivKey,
   const uint64_t& chainId,
@@ -83,7 +101,16 @@ NetworkSimulator::NetworkSimulator(
     initNativeBalance_(initNativeBalance),
     txNativeBalance_(txNativeBalance),
     workerThreads_(workerThreads),
-    httpEndpoints_(httpEndpoints) {}
+    httpEndpoints_([&] {
+      validateDimensions(packetSize, packetCount, workerThreads, initNativeBalance);
+      if (httpEndpoints.size() != workerThreads) {
+        throw std::invalid_argument("Expected one HTTP endpoint for each worker");
+      }
+      if (std::ranges::any_of(httpEndpoints, [](const auto& endpoint) { return endpoint.second == 0; })) {
+        throw std::invalid_argument("HTTP endpoint ports must be positive");
+      }
+      return httpEndpoints;
+    }()) {}
 
 
 void NetworkSimulator::setup(const std::filesystem::path& keyOutput) {
@@ -209,8 +236,10 @@ void NetworkSimulator::run() {
   }
 
   uint64_t totalSentPackets = 0;
+  const auto maxPackets = std::numeric_limits<uint64_t>::max() / packetSize_;
   while (totalSentPackets < this->packetCount_) {
     std::this_thread::sleep_for(std::chrono::seconds(1));
+    totalSentPackets = 0;
     uint64_t totalTransactionCreationTime = 0;
     uint64_t totalTransactionSendTime = 0;
     uint64_t totalTransactionConfirmTime = 0;
@@ -219,7 +248,7 @@ void NetworkSimulator::run() {
       totalTransactionCreationTime += workers[i]->getCreateTransactionTime();
       totalTransactionSendTime += workers[i]->getSendTransactionTime();
       totalTransactionConfirmTime += workers[i]->getConfirmTransactionTime();
-      totalSentPackets += workers[i]->getTotalSentPackets();
+      totalSentPackets += std::min(workers[i]->getTotalSentPackets(), maxPackets - totalSentPackets);
     }
     std::cout << "Average - Create: " << totalTransactionCreationTime / workerThreads_ << " ms, Send: " << totalTransactionSendTime / workerThreads_ << " ms, Confirm: " << totalTransactionConfirmTime / workerThreads_ << " ms" << std::endl;
     std::cout << "Total transactions sent: " << totalSentPackets * packetSize_ << std::endl;

@@ -2,6 +2,7 @@
 #include <boost/algorithm/string.hpp>
 
 #include <array>
+#include <charconv>
 #include <fstream>
 #include <optional>
 
@@ -40,6 +41,12 @@
  */
 
 namespace {
+
+bool readUnsigned(std::string_view text, uint64_t& value) {
+  if (text.empty()) return true;
+  const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), value);
+  return error == std::errc() && end == text.data() + text.size();
+}
 
 std::optional<PrivKey> readOwnerKey(const std::string& path) {
   std::ifstream file(path, std::ios::binary);
@@ -86,50 +93,24 @@ int main() {
 
   std::cout << "Please provide the chain Id: nothing for default (808080)" << std::endl;
   std::string chainIdStr;
-  std::getline(std::cin, chainIdStr);
-  if (!chainIdStr.empty())
-  {
-    for (const auto& c : chainIdStr) {
-      if (!std::isdigit(c)) {
-        std::cout << "Invalid chain Id" << std::endl;
-        return 1;
-      }
-    }
-    chainId = std::stoull(chainIdStr);
+  if (!std::getline(std::cin, chainIdStr) || !readUnsigned(chainIdStr, chainId)) {
+    std::cerr << "Invalid chain Id" << std::endl;
+    return 1;
   }
 
   std::cout << "Please provide the packet size: nothing for default (5000)" << std::endl;
   std::string packetSizeStr;
-  std::getline(std::cin, packetSizeStr);
-  if (!packetSizeStr.empty())
-  {
-    for (const auto& c : packetSizeStr) {
-      if (!std::isdigit(c)) {
-        std::cout << "Invalid packet size" << std::endl;
-        return 1;
-      }
-    }
-    packetSize = std::stoull(packetSizeStr);
-    if (packetSize > 100000) {
-      std::cout << "Packet size is too large" << std::endl;
-      return 1;
-    }
+  if (!std::getline(std::cin, packetSizeStr) || !readUnsigned(packetSizeStr, packetSize)) {
+    std::cerr << "Invalid packet size" << std::endl;
+    return 1;
   }
 
   std::cout << "Please provide a packet count: nothing for default (10000)" << std::endl;
   std::string packetCountStr;
-  std::getline(std::cin, packetCountStr);
-  if (!packetCountStr.empty())
-  {
-    for (const auto& c : packetCountStr) {
-      if (!std::isdigit(c)) {
-        std::cout << "Invalid packet count" << std::endl;
-        return 1;
-      }
-    }
-    packetCount = std::stoull(packetCountStr);
+  if (!std::getline(std::cin, packetCountStr) || !readUnsigned(packetCountStr, packetCount)) {
+    std::cerr << "Invalid packet count" << std::endl;
+    return 1;
   }
-
 
   std::cout << "Please provide the initial native balance (wei): nothing for default (100000000000000000000000)" << std::endl;;
   std::string initNativeBalanceStr;
@@ -162,22 +143,25 @@ int main() {
 
   std::cout << "Please provide the number of worker threads: nothing for default (1)" << std::endl;
   std::string workerThreadsStr;
-  std::getline(std::cin, workerThreadsStr);
-  if (!workerThreadsStr.empty())
-  {
-    for (const auto& c : workerThreadsStr) {
-      if (!std::isdigit(c)) {
-        std::cout << "Invalid worker threads" << std::endl;
-        return 1;
-      }
-    }
-    workerThreads = std::stoull(workerThreadsStr);
+  if (!std::getline(std::cin, workerThreadsStr) || !readUnsigned(workerThreadsStr, workerThreads)) {
+    std::cerr << "Invalid worker count" << std::endl;
+    return 1;
+  }
+
+  try {
+    NetworkSimulator::validateDimensions(packetSize, packetCount, workerThreads, initNativeBalance);
+  } catch (const std::exception& error) {
+    std::cerr << error.what() << std::endl;
+    return 1;
   }
 
   for (uint64_t i = 0; i < workerThreads; i++) {
     std::cout << "Please provide the HTTP IP:PORT for worker " << i << ": (format: \"IP:PORT\", nothing for default (127.0.0.1, 8090))" << std::endl;
     std::string httpEndpointStr;
-    std::getline(std::cin, httpEndpointStr);
+    if (!std::getline(std::cin, httpEndpointStr)) {
+      std::cerr << "Expected one HTTP endpoint for each worker" << std::endl;
+      return 1;
+    }
     if (httpEndpointStr.empty()) {
       httpEndpoints.push_back(std::make_pair(net::ip::address_v4::from_string("127.0.0.1"), 8090));
     } else {
@@ -190,19 +174,13 @@ int main() {
       boost::system::error_code ec;
       auto ip = net::ip::address_v4::from_string(parts[0], ec);
       if (ec) {
-        throw std::string("Invalid IP address: " + ec.message());
+        std::cerr << "Invalid HTTP endpoint IP address" << std::endl;
+        return 1;
       }
 
-      for (const char& c : parts[1]) {
-        if (!std::isdigit(c)) {
-          std::cout << "Invalid port" << std::endl;
-          return 1;
-        }
-      }
-
-      uint64_t port = std::stoull(parts[1]);
-      if (port > 65535) {
-        std::cout << "Invalid port" << std::endl;
+      uint64_t port = 0;
+      if (!readUnsigned(parts[1], port) || port == 0 || port > 65535) {
+        std::cerr << "Invalid HTTP endpoint port" << std::endl;
         return 1;
       }
       httpEndpoints.emplace_back(ip, port);
