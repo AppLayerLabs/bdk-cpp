@@ -137,7 +137,7 @@ bool hasFunction(const json& abi, const char* name) {
 } // namespace
 
 TEST_CASE("The daemon and discovery entry binaries expose CLI help in a disposable root",
-          "[regression][entry-binary-smoke]") {
+          "[.][regression][entry-binary-smoke]") {
   const std::string name = GENERATE(std::string("bdkd"), std::string("bdkd-discovery"));
   const auto root = fs::absolute(SDKTestSuite::createTestDumpPath("entry-binary-" + name));
   const auto result = runEntry(name, root, {"--help"});
@@ -149,7 +149,7 @@ TEST_CASE("The daemon and discovery entry binaries expose CLI help in a disposab
 }
 
 TEST_CASE("The deployment entry binary reaches only the disposable setup stub",
-          "[regression][entry-binary-smoke]") {
+          "[.][regression][entry-binary-smoke]") {
   const auto root = fs::absolute(SDKTestSuite::createTestDumpPath("entry-binary-deployer"));
   fs::create_directory(root / "scripts");
   const auto stub = root / "scripts/AIO-setup.sh";
@@ -174,7 +174,7 @@ TEST_CASE("The deployment entry binary reaches only the disposable setup stub",
 }
 
 TEST_CASE("The ABI generator writes parseable native ABIs in its disposable root",
-          "[regression][entry-binary-smoke]") {
+          "[.][regression][entry-binary-smoke]") {
   const auto root = fs::absolute(SDKTestSuite::createTestDumpPath("entry-binary-abi"));
   const auto result = runEntry("contractabigenerator", root);
   INFO(result.output);
