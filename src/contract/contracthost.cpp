@@ -58,7 +58,10 @@ void ContractHost::finalize(Outcome outcome, EventsDB::BlockWriter* blockEvents)
   if (outcome != Outcome::DiscardSimulation && storage_.getIndexingMode() == IndexingMode::RPC_TRACE) {
     const Hash txHash(context_.getTxHash());
     if (dispatched_ && messageHandler_.hasCallTrace()) {
-      storage_.putCallTrace(txHash, messageHandler_.getCallTrace());
+      const Storage::TraceBlock block{
+        static_cast<uint64_t>(context_.getBlockNumber()), Hash(context_.getBlockHash())
+      };
+      storage_.putCallTrace(txHash, messageHandler_.getCallTrace(), block);
     } else {
       storage_.eraseCallTrace(txHash);
     }

@@ -2074,10 +2074,12 @@ json Blockchain::debug_traceBlockByNumber(const json& request) {
   if (!block)
     throw Error(-32000, std::string("block ") + std::to_string(blockNumber) + " not found");
 
+  std::shared_lock publicationLock(simulationPublicationMutex_);
+  const auto appliedHeight = state_.getHeight();
   for (const auto& tx : block->getTxs()) {
     json txTrace;
 
-    auto callTrace = storage_.getCallTrace(tx->hash());
+    auto callTrace = storage_.getCallTrace(tx->hash(), appliedHeight);
 
     if (!callTrace)
       continue;
@@ -2103,7 +2105,8 @@ json Blockchain::debug_traceTransaction(const json& request) {
   if (traceJson["tracer"] != "callTracer")
     throw Error(-32000, std::string("trace mode \"") + traceJson["tracer"].get<std::string>() + "\" not supported");
 
-  std::optional<trace::Call> callTrace = storage_.getCallTrace(txHash);
+  std::shared_lock publicationLock(simulationPublicationMutex_);
+  std::optional<trace::Call> callTrace = storage_.getCallTrace(txHash, state_.getHeight());
 
   if (!callTrace)
     return json::value_t::null;

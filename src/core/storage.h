@@ -84,27 +84,27 @@ class Storage : public Log::LogicalLocationProvider {
      */
     std::optional<TxAdditionalData> getTxAdditionalData(const Hash& txHash) const;
 
-    /**
-     * Store a transaction call trace (diagnostic metadata).
-     *
-     * Best-effort: serialization and blocksDb write failures are logged with
-     * an explicit "NOT persisted" classification and contained instead of
-     * thrown, so this call is safe from ContractHost's noexcept destructor.
-     * A failed write leaves no trace row behind; DB::put keeps its own
-     * throwing/poisoning semantics for all other callers.
-     * @param txHash The transaction hash.
-     * @param callTrace The call trace of the transaction.
-     */
-    void putCallTrace(const Hash& txHash, const trace::Call& callTrace);
+    struct TraceBlock {
+      uint64_t height;
+      Hash hash;
+    };
+
+    /// Persist the trace and, for included transactions, its block identity.
+    void putCallTrace(const Hash& txHash, const trace::Call& callTrace,
+                      std::optional<TraceBlock> block = std::nullopt);
 
     void eraseCallTrace(const Hash& txHash);
 
+    /// Record the block identity after successful transaction and event writes.
+    void markTraceBlockApplied(uint64_t height, const Hash& hash);
+
     /**
      * Retrieve the stored call trace of the target transaction.
-     * @param txHash The target transaction hash.
-     * @return The transation call trace if existent, or an empty optional otherwise.
+     * RPC supplies the current applied height to enforce block publication for
+     * traces with a block identity. Legacy traces have no separate identity.
      */
-    std::optional<trace::Call> getCallTrace(const Hash& txHash) const;
+    std::optional<trace::Call> getCallTrace(const Hash& txHash,
+                                            std::optional<uint64_t> appliedHeight = std::nullopt) const;
 
     /**
      * Helper function for checking if an event has certain topics.

@@ -7,6 +7,7 @@ See the LICENSE.txt file in the project root for more information.
 
 #include "storage.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <exception>
 #include <vector>
@@ -116,24 +117,54 @@ std::optional<TxAdditionalData> Storage::getTxAdditionalData(const Hash& txHash)
 }
 
 
-void Storage::putCallTrace(const Hash& txHash, const trace::Call& callTrace) {
+void Storage::putCallTrace(const Hash& txHash, const trace::Call& callTrace,
+                           std::optional<TraceBlock> block) {
   Bytes serial;
   zpp::bits::out out(serial);
   out(callTrace).or_throw();
+  if (block) {
+    // Persist provenance first, so a new trace cannot be read as a legacy row.
+    Bytes identity = Utils::makeBytes(UintConv::uint64ToBytes(block->height));
+    Utils::appendBytes(identity, block->hash);
+    if (!blocksDb_.put(txHash, identity, DBPrefix::txToTraceBlock)) {
+      throw DynamicException("Could not write transaction call trace block identity");
+    }
+  }
   if (!blocksDb_.put(txHash, serial, DBPrefix::txToCallTrace)) {
     throw DynamicException("Could not write transaction call trace");
   }
 }
 
 void Storage::eraseCallTrace(const Hash& txHash) {
-  if (!blocksDb_.del(txHash, DBPrefix::txToCallTrace)) {
+  if (!blocksDb_.del(txHash, DBPrefix::txToCallTrace)
+      || !blocksDb_.del(txHash, DBPrefix::txToTraceBlock)) {
     throw DynamicException("Could not clear transaction call trace");
   }
 }
 
-std::optional<trace::Call> Storage::getCallTrace(const Hash& txHash) const {
+void Storage::markTraceBlockApplied(uint64_t height, const Hash& hash) {
+  if (!blocksDb_.put(UintConv::uint64ToBytes(height), hash, DBPrefix::appliedTraceBlocks)) {
+    throw DynamicException("Could not publish call traces for the applied block");
+  }
+}
+
+std::optional<trace::Call> Storage::getCallTrace(const Hash& txHash,
+                                                std::optional<uint64_t> appliedHeight) const {
   Bytes serial = blocksDb_.get(txHash, DBPrefix::txToCallTrace);
   if (serial.empty()) return std::nullopt;
+
+  if (appliedHeight) {
+    const auto identity = blocksDb_.get(txHash, DBPrefix::txToTraceBlock);
+    if (!identity.empty()) {
+      constexpr auto heightSize = sizeof(uint64_t);
+      if (identity.size() != heightSize + Hash{}.size()) return std::nullopt;
+      const View<Bytes> record(identity);
+      const auto height = record.first(heightSize);
+      if (UintConv::bytesToUint64(height) > *appliedHeight) return std::nullopt;
+      const auto appliedHash = blocksDb_.get(height, DBPrefix::appliedTraceBlocks);
+      if (!std::ranges::equal(appliedHash, record.subspan(heightSize))) return std::nullopt;
+    }
+  }
 
   // Reject an implausibly large raw record before constructing a decoder at
   // all. This keeps the cost of a corrupt record proportional to its stored

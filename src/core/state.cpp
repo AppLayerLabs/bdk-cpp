@@ -2180,7 +2180,8 @@ void State::processBlock(
   // Keep refusal latched unless this whole mutation/publication phase completes.
   blockApplicationFailed_ = true;
   std::optional<EventsDB::BlockWriter> blockEvents;
-  if (blockchain_.storage().getIndexingMode() != IndexingMode::DISABLED) {
+  const auto indexingMode = blockchain_.storage().getIndexingMode();
+  if (indexingMode != IndexingMode::DISABLED) {
     blockEvents.emplace(blockchain_.storage().events(), static_cast<int64_t>(blockHeight));
   }
   auto* eventWriter = blockEvents ? &*blockEvents : nullptr;
@@ -2267,6 +2268,9 @@ void State::processBlock(
   gasUsed.reserve(gasUsed.size() + blockGasUsed.size());
   validatorUpdates.reserve(validatorUpdates.size() + blockValidatorUpdates.size());
   if (blockEvents) blockEvents->commit();
+  if (indexingMode == IndexingMode::RPC_TRACE) {
+    blockchain_.storage().markTraceBlockApplied(blockHeight, blockHash);
+  }
   succeeded.insert(succeeded.end(), blockSucceeded.begin(), blockSucceeded.end());
   gasUsed.insert(gasUsed.end(), blockGasUsed.begin(), blockGasUsed.end());
   validatorUpdates.insert(validatorUpdates.end(),
