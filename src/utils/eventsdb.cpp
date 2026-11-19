@@ -140,6 +140,8 @@ EventsDB::EventsDB(const std::filesystem::path& path) : db_(makeDatabase(path)) 
   db_.exec("CREATE INDEX IF NOT EXISTS topic_1_index ON events (topic_1)");
   db_.exec("CREATE INDEX IF NOT EXISTS topic_2_index ON events (topic_2)");
   db_.exec("CREATE INDEX IF NOT EXISTS topic_3_index ON events (topic_3)");
+  db_.exec("CREATE TABLE IF NOT EXISTS applied_trace_blocks ("
+           " block_number INTEGER PRIMARY KEY, block_hash BLOB NOT NULL)");
 }
 
 void EventsDB::putEvent(const Event& event) {
@@ -165,10 +167,23 @@ void EventsDB::BlockWriter::putEvent(const Event& event) {
   ++nextIndex_;
 }
 
-void EventsDB::BlockWriter::commit() {
+void EventsDB::BlockWriter::commit(const Hash* traceBlockHash) {
   if (committed_) throw std::logic_error("Block events are already committed");
+  if (traceBlockHash) {
+    SQLite::Statement publish(db_, "INSERT OR REPLACE INTO applied_trace_blocks VALUES (?, ?)");
+    publish.bind(1, height_);
+    publish.bind(2, traceBlockHash->data(), traceBlockHash->size());
+    if (publish.exec() != 1) throw std::runtime_error("Trace block publication did not write a row");
+  }
   db_.exec("COMMIT");
   committed_ = true;
+}
+
+bool EventsDB::hasAppliedTraceBlock(uint64_t height, const View<Bytes> hash) const {
+  SQLite::Statement query(db_, "SELECT 1 FROM applied_trace_blocks WHERE block_number = ? AND block_hash = ?");
+  query.bind(1, static_cast<int64_t>(height));
+  query.bind(2, hash.data(), hash.size());
+  return query.executeStep();
 }
 
 std::vector<Event> EventsDB::getEvents(const EventsDB::Filters& filters, const int64_t& limit) const {

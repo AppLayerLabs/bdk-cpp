@@ -2267,10 +2267,7 @@ void State::processBlock(
   succeeded.reserve(succeeded.size() + blockSucceeded.size());
   gasUsed.reserve(gasUsed.size() + blockGasUsed.size());
   validatorUpdates.reserve(validatorUpdates.size() + blockValidatorUpdates.size());
-  if (blockEvents) blockEvents->commit();
-  if (indexingMode == IndexingMode::RPC_TRACE) {
-    blockchain_.storage().markTraceBlockApplied(blockHeight, blockHash);
-  }
+  if (blockEvents) blockEvents->commit(indexingMode == IndexingMode::RPC_TRACE ? &blockHash : nullptr);
   succeeded.insert(succeeded.end(), blockSucceeded.begin(), blockSucceeded.end());
   gasUsed.insert(gasUsed.end(), blockGasUsed.begin(), blockGasUsed.end());
   validatorUpdates.insert(validatorUpdates.end(),

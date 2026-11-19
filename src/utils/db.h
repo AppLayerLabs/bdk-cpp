@@ -36,7 +36,6 @@ namespace DBPrefix {
   const Bytes validatorUpdates =   { 0x00, 0x0E }; ///< "validatorUpdates" = "000D"
   const Bytes validatorSets =      { 0x00, 0x0F }; ///< "validatorSets" = "000E"
   const Bytes txToTraceBlock =     { 0x00, 0x10 };
-  const Bytes appliedTraceBlocks = { 0x00, 0x11 };
 };
 
 /// Struct for a database connection/endpoint.

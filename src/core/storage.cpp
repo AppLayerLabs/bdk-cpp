@@ -7,7 +7,6 @@ See the LICENSE.txt file in the project root for more information.
 
 #include "storage.h"
 
-#include <algorithm>
 #include <cstddef>
 #include <exception>
 #include <vector>
@@ -142,12 +141,6 @@ void Storage::eraseCallTrace(const Hash& txHash) {
   }
 }
 
-void Storage::markTraceBlockApplied(uint64_t height, const Hash& hash) {
-  if (!blocksDb_.put(UintConv::uint64ToBytes(height), hash, DBPrefix::appliedTraceBlocks)) {
-    throw DynamicException("Could not publish call traces for the applied block");
-  }
-}
-
 std::optional<trace::Call> Storage::getCallTrace(const Hash& txHash,
                                                 std::optional<uint64_t> appliedHeight) const {
   Bytes serial = blocksDb_.get(txHash, DBPrefix::txToCallTrace);
@@ -159,10 +152,10 @@ std::optional<trace::Call> Storage::getCallTrace(const Hash& txHash,
       constexpr auto heightSize = sizeof(uint64_t);
       if (identity.size() != heightSize + Hash{}.size()) return std::nullopt;
       const View<Bytes> record(identity);
-      const auto height = record.first(heightSize);
-      if (UintConv::bytesToUint64(height) > *appliedHeight) return std::nullopt;
-      const auto appliedHash = blocksDb_.get(height, DBPrefix::appliedTraceBlocks);
-      if (!std::ranges::equal(appliedHash, record.subspan(heightSize))) return std::nullopt;
+      const auto height = UintConv::bytesToUint64(record.first(heightSize));
+      if (height > *appliedHeight || !eventsDb_.hasAppliedTraceBlock(height, record.subspan(heightSize))) {
+        return std::nullopt;
+      }
     }
   }
 

@@ -95,9 +95,6 @@ class Storage : public Log::LogicalLocationProvider {
 
     void eraseCallTrace(const Hash& txHash);
 
-    /// Record the block identity after successful transaction and event writes.
-    void markTraceBlockApplied(uint64_t height, const Hash& hash);
-
     /**
      * Retrieve the stored call trace of the target transaction.
      * RPC supplies the current applied height to enforce block publication for

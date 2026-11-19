@@ -15,7 +15,7 @@ public:
   public:
     BlockWriter(const EventsDB& events, int64_t height);
     void putEvent(const Event& event);
-    void commit();
+    void commit(const Hash* traceBlockHash = nullptr);
 
   private:
     SQLite::Database db_;
@@ -36,6 +36,8 @@ public:
   explicit EventsDB(const std::filesystem::path& path);
 
   std::vector<Event> getEvents(const Filters& filters, const int64_t& limit) const;
+
+  bool hasAppliedTraceBlock(uint64_t height, const View<Bytes> hash) const;
 
   /// Visit every event from one finalized block in log-index order.
   void visitBlockEvents(const Hash& blockHash, std::optional<int64_t> txIndex,
