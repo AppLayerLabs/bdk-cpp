@@ -85,7 +85,10 @@ SQLite::Database makeDatabase(const std::filesystem::path& path) {
     std::filesystem::create_directories(path);
   }
 
-  return SQLite::Database(std::string(path) + "events.db3", SQLite::OPEN_READWRITE|SQLite::OPEN_CREATE);
+  // BlockWriter uses a separate connection. Give the main connection the same
+  // bounded busy wait so a reader can outlast a temporary SQLite write lock
+  // instead of failing an otherwise valid event lookup with SQLITE_BUSY.
+  return SQLite::Database(std::string(path) + "events.db3", SQLite::OPEN_READWRITE|SQLite::OPEN_CREATE, 5'000);
 }
 
 void insertEvent(SQLite::Database& db, const Event& event, int64_t index) {
