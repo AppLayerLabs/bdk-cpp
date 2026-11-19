@@ -6,8 +6,10 @@
 
 #include "../sdktestsuite.hpp"
 
+#include <algorithm>
 #include <filesystem>
 #include <memory>
+#include <string_view>
 
 namespace {
 const Address sender = bytes::hex("0x1234000000000000000000000000000000000000");
@@ -126,9 +128,11 @@ TEST_CASE("Osaka standard precompile registration and charges start at height el
     CHECK(result.gasUsed == intrinsic);
     CHECK(result.output.empty());
   }
-  const auto simulated = active.call(addressAt(4), {0x42}, 0, gasLimit, true);
+  const auto simulated = active.call(addressAt(4), {0x42}, 7, gasLimit, true);
   CHECK(simulated.output == Bytes{0x42});
   CHECK(simulated.gasUsed == intrinsic + 18);
+  CHECK(active.context.getAccount(sender).getBalance() == uint256_t(100));
+  CHECK_FALSE(active.context.accountExists(addressAt(4)));
 }
 
 TEST_CASE("Osaka activation selects CLZ in the pinned VM",
@@ -160,4 +164,122 @@ TEST_CASE("Osaka exceptional precompile failure rolls back call value",
     CHECK_FALSE(active.context.accountExists(target));
     CHECK(active.context.getEvents().empty());
   }
+}
+
+TEST_CASE("Osaka precompiles return standard Blake2, KZG, BLS map and P-256 results",
+          "[osaka-precompile-vectors]") {
+  const auto decode = [](std::string_view encoded) { return Utils::makeBytes(bytes::hex(encoded)); };
+  Fixture active(11);
+  const auto blake = active.call(addressAt(9), Bytes(213, 0));
+  CHECK(blake.ok);
+  CHECK(blake.gasUsed == intrinsic);
+  CHECK(blake.output == decode(
+    "0x08c9bcf367e6096a3ba7ca8485ae67bb2bf894fe72f36e3cf1361d5f3af54fa5"
+    "d182e6ad7f520e511f6c3e2b8c68059b6bbd41fbabd9831f79217e1319cde05b"));
+
+  // The zero polynomial has both commitment and proof encoded as infinity.
+  Bytes kzgInput(192, 0);
+  const auto versionedHash = decode("0x010657f37554c781402a22917dee2f75def7ab966d7b770905398eba3c444014");
+  std::copy(versionedHash.begin(), versionedHash.end(), kzgInput.begin());
+  kzgInput[96] = 0xc0;
+  kzgInput[144] = 0xc0;
+  const auto kzg = active.call(addressAt(10), kzgInput);
+  CHECK(kzg.ok);
+  CHECK(kzg.gasUsed == intrinsic + 50'000);
+  CHECK(kzg.output == decode(
+    "0x0000000000000000000000000000000000000000000000000000000000001000"
+    "73eda753299d7d483339d80809a1d80553bda402fffe5bfeffffffff00000001"));
+
+  // P-256 with public key G, digest zero, and the signature r = s = G.x.
+  const auto p256Input = decode(
+    "0x0000000000000000000000000000000000000000000000000000000000000000"
+    "6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296"
+    "6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296"
+    "6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296"
+    "4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5");
+  const auto p256 = active.call(addressAt(0x100), p256Input);
+  CHECK(p256.ok);
+  CHECK(p256.gasUsed == intrinsic + 6900);
+  Bytes trueWord(32, 0);
+  trueWord.back() = 1;
+  CHECK(p256.output == trueWord);
+
+  // Known EIP-2537 map vectors retained by the pinned evmone test suite.
+  const auto result16 = active.call(addressAt(16), decode(
+    "0x00000000000000000000000000000000156c8a6a2c184569d69a76be144b5c"
+    "dc5141d2d2ca4fe341f011e25e3969c55ad9e9b9ce2eb833c81a908e5fa4ac5f"
+    "03"));
+  CHECK(result16.ok);
+  CHECK(result16.gasUsed == intrinsic + 5500);
+  CHECK(result16.output == decode(
+    "0x00000000000000000000000000000000184bb665c37ff561a89ec2122dd343"
+    "f20e0f4cbcaec84e3c3052ea81d1834e192c426074b02ed3dca4e7676ce4ce48"
+    "ba0000000000000000000000000000000004407b8d35af4dacc809927071fc04"
+    "05218f1401a6d15af775810e4e460064bcc9468beeba82fdc751be70476c888b"
+    "f3"));
+  const auto result17 = active.call(addressAt(17), decode(
+    "0x0000000000000000000000000000000007355d25caf6e7f2f0cb2812ca0e51"
+    "3bd026ed09dda65b177500fa31714e09ea0ded3a078b526bed3307f804d4b93b"
+    "040000000000000000000000000000000002829ce3c021339ccb5caf3e187f63"
+    "70e1e2a311dec9b75363117063ab2015603ff52c3d3b98f19c2f65575e99e8b7"
+    "8c"));
+  CHECK(result17.ok);
+  CHECK(result17.gasUsed == intrinsic + 23'800);
+  CHECK(result17.output == decode(
+    "0x0000000000000000000000000000000000e7f4568a82b4b7dc1f14c6aaa055"
+    "edf51502319c723c4dc2688c7fe5944c213f510328082396515734b6612c4e7b"
+    "b700000000000000000000000000000000126b855e9e69b1f691f816e48ac697"
+    "7664d24d99f8724868a184186469ddfd4617367e94527d4b74fc86413483afb3"
+    "5b000000000000000000000000000000000caead0fd7b6176c01436833c79d30"
+    "5c78be307da5f6af6c133c47311def6ff1e0babf57a0fb5539fce7ee12407b0a"
+    "42000000000000000000000000000000001498aadcf7ae2b345243e281ae076d"
+    "f6de84455d766ab6fcdaad71fab60abb2e8b980a440043cd305db09d283c895e"
+    "3d"));
+
+  Fixture legacy(10);
+  const auto legacyBlake = legacy.call(addressAt(9), Bytes(213, 0));
+  CHECK(legacyBlake.ok);
+  CHECK(legacyBlake.output == blake.output);
+  CHECK(legacyBlake.gasUsed == intrinsic + 1000);
+  for (const auto address : {10, 16, 17, 0x100}) {
+    const auto absent = legacy.call(addressAt(address), {0x42});
+    CHECK(absent.ok);
+    CHECK(absent.gasUsed == intrinsic);
+    CHECK(absent.output.empty());
+  }
+}
+
+TEST_CASE("Osaka nested call kinds select the actual precompile code address",
+          "[osaka-precompile-vectors]") {
+  const auto opcode = GENERATE(0xf1, 0xf2, 0xf4, 0xfa); // CALL, CALLCODE, DELEGATECALL, STATICCALL.
+  CAPTURE(opcode);
+  const auto program = [](int op, Byte target) {
+    Bytes code{0x36, 0x5f, 0x5f, 0x37,  // Copy calldata to offset zero.
+               0x5f, 0x5f, 0x36, 0x5f}; // Out length and offset, in length and offset.
+    if (op == 0xf1 || op == 0xf2) code.push_back(0x5f); // Zero explicit value.
+    const Bytes callAndReturn{0x60, target, 0x62, 0x03, 0x00, 0x00, Byte(op),
+      0x5f, 0x52,                         // Store call success as the first word.
+      0x3d, 0x5f, 0x60, 0x20, 0x3e,       // Append child returndata.
+      0x3d, 0x60, 0x20, 0x01, 0x5f, 0xf3};
+    code.insert(code.end(), callAndReturn.begin(), callAndReturn.end());
+    return code;
+  };
+  Fixture active(11);
+  active.deploy(program(opcode, 11));
+  auto valid = active.call(caller, Bytes(256, 0));
+  REQUIRE(valid.ok);
+  Bytes expected(32 + 128, 0);
+  expected[31] = 1;
+  CHECK(valid.output == expected);
+
+  auto rejected = active.call(caller, {});
+  REQUIRE(rejected.ok);
+  CHECK(rejected.output == Bytes(32, 0));
+
+  Fixture legacy(10);
+  legacy.deploy(program(opcode, 11));
+  const auto absent = legacy.call(caller, Bytes(256, 0));
+  REQUIRE(absent.ok);
+  expected.resize(32);
+  CHECK(absent.output == expected);
 }
