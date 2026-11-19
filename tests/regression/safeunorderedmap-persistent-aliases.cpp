@@ -32,9 +32,14 @@ class CountedMap final : public Map {
 public:
   using Map::Map;
   size_t commits=0,reverts=0;
-  void commit() override {++commits;Map::commit();}
   void revert() override {++reverts;Map::revert();}
   void resetCounts() {commits=0;reverts=0;}
+
+private:
+  void applyCommit() noexcept override {
+    ++commits;
+    Map::applyCommit();
+  }
 };
 
 class AliasProbe final : public DynamicContract {

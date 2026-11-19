@@ -592,8 +592,7 @@ template <typename Key, typename T> class SafeUnorderedMap : public SafeBase {
     inline bool operator==(const SafeUnorderedMap& other) const { return this->value_ == other.get(); }
     ///@}
 
-    /// Commit the value.
-  private:
+  protected:
     void applyCommit() noexcept override { this->copy_.clear(); this->registered_ = false; }
 
   public:
