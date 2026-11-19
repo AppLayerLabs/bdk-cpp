@@ -274,19 +274,34 @@ TEST_CASE("Late block failure refuses simulations snapshots and further blocks u
   const Address recipient(bytes::hex("0x1234567890123456789012345678901234567890"));
   const auto prefix=env.tx(recipient,Bytes{},nonce);
   const auto late=env.tx(recipient,Bytes{0x01},nonce); // distinct hash, same conflicting nonce
+  CHECK_FALSE(env.chain.storage().getTxAdditionalData(prefix.hash()).has_value());
+  CHECK_FALSE(env.chain.storage().getTxAdditionalData(late.hash()).has_value());
   Bytes appHash;
   std::vector<CometExecTxResult> results;
   std::vector<CometValidatorUpdate> validators;
-  // Both envelopes pass whole-body gas/fee preflight. The first really settles;
-  // the repeated nonce fails only after those live effects have been committed.
-  CHECK_THROWS(env.chain.incomingBlock(env.block(4,{prefix,late}),appHash,results,validators));
-  REQUIRE(env.chain.state().getNativeNonce(signer)==nonce+1);
-  REQUIRE(env.chain.state().getNativeBalance(signer)<balance);
+  // The receipt confirms settlement of the first transaction before the repeated
+  // nonce fails, without reading the partially applied in-memory account.
+  CHECK_THROWS_WITH(env.chain.incomingBlock(env.block(4,{prefix,late}),appHash,results,validators),
+    Catch::Matchers::ContainsSubstring("Transaction nonce mismatch"));
+  const auto prefixReceipt=env.chain.storage().getTxAdditionalData(prefix.hash());
+  REQUIRE(prefixReceipt.has_value());
+  CHECK(prefixReceipt->hash==prefix.hash());
+  CHECK(prefixReceipt->succeeded);
+  CHECK(prefixReceipt->gasUsed>0);
+  CHECK_FALSE(env.chain.storage().getTxAdditionalData(late.hash()).has_value());
+  CHECK(results.empty());
+  CHECK(validators.empty());
   CHECK(env.chain.state().getHeight()==3);
   CHECK(env.chain.latest()==previous);
   CHECK_FALSE(env.chain.cached(blockId(4,env.identity)));
 
+  const auto accountReadsRefused=[&] {
+    const auto recovery=Catch::Matchers::ContainsSubstring("State requires recovery after failed execution");
+    CHECK_THROWS_WITH(env.chain.state().getNativeNonce(signer),recovery);
+    CHECK_THROWS_WITH(env.chain.state().getNativeBalance(signer),recovery);
+  };
   const auto refused=[&] {
+    accountReadsRefused();
     for(bool native:{false,true}) {
       const auto data=native?env.nativeInput(3):env.evmInput(3,2);
       const auto target=native?env.native:env.evm;
@@ -307,15 +322,17 @@ TEST_CASE("Late block failure refuses simulations snapshots and further blocks u
   CHECK_THROWS_AS(env.chain.state().saveSnapshotForCurrentHeight(
     [&](uint64_t) {return numeric;}),DynamicException);
   CHECK_FALSE(std::filesystem::exists(numeric));
-  CHECK_THROWS(env.chain.incomingBlock(env.block(4,{env.tx(recipient,Bytes{},nonce+1)}),
-    appHash,results,validators));
-  CHECK(env.chain.state().getNativeNonce(signer)==nonce+1);
+  CHECK_THROWS_WITH(env.chain.incomingBlock(env.block(4,{env.tx(recipient,Bytes{},nonce+1)}),
+    appHash,results,validators), Catch::Matchers::ContainsSubstring("reconstruct and recover State"));
+  accountReadsRefused();
+  CHECK(results.empty());
   CHECK(env.chain.latest()==previous);
 
   // Restoring only RAM cannot retract persistent indexing from the failed body.
   // The failed instance remains latched even if a caller loads healthy State rows.
   env.chain.state().loadSnapshot(healthy,false);
   refused();
+  CHECK(env.chain.storage().getTxAdditionalData(prefix.hash()).has_value());
   CHECK_THROWS_AS(env.chain.state().saveSnapshot(env.root+"/still-failed"),DynamicException);
 
   // Explicit recovery reconstructs Blockchain/storage, restores the healthy
@@ -324,9 +341,22 @@ TEST_CASE("Late block failure refuses simulations snapshots and further blocks u
   recovered.chain.state().loadSnapshot(healthy,false);
   recovered.chain.state().saveSnapshot(recovered.root+"/restored");
   CHECK(sameRows(healthy,recovered.root+"/restored"));
+  CHECK(recovered.chain.state().getNativeNonce(signer)==nonce);
+  CHECK(recovered.chain.state().getNativeBalance(signer)==balance);
+  CHECK_FALSE(recovered.chain.storage().getTxAdditionalData(prefix.hash()).has_value());
   checkSuccess([&] {return recovered.simulate(3);});
-  recovered.apply(4,{recovered.tx(recipient,Bytes{},nonce),recovered.tx(recipient,Bytes{},nonce+1)});
+  const auto next=recovered.tx(recipient,Bytes{},nonce+1);
+  recovered.apply(4,{prefix,next});
   CHECK(recovered.chain.state().getNativeNonce(signer)==nonce+2);
+  const auto replayedPrefix=recovered.chain.storage().getTxAdditionalData(prefix.hash());
+  const auto replayedNext=recovered.chain.storage().getTxAdditionalData(next.hash());
+  REQUIRE(replayedPrefix.has_value());
+  REQUIRE(replayedNext.has_value());
+  CHECK(replayedPrefix->succeeded);
+  CHECK(replayedNext->succeeded);
+  CHECK(replayedPrefix->gasUsed==prefixReceipt->gasUsed);
+  CHECK(recovered.chain.state().getNativeBalance(signer)==
+    balance-price*(uint256_t(replayedPrefix->gasUsed)+replayedNext->gasUsed));
   checkSuccess([&] {return recovered.simulate(4);});
   checkSuccess([&] {return recovered.simulate(4,true);});
   CHECK_NOTHROW(recovered.chain.state().saveSnapshot(recovered.root+"/replayed"));
