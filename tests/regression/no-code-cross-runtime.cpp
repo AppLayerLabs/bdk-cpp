@@ -244,9 +244,13 @@ TEST_CASE("No-code RPC simulations leave complete canonical and durable index ro
       const EncodedCallMessage message(env.sender,caller,estimated,uint256_t(0),input);
       if (nativeFault) CHECK_THROWS(env.chain->state().estimateGas(message));
       else CHECK(env.chain->state().estimateGas(message)>21'000);
-      const Bytes empty;Gas staticGas(1'000'000);
-      EncodedStaticCallMessage staticMessage(env.sender,caller,staticGas,empty);
-      CHECK_THROWS(env.chain->state().ethCall(staticMessage)); // SSTORE is forbidden.
+      // The compatibility overload now runs ordinary eth_call simulation.
+      // The body may store and emit before all effects are discarded below.
+      Gas callGas(1'000'000);
+      EncodedStaticCallMessage call(env.sender,caller,callGas,input);
+      if (nativeFault) CHECK_THROWS_AS(env.chain->state().ethCall(call), VMExecutionError);
+      else CHECK(env.chain->state().ethCall(call) == word(1));
+      const Bytes empty;
       Gas readGas(100'000);EncodedStaticCallMessage read(env.sender,reader,readGas,empty);
       CHECK(env.chain->state().ethCall(read)==word(1));
       auto afterEvm=env.chain->state().getEvmContracts(),beforeEvm=evmContracts;
