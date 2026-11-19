@@ -88,7 +88,7 @@ void State::clearNativeContractFixtures() {
 // Only need to register contract templates once
 std::once_flag State::stateRegisterContractsFlag;
 void State::registerContracts() {
-  ContractFactory::registerContracts<ContractTypes>();
+  ContractFactory::registerContracts<ActiveNativeRegistry::Historical>();
   ContractFactory::registerContracts<InterfaceTypes>();
 #if defined(BUILD_TESTS)
   for (auto& fixture : nativeContractFixtures()) {
@@ -97,7 +97,7 @@ void State::registerContracts() {
 #endif
 }
 
-State::State(Blockchain& blockchain) : blockchain_(blockchain), vm_(evmc_create_evmone()) {
+State::State(Blockchain& blockchain) : blockchain_(blockchain), vm_(nullptr) {
 #if defined(BUILD_TESTS)
   // The weak hook has a definition only in the dedicated fixture test target.
   if (bdk_static_capability_probe_install) bdk_static_capability_probe_install();
@@ -106,11 +106,17 @@ State::State(Blockchain& blockchain) : blockchain_(blockchain), vm_(evmc_create_
   // Register all contract templates in this binary at the ContractFactory
   std::call_once(stateRegisterContractsFlag, &State::registerContracts);
 
-  // Populate State::createContractFuncs_ with all contract templates in the binary
   ContractFactory::addAllContractFuncs<ContractTypes>(this->createContractFuncs_);
+  if constexpr (std::is_same_v<ActiveNativeRegistry, NativeRegistry::ReleaseV1>) {
+    if (!blockchain_.opt().usesReleaseNativeRegistryAtGenesis()) {
+      ContractFactory::addAllContractFuncs<NativeRegistry::WorkloadV1::Creation>(legacyCreateContractFuncs_);
+    }
+  }
 #if defined(BUILD_TESTS)
   for (auto& fixture : nativeContractFixtures()) {
-    if (fixture.addCreateFuncs) fixture.addCreateFuncs(this->createContractFuncs_);
+    if (!fixture.addCreateFuncs) continue;
+    fixture.addCreateFuncs(createContractFuncs_);
+    if (!legacyCreateContractFuncs_.empty()) fixture.addCreateFuncs(legacyCreateContractFuncs_);
   }
 #endif
 
@@ -123,9 +129,15 @@ State::State(Blockchain& blockchain) : blockchain_(blockchain), vm_(evmc_create_
   //   ultimately results in State::initChain() being called to set this State instance
   //   to the actual genesis state).
   resetState();
+  vm_ = evmc_create_evmone();
 }
 
 State::~State() { evmc_destroy(this->vm_); }
+
+std::unique_ptr<ContractManager> State::makeContractManager() {
+  const auto* legacy = legacyCreateContractFuncs_.empty() ? nullptr : &legacyCreateContractFuncs_;
+  return std::make_unique<ContractManager>(contracts_, createContractFuncs_, blockchain_.opt(), legacy);
+}
 
 namespace {
 void validateExecutionIdentity(const Address& address, const Account& account, bool nativePresent) {
@@ -407,10 +419,7 @@ void State::resetState(uint64_t height, uint64_t timeMicros) {
   contractManagerAcc.contractType = ContractType::CPP;
 
   // Create ContractManager contract
-  this->contracts_[ProtocolContractAddresses.at("ContractManager")] =
-    std::make_unique<ContractManager>(
-      this->contracts_, this->createContractFuncs_, blockchain_.opt()
-    );
+  this->contracts_[ProtocolContractAddresses.at("ContractManager")] = makeContractManager();
 
   // Reset the ContractGlobals to some default values (these are set
   //  before the ContractHost runs anything, so these values are only
@@ -969,8 +978,7 @@ void State::loadOldSnapshot(const std::string& where) {
   if (liveManager != contracts_.end() && liveManager->second != nullptr) {
     stagedContracts.emplace(manager, std::unique_ptr<BaseContract>());
   } else {
-    stagedContracts.emplace(manager,
-      std::make_unique<ContractManager>(contracts_, createContractFuncs_, blockchain_.opt()));
+    stagedContracts.emplace(manager, makeContractManager());
   }
   // Mirror the current loader's no-allocation publication. The preserved
   // manager keeps references to this State's canonical containers/functions.
@@ -1336,12 +1344,7 @@ void State::loadSnapshot(
     // noexcept pointer swap that follows the container swap.
     stagedContracts.emplace(contractManagerAddress, std::unique_ptr<BaseContract>());
   } else {
-    stagedContracts.emplace(
-      contractManagerAddress,
-      std::make_unique<ContractManager>(
-        this->contracts_, this->createContractFuncs_, blockchain_.opt()
-      )
-    );
+    stagedContracts.emplace(contractManagerAddress, makeContractManager());
   }
 
   this->contracts_.swap(stagedContracts);

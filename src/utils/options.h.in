@@ -147,6 +147,12 @@ class Options {
     const json& getCometBFT() const { return cometBFT_; }
     ///@}
 
+    /// The chain's agreed genesis app_state may opt into release-v1 from genesis.
+    bool usesReleaseNativeRegistryAtGenesis() const;
+
+    /// Require ABCI InitChain to agree with the genesis used for replay and reload.
+    void verifyNativeRegistryGenesis(View<Bytes> initialAppState) const;
+
     /// Get the full SDK version as a SemVer string ("x.y.z").
     std::string getSDKVersion() const {
       return std::to_string(this->majorSDKVersion_)

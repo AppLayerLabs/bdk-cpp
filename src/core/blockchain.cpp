@@ -688,9 +688,11 @@ void Blockchain::initChain(
   //   The genesis.json "initial height" value of 0 is invalid; 1 is the minimum.
   //   This seemingly only applies to ABCI Init; height behaves as expected
   //   elsewhere (0 == chain/state after 0 blocks, 1 == chain/state after 1 block, etc.)
-  // NOTE: BDK doesn't use CometBFT's initial_app_state from genesis.json.
-  //   Instead, it checks for /snapshots/0; if it exists, pass the snapshot location to
-  //   state_.initChain().
+  // Restore genesis accounts from /snapshots/0. The release binary uses the
+  // separate genesis app_state marker to select the native creation registry.
+#if defined(BDK_NATIVE_RELEASE_V1)
+  options_.verifyNativeRegistryGenesis(initialAppState);
+#endif
   std::string genesisSnapshot = "";
   std::filesystem::path snapshot0 = options_.getRootPath() + std::string("/snapshots/0");
   if (std::filesystem::exists(snapshot0) && std::filesystem::is_directory(snapshot0)) {

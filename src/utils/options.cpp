@@ -8,6 +8,31 @@ See the LICENSE.txt file in the project root for more information.
 #include "options.h"
 #include "utils.h"
 
+namespace {
+bool isReleaseNativeRegistryGenesis(const json& appState) {
+  const auto registry = appState.find("bdk_native_registry");
+  if (registry == appState.end()) return false;
+  if (*registry != "release-v1") {
+    throw DynamicException("Unknown native registry in genesis app_state");
+  }
+  return true;
+}
+}
+
+bool Options::usesReleaseNativeRegistryAtGenesis() const {
+  const auto genesis = cometBFT_.find("genesis.json");
+  if (genesis == cometBFT_.end()) return false;
+  const auto state = genesis->find("app_state");
+  return state != genesis->end() && isReleaseNativeRegistryGenesis(*state);
+}
+
+void Options::verifyNativeRegistryGenesis(View<Bytes> initialAppState) const {
+  const auto state = json::parse(initialAppState.begin(), initialAppState.end(), nullptr, false);
+  if (isReleaseNativeRegistryGenesis(state) != usesReleaseNativeRegistryAtGenesis()) {
+    throw DynamicException("Native registry in InitChain differs from agreed genesis");
+  }
+}
+
 IndexingMode::IndexingMode(std::string_view mode) {
   if (mode == "DISABLED") {
     value_ = DISABLED.value_;

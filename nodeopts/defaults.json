@@ -47,7 +47,10 @@
             "name": "node0"
           }
         ],
-        "app_hash": ""
+        "app_hash": "",
+        "app_state": {
+          "bdk_native_registry": "release-v1"
+        }
       },
       "node_key.json": {
         "priv_key": {

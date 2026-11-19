@@ -6,6 +6,7 @@ See the LICENSE.txt file in the project root for more information.
 */
 
 #include "contractmanager.h"
+#include "activation.h"
 #include "contractfactory.h"
 #include "customcontracts.h"
 
@@ -95,7 +96,8 @@ void ContractManager::validatePersistedNestedRows(
 ContractManager::ContractManager(
   ContractsContainerType& contracts,
   CreateContractFuncsType& createContractFuncs,
-  const Options& options
+  const Options& options,
+  const CreateContractFuncsType* legacyCreateContractFuncs
 ) : BaseContract(
       "ContractManager",
       ProtocolContractAddresses.at("ContractManager"),
@@ -103,7 +105,8 @@ ContractManager::ContractManager(
       options.getChainID()
     ),
     contracts_(contracts),
-    createContractFuncs_(createContractFuncs)
+    createContractFuncs_(createContractFuncs),
+    legacyCreateContractFuncs_(legacyCreateContractFuncs)
 {
   // NOTE: Keep this ctor body empty.
   //       ContractManager is now a stateless class; it just keeps references
@@ -112,12 +115,19 @@ ContractManager::ContractManager(
 
 ContractManager::~ContractManager() {}
 
+const CreateContractFuncsType& ContractManager::creationFuncs(const ExecutionContext& context) const noexcept {
+  if (legacyCreateContractFuncs_ && context.getBlockNumber() <= ContractActivation::lastLegacyHeight) {
+    return *legacyCreateContractFuncs_;
+  }
+  return createContractFuncs_;
+}
+
 bool ContractManager::creationDestinationCollides(
   View<Bytes> input, View<Address> creator, const ExecutionContext& context
 ) const {
   if (input.size() < 4) return false;
   const Functor functor{UintConv::bytesToUint32(View<Bytes>(input.data(), 4))};
-  if (!createContractFuncs_.contains(functor)) return false;
+  if (!creationFuncs(context).contains(functor)) return false;
 
   // Use the same creator nonce and registered selector as ethCall. Do not
   // retain the facts: an enclosing journal frame may change the destination
@@ -173,15 +183,15 @@ void ContractManager::ethCall(const evmc_message& callInfo, ContractHost* host) 
   PointerNullifier nullifier(this->host_, this->nullifiable_);
   const Address caller(callInfo.sender);
   const Functor functor = EVMCConv::getFunctor(callInfo);
-  // Call the function on this->createContractFuncs_
-  auto it = this->createContractFuncs_.find(functor);
-  if (it == this->createContractFuncs_.end()) {
+  auto& context = host_->context();
+  const auto& callbacks = creationFuncs(context);
+  const auto it = callbacks.find(functor);
+  if (it == callbacks.end()) {
     throw DynamicException("ContractManager: Invalid function call");
   }
   if ((callInfo.flags & EVMC_STATIC) != 0 || host_->context().isReadOnly()) {
     throw DynamicException("ContractManager: Static calls trying to create a contract?!");
   }
-  auto& context = host_->context();
   const auto creator = context.getAccount(caller);
   const uint64_t nonce = creator.getNonce();
   // State owns the top-level EOA envelope nonce. Both internal native creation

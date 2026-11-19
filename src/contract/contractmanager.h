@@ -31,6 +31,9 @@ class ContractManager : public BaseContract {
 
     /// Reference to contract creation function list, owned by State.
     CreateContractFuncsType& createContractFuncs_;
+    const CreateContractFuncsType* legacyCreateContractFuncs_;
+
+    const CreateContractFuncsType& creationFuncs(const ExecutionContext& context) const noexcept;
 
     /**
      * Get all deployed contracts.
@@ -125,7 +128,8 @@ class ContractManager : public BaseContract {
      */
     ContractManager(ContractsContainerType& contracts,
                     CreateContractFuncsType& createContractFuncs,
-                    const Options& options);
+                    const Options& options,
+                    const CreateContractFuncsType* legacyCreateContractFuncs = nullptr);
 
     ~ContractManager() override; ///< Destructor. Automatically saves contracts to the database before wiping them.
 

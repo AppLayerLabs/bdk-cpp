@@ -20,6 +20,8 @@ See the LICENSE.txt file in the project root for more information.
 #include "typedefs.h"
 #include "comet.h"
 
+class ContractManager;
+
 #if defined(BUILD_TESTS)
 /**
  * Test-target-only description of a native contract type that may be registered
@@ -169,6 +171,8 @@ class State : public Log::LogicalLocationProvider {
 
     // Binary state (dynamic infrastructure for the machine side that is independent of a blockchain)
     CreateContractFuncsType createContractFuncs_; ///< Functions to create contracts.
+    CreateContractFuncsType legacyCreateContractFuncs_; ///< Historical creation on workload genesis.
+    std::unique_ptr<ContractManager> makeContractManager();
 
     // Machine state
     mutable std::shared_mutex stateMutex_; ///< Mutex for managing read/write access to the state object.

@@ -5,6 +5,7 @@
 #include "traits.h"
 #include "contract/encodedmessages.h"
 #include "contract/abi.h"
+#include "contract/activation.h"
 #include "contract/costs.h"
 
 struct PrecompileFailure final : std::exception {
@@ -45,8 +46,9 @@ public:
 
   bool isPrecompiled(View<Address> address) const;
 
-  static constexpr int64_t lastLegacyHeight = 10;
-  static constexpr bool usesOsaka(int64_t height) noexcept { return height > lastLegacyHeight; }
+  static constexpr bool usesOsaka(int64_t height) noexcept {
+    return height > ContractActivation::lastLegacyHeight;
+  }
   static bool isOsakaPrecompile(View<Address> address);
   static Bytes executeOsaka(View<Address> address, View<Bytes> input, Gas& gas);
 

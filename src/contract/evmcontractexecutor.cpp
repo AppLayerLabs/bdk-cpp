@@ -2,6 +2,7 @@
 
 #include "bytes/cast.h"
 #include "bytes/hex.h"
+#include "activation.h"
 #include "common.h"
 #include "outofgas.h"
 #include "precompiledcontractexecutor.h"
@@ -28,8 +29,6 @@ static_assert(static_cast<int>(ExecutionContext::StorageStatus::AddedDeleted) ==
 static_assert(static_cast<int>(ExecutionContext::StorageStatus::ModifiedRestored) == EVMC_STORAGE_MODIFIED_RESTORED);
 
 namespace {
-constexpr int64_t kLastLegacyTerminalCreatorNonceHeight = 10;
-
 // A runtime validation failure is not an ordinary EVM REVERT. It crosses the
 // noexcept EVMC callback as its exact selected status so an enclosing frame
 // cannot mistake it for catchable constructor failure.
@@ -478,7 +477,7 @@ uint64_t EvmContractExecutor::get_nonce(const evmc::address& addr) const noexcep
   try {
     const uint64_t nonce = context_.getAccount(addr).getNonce();
     if (nonce == std::numeric_limits<uint64_t>::max() &&
-        context_.getBlockNumber() <= kLastLegacyTerminalCreatorNonceHeight) {
+        context_.getBlockNumber() <= ContractActivation::lastLegacyHeight) {
       // The pinned Prague VM uses this callback for CREATE and CREATE2. Pass
       // its light-failure check so call() can reject the actual terminal
       // nonce and consume the forwarded gas as the legacy VM did. The

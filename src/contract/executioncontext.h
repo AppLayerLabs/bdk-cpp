@@ -12,6 +12,7 @@
 #include "utils/safehash.h"
 #include "contract/contract.h"
 #include "contract/event.h"
+#include "contract/activation.h"
 
 // Feature marker for the transaction-scoped destruction journal. A shared
 // regression source can keep its new-feature oracles compiled only on trees
@@ -86,7 +87,6 @@ public:
 
   class Checkpoint;
 
-  static constexpr int64_t kLastLegacyMessageDepthHeight = 10;
   static constexpr int32_t kMessageFrameLimit = 1024;
 
   bool messageFrameLimitReached() const noexcept {
@@ -102,7 +102,7 @@ public:
   class MessageFrame {
   public:
     explicit MessageFrame(ExecutionContext& context) noexcept
-      : context_(context), counted_(context.getBlockNumber() > kLastLegacyMessageDepthHeight) {
+      : context_(context), counted_(context.getBlockNumber() > ContractActivation::lastLegacyHeight) {
       if (counted_) ++context_.messageFrameDepth_;
     }
 
@@ -227,8 +227,7 @@ public:
 
   // EIP-6780 applies after height 10. The execution height is shared
   // by block processing, replay and simulation.
-  static constexpr int64_t kLastLegacySelfdestructHeight = 10;
-  bool usesEip6780() const noexcept { return blockNumber_ > kLastLegacySelfdestructHeight; }
+  bool usesEip6780() const noexcept { return blockNumber_ > ContractActivation::lastLegacyHeight; }
 
   void registerEvmCreation(View<Address> address);
   bool selfdestructEvmAccount(View<Address> source, View<Address> beneficiary);
