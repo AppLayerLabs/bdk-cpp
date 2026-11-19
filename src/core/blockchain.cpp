@@ -21,6 +21,7 @@ using namespace jsonrpc;
 #include "../contract/templates/systemcontract.h"
 #include <array>
 #include <cmath>
+#include <limits>
 
 //#define NODE_DATABASE_DIRECTORY_SUFFIX "/db/"
 
@@ -917,6 +918,11 @@ void Blockchain::buildBlockProposal(
     throw DynamicException("Cannot buildBlockProposal: maxTxBytes must be at least 32");
   }
   uint64_t effectiveMaxTxBytes = maxTxBytes - 32; // randomHash uses block tx space
+  uint64_t admissionHeight = block.height;
+  if (admissionHeight == 0) {
+    const auto committedHeight = state_.getHeight();
+    admissionHeight = committedHeight + (committedHeight != std::numeric_limits<uint64_t>::max());
+  }
   // Entropy failure must propagate before any caller-owned proposal output changes.
   Bytes randomness = Utils::randBytes(32);
   injectTxs.emplace_back(std::move(randomness));
@@ -954,7 +960,7 @@ void Blockchain::buildBlockProposal(
     }
     const TxBlock& txBlock = *parsedTxs[i];
     // Exclude an oversized candidate before ranking replacements for the same nonce.
-    if (!TxGas::allowsType2GasLimit(txBlock.getGasLimit(), block.height)) continue;
+    if (!TxGas::allowsType2GasLimit(txBlock.getGasLimit(), admissionHeight)) continue;
     const Address& fromAddr = txBlock.getFrom();
     const uint256_t& nonce = txBlock.getNonce();
     // We will compare how much transactions with the same nonce pay, ignoring the value transferred.
@@ -1009,7 +1015,7 @@ void Blockchain::buildBlockProposal(
       //   and NOT from the given temporary mm, as validateTransaction() always removes/ejects
       //   txs from the real mempool model, never from the custom temporary mm (as it would
       //   make zero sense to do maintenance in a throwaway, temporary mempool model anyways).
-      if (!state_.validateTransaction(parsedTx, false, &mm, block.height)) {
+      if (!state_.validateTransaction(parsedTx, false, &mm, admissionHeight)) {
         // LOGXTRACE("tx " + parsedTx.hash().hex().get() + " for account is invalid, continuing to next nonce");
         // Skip txs that are invalid for whatever reason.
         // We need to continue; here instead of break; mostly because testing becomes a pain otherwise.
