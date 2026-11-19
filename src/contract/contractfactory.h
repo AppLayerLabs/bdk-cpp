@@ -10,8 +10,12 @@ See the LICENSE.txt file in the project root for more information.
 
 // Leave it in to avoid "invalid use of incomplete type" warnings
 #include "contracthost.h" // utils/{contractreflectioninterface.h,safehash.h,string.h,utils.h}, contractmanager.h -> abi.h, contract.h
+#include "activation.h"
 #include "../utils/evmcconv.h"
 #include "../utils/uintconv.h"
+#include <type_traits>
+
+class SnailTracerOptimized;
 
 /// Factory **namespace** that does the setup, creation and registration of contracts to the blockchain.
 /// As it is a namespace, it must take the required arguments (such as current contract list, etc.) as parameters.
@@ -140,6 +144,14 @@ namespace ContractFactory {
       }
       using ConstructorArguments = typename TContract::ConstructorArguments;
       auto decodedData = setupNewContractArgs<TContract>(callInfo);
+      if constexpr (std::is_same_v<TContract, SnailTracerOptimized>) {
+        // The legacy snapshot stores magnitudes without signs. Preserve old
+        // creation replay, but admit only unambiguous dimensions from height 11.
+        if (host->context().getBlockNumber() > ContractActivation::lastLegacyHeight &&
+            (std::get<0>(decodedData) <= 0 || std::get<1>(decodedData) <= 0)) {
+          throw DynamicException("SnailTracerOptimized requires positive dimensions");
+        }
+      }
       if (!ContractReflectionInterface::isContractFunctionsRegistered<TContract>()) {
         throw DynamicException("Contract " + Utils::getRealTypeName<TContract>() + " is not registered");
       }
