@@ -9,6 +9,7 @@
 #include "contract/templates/erc721test.h"
 
 #include "bytes/hex.h"
+#include "SQLiteCpp/Exception.h"
 
 #include "../../sdktestsuite.hpp"
 
@@ -30,6 +31,16 @@ namespace TERC721Test {
 
     bool isNoncanonical(const std::string& reason) {
       return reason.find("noncanonical") != std::string::npos;
+    }
+
+    template <typename Operation> auto observeSqlite(const char* operation, Operation&& run) {
+      try {
+        return run();
+      } catch (const SQLite::Exception& error) {
+        UNSCOPED_INFO(operation << " returned SQLite " << error.getErrorCode()
+                      << '/' << error.getExtendedErrorCode());
+        throw;
+      }
     }
   }
 
@@ -386,8 +397,13 @@ namespace TERC721Test {
       SDKTestSuite sdk = SDKTestSuite::createNewEnvironment("testERC721TestMint100TokenSameAddress");
       auto ERC721Address = sdk.deployContract<ERC721Test>(std::string("My Test NFT!"), std::string("NFT"), uint64_t(100));
       for (uint64_t i = 0; i < 100; ++i) {
-        auto mintTx = sdk.callFunction(ERC721Address, &ERC721Test::mint, sdk.getChainOwnerAccount().address);
-        auto mintEvents = sdk.getEventsEmittedByTx(mintTx, &ERC721Test::Transfer);
+        CAPTURE(i);
+        auto mintTx = observeSqlite("mint dispatch", [&] {
+          return sdk.callFunction(ERC721Address, &ERC721Test::mint, sdk.getChainOwnerAccount().address);
+        });
+        auto mintEvents = observeSqlite("getEventsEmittedByTx", [&] {
+          return sdk.getEventsEmittedByTx(mintTx, &ERC721Test::Transfer);
+        });
         REQUIRE(mintEvents.size() == 1);
         REQUIRE(std::get<0>(ABI::Decoder::decodeData<Address>(mintEvents[0].getTopics()[1].asBytes())) == Address());
         REQUIRE(std::get<0>(ABI::Decoder::decodeData<Address>(mintEvents[0].getTopics()[2].asBytes())) == sdk.getChainOwnerAccount().address);
