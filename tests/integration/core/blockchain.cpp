@@ -2228,7 +2228,17 @@ TEST_CASE("State advances and restores the block height/time metadata pair",
     const Options options = SDKTestSuite::getOptionsForTest(path);
     Blockchain blockchain(options, path);
     State& state = blockchain.state();
-    stmInitChain(blockchain, options, 5, 100);
+    stmInitChain(blockchain, options, 32, 100);
+    const Bytes blockHash(32, 0x5a);
+    FinalizedBlock block(
+      Address(stmProposerAddress()), Hash(), Hash(), 100'000'044ULL, 33,
+      std::vector<std::shared_ptr<TxBlock>>(), Hash(blockHash), Hash()
+    );
+    std::vector<bool> succeeded;
+    std::vector<uint64_t> gasUsed;
+    std::vector<CometValidatorUpdate> validatorUpdates;
+    state.processBlock(block, succeeded, gasUsed, validatorUpdates);
+    REQUIRE(succeeded.empty());
     const std::string snapshotPath = path + "/state-time-encoding";
     state.saveSnapshot(snapshotPath);
 
@@ -2242,24 +2252,46 @@ TEST_CASE("State advances and restores the block height/time metadata pair",
       const Bytes timeBytes = snapshot.get(std::string("timeMicros_"), DBPrefix::snapshotMetadata);
       CHECK(heightBytes.size() == 8);
       CHECK(timeBytes.size() == 8);
-      CHECK(UintConv::bytesToUint64(heightBytes) == 5);
-      // 100 seconds of genesis time is stored as native microseconds, with no
-      // second/microsecond conversion at the persistence boundary.
-      CHECK(UintConv::bytesToUint64(timeBytes) == 100'000'000ULL);
+      CHECK(heightBytes == Hex::toBytes("0000000000000021"));
+      CHECK(timeBytes == Hex::toBytes("0000000005f5e12c")); // 100 seconds plus 44 microseconds.
 
-      // Overwrite both keys through the public DB surface. A loader that reads
-      // only one key, or converts units, cannot observe this exact pair.
-      snapshot.put(
-        std::string("height_"), UintConv::uint64ToBytes(33), DBPrefix::snapshotMetadata
-      );
-      snapshot.put(
-        std::string("timeMicros_"), UintConv::uint64ToBytes(44), DBPrefix::snapshotMetadata
-      );
+      const std::string historyKey = "blockHashHistory_v1_";
+      REQUIRE(snapshot.has(historyKey, DBPrefix::snapshotMetadata));
+      Bytes expectedHistory = Hex::toBytes("00000000000000200000000000000021");
+      Utils::appendBytes(expectedHistory, blockHash);
+      CHECK(snapshot.get(historyKey, DBPrefix::snapshotMetadata) == expectedHistory);
     }
 
+    // Restore from a different live pair to exercise both metadata reads.
+    stmProcessEmptyBlock(state, 34, 200'000'000ULL);
+    REQUIRE(state.getHeight() == 34);
+    REQUIRE(state.getTimeMicros() == 200'000'000ULL);
     state.loadSnapshot(snapshotPath, false);
     CHECK(state.getHeight() == 33);
-    CHECK(state.getTimeMicros() == 44);
+    CHECK(state.getTimeMicros() == 100'000'044ULL);
+  }
+
+  SECTION("snapshot height inconsistent with BLOCKHASH history leaves the live pair intact") {
+    const std::string path = SDKTestSuite::createTestDumpPath("stateTimeMetadataHistoryMismatch");
+    const Options options = SDKTestSuite::getOptionsForTest(path);
+    Blockchain blockchain(options, path);
+    State& state = blockchain.state();
+    stmInitChain(blockchain, options, 5, 100);
+    const std::string snapshotPath = path + "/state-time-history-mismatch";
+    state.saveSnapshot(snapshotPath);
+
+    {
+      DB snapshot(snapshotPath);
+      // Change only the metadata height so the certified history still ends at 5.
+      REQUIRE(snapshot.put(
+        std::string("height_"), UintConv::uint64ToBytes(33), DBPrefix::snapshotMetadata
+      ));
+    }
+
+    stmProcessEmptyBlock(state, 6, 200'000'000ULL);
+    REQUIRE_THROWS_WITH(state.loadSnapshot(snapshotPath, false), "Incomplete BLOCKHASH history");
+    CHECK(state.getHeight() == 6);
+    CHECK(state.getTimeMicros() == 200'000'000ULL);
   }
 
   SECTION("legacy genesis snapshot restores the explicit caller height/time fallback") {
