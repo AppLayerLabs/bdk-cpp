@@ -278,9 +278,14 @@ TEST_CASE("Ordinary ContractHost simulation permits TSTORE and discards it befor
   using namespace TTransientEdge;
   Chain env;
   Host host;
-  // Return the incoming transient word, then replace it with calldata. Using
-  // the SAME recipient on both calls detects leaks that another address hides.
-  host.install(target, Bytes{0x5f,0x5c,0x5f,0x52,0x5f,0x35,0x5f,0x5d,0x60,0x20,0x5f,0xf3});
+  // Return the slot before the write and a fresh TLOAD after TSTORE. Both
+  // roots use the same recipient, so the first word detects any leaked value.
+  host.install(target, Bytes{
+    0x5f,0x5c,0x5f,0x52,      // MSTORE(0, TLOAD(0))
+    0x5f,0x35,0x5f,0x5d,      // TSTORE(0, CALLDATALOAD(0))
+    0x5f,0x5c,0x60,0x20,0x52, // MSTORE(32, TLOAD(0))
+    0x60,0x40,0x5f,0xf3       // RETURN(0, 64)
+  });
   for (const bool simulate : {true, false}) {
     DYNAMIC_SECTION("simulation=" << simulate) {
       for (const uint8_t value : {7, 9}) {
@@ -289,9 +294,14 @@ TEST_CASE("Ordinary ContractHost simulation permits TSTORE and discards it befor
           Gas gas(1'000'000);
           const Bytes input = Utils::makeBytes(Hash(uint256_t(value)));
           EncodedCallMessage message(sender, target, gas, uint256_t(0), input);
+          Bytes expected(32, 0);
+          expected.insert(expected.end(), input.begin(), input.end());
           const auto result = simulate ? dispatcher.simulate(message) : dispatcher.execute(message);
-          REQUIRE(result == Bytes(32, 0));
-          CHECK(host.context.retrieveTransient(target, Hash{}) == Hash(uint256_t(value)));
+          REQUIRE(result == expected);
+          // Simulation is still staged here. execute() has already committed
+          // the root and cleared its transient slots.
+          const Hash expectedStaged = simulate ? Hash(uint256_t(value)) : Hash{};
+          CHECK(host.context.retrieveTransient(target, Hash{}) == expectedStaged);
         }
         CHECK(host.context.retrieveTransient(target, Hash{}) == Hash{});
         CHECK(host.storage.empty());
