@@ -300,8 +300,10 @@ template<typename... Types> class SafeTuple : public SafeBase {
     }
 
     /// Commit the value.
-    inline void commit() override { this->requireMutableAccess(); clearCopy(this->copy_); this->registered_ = false; }
+  private:
+    void applyCommit() noexcept override { clearCopy(this->copy_); this->registered_ = false; }
 
+  public:
     /// Revert the value.
     inline void revert() override {
       this->requireMutableAccess();

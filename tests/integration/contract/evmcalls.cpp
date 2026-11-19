@@ -1908,9 +1908,9 @@ TEST_CASE("Native variable enrolled in a mutable frame stays guarded in a static
   EncodedCallMessage invoke(sender, evmCaller, staticGas, uint256_t(0), empty);
   {
     ContractHost host(fixture.vm.get(), fixture.chain.testStorage(), Hash{}, fixture.context);
-    REQUIRE_NOTHROW(host.execute(enroll));
+    REQUIRE_NOTHROW(host.stage(enroll));
     REQUIRE(probePtr->enrolled() == 1);
-    CHECK_THROWS(host.execute(invoke));
+    CHECK_THROWS(host.stage(invoke));
     CHECK(probePtr->enrolled() == 1);
   }
   CHECK(probePtr->enrolled() == 0); // The failure reverts the earlier native write.
@@ -1936,11 +1936,11 @@ TEST_CASE("Native static view cannot mutate another enrolled contract", "[integr
   EncodedCallMessage write(sender, evmCaller, writeGas, uint256_t(0), empty);
   {
     ContractHost host(fixture.vm.get(), fixture.chain.testStorage(), Hash{}, fixture.context);
-    REQUIRE_NOTHROW(host.execute(enroll));
+    REQUIRE_NOTHROW(host.stage(enroll));
     REQUIRE(otherPtr->enrolled() == 1);
-    CHECK_NOTHROW(host.execute(read)); // Cross-contract static reads remain valid.
+    CHECK_NOTHROW(host.stage(read)); // Cross-contract static reads remain valid.
     CHECK(otherPtr->enrolled() == 1);
-    CHECK_THROWS(host.execute(write));
+    CHECK_THROWS(host.stage(write));
     CHECK(otherPtr->enrolled() == 1);
   }
   CHECK(otherPtr->enrolled() == 0); // The failure reverts the prior mutable write.
@@ -1984,17 +1984,17 @@ TEST_CASE("Cross-owner static lifecycle cannot revert or enable another variable
     bool outerFailed = false;
     {
       ContractHost host(fixture.vm.get(), fixture.chain.testStorage(), Hash{}, fixture.context);
-      REQUIRE_NOTHROW(host.execute(enroll));
+      REQUIRE_NOTHROW(host.stage(enroll));
       REQUIRE(targetPtr->enrolled() == 1);
       REQUIRE(targetPtr->enrolledRegistered());
       REQUIRE_FALSE(targetPtr->disabledRegistrationEnabled());
       CHECK_FALSE(targetPtr->hasTransientHost());
-      try { host.execute(invoke); } catch (const std::exception&) { childRejected = true; }
+      try { host.stage(invoke); } catch (const std::exception&) { childRejected = true; }
       CHECK(childRejected);
       CHECK(targetPtr->enrolled() == 1);
       CHECK(targetPtr->enrolledRegistered());
       CHECK_FALSE(targetPtr->disabledRegistrationEnabled());
-      try { host.execute(abort); } catch (const std::exception&) { outerFailed = true; }
+      try { host.stage(abort); } catch (const std::exception&) { outerFailed = true; }
     }
     CHECK(outerFailed);
     CHECK(targetPtr->enrolled() == 0);
@@ -2031,11 +2031,11 @@ TEST_CASE("Cross-owner static lifecycle preserves native dump reload and replay"
     bool outerFailed = false;
     {
       ContractHost host(fixture.vm.get(), fixture.chain.testStorage(), Hash{}, fixture.context);
-      REQUIRE_NOTHROW(host.execute(enroll));
+      REQUIRE_NOTHROW(host.stage(enroll));
       REQUIRE(target->enrolled() == 1);
       CHECK_FALSE(target->hasTransientHost());
-      try { host.execute(invoke); } catch (const std::exception&) { childRejected = true; }
-      try { host.execute(abort); } catch (const std::exception&) { outerFailed = true; }
+      try { host.stage(invoke); } catch (const std::exception&) { childRejected = true; }
+      try { host.stage(abort); } catch (const std::exception&) { outerFailed = true; }
     }
     CHECK(outerFailed);
     CHECK(childRejected);
@@ -2121,9 +2121,9 @@ TEST_CASE("Native static view cannot change SafeVariable lifecycle", "[integrati
     EncodedCallMessage invoke(sender, evmCaller, staticGas, uint256_t(0), empty);
     {
       ContractHost host(fixture.vm.get(), fixture.chain.testStorage(), Hash{}, fixture.context);
-      REQUIRE_NOTHROW(host.execute(enroll));
+      REQUIRE_NOTHROW(host.stage(enroll));
       REQUIRE(probePtr->enrolled() == 1);
-      CHECK_THROWS(host.execute(invoke));
+      CHECK_THROWS(host.stage(invoke));
       CHECK(probePtr->enrolled() == 1);
       CHECK(probePtr->disabled() == 0);
     }
@@ -2147,7 +2147,7 @@ TEST_CASE("Native static view cannot finalize an outer execution journal", "[int
     EncodedCallMessage invoke(sender, evmCaller, staticGas, uint256_t(0), empty);
     {
       ContractHost host(fixture.vm.get(), fixture.chain.testStorage(), Hash{}, fixture.context);
-      CHECK_THROWS(host.execute(invoke));
+      CHECK_THROWS(host.stage(invoke));
       CHECK(fixture.accounts.contains(journalAccount));
       if (fixture.accounts.contains(journalAccount)) {
         CHECK(fixture.accounts.at(journalAccount)->balance == 9);
@@ -2276,12 +2276,12 @@ TEST_CASE("Offline EVM STATICCALL native SafeVector lifecycle preserves outer un
     EncodedCallMessage invoke(sender, evmCaller, staticGas, uint256_t(0), empty);
     {
       ContractHost host(fixture.vm.get(), fixture.chain.testStorage(), Hash{}, fixture.context);
-      REQUIRE_NOTHROW(host.execute(first));
+      REQUIRE_NOTHROW(host.stage(first));
       REQUIRE(probePtr->size() == 1);
       CHECK(probePtr->first() == 11);
-      CHECK_NOTHROW(host.execute(read)); // A static read is still permitted.
+      CHECK_NOTHROW(host.stage(read)); // A static read is still permitted.
       CHECK(probePtr->size() == 1);
-      CHECK_THROWS(host.execute(invoke)); // The failure poisons the whole native transaction.
+      CHECK_THROWS(host.stage(invoke)); // The failure poisons the whole native transaction.
       CHECK(probePtr->size() == 1); // Lifecycle guard must act before undo is drained.
       if (probePtr->size() == 1) CHECK(probePtr->first() == 11);
     }

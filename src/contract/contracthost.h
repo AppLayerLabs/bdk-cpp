@@ -28,7 +28,7 @@
  * - Hold the stack (ContractStack) of the execution.
  * - Allow both C++ and EVM contracts to be called.
  * - Allow interoperability between C++ and EVM contracts.
- * - Process the commit/revert of the stack during **destructor** call.
+ * - Stage the body and apply its checked outcome while the execution owners are alive.
  */
 
 /**
@@ -43,13 +43,17 @@
 class ContractHost {
   public:
     enum class ExecutionMode { IncludedTransaction, Simulation };
+    enum class Outcome { Success, Failure, DiscardSimulation };
 
   private:
     Storage& storage_;
     mutable ContractStack stack_;
-    bool mustRevert_ = true; // We always assume that we must revert until proven otherwise.
+    bool stagedSuccessfully_ = false;
+    bool dispatched_ = false;
+    bool finalized_ = false;
     ExecutionMode executionMode_;
     ExecutionContext& context_;
+    bool* recoveryRequired_;
     ContractGlobals::Scope blockScope_;
     CallTracer<MessageDispatcher> messageHandler_;
 
@@ -58,11 +62,13 @@ class ContractHost {
                  Storage& storage,
                  const Hash& randomnessSeed,
                  ExecutionContext& context,
-                 ExecutionMode executionMode = ExecutionMode::IncludedTransaction) :
+                 ExecutionMode executionMode = ExecutionMode::IncludedTransaction,
+                 bool* recoveryRequired = nullptr) :
     storage_(storage),
     stack_(),
     executionMode_(executionMode),
     context_(context),
+    recoveryRequired_(recoveryRequired),
     blockScope_(context.getBlockCoinbase(), context.getBlockHash(),
                 uint64_t(context.getBlockNumber()), uint64_t(context.getBlockTimestamp())),
     messageHandler_(MessageDispatcher(context_, stack_, CppContractExecutor(context_, *this), EvmContractExecutor(context_, vm, storage.getIndexingMode()), PrecompiledContractExecutor(RandomGen(randomnessSeed))), storage.getIndexingMode()) {
@@ -74,41 +80,63 @@ class ContractHost {
     ContractHost(ContractHost&&) = delete;
     ContractHost& operator=(const ContractHost&) = delete;
     ContractHost& operator=(ContractHost&&) = delete;
-    ~ContractHost();
+    ~ContractHost() noexcept;
+
+    void finalize(Outcome outcome, EventsDB::BlockWriter* blockEvents = nullptr);
 
     decltype(auto) simulate(concepts::Message auto&& msg) {
       executionMode_ = ExecutionMode::Simulation;
-      decltype(auto) result = execute(std::forward<decltype(msg)>(msg));
-      mustRevert_ = true;
-      return result;
+      return stage(std::forward<decltype(msg)>(msg));
     }
 
+    // Direct callers may execute a single message through a checked boundary.
+    // State stages the message itself so body errors and finalizer errors use
+    // different channels and events belong to the block's write transaction.
     decltype(auto) execute(concepts::Message auto&& msg) {
+      if (executionMode_ == ExecutionMode::Simulation) return stage(std::forward<decltype(msg)>(msg));
+      const auto run = [&]() -> decltype(auto) {
+        try {
+          return stage(std::forward<decltype(msg)>(msg));
+        } catch (const std::bad_alloc&) {
+          throw;
+        } catch (...) {
+          finalize(Outcome::Failure);
+          throw;
+        }
+      };
+      using Result = traits::MessageResult<std::remove_reference_t<decltype(msg)>>;
+      if constexpr (std::same_as<Result, void>) {
+        run();
+        finalize(Outcome::Success);
+      } else {
+        decltype(auto) result = run();
+        finalize(Outcome::Success);
+        return result;
+      }
+    }
+
+    decltype(auto) stage(concepts::Message auto&& msg) {
+      finalized_ = false;
+      stagedSuccessfully_ = false;
+      dispatched_ = false;
       try {
-        mustRevert_ = false;
         msg.gas().use(CONTRACT_EXECUTION_COST);
+        dispatched_ = true;
         using Result = traits::MessageResult<std::remove_reference_t<decltype(msg)>>;
         if constexpr (std::same_as<Result, void>) {
           dispatchMessage(std::forward<decltype(msg)>(msg));
           rejectLatchedBodyAbort();
-          return;
+          stagedSuccessfully_ = true;
         } else {
           decltype(auto) result = dispatchMessage(std::forward<decltype(msg)>(msg));
           rejectLatchedBodyAbort();
+          stagedSuccessfully_ = true;
           return result;
         }
-      } catch (VMExecutionError& e){
-        mustRevert_ = true;
-        throw;
-      } catch (const std::exception& err) {
-        mustRevert_ = true;
+      } catch (const std::exception&) {
         throw;
       } catch (...) {
-        // A native body may throw a non-std exception. It must not be
-        // reported as accepted body success and must not let this host commit.
-        // Latch the whole-body abort so every enclosing frame reverts, then
-        // convert the fault to the ordinary execution-error channel.
-        mustRevert_ = true;
+        // Native non-std exceptions use the ordinary body failure channel.
         messageHandler_.handler().evmExecutor().latchBodyAbort();
         throw VMExecutionError(-32000, "Native contract threw a non-standard exception", Bytes());
       }
@@ -280,11 +308,12 @@ class ContractHost {
     uint256_t getRandomValue();
 
 private:
+  void abort() noexcept;
+
   // A failed EVM scope that involved native execution latches a monotonic
   // transaction-body abort. An enclosing EVM frame may catch the converted
   // EVMC status and keep running, so an apparent root success must be rejected
-  // here instead of being published; the destructor then finalizes enrolled
-  // natives and reverts the whole context before owner destruction.
+  // here. Rollback drains enrolled variables before destroying their owners.
   void rejectLatchedBodyAbort() {
     if (messageHandler_.handler().evmExecutor().hasBodyAbort()) {
       throw VMExecutionError(

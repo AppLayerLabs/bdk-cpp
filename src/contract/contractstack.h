@@ -23,6 +23,7 @@ class ContractStack {
 
   private:
     std::vector<std::reference_wrapper<SafeBase>> usedVars_;
+    bool rollbackFailed_ = false;
 
   public:
     inline void registerVariableUse(SafeBase& var) {
@@ -42,12 +43,29 @@ class ContractStack {
      * Entries are removed before revert() is invoked so a throwing finalizer
      * can never leave a dangling reference behind for host completion.
      */
-    inline void revertFrom(Size mark) {
-      while (this->usedVars_.size() > mark) {
-        SafeBase& var = this->usedVars_.back().get();
-        this->usedVars_.pop_back();
-        var.revert();
+    void revertFrom(Size mark) noexcept {
+      while (usedVars_.size() > mark) {
+        SafeBase& var = usedVars_.back().get();
+        usedVars_.pop_back();
+        try {
+          var.revert();
+        } catch (...) {
+          // The owner may be destroyed immediately after this frame exits.
+          // Drop every reference while it is valid, then refuse publication.
+          rollbackFailed_ = true;
+        }
       }
+    }
+
+    bool rollbackFailed() const noexcept { return rollbackFailed_; }
+
+    void prepareCommit() {
+      for (SafeBase& var : usedVars_) var.prepareCommit();
+    }
+
+    void applyCommit() noexcept {
+      for (SafeBase& var : usedVars_) var.applyCommit();
+      usedVars_.clear();
     }
 
     /**
@@ -65,11 +83,11 @@ class ContractStack {
      * still alive; the host then commits or reverts the context.
      */
     inline void finalize(bool shouldRevert) {
-      auto vars = std::move(this->usedVars_);
-      this->usedVars_.clear();
-      for (auto& var : vars) {
-        if (shouldRevert) var.get().revert();
-        else var.get().commit();
+      if (shouldRevert) {
+        revertFrom(0);
+      } else {
+        prepareCommit();
+        applyCommit();
       }
     }
     ///@}

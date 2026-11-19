@@ -51,7 +51,7 @@ ExecutionContext::AccountPointer ExecutionContext::createAccount(View<Address> a
     try {
       // Field undo records are pushed afterwards, so rollback restores fields
       // before removing a newly created account.
-      auto undo = transactional::BasicTransactional(accounts_, [address, insertedAccount](auto& accounts) {
+      auto undo = transactional::BasicTransactional(accounts_, [address, insertedAccount](auto& accounts) noexcept {
         const auto current = accounts.find(address);
         if (current != accounts.end() && &*current->second == insertedAccount) {
           accounts.erase(current);
@@ -111,7 +111,7 @@ std::shared_ptr<Bytes> ExecutionContext::checkEVMContract(const Hash& codeHash, 
     Bytes* const insertedCode = itInsert.first->second.get();
     // As it is the first contract with this code hash, we need
     // to add a transaction to delete it from the map in case of revert
-    transactions_.push(transactional::AnyTransactional(transactional::BasicTransactional(evmContracts_, [codeHash, insertedCode] (auto& evmContracts) {
+    transactions_.push(transactional::AnyTransactional(transactional::BasicTransactional(evmContracts_, [codeHash, insertedCode] (auto& evmContracts) noexcept {
       const auto current = evmContracts.find(codeHash);
       if (current != evmContracts.end() && current->second.get() == insertedCode) {
         evmContracts.erase(current);
@@ -174,7 +174,7 @@ void ExecutionContext::registerDestruction(View<Address> accountAddress) {
       const auto current = destructed.find(address);
       if (current == destructed.end() || current->second != token) return;
       if (existed) {
-        destructed.insert_or_assign(address, previous);
+        current->second = previous;
       } else {
         destructed.erase(current);
       }
@@ -333,7 +333,7 @@ void ExecutionContext::notifyNewContract(View<Address> address, BaseContract* co
   }
 
   const Address contractAddress(address);
-  auto undo = transactional::BasicTransactional(contracts_, [contractAddress, contract] (auto& contracts) {
+  auto undo = transactional::BasicTransactional(contracts_, [contractAddress, contract] (auto& contracts) noexcept {
     const auto it = contracts.find(contractAddress);
     // Erase only the object this record was installed for. A later occupant of
     // the same address must survive the rollback of the earlier publication.
@@ -531,7 +531,8 @@ void ExecutionContext::storeTransient(View<Address> addr, View<Hash> slot, View<
   auto undo = transactional::BasicTransactional(transientStorage_,
     [key, existed, previous](TransientStorage& transient) noexcept {
       if (existed) {
-        transient.insert_or_assign(key, previous);
+        const auto current = transient.find(key);
+        if (current != transient.end()) current->second = previous;
       } else {
         transient.erase(key);
       }
@@ -563,6 +564,10 @@ Hash ExecutionContext::retrieveTransient(View<Address> addr, View<Hash> slot) co
 
 void ExecutionContext::commit() {
   requireMutable();
+  applyCommit();
+}
+
+void ExecutionContext::applyCommit() noexcept {
   while (!transactions_.empty()) {
     transactions_.top().commit();
     transactions_.pop();
@@ -590,6 +595,10 @@ void ExecutionContext::commit() {
 
 void ExecutionContext::revert() {
   requireMutable();
+  abort();
+}
+
+void ExecutionContext::abort() noexcept {
   while (!transactions_.empty()) {
     transactions_.pop(); // transactions revert on destructor (by default)
   }
@@ -707,11 +716,11 @@ void ExecutionContext::AccountPointer::setContractType(ContractType type) {
 ExecutionContext::Checkpoint::Checkpoint(std::stack<transactional::AnyTransactional>& transactions)
   : transactions_(&transactions), checkpoint_(transactions.size()) {}
 
-void ExecutionContext::Checkpoint::commit() {
+void ExecutionContext::Checkpoint::commit() noexcept {
   transactions_ = nullptr;
 }
 
-void ExecutionContext::Checkpoint::revert() {
+void ExecutionContext::Checkpoint::revert() noexcept {
   if (transactions_ == nullptr)
     return;
   

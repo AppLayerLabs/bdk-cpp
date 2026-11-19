@@ -9,6 +9,21 @@
 
 class EventsDB {
 public:
+  // Uses a separate connection so readers see the previous committed rows
+  // until the entire canonical replacement is committed.
+  class BlockWriter {
+  public:
+    BlockWriter(const EventsDB& events, int64_t height);
+    void putEvent(const Event& event);
+    void commit();
+
+  private:
+    SQLite::Database db_;
+    SQLite::Transaction transaction_;
+    int64_t height_;
+    int64_t nextIndex_ = 0;
+  };
+
   struct Filters {
     std::optional<int64_t> fromBlock;
     std::optional<int64_t> toBlock;

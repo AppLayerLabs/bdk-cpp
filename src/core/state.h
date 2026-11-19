@@ -14,6 +14,7 @@ See the LICENSE.txt file in the project root for more information.
 #include "../contract/contract.h"
 #include "../contract/executioncontext.h"
 
+#include "../utils/eventsdb.h"
 #include "../utils/logger.h"
 #include "../utils/safehash.h"
 
@@ -225,6 +226,8 @@ class State : public Log::LogicalLocationProvider {
      */
     bool validateTransactionInternal(const TxBlock& tx, bool affectsMempool, MempoolModel *mm = nullptr);
 
+    void requireHealthyState() const; ///< Caller holds stateMutex_.
+
     /**
      * Process a transaction within a block. Called by processNextBlock().
      * If the process fails, any state change that this transaction would cause has to be reverted.
@@ -232,12 +235,13 @@ class State : public Log::LogicalLocationProvider {
      * @param blockHash The hash of the block being processed.
      * @param txIndex The index of the transaction inside the block that is being processed.
      * @param randomnessHash The hash of the previous block's randomness seed.
+     * @param blockEvents The block's event replacement, or null with indexing disabled.
      * @param succeeded `true` if the transaction succeeded. `false` if it reverted.
      * @param gasUsed Amount of gas used by the transaction.
      */
     void processTransaction(
       const TxBlock& tx, const uint64_t& txIndex, const BlockExecutionContext& blockContext, const Hash& randomnessHash,
-      bool& succeeded, uint64_t& gasUsed
+      EventsDB::BlockWriter* blockEvents, bool& succeeded, uint64_t& gasUsed
     );
 
     /**

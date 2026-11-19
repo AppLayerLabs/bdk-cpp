@@ -158,7 +158,7 @@ public:
     blockCoinbase_(blockCoinbase), txOrigin_(txOrigin), blockHash_(blockHash), txHash_(txHash),
     chainId_(chainId), txGasPrice_(txGasPrice), blockHashHistory_(std::move(blockHashHistory)) {}
 
-  ~ExecutionContext() { revert(); }
+  ~ExecutionContext() noexcept { abort(); }
 
   ExecutionContext(const ExecutionContext&) = delete;
 
@@ -353,6 +353,10 @@ public:
   Checkpoint checkpoint();
 
 private:
+  friend class ContractHost;
+  void applyCommit() noexcept;
+  void abort() noexcept;
+
   Accounts& accounts_;
   Storage& storage_;
   Contracts& contracts_;
@@ -470,11 +474,11 @@ public:
   Checkpoint& operator=(const Checkpoint&) = delete;
   Checkpoint& operator=(Checkpoint&&) noexcept = delete;
 
-  ~Checkpoint() { revert(); }
+  ~Checkpoint() noexcept { revert(); }
 
-  void commit();
+  void commit() noexcept;
 
-  void revert();
+  void revert() noexcept;
 
 private:
   std::stack<transactional::AnyTransactional>* transactions_;

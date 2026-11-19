@@ -28,7 +28,7 @@ public:
       : stack_(stack), mark_(mark) {}
     ContractStackFrame(const ContractStackFrame&) = delete;
     ContractStackFrame& operator=(const ContractStackFrame&) = delete;
-    ~ContractStackFrame() {
+    ~ContractStackFrame() noexcept {
       if (!this->committed_) this->stack_.revertFrom(this->mark_);
     }
     void commit() noexcept {

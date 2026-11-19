@@ -1900,13 +1900,16 @@ TEST_CASE("Native creator nonce and publication roll back on failure and simulat
     CHECK(StorageSeedProbe::constructionCount == before + 1);
   }
   SECTION("later failure discards prior successful child and rejects further publication") {
-    REQUIRE_NOTHROW(encoded(frame, gas));
+    const Bytes valid = frame.creationInput();
+    EncodedCallMessage setup(frame.creator, frame.manager, gas, uint256_t(0), valid);
+    REQUIRE_NOTHROW(frame.host->stage(setup));
     CHECK(frame.fixture.context.getAccount(frame.creator).getNonce() == 1);
     const Bytes invalid{0xde,0xad,0xbe,0xef};
     EncodedCallMessage msg(frame.creator, frame.manager, gas, uint256_t(0), invalid);
-    CHECK_THROWS(frame.host->execute(msg));
+    CHECK_THROWS(frame.host->stage(msg));
     const auto* firstIdentity = frame.fixture.contracts.at(frame.destination).get();
-    CHECK_THROWS(encoded(frame, gas));
+    EncodedCallMessage nextCall(frame.creator, frame.manager, gas, uint256_t(0), valid);
+    CHECK_THROWS(frame.host->stage(nextCall));
     // A native failure requires failed continuation and exact rollback. It does not promise
     // that an attempted constructor was never entered before failure surfaced.
     CHECK(frame.fixture.context.getAccount(frame.creator).getNonce() == 1);

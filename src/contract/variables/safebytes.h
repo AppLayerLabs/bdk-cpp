@@ -633,8 +633,10 @@ class SafeBytes : public SafeBase {
     ///@}
 
     /// Commit the value.
-    void commit() override { this->requireMutableAccess(); this->copy_ = nullptr; this->undo_ = nullptr; this->registered_ = false; }
+  private:
+    void applyCommit() noexcept override { this->copy_ = nullptr; this->undo_ = nullptr; this->registered_ = false; }
 
+  public:
     /// Revert the value.
     void revert() override {
       this->requireMutableAccess();

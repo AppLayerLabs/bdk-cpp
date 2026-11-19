@@ -22,6 +22,12 @@ void requireMutableVariableUse(DynamicContract &contract);
  * @see SafeArray, SafeAddress, SafeBool, SafeInt_t, SafeUint_t, SafeString, SafeUnorderedMap, SafeTuple, SafeVector
  */
 class SafeBase {
+  friend class ContractStack;
+
+  private:
+    virtual void prepareCommit() { requireMutableAccess(); }
+    virtual void applyCommit() noexcept = 0;
+
   private:
     /**
      * Pointer to the contract that owns the variable. Why pointer and not reference?
@@ -99,9 +105,12 @@ class SafeBase {
      * This function should simply discard the previous/temporary value, as the
      * current/original value is always operated on (optimist approach).
      * Child class should always do `this->registered = false;` at the end of commit().
-     * @throw DynamicException if not overridden by the child class.
+     * Preparation can throw while the previous value is still available.
      */
-    inline virtual void commit() { assert(false); }
+    void commit() {
+      prepareCommit();
+      applyCommit();
+    }
 
     /**
      * Revert a structure value. Should always be overridden by the child class.

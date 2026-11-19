@@ -1456,8 +1456,10 @@ class SafeString : public SafeBase {
     ///@}
 
     /// Commit the value.
-    inline void commit() override { this->requireMutableAccess(); this->copy_ = nullptr; this->registered_ = false; }
+  private:
+    void applyCommit() noexcept override { this->copy_ = nullptr; this->registered_ = false; }
 
+  public:
     /// Revert the value.
     inline void revert() override {
       this->requireMutableAccess();

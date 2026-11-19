@@ -97,6 +97,8 @@ class Storage : public Log::LogicalLocationProvider {
      */
     void putCallTrace(const Hash& txHash, const trace::Call& callTrace);
 
+    void eraseCallTrace(const Hash& txHash);
+
     /**
      * Retrieve the stored call trace of the target transaction.
      * @param txHash The target transaction hash.

@@ -88,6 +88,30 @@ SQLite::Database makeDatabase(const std::filesystem::path& path) {
   return SQLite::Database(std::string(path) + "events.db3", SQLite::OPEN_READWRITE|SQLite::OPEN_CREATE);
 }
 
+void insertEvent(SQLite::Database& db, const Event& event, int64_t index) {
+  SQLite::Statement query(db, "INSERT INTO events VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
+
+  query.bind(1, event.getAddress().data(), event.getAddress().size());
+  query.bind(2, index);
+  query.bind(3, static_cast<int64_t>(event.getBlockIndex()));
+  query.bind(4, event.getBlockHash().data(), event.getBlockHash().size());
+  query.bind(5, static_cast<int64_t>(event.getTxIndex()));
+  query.bind(6, event.getTxHash().data(), event.getTxHash().size());
+  query.bind(7, event.getData().data(), event.getData().size());
+
+  const auto& topics = event.getTopics();
+
+  for (int i = 0; i < 4; i++) {
+    if (i >= topics.size()) {
+      query.bind(8 + i); // binds null
+    } else {
+      query.bind(8 + i, topics[i].data(), topics[i].size());
+    }
+  }
+
+  query.exec();
+}
+
 } // namespace
 
 EventsDB::EventsDB(const std::filesystem::path& path) : db_(makeDatabase(path)) {
@@ -116,28 +140,28 @@ EventsDB::EventsDB(const std::filesystem::path& path) : db_(makeDatabase(path)) 
   db_.exec("CREATE INDEX IF NOT EXISTS topic_3_index ON events (topic_3)");
 }
 
-void EventsDB::putEvent(const Event &event) {
-  SQLite::Statement query(db_, "INSERT INTO events VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
+void EventsDB::putEvent(const Event& event) {
+  insertEvent(db_, event, getLogIndex(db_, event.getBlockIndex()));
+}
 
-  query.bind(1, event.getAddress().data(), event.getAddress().size());
-  query.bind(2, getLogIndex(db_, event.getBlockIndex()));
-  query.bind(3, static_cast<int64_t>(event.getBlockIndex()));
-  query.bind(4, event.getBlockHash().data(), event.getBlockHash().size());
-  query.bind(5, static_cast<int64_t>(event.getTxIndex()));
-  query.bind(6, event.getTxHash().data(), event.getTxHash().size());
-  query.bind(7, event.getData().data(), event.getData().size());
+EventsDB::BlockWriter::BlockWriter(const EventsDB& events, int64_t height)
+  : db_(events.db_.getFilename(), SQLite::OPEN_READWRITE, 5'000),
+    transaction_(db_), height_(height) {
+  SQLite::Statement remove(db_, "DELETE FROM events WHERE block_number = ?");
+  remove.bind(1, height_);
+  remove.exec();
+}
 
-  const auto& topics = event.getTopics();
-
-  for (int i = 0; i < 4; i++) {
-    if (i >= topics.size()) {
-      query.bind(8 + i); // binds null
-    } else {
-      query.bind(8 + i, topics[i].data(), topics[i].size());
-    }
+void EventsDB::BlockWriter::putEvent(const Event& event) {
+  if (event.getBlockIndex() != static_cast<uint64_t>(height_)) {
+    throw std::logic_error("Event does not belong to the block being written");
   }
+  insertEvent(db_, event, nextIndex_);
+  ++nextIndex_;
+}
 
-  query.exec();
+void EventsDB::BlockWriter::commit() {
+  transaction_.commit();
 }
 
 std::vector<Event> EventsDB::getEvents(const EventsDB::Filters& filters, const int64_t& limit) const {

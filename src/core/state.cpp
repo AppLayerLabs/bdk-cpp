@@ -1423,6 +1423,12 @@ void State::setBalance(const Address& addr, const uint256_t& balance) {
   this->accounts_[addr]->balance = balance;
 }
 
+void State::requireHealthyState() const {
+  if (blockApplicationFailed_) {
+    throw DynamicException("State requires recovery after failed execution");
+  }
+}
+
 BlockExecutionContext State::requireExecutionContext(const std::optional<uint64_t>& requestedBlock) const {
   if (blockApplicationFailed_) {
     throw VMExecutionError(-32603, "Block execution context not ready after failed block application; reconstruct and recover State", Bytes{});
@@ -1477,14 +1483,17 @@ Bytes State::ethCall(EncodedMessageVariant msg, const std::optional<uint64_t>& r
       .build();
     const Hash randomSeed = bytes::random();
     ContractHost host(this->vm_, this->blockchain_.storage(), randomSeed, context,
-                      ContractHost::ExecutionMode::Simulation);
+                      ContractHost::ExecutionMode::Simulation, &blockApplicationFailed_);
+    Bytes output;
     if (auto* create = std::get_if<EncodedCreateMessage>(&msg)) {
       const Address created = host.simulate(*create);
-      // Copy the temporary runtime bytes before the host removes the created
-      // account and code-cache entry. No outer nonce or fee settlement runs.
-      return Bytes(context.getAccount(created).getCode());
+      // Materialize the temporary runtime code before removing the account.
+      output = Bytes(context.getAccount(created).getCode());
+    } else {
+      output = host.simulate(std::get<EncodedCallMessage>(msg));
     }
-    return host.simulate(std::get<EncodedCallMessage>(msg));
+    host.finalize(ContractHost::Outcome::DiscardSimulation);
+    return output;
   } catch (VMExecutionError& e) {
     throw;
   } catch (std::exception& e) {
@@ -1555,15 +1564,18 @@ int64_t State::estimateGas(EncodedMessageVariant msg, const std::optional<uint64
       this->blockchain_.storage(),
       randomSeed,
       *context,
-      ContractHost::ExecutionMode::Simulation
+      ContractHost::ExecutionMode::Simulation,
+      &blockApplicationFailed_
     );
 
-    return std::visit([&host] (auto&& msg) {
+    const int64_t estimate = std::visit([&host] (auto&& msg) {
       const Gas& gas = msg.gas();
       const int64_t initialGas(gas);
       host.simulate(std::forward<decltype(msg)>(msg));
       return int64_t((initialGas - int64_t(gas)) * 1.15);
     }, std::move(msg));
+    host.finalize(ContractHost::Outcome::DiscardSimulation);
+    return estimate;
   } catch (VMExecutionError& e) {
     throw;
   } catch (std::exception& e) {
@@ -1573,6 +1585,7 @@ int64_t State::estimateGas(EncodedMessageVariant msg, const std::optional<uint64
 
 std::vector<std::pair<std::string, Address>> State::getCppContracts() const {
   std::shared_lock lock(this->stateMutex_);
+  requireHealthyState();
   std::vector<std::pair<std::string, Address>> contracts;
   for (const auto& [address, contract] : this->contracts_) {
     contracts.emplace_back(contract->getContractName(), address);
@@ -1587,6 +1600,7 @@ std::vector<std::pair<std::string, Address>> State::getCppContracts() const {
 
 std::vector<Address> State::getEvmContracts() const {
   std::shared_lock lock(this->stateMutex_);
+  requireHealthyState();
   std::vector<Address> contracts;
   for (const auto& [addr, acc] : this->accounts_) {
     if (acc->contractType == ContractType::EVM) contracts.emplace_back(addr);
@@ -1601,6 +1615,7 @@ std::vector<Address> State::getEvmContracts() const {
 
 Bytes State::getContractCode(const Address &addr) const {
   std::shared_lock lock(this->stateMutex_);
+  requireHealthyState();
   auto it = this->accounts_.find(addr);
   if (it == this->accounts_.end()) {
     return {};
@@ -2142,16 +2157,27 @@ void State::processBlock(
   // Any escaping exception from here can leave settled transactions or indexes.
   // Keep refusal latched unless this whole mutation/publication phase completes.
   blockApplicationFailed_ = true;
-  // Process transactions of the block within the current state
+  std::optional<EventsDB::BlockWriter> blockEvents;
+  if (blockchain_.storage().getIndexingMode() != IndexingMode::DISABLED) {
+    blockEvents.emplace(blockchain_.storage().events(), static_cast<int64_t>(blockHeight));
+  }
+  auto* eventWriter = blockEvents ? &*blockEvents : nullptr;
+
+  // Stage the outputs so a later transaction or index failure cannot publish
+  // a successful prefix of this block through the caller's result vectors.
+  std::vector<bool> blockSucceeded;
+  std::vector<uint64_t> blockGasUsed;
+  std::vector<CometValidatorUpdate> blockValidatorUpdates;
+  blockSucceeded.reserve(block.getTxs().size());
+  blockGasUsed.reserve(block.getTxs().size());
   uint64_t txIndex = 0;
-  for (auto const& txPtr : block.getTxs()) {
-    const TxBlock& tx = *txPtr;
+  for (const auto& tx : block.getTxs()) {
     bool txSucceeded;
     uint64_t txGasUsed;
-    this->processTransaction(tx, txIndex, blockContext, randomHash, txSucceeded, txGasUsed);
-    succeeded.push_back(txSucceeded);
-    gasUsed.push_back(txGasUsed);
-    txIndex++;
+    processTransaction(*tx, txIndex, blockContext, randomHash, eventWriter, txSucceeded, txGasUsed);
+    blockSucceeded.push_back(txSucceeded);
+    blockGasUsed.push_back(txGasUsed);
+    ++txIndex;
   }
 
   // Check if SystemContract has validator set updates for this block
@@ -2165,7 +2191,7 @@ void State::processBlock(
       CometValidatorUpdate validatorUpdate;
       validatorUpdate.publicKey = validatorDelta.first.asBytes();
       validatorUpdate.power = static_cast<int64_t>(validatorDelta.second);
-      validatorUpdates.push_back(validatorUpdate); // ...and return them to CometBFT via the `validatorUpdates` outparam...
+      blockValidatorUpdates.push_back(validatorUpdate);
       Utils::appendBytes(validatorDbLog, validatorUpdate.publicKey);
       Utils::appendBytes(validatorDbLog, IntConv::int64ToBytes(validatorUpdate.power));
     }
@@ -2215,8 +2241,17 @@ void State::processBlock(
 
   // After pruning validatorSets_, the currentValidatorSet_ is simply the last one.
   currentValidatorSet_ = validatorSets_.size() - 1;
-  // Publish the completed block and its metadata together under stateMutex_.
-  // A throwing finishBlock/storage update cannot advance the ancestor window.
+  succeeded.reserve(succeeded.size() + blockSucceeded.size());
+  gasUsed.reserve(gasUsed.size() + blockGasUsed.size());
+  validatorUpdates.reserve(validatorUpdates.size() + blockValidatorUpdates.size());
+  if (blockEvents) blockEvents->commit();
+  succeeded.insert(succeeded.end(), blockSucceeded.begin(), blockSucceeded.end());
+  gasUsed.insert(gasUsed.end(), blockGasUsed.begin(), blockGasUsed.end());
+  validatorUpdates.insert(validatorUpdates.end(),
+    std::make_move_iterator(blockValidatorUpdates.begin()),
+    std::make_move_iterator(blockValidatorUpdates.end()));
+
+  // A throwing storage update leaves the block unpublished and recovery latched.
   blockHashHistory_ = std::move(nextHistory);
   height_ = blockHeight;
   timeMicros_ = block.getTimestamp();
@@ -2227,7 +2262,7 @@ void State::processBlock(
 
 void State::processTransaction(
   const TxBlock& tx, const uint64_t& txIndex, const BlockExecutionContext& blockContext, const Hash& randomnessHash,
-  bool& succeeded, uint64_t& gasUsed
+  EventsDB::BlockWriter* blockEvents, bool& succeeded, uint64_t& gasUsed
 ) {
   const Hash& blockHash = blockContext.blockHash;
   const auto fee = FeeProfile::checkAdmission(tx);
@@ -2276,48 +2311,55 @@ void State::processTransaction(
   // outside the body's journal, so failure restores body effects but not fees.
   fromBalance -= fee->reservation;
 
+  const Hash randomSeed(UintConv::uint256ToBytes((static_cast<uint256_t>(randomnessHash) + txIndex)));
+
+  ExecutionContext context = ExecutionContext::Builder{}
+    .storage(this->vmStorage_)
+    .storageOccupancy(this->vmStorageOccupancy_)
+    .accounts(this->accounts_)
+    .contracts(this->contracts_)
+    .evmContracts(this->evmContracts_)
+    .blockHash(blockHash)
+    .blockHashHistory(blockHashHistory_)
+    .txHash(tx.hash())
+    .txOrigin(tx.getFrom())
+    .blockCoinbase(blockContext.coinbase)
+    .txIndex(txIndex)
+    .blockNumber(blockContext.height)
+    .blockTimestamp(blockContext.timeMicros)
+    .blockGasLimit(COMETBFT_BLOCK_PARAM_MAX_GAS)
+    .txGasPrice(FeeProfile::price)
+    .chainId(blockchain_.opt().getChainID())
+    .build();
+
+  context.setTxFeeReservation(fee->reservation);
+  ContractHost host(
+    this->vm_,
+    blockchain_.storage(),
+    randomSeed,
+    context,
+    ContractHost::ExecutionMode::IncludedTransaction,
+    &blockApplicationFailed_);
+
+  auto outcome = ContractHost::Outcome::Success;
   try {
-    const Hash randomSeed(UintConv::uint256ToBytes((static_cast<uint256_t>(randomnessHash) + txIndex)));
-
-    ExecutionContext context = ExecutionContext::Builder{}
-      .storage(this->vmStorage_)
-      .storageOccupancy(this->vmStorageOccupancy_)
-      .accounts(this->accounts_)
-      .contracts(this->contracts_)
-      .evmContracts(this->evmContracts_)
-      .blockHash(blockHash)
-      .blockHashHistory(blockHashHistory_)
-      .txHash(tx.hash())
-      .txOrigin(tx.getFrom())
-      .blockCoinbase(blockContext.coinbase)
-      .txIndex(txIndex)
-      .blockNumber(blockContext.height)
-      .blockTimestamp(blockContext.timeMicros)
-      .blockGasLimit(COMETBFT_BLOCK_PARAM_MAX_GAS)
-      .txGasPrice(FeeProfile::price)
-      .chainId(blockchain_.opt().getChainID())
-      .build();
-
-    context.setTxFeeReservation(fee->reservation);
-    ContractHost host(
-      this->vm_,
-      blockchain_.storage(),
-      randomSeed,
-      context);
-
     std::visit([&] (auto&& msg) {
       if constexpr (concepts::CreateMessage<decltype(msg)>) {
-        txData.contractAddress = host.execute(std::forward<decltype(msg)>(msg));
+        txData.contractAddress = host.stage(std::forward<decltype(msg)>(msg));
       } else {
-        host.execute(std::forward<decltype(msg)>(msg));
+        host.stage(std::forward<decltype(msg)>(msg));
       }
     }, tx.toMessage(gas));
-
-    txData.succeeded = true;
+  } catch (const std::bad_alloc&) {
+    throw;
   } catch (const std::exception& e) {
-    txData.succeeded = false;
+    outcome = ContractHost::Outcome::Failure;
     LOGERRORP("Transaction: " + tx.hash().hex().get() + " failed to process, reason: " + e.what());
   }
+
+  host.finalize(outcome, blockEvents);
+  txData.succeeded = outcome == ContractHost::Outcome::Success;
+  if (!txData.succeeded) txData.contractAddress = Address{};
 
   ++fromNonce;
   // BDK settlement is permanently gross-only. Refund
@@ -2325,9 +2367,6 @@ void State::processTransaction(
   // quantity feeds metadata/receipts, FinalizeBlock and burned fees on replay.
   const uint64_t grossGasUsed = uint64_t(tx.getGasLimit() - uint256_t(gas));
   txData.gasUsed = grossGasUsed;
-
-  succeeded = txData.succeeded;
-  gasUsed = grossGasUsed;
 
   // Return unused gas once; no EVMC refund counter participates. Incoming
   // credits were bounded by ExecutionContext to retain room for this return.
@@ -2340,10 +2379,13 @@ void State::processTransaction(
   // Since we processed a transaction (that is in a finalized block, naturally), that means
   // this transaction is now gone from the mempool. Update the mempool model.
   removeTxFromMempoolModel(tx);
+  succeeded = txData.succeeded;
+  gasUsed = grossGasUsed;
 }
 
 uint256_t State::getNativeBalance(const Address &addr) const {
   std::shared_lock lock(this->stateMutex_);
+  requireHealthyState();
   auto it = this->accounts_.find(addr);
   if (it == this->accounts_.end()) return 0;
   return it->second->balance;
@@ -2351,6 +2393,7 @@ uint256_t State::getNativeBalance(const Address &addr) const {
 
 uint64_t State::getNativeNonce(const Address& addr) const {
   std::shared_lock lock(this->stateMutex_);
+  requireHealthyState();
   auto it = this->accounts_.find(addr);
   if (it == this->accounts_.end()) return 0;
   return it->second->nonce;

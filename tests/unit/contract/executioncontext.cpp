@@ -925,7 +925,7 @@ namespace TRollbackLifetime {
   struct LifetimeVariable : SafeBase {
     int commits_ = 0;
     int reverts_ = 0;
-    void commit() override { ++this->commits_; }
+    void applyCommit() noexcept override { ++this->commits_; }
     void revert() override { ++this->reverts_; }
   };
 
@@ -1022,7 +1022,7 @@ namespace TRollbackLifetime {
   struct OrderingVariable : SafeBase {
     std::vector<std::string>& log_;
     explicit OrderingVariable(std::vector<std::string>& log) : log_(log) {}
-    void commit() override { this->log_.push_back("commit"); }
+    void applyCommit() noexcept override { this->log_.push_back("commit"); }
     void revert() override { this->log_.push_back("revert"); }
   };
 

@@ -1190,8 +1190,8 @@ namespace trace_destructor_failure {
     return result;
   }
 
-  /// Exercise the real ContractHost destructor path with no injected failure.
-  void exerciseContractHostDestructor(
+  /// Exercise checked trace publication without an injected failure.
+  void exerciseCheckedTracePublication(
       Storage& storage, const Address& sender, const Hash& txHash) {
     ExecutionContext::Storage slots;
     ExecutionContext::Accounts accounts;
@@ -1207,26 +1207,19 @@ namespace trace_destructor_failure {
     Gas gas(1'000'000);
     const Bytes empty;
     EncodedCallMessage msg(sender, sender, gas, uint256_t(0), empty);
-    try {
-      (void)host.execute(std::move(msg));
-    } catch (...) {
-      // A dispatch failure still leaves a recorded root frame; the destructor
-      // must persist it either way.
-    }
+    REQUIRE_NOTHROW((void)host.execute(std::move(msg)));
   }
 
 }
 
-TEST_CASE("ContractHost trace persistence failure does not terminate",
+TEST_CASE("ContractHost reports checked trace write failures",
           "[trace-destructor-failure]") {
   using namespace trace_destructor_failure;
 
   const Address sender = Address(Hex::toBytes("0x00000000000000000000000000000000000000aa"));
   const Hash txHash{};
 
-  // (1) Positive control: the real ContractHost destructor persists a normal
-  // root frame, and the unchanged reader returns it. Passes on both baseline
-  // and final.
+  // The checked boundary publishes a successful root frame.
   {
     const std::string root =
       SDKTestSuite::createTestDumpPath("TraceDestructorFailureControl");
@@ -1234,7 +1227,7 @@ TEST_CASE("ContractHost trace persistence failure does not terminate",
     Storage& storage = chain.testStorage();
     REQUIRE(storage.getIndexingMode() == IndexingMode::RPC_TRACE);
 
-    exerciseContractHostDestructor(storage, sender, txHash);
+    exerciseCheckedTracePublication(storage, sender, txHash);
 
     const std::optional<trace::Call> stored = storage.getCallTrace(txHash);
     REQUIRE(stored.has_value());
@@ -1274,30 +1267,15 @@ TEST_CASE("ContractHost trace persistence failure does not terminate",
     CHECK(decoded->calls.empty());
   }
 
-  // (3) Armed destructor failure, isolated in a child process. Baseline dies
-  // with std::terminate (so WIFEXITED is false / the exit status is nonzero);
-  // the fixed code exits 0 and prints the explicit "NOT persisted" classification.
   const ProbeResult probe = runIsolatedDestructorProbe();
   INFO("isolated probe output:\n" << probe.output);
   REQUIRE(WIFEXITED(probe.status));
   CHECK(WEXITSTATUS(probe.status) == 0);
-  CHECK(probe.output.find("call trace was NOT persisted") != std::string::npos);
 }
 
-// Isolated probe executed only in the child process spawned above. The first part covers an
-// armed destructor trace failure during ordinary (non-unwinding) destruction;
-// the second part covers the case where the destructor runs while a
-// marker exception is actively unwinding. Both are targeted destructor failures
-// on the unpatched baseline. The probe then checks the direct Storage boundary,
-// handle reusability, and durable state.
-TEST_CASE("ContractHost destructor contains armed trace failure (isolated probe)",
+TEST_CASE("ContractHost rolls back on trace write failure or abandonment (isolated probe)",
           "[trace-destructor-failure-probe]") {
   using namespace trace_destructor_failure;
-
-  // Route the explicit classification to the captured stdout. The
-  // unpatched baseline terminates before it can emit anything.
-  Logger::setLogLevel(LogType::ERROR);
-  Logger::setEchoToCout(true);
 
   const Address sender = Address(Hex::toBytes("0x00000000000000000000000000000000000000aa"));
   const Hash unwindHash =
@@ -1311,13 +1289,7 @@ TEST_CASE("ContractHost destructor contains armed trace failure (isolated probe)
   std::unique_ptr<evmc_vm, void(*)(evmc_vm*)> vm(evmc_create_evmone(), evmc_destroy);
   REQUIRE(vm != nullptr);
 
-  // Hardest case: an executed, state-changing RPC_TRACE call whose
-  // canonical effect (native contract mutation plus its committed event row)
-  // must survive, while the destructor's trace write is poisoned. The
-  // per-handle blocksDb put failure is armed only immediately before the host
-  // is destroyed, so only trace persistence can fail. Baseline reaches
-  // std::terminate inside the destructor here; the fixed code must survive, keep
-  // the canonical effect, and leave no durable trace.
+  // A failed required trace write leaves native undo available to the host.
   {
     const Address owner = Address(Hex::toBytes("0x00000000000000000000000000000000000000aa"));
     const Address simpleAddress = Address(Hex::toBytes("0x00000000000000000000000000000000000000bb"));
@@ -1350,7 +1322,7 @@ TEST_CASE("ContractHost destructor contains armed trace failure (isolated probe)
     auto host = std::make_unique<ContractHost>(vm.get(), storage, Hash{}, context);
     Gas gas(1'000'000);
     EncodedCallMessage msg(owner, simpleAddress, gas, uint256_t(0), View<Bytes>(writeData));
-    REQUIRE_NOTHROW((void)host->execute(msg));
+    REQUIRE_NOTHROW((void)host->stage(msg));
 
     // Explicit transaction outcome: the dispatch succeeded and staged its
     // canonical effect before any trace persistence is attempted.
@@ -1362,25 +1334,20 @@ TEST_CASE("ContractHost destructor contains armed trace failure (isolated probe)
       DB::StatusInjection injection(
         storage.blocksDb_, "put",
         rocksdb::Status::IOError("injected-trace-write-failure"));
-      host.reset(); // commits canonical state + events, then trace put fails
+      CHECK_THROWS_WITH(host->finalize(ContractHost::Outcome::Success),
+                        Catch::Matchers::ContainsSubstring("injected-trace-write-failure"));
+      host.reset();
     }
 
-    // Canonical/durable state survives the contained trace failure: the event
-    // row was committed and the native contract mutation remains visible.
-    CHECK(simplePtr->getName() == "after");
-    CHECK(storage.events().getEvents({}, 100).size() == eventsBeforeDestruction + 1);
+    CHECK(simplePtr->getName() == "before");
+    CHECK(storage.events().getEvents({}, 100).size() == eventsBeforeDestruction);
     CHECK(accounts.at(owner)->balance == ownerBalanceBeforeDestruction);
     CHECK_FALSE(storage.getCallTrace(unwindHash).has_value());
   }
   REQUIRE_FALSE(storage.getCallTrace(unwindHash).has_value());
 
-  // The destructor is entered while another
-  // exception is actively unwinding. The blocksDb put injection is armed before
-  // the host is constructed, so it is still active when the host is destroyed
-  // during unwinding; the unpatched destructor throws from an implicit noexcept
-  // destructor while a std::runtime_error is in flight, which calls
-  // std::terminate. The fix contains the trace failure and lets the original
-  // marker exception be caught normally.
+  // Scope exit after dispatch has no write side effects, even when another
+  // exception is already in flight.
   const Hash unwindHash2 =
     Hash(Hex::toBytes("0x00000000000000000000000000000000000000000000000000000000000000d5"));
   {
@@ -1404,22 +1371,16 @@ TEST_CASE("ContractHost destructor contains armed trace failure (isolated probe)
       Gas gas(1'000'000);
       const Bytes empty;
       EncodedCallMessage msg(sender, sender, gas, uint256_t(0), empty);
-      try {
-        (void)host->execute(msg);
-      } catch (...) {
-        // The marker throw below is what must drive stack unwinding.
-      }
+      REQUIRE_NOTHROW((void)host->stage(msg));
       throw std::runtime_error("trigger-unwind");
-    } catch (const std::runtime_error&) {
-      markerCaught = true;
+    } catch (const std::runtime_error& error) {
+      markerCaught = std::string_view(error.what()) == "trigger-unwind";
     }
     REQUIRE(markerCaught);
     REQUIRE_FALSE(storage.getCallTrace(unwindHash2).has_value());
   }
 
-  // A canonical blocksDb write under the same per-handle injection
-  // still throws instead of being silently absorbed. Only the diagnostic trace
-  // boundary is best-effort; canonical persistence keeps its failure semantics.
+  // Canonical writes still report the same I/O failure.
   {
     DB::StatusInjection injection(
       storage.blocksDb_, "put",
@@ -1427,15 +1388,15 @@ TEST_CASE("ContractHost destructor contains armed trace failure (isolated probe)
     REQUIRE_THROWS(storage.putValidatorUpdates(1, Bytes{}));
   }
 
-  // Direct boundary call, still isolated: the failed write is contained
-  // and classified, and the same handle is not poisoned.
+  // The direct storage boundary reports the failed write.
   const Hash failedHash =
     Hash(Hex::toBytes("0x00000000000000000000000000000000000000000000000000000000000000d4"));
   {
     DB::StatusInjection injection(
       storage.blocksDb_, "put",
       rocksdb::Status::IOError("injected-trace-write-failure"));
-    REQUIRE_NOTHROW(storage.putCallTrace(failedHash, controlTrace(sender)));
+    CHECK_THROWS_WITH(storage.putCallTrace(failedHash, controlTrace(sender)),
+                      Catch::Matchers::ContainsSubstring("injected-trace-write-failure"));
   }
   REQUIRE_FALSE(storage.getCallTrace(failedHash).has_value());
 

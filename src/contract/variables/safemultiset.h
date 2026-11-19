@@ -9,6 +9,7 @@ See the LICENSE.txt file in the project root for more information.
 #define SAFEMULTISET_H
 
 #include <functional>
+#include <memory>
 #include <set>
 #include <utility>
 #include "safebase.h"
@@ -28,8 +29,21 @@ See the LICENSE.txt file in the project root for more information.
 template <class Key, class Compare = std::less<Key>>  // TODO: Allocator? Do we need it?
 class SafeMultiSet : public SafeBase {
   private:
-    std::multiset<Key, Compare> value_; ///<  Current ("original") value.
-    std::multiset<Key, Compare> copy_;  ///< Previous ("temporary") value.
+    using Set = std::multiset<Key, Compare>;
+    Set value_;
+    std::unique_ptr<Set> copy_;
+    std::unique_ptr<Set> prepared_;
+
+    void prepareCommit() override {
+      this->requireMutableAccess();
+      prepared_ = std::make_unique<Set>(value_);
+    }
+
+    void applyCommit() noexcept override {
+      copy_ = std::move(prepared_);
+      this->registered_ = false;
+    }
+
   public:
     /// Default Constructor.
     SafeMultiSet() : SafeBase(nullptr) {};
@@ -45,22 +59,19 @@ class SafeMultiSet : public SafeBase {
      * @param first Iterator to the start of the data.
      * @param last Iterator to the end of the data.
      */
-    template<class InputIt> SafeMultiSet(InputIt first, InputIt last) {
-      this->value_.insert(first, last);
-      this->copy_.insert(first, last);
-    }
+    template<class InputIt> SafeMultiSet(InputIt first, InputIt last)
+      : value_(first, last), copy_(std::make_unique<Set>(value_)) {}
 
     /**
      * Constructor with initializer list.
      * @param init The initializer list.
      */
-    SafeMultiSet(std::initializer_list<Key> init) {
-      for (const auto& val : init) { this->value_.emplace(val); this->copy_.emplace(val); }
-    }
+    SafeMultiSet(std::initializer_list<Key> init)
+      : value_(init), copy_(std::make_unique<Set>(value_)) {}
 
     /// Copy constructor. only copies CURRENT value.
-    SafeMultiSet(const SafeMultiSet& other) : value_(other.value_), copy_(other.value_) {
-    }
+    SafeMultiSet(const SafeMultiSet& other)
+      : value_(other.value_), copy_(std::make_unique<Set>(value_)) {}
     /// Return the value set const begin().
     inline typename std::multiset<Key>::iterator begin() { this->markAsUsed(); return this->value_.begin(); };
 
@@ -310,17 +321,12 @@ n     */
       return oldSize - this->value_.size();
     }
 
-    /// Commit function.
-    void commit() override {
-      this->requireMutableAccess();
-      this->copy_ = this->value_;
-      this->registered_ = false;
-    }
-
     /// Rollback function.
     void revert() override {
       this->requireMutableAccess();
-      this->value_ = this->copy_;
+      prepared_.reset();
+      if (copy_) value_ = *copy_;
+      else value_.clear();
       this->registered_ = false;
     }
 

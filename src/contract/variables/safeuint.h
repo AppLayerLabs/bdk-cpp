@@ -712,8 +712,10 @@ template <int Size> class SafeUint_t : public SafeBase {
     }
 
     /// Commit the value.
-    inline void commit() override { this->requireMutableAccess(); this->copy_ = this->value_; this->registered_ = false; }
+  private:
+    void applyCommit() noexcept override { this->copy_ = this->value_; this->registered_ = false; }
 
+  public:
     /// Revert the value.
     inline void revert() override {
       this->requireMutableAccess();

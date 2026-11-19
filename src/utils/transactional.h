@@ -1,18 +1,23 @@
 #ifndef BDK_TRANSACTIONAL_H
 #define BDK_TRANSACTIONAL_H
 
+#include <concepts>
+#include <functional>
 #include <memory>
 #include <tuple>
+#include <type_traits>
 
 namespace transactional {
 
-template<typename T, std::invocable<T&> Revert>
+template<typename T, typename Revert>
+  requires std::is_nothrow_invocable_v<Revert&, T&> &&
+           std::is_nothrow_move_constructible_v<Revert>
 class BasicTransactional {
 public:
   BasicTransactional(T& target, Revert revert)
     : target_(&target), revert_(std::move(revert)) {}
 
-  ~BasicTransactional() { revert(); }
+  ~BasicTransactional() noexcept { revert(); }
 
   BasicTransactional(const BasicTransactional&) = delete;
 
@@ -30,9 +35,9 @@ public:
     return *this;
   }
 
-  void commit() { target_ = nullptr; }
+  void commit() noexcept { target_ = nullptr; }
 
-  void revert() {
+  void revert() noexcept {
     if (target_ == nullptr)
       return;
 
@@ -48,24 +53,28 @@ private:
 class AnyTransactional {
 public:
   template<typename T>
+    requires requires (T& entry) {
+      { entry.commit() } noexcept;
+      { entry.revert() } noexcept;
+    }
   explicit AnyTransactional(T transactional) : impl_(std::make_unique<Derived<T>>(std::move(transactional))) {}
 
-  void commit() { impl_->commit(); }
+  void commit() noexcept { impl_->commit(); }
 
-  void revert() { impl_->revert(); }
+  void revert() noexcept { impl_->revert(); }
 
 private:
   struct Base {
     virtual ~Base() = default;
-    virtual void commit() = 0;
-    virtual void revert() = 0;
+    virtual void commit() noexcept = 0;
+    virtual void revert() noexcept = 0;
   };
 
   template<typename T>
   struct Derived : Base {
     explicit Derived(T impl) : impl_(std::move(impl)) {}
-    void commit() override { impl_.commit(); }
-    void revert() override { impl_.revert(); }
+    void commit() noexcept override { impl_.commit(); }
+    void revert() noexcept override { impl_.revert(); }
     T impl_;
   };
 
@@ -99,7 +108,9 @@ template<typename T>
 concept Checkpointable = requires (T t) { t.checkpoint(); };
 
 auto checkpoint(auto& any) {
-  return BasicTransactional(any, [any] (auto& ref) mutable { ref = std::move(any); });
+  return BasicTransactional(any, [any] (auto& ref) mutable noexcept(noexcept(ref = std::move(any))) {
+    ref = std::move(any);
+  });
 }
 
 auto checkpoint(Checkpointable auto& checkpointable) {
@@ -107,42 +118,24 @@ auto checkpoint(Checkpointable auto& checkpointable) {
 }
 
 auto copy(auto& target) {
-  return BasicTransactional(target, [target] (auto& ref) mutable { ref = std::move(target); });
+  return BasicTransactional(target, [target] (auto& ref) mutable noexcept(noexcept(ref = std::move(target))) {
+    ref = std::move(target);
+  });
 }
 
 auto emplace(auto& container, auto&&... args) {
   auto [iterator, inserted] = container.emplace(std::forward<decltype(args)>(args)...);
 
-  return std::make_tuple(BasicTransactional(container, [key = iterator->first, inserted] (auto& container) {
+  return std::make_tuple(BasicTransactional(container, [key = iterator->first, inserted] (auto& container) noexcept {
     if (inserted) {
       container.erase(key);
     }
   }), inserted);
 }
 
-auto emplaceOrAssign(auto& container, const auto& key, auto&&... args) {
-  auto [iterator, inserted] = container.try_emplace(key, std::forward<decltype(args)>(args)...);
-
-  using Mapped = std::remove_cvref_t<decltype(iterator->second)>;
-  std::optional<Mapped> previousValue;
-
-  if (!inserted) {
-    previousValue = std::move(iterator->second);
-    iterator->second = Mapped(std::forward<decltype(args)>(args)...);
-  }
-
-  return BasicTransactional(container, [key = iterator->first, mapped = std::move(previousValue)] (auto& container) {
-    if (mapped.has_value()) {
-      container.at(key) = std::move(mapped).value();
-    } else {
-      container.erase(key);
-    }
-  });
-}
-
 auto emplaceBack(auto& container, auto&&... args) {
   container.emplace_back(std::forward<decltype(args)>(args)...);
-  return BasicTransactional(container, [] (auto& container) { container.pop_back(); });
+  return BasicTransactional(container, [] (auto& container) noexcept { container.pop_back(); });
 }
 
 } // namespace transactional
