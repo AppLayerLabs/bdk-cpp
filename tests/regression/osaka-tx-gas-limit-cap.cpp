@@ -189,16 +189,20 @@ TEST_CASE("Proposal selection and validation apply the same explicit height",
   auto& chain = fixture.chain;
   const auto raw = fixture.call(GENERATE(false, true), cap + 1);
   REQUIRE(chain.state().getHeight() == 10);
-  // The pending height is Osaka. Both proposal paths are given a legacy height
-  // and must use the same gas cap for that supplied height.
-  auto prepare = blockAt(10, {raw});
+  // The pending height is Osaka. Both proposal paths use the supplied legacy
+  // height, or fall back to the pending height when the caller omits it.
+  const auto height = GENERATE(uint64_t{10}, uint64_t{0});
+  const bool expected = height == 10;
+  auto decision = blockAt(10, {raw});
+  decision.height = height;
+  auto prepare = decision;
   prepare.txs.pop_back();
   bool noChange = true;
   std::vector<size_t> selected;
   std::vector<Bytes> injected;
   chain.buildBlockProposal(1'000'000, prepare, noChange, selected, injected);
-  CHECK(selected == std::vector<size_t>{0});
+  CHECK(selected == (expected ? std::vector<size_t>{0} : std::vector<size_t>{}));
   bool accepted = false;
-  chain.validateBlockProposal(blockAt(10, {raw}), accepted);
-  CHECK(accepted);
+  chain.validateBlockProposal(decision, accepted);
+  CHECK(accepted == expected);
 }
