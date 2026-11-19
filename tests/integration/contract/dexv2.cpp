@@ -20,6 +20,7 @@ See the LICENSE.txt file in the project root for more information.
 #include "utils/db.h"
 #include "utils/options.h"
 
+#include "core/feeprofile.h"
 #include "core/state.h"
 
 #include "../../sdktestsuite.hpp"
@@ -3079,8 +3080,8 @@ namespace TDEXV2 {
         sdk.getOptions().getChainID(),
         sdk.getState().getNativeNonce(signer.address),
         value,
-        uint256_t(1000000000),
-        uint256_t(1000000000),
+        uint256_t(0),
+        FeeProfile::price,
         uint256_t(9000000),
         signer.privKey
       );
@@ -4498,14 +4499,9 @@ namespace TDEXV2 {
         fixture.wrapped, &ERC20::balanceOf, fixture.pair
       );
 
-      // Build the transaction directly instead of through createNewTx(): the
-      // gas estimator executes the call and would surface the router's
-      // rejection as a construction-time exception, before the block is
-      // included. This test is about an included transaction
-      // whose execution failed, so pin an explicit gas limit and let the block
-      // record the failure.
-      TxBlock relayTx(
-        relay, chainOwner.address,
+      // Use a pinned gas limit so the block records the execution failure.
+      const auto result = runPinnedTx(
+        sdk, chainOwner, relay, uint256_t(0),
         checkedSettlementRelayInput(
           fixture.router,
           checkedSettlementCalldata<
@@ -4514,22 +4510,13 @@ namespace TDEXV2 {
             "removeLiquidityNative", fixture.token, lp, uint256_t(0),
             uint256_t(0), recipient, fixture.deadline
           )
-        ),
-        sdk.getOptions().getChainID(),
-        sdk.getState().getNativeNonce(chainOwner.address),
-        uint256_t(0),
-        uint256_t(1000000000),
-        uint256_t(1000000000),
-        uint256_t(9000000),
-        chainOwner.privKey
+        )
       );
-      const auto results = sdk.advanceChainWithStatus({relayTx});
-      REQUIRE(results.size() == 1);
       // The relay reports the router's rejection instead of committing the
       // misdelivered withdrawal.
-      CHECK(results.front().status
+      CHECK(result.status
         == SDKTestSuite::AdvanceChainTxStatus::IncludedFailed);
-      CHECK(results.front().code != 0);
+      CHECK(result.code != 0);
 
       // Nothing settled: LP, both legs, the forwarded value and the stored
       // reserves were rolled back together.
@@ -5247,9 +5234,8 @@ namespace TDEXV2 {
             REQUIRE(txData.has_value());
             CHECK_FALSE(txData->succeeded);
             CHECK(txData->gasUsed == static_cast<uint64_t>(result.gasUsed));
-            // runPinnedTx pins maxFeePerGas == maxPriorityFeePerGas == 1e9;
-            // BDK burns gasUsed * fixed price even when execution fails.
-            const uint256_t fee = uint256_t(result.gasUsed) * uint256_t(1000000000);
+            // A reverted body still pays the fixed price for its gross gas.
+            const uint256_t fee = uint256_t(result.gasUsed) * FeeProfile::price;
             expectedNative.front() -= fee;
             CHECK(nativeLedger() == expectedNative);
             CHECK(sdk.getNativeNonce(owner.address) == nonceBefore + 1);
