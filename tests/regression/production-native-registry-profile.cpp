@@ -449,4 +449,31 @@ TEST_CASE("A release binary restores every deployable workload-v1 native type",
   CHECK(std::equal(expectedRows.begin(), expectedRows.end(), actualRows.begin(), actualRows.end(),
     [](const auto& a, const auto& b) { return a.key == b.key && a.value == b.value; }));
 }
+
+TEST_CASE("A release recovery snapshot binds the genesis native registry",
+          "[native-registry-restart]") {
+  const bool fromGenesis = GENERATE(false, true);
+  CAPTURE(fromGenesis);
+  const auto root = SDKTestSuite::createTestDumpPath("nativeRegistryRestart");
+  const auto options = genesisOptions(root, fromGenesis);
+  Blockchain live(options, "native-registry-live");
+  initializeRegistryChain(live, options, 1, fromGenesis ? genesisBytes() : Bytes{});
+  REQUIRE(applyCreations(live, creationBlock(options, 1, 0, {createToken})) == std::vector<bool>{true});
+  const auto image = root + "/height-1";
+  live.state().saveSnapshot(image);
+
+  const auto changedRoot = SDKTestSuite::createTestDumpPath("nativeRegistryChanged");
+  Blockchain changed(genesisOptions(changedRoot, !fromGenesis), "native-registry-changed");
+  CHECK_THROWS_WITH(changed.state().loadSnapshot(image, false),
+    Catch::Matchers::ContainsSubstring("native registry"));
+  CHECK(changed.state().getHeight() == 0);
+
+  const auto sameRoot = SDKTestSuite::createTestDumpPath("nativeRegistrySame");
+  const auto sameOptions = genesisOptions(sameRoot, fromGenesis);
+  Blockchain same(sameOptions, "native-registry-same");
+  REQUIRE_NOTHROW(same.state().loadSnapshot(image, false));
+  CHECK(same.state().getHeight() == 1);
+  CHECK(applyCreations(same, creationBlock(sameOptions, 2, 1, {historicalCreationCalls.front()}))
+    == std::vector<bool>{!fromGenesis});
+}
 #endif
