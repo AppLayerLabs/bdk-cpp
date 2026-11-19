@@ -8,6 +8,7 @@ See the LICENSE.txt file in the project root for more information.
 #ifndef SAFEUNORDEREDMAP_H
 #define SAFEUNORDEREDMAP_H
 
+#include <concepts>
 #include <memory>
 #include <unordered_set>
 #include "safealiasregistry.h"
@@ -34,6 +35,20 @@ template <typename Key, typename T> class SafeUnorderedMap : public SafeBase {
       }
     }
 
+    void restoreSavedValue(const Key& key, const T& saved) {
+      auto current = value_.find(key);
+      if (current == value_.end()) {
+        value_.try_emplace(key, saved);
+        return;
+      }
+      // Replacing a logically unchanged nested container could invalidate
+      // references into it even when the frame never used the map.
+      if constexpr (requires(const T& a, const T& b) { { a == b } -> std::convertible_to<bool>; }) {
+        if (current->second == saved) return;
+      }
+      current->second = saved;
+    }
+
     // Full frame restore writes existing entries in place so a valid raw alias
     // survives a nonstructural rollback. Erased entries still follow Boost's
     // reference and iterator invalidation rules.
@@ -42,7 +57,7 @@ template <typename Key, typename T> class SafeUnorderedMap : public SafeBase {
         auto current = it++;
         if (!saved.contains(current->first)) value_.erase(current);
       }
-      for (const auto& [key, value] : saved) value_.insert_or_assign(key, value);
+      for (const auto& [key, value] : saved) restoreSavedValue(key, value);
     }
 
     static SafeAliasRegistry::Action captureAlias(SafeBase& variable, SafeAliasRegistry::Boundary boundary) {
@@ -118,9 +133,17 @@ template <typename Key, typename T> class SafeUnorderedMap : public SafeBase {
 
     SafeUnorderedMap& operator=(const SafeUnorderedMap& other) {
       if (this == &other) return *this;
+      requireMutableAccess();
       Map values(other.value_);
-      Journal undo(other.copy_);
-      SafeBase::operator=(other);
+      const bool owned = getOwner() != nullptr;
+      Journal undo(owned ? copy_ : other.copy_);
+      if (owned) {
+        // Keep the destination's first-state records and journal any new keys
+        // before replacing its values. The source's undo belongs to its owner.
+        retainValues(undo);
+        for (const auto& entry : values) undo.try_emplace(entry.first, std::nullopt);
+        markAsUsed();
+      }
       value_.swap(values);
       copy_.swap(undo);
       SafeAliasRegistry::forget(*this);
@@ -675,7 +698,7 @@ template <typename Key, typename T> class SafeUnorderedMap : public SafeBase {
         if (value == std::nullopt) {
           this->value_.erase(key);
         } else {
-          this->value_.insert_or_assign(key, value.value());
+          restoreSavedValue(key, *value);
         }
       }
       if (hasStandaloneBaseline()) {
