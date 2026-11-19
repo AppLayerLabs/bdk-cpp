@@ -16,6 +16,7 @@ Bytes sha256(View<Bytes> input, Gas& gas);
 Bytes ripemd160(View<Bytes> input, Gas& gas);
 
 Bytes modexp(View<Bytes> input, Gas& gas);
+Bytes modexpOsaka(View<Bytes> input, Gas& gas);
 
 bool p256Verify(const uint8_t* input) noexcept;
 

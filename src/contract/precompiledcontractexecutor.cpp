@@ -141,7 +141,7 @@ Bytes PrecompiledContractExecutor::executeOsaka(View<Address> address, View<Byte
     case 0x04:
       gas.use(15 + (uint256_t(input.size()) + 31) / 32 * 3);
       return Bytes(input);
-    case 0x05: return precompiles::modexp(input, gas);
+    case 0x05: return precompiles::modexpOsaka(input, gas);
     case 0x06: {
       gas.use(150);
       const auto data = rightPadded<128>(input);

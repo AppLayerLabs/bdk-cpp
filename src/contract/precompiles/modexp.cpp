@@ -1,4 +1,5 @@
 #include "precompiles.h"
+#include "contract/precompiledcontractexecutor.h"
 #include <boost/multiprecision/cpp_int.hpp>
 #include "utils/uintconv.h"
 
@@ -16,6 +17,8 @@ using boost::multiprecision::import_bits;
 // uint16_t domain. Keep that explicit cap; do not invent a new
 // numeric bound or widen acceptance.
 constexpr uint32_t kMaxOperandSize = std::numeric_limits<uint16_t>::max();
+constexpr uint32_t kOsakaMaxOperandSize = 1024;
+enum class Profile { Legacy, Osaka };
 
 // Three 256-bit length words, each in its own 32-byte slot.
 constexpr uint32_t kHeaderSize = 32 * 3;
@@ -45,20 +48,20 @@ struct Sizes {
   uint32_t mod;
 };
 
-Sizes decodeSizes(View<Bytes> input) {
+Sizes decodeSizes(View<Bytes> input, uint32_t limit) {
   const uint256_t baseWord = readLengthWord(input, 0);
   const uint256_t expWord = readLengthWord(input, 32);
   const uint256_t modWord = readLengthWord(input, 64);
 
-  if (baseWord > kMaxOperandSize) {
+  if (baseWord > limit) {
     throw std::invalid_argument("base size is too big");
   }
 
-  if (expWord > kMaxOperandSize) {
+  if (expWord > limit) {
     throw std::invalid_argument("exp size is too big");
   }
 
-  if (modWord > kMaxOperandSize) {
+  if (modWord > limit) {
     throw std::invalid_argument("mod size is too big");
   }
 
@@ -132,12 +135,12 @@ uint32_t bitLength(const BigInt& value) {
 // the official Prague execution behavior, which always use the first
 // min(32, exponent_length) bytes and add zero for a zero head. We implement the
 // EIP-198/Prague rule here.
-uint64_t adjustedExponentLength(uint32_t expSize, const BigInt& head) {
+uint64_t adjustedExponentLength(uint32_t expSize, const BigInt& head, uint64_t tailFactor) {
   const uint32_t headBits = bitLength(head);
   const uint64_t headMsb = headBits == 0 ? 0 : headBits - 1;
   const uint64_t adjusted = expSize <= 32
     ? headMsb
-    : (8ull * (expSize - 32)) + headMsb;
+    : (tailFactor * (expSize - 32)) + headMsb;
   return std::max<uint64_t>(adjusted, 1);
 }
 
@@ -148,24 +151,34 @@ uint64_t multiplicationComplexity(uint32_t baseSize, uint32_t modSize) {
 }
 
 uint256_t gasRequired(uint32_t baseSize, uint32_t modSize, uint32_t expSize,
-                      const BigInt& head) {
+                      const BigInt& head, Profile profile) {
   const uint64_t complexity = multiplicationComplexity(baseSize, modSize);
-  const uint64_t count = adjustedExponentLength(expSize, head);
+  if (profile == Profile::Osaka) {
+    const uint64_t osakaComplexity = std::max(baseSize, modSize) <= 32 ? 16 : 2 * complexity;
+    return uint256_t(std::max<uint64_t>(500, osakaComplexity * adjustedExponentLength(expSize, head, 16)));
+  }
+  const uint64_t count = adjustedExponentLength(expSize, head, 8);
   const uint64_t cost = std::max<uint64_t>(200, complexity * count / 3);
   return uint256_t(cost);
 }
 
-} // namespace
-
-
-Bytes precompiles::modexp(View<Bytes> input, Gas& gas) {
-  const Sizes sizes = decodeSizes(input);
+Bytes executeModexp(View<Bytes> input, Gas& gas, Profile profile) {
+  const bool osaka = profile == Profile::Osaka;
+  const Sizes sizes = [&] {
+    try {
+      return decodeSizes(input, osaka ? kOsakaMaxOperandSize : kMaxOperandSize);
+    } catch (const std::invalid_argument&) {
+      if (!osaka) throw;
+      gas = Gas(0);
+      throw PrecompileFailure{};
+    }
+  }();
 
   // Charge from the header and exponent head before importing any operand,
   // exponentiating or allocating the output. Declared lengths may be large;
   // an unaffordable call must fail without touching that much memory.
   const BigInt expHead = readExponentHead(input, sizes.base, sizes.exp);
-  gas.use(gasRequired(sizes.base, sizes.mod, sizes.exp, expHead));
+  gas.use(gasRequired(sizes.base, sizes.mod, sizes.exp, expHead, profile));
 
   if (sizes.mod == 0) {
     return {}; // empty output
@@ -208,4 +221,13 @@ Bytes precompiles::modexp(View<Bytes> input, Gas& gas) {
   std::copy(magnitude.begin(), magnitude.end(),
             output.begin() + (sizes.mod - magnitude.size()));
   return output;
+}
+} // namespace
+
+Bytes precompiles::modexp(View<Bytes> input, Gas& gas) {
+  return executeModexp(input, gas, Profile::Legacy);
+}
+
+Bytes precompiles::modexpOsaka(View<Bytes> input, Gas& gas) {
+  return executeModexp(input, gas, Profile::Osaka);
 }
