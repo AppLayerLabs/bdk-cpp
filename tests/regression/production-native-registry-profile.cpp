@@ -58,7 +58,8 @@ template struct TestLoaderAccess<&ContractManager::loadFromDB<ReleaseHistory, DB
 const std::set<std::string> releaseNames{
   "createNewERC20Contract", "createNewERC20WrapperContract", "createNewNativeWrapperContract",
   "createNewDEXV2PairContract", "createNewDEXV2FactoryContract", "createNewDEXV2Router02Contract",
-  "createNewERC721Contract", "createNewOrderBookContract", "createNewERC20MintableContract"
+  "createNewERC721Contract", "createNewOrderBookContract", "createNewERC20MintableContract",
+  "createNewPebbleContract"
 };
 
 const std::set<std::string> workloadNames{
@@ -67,13 +68,15 @@ const std::set<std::string> workloadNames{
   "createNewERC721Contract", "createNewOrderBookContract", "createNewERC20MintableContract",
   "createNewSimpleContractContract", "createNewThrowTestAContract", "createNewThrowTestBContract",
   "createNewThrowTestCContract", "createNewERC721TestContract", "createNewTestThrowVarsContract",
-  "createNewRandomnessTestContract", "createNewSnailTracerContract", "createNewSnailTracerOptimizedContract"
+  "createNewRandomnessTestContract", "createNewSnailTracerContract", "createNewSnailTracerOptimizedContract",
+  "createNewPebbleContract"
 };
 
 const std::set<std::string> testnetNames{
   "createNewERC20Contract", "createNewNativeWrapperContract", "createNewDEXV2PairContract",
   "createNewDEXV2FactoryContract", "createNewDEXV2Router02Contract", "createNewERC721Contract",
-  "createNewERC721URIStorageContract", "createNewOwnableContract", "createNewERC20MintableContract"
+  "createNewERC721URIStorageContract", "createNewOwnableContract", "createNewERC20MintableContract",
+  "createNewPebbleContract"
 };
 
 template<class Tuple>
@@ -87,7 +90,6 @@ void checkInventory(const std::set<std::string>& expected) {
   std::set<std::string> abiNames;
   for (const auto& entry : constructors) {
     const auto name = entry.at("name").template get<std::string>();
-    if (name == "createNewPebbleContract") continue;
     CHECK(abiNames.insert(name).second);
   }
   CHECK(abiNames == expected);
@@ -97,7 +99,6 @@ void checkInventory(const std::set<std::string>& expected) {
     const auto* registered = callback.template target<ContractFactory::RegisteredCreationCallback>();
     REQUIRE(registered != nullptr);
     const auto name = registered->signature.substr(0, registered->signature.find('('));
-    if (name == "createNewPebbleContract") continue;
     CAPTURE(registered->signature);
     const auto hash = Utils::sha3(StrConv::stringToBytes(registered->signature));
     const auto selectorBytes = View<Bytes>(hash.data(), 4);
@@ -362,5 +363,64 @@ TEST_CASE("A new release genesis applies release-v1 before height 11",
   SECTION("configured genesis cannot override InitChain") {
     CHECK_THROWS(initializeRegistryChain(chain, options, 1, {}));
   }
+}
+
+TEST_CASE("A release binary restores every deployable workload-v1 native type",
+          "[native-registry-history]") {
+  const auto root = SDKTestSuite::createTestDumpPath("nativeRegistryHistory");
+  const auto options = genesisOptions(root, false);
+  Blockchain historical(options, "native-registry-history");
+  initializeRegistryChain(historical, options, 10, {});
+
+  const auto token = generateContractAddress(historicalCreationCalls.size(), activationSigner);
+  const auto wrapper = generateContractAddress(historicalCreationCalls.size() + 2, activationSigner);
+  const auto factory = generateContractAddress(historicalCreationCalls.size() + 4, activationSigner);
+  std::vector<Bytes> calls = historicalCreationCalls;
+  const std::vector<Bytes> productionCalls{
+    createToken,
+    input("createNewERC20WrapperContract()", {}),
+    input("createNewNativeWrapperContract(string,string,uint8)",
+      ABI::Encoder::encodeData(std::string("Wrapped native"), std::string("WN"), uint8_t(18))),
+    input("createNewDEXV2PairContract()", {}),
+    input("createNewDEXV2FactoryContract(address)", ABI::Encoder::encodeData(activationSigner)),
+    input("createNewDEXV2Router02Contract(address,address)", ABI::Encoder::encodeData(factory, wrapper)),
+    input("createNewERC721Contract(string,string)",
+      ABI::Encoder::encodeData(std::string("Collectible"), std::string("COL"))),
+    input("createNewPebbleContract(uint256)", ABI::Encoder::encodeData(uint256_t(100))),
+    input("createNewOrderBookContract(address,string,uint8,address,string,uint8)",
+      ABI::Encoder::encodeData(token, std::string("TKN"), uint8_t(18),
+                               wrapper, std::string("WN"), uint8_t(18))),
+    input("createNewERC20MintableContract(string,string,uint8)",
+      ABI::Encoder::encodeData(std::string("Mintable"), std::string("MNT"), uint8_t(18)))
+  };
+  calls.insert(calls.end(), productionCalls.begin(), productionCalls.end());
+  const auto statuses = applyCreations(historical, creationBlock(options, 10, 0, calls));
+  std::vector<bool> expectedStatuses(calls.size(), true);
+  expectedStatuses[5] = false; // TestThrowVars has always thrown during creation.
+  REQUIRE(statuses == expectedStatuses);
+
+  std::set<std::string> actualNames;
+  for (const auto& [name, address] : historical.state().getCppContracts()) {
+    (void)address;
+    if (name != "ContractManager" && name != "SystemContract")
+      CHECK(actualNames.insert("createNew" + name + "Contract").second);
+  }
+  auto expectedNames = workloadNames;
+  expectedNames.erase("createNewTestThrowVarsContract");
+  CHECK(actualNames == expectedNames);
+
+  const auto image = root + "/height-10";
+  historical.state().saveSnapshot(image);
+  const auto restoreRoot = SDKTestSuite::createTestDumpPath("nativeRegistryHistoryRestore");
+  Blockchain restored(genesisOptions(restoreRoot, false), "native-registry-history-restore");
+  REQUIRE_NOTHROW(restored.state().loadSnapshot(image, false));
+  CHECK(restored.state().getCppContracts() == historical.state().getCppContracts());
+
+  const auto restoredImage = restoreRoot + "/height-10";
+  restored.state().saveSnapshot(restoredImage);
+  const auto expectedRows = DB(image).getBatch(Bytes{});
+  const auto actualRows = DB(restoredImage).getBatch(Bytes{});
+  CHECK(std::equal(expectedRows.begin(), expectedRows.end(), actualRows.begin(), actualRows.end(),
+    [](const auto& a, const auto& b) { return a.key == b.key && a.value == b.value; }));
 }
 #endif
