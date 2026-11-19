@@ -62,10 +62,11 @@ struct Fixture {
   const Address sender=Secp256k1::toAddress(Secp256k1::toUPub(key));
   const Bytes validator=Secp256k1::toPub(PrivKey(Hash(uint256_t(2)))).asBytes();
   Blockchain chain;
-  uint64_t height=0;
-  explicit Fixture(const std::string& name)
-    :root(SDKTestSuite::createTestDumpPath(name)),options(SDKTestSuite::getOptionsForTest(root)),chain(options,root) {
-    chain.state().initChain(0,1'700'000'000ULL,{{validator,10}});
+  uint64_t height;
+  explicit Fixture(const std::string& name, uint64_t initialHeight = 0)
+    :root(SDKTestSuite::createTestDumpPath(name)),options(SDKTestSuite::getOptionsForTest(root)),
+     chain(options,root),height(initialHeight) {
+    chain.state().initChain(initialHeight,1'700'000'000ULL,{{validator,10}});
     chain.state().setBalance(sender,uint256_t("1000000000000000000000"));
   }
   std::shared_ptr<FinalizedBlock> body(std::optional<Address> to,const Bytes& input) {
@@ -223,6 +224,49 @@ TEST_CASE("Captured legacy optimized scene retains high-bit-positive dimension m
       for(const auto& row:dumped.getPuts()) if(std::string(row.key.begin(),row.key.end()).ends_with("width_"))
         CHECK(row.value==Hex::toBytes(hex));
       CHECK(IntConv::bytesToInt136(Hex::toBytes(hex))>0);
+    }
+  }
+}
+
+TEST_CASE("Optimized tracer requires positive dimensions beginning at height 11",
+          "[regression][int136-persistence]") {
+  using namespace TInt136Persistence;
+  const auto height = GENERATE(uint64_t(10), uint64_t(11));
+  const auto dimensions = GENERATE(
+    std::make_pair(2, 1), std::make_pair(-1, 1),
+    std::make_pair(1, -1), std::make_pair(-1, -1));
+  const auto [width, imageHeight] = dimensions;
+  DYNAMIC_SECTION("height=" << height << " dimensions=" << width << 'x' << imageHeight) {
+    Fixture env("int136DimensionActivation", height - 1);
+    const Address native = env.nextAddress();
+    const auto creation = env.body(ProtocolContractAddresses.at("ContractManager"),
+                                   constructorInput(width, imageHeight));
+    const bool positive = width > 0 && imageHeight > 0;
+    const bool accepted = positive || height == 10;
+    CHECK(Fixture::apply(env.chain, *creation) == accepted);
+    CHECK(env.enrolled(native) == accepted);
+    CHECK(env.chain.state().getNativeNonce(native) == (accepted ? 1 : 0));
+
+    const auto snapshot = env.root + "/snapshot";
+    env.chain.state().saveSnapshot(snapshot);
+    const auto rows = contractRows(snapshot, native);
+    if (!accepted) {
+      CHECK(rows.empty());
+    } else if (positive) {
+      REQUIRE(rows.size() == 11);
+      {
+        DB db(snapshot);
+        CHECK(db.get(std::string("width_"), prefix(native)) == Hex::toBytes("0000000000000000000000000000000002"));
+        CHECK(db.get(std::string("height_"), prefix(native)) == Hex::toBytes("0000000000000000000000000000000001"));
+        SnailTracerOptimized restored(native, db);
+        CHECK(restored.TraceImage(int136_t(0)) == Bytes(6, 0));
+      }
+      Fixture loaded("int136DimensionActivationReload");
+      loaded.chain.state().loadSnapshot(snapshot, false);
+      REQUIRE(loaded.enrolled(native));
+      const auto reloaded = loaded.root + "/snapshot";
+      loaded.chain.state().saveSnapshot(reloaded);
+      CHECK(same(rows, contractRows(reloaded, native)));
     }
   }
 }
