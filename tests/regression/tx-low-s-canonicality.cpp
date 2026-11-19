@@ -196,13 +196,9 @@ uint256_t trailingS(const Bytes& raw) {
 }
 
 // Build a minimal CometBFT `/block` JSON-RPC response containing one real
-// transaction. CometBFT's data.txs is base64 and FinalizedBlock::fromRPC()
-// treats index 0 as a placeholder and the final entry as the 32-byte block
-// randomness, so the transaction sits at index 1. Only the fields consumed by
-// fromRPC() are populated. The envelope bytes are supplied literally by the
-// caller; nothing here is derived from the parser under test.
+// transaction. The base64-encoded data.txs starts with the caller's transaction
+// bytes and ends with the 32-byte block randomness.
 json rpcBlockWithTx(const Bytes& txBytes) {
-  const Bytes placeholder{0x00};
   const Bytes randomness(32, 0x42);
   json ret;
   ret["result"]["block_id"]["hash"] = std::string(64, 'a');
@@ -211,8 +207,6 @@ json rpcBlockWithTx(const Bytes& txBytes) {
   ret["result"]["block"]["header"]["proposer_address"] = std::string(40, 'b');
   ret["result"]["block"]["header"]["last_block_id"]["hash"] = std::string();
   ret["result"]["block"]["data"]["txs"] = json::array();
-  ret["result"]["block"]["data"]["txs"].push_back(
-    base64::encode_into<std::string>(placeholder.begin(), placeholder.end()));
   ret["result"]["block"]["data"]["txs"].push_back(
     base64::encode_into<std::string>(txBytes.begin(), txBytes.end()));
   ret["result"]["block"]["data"]["txs"].push_back(
