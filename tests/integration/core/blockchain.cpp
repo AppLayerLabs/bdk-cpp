@@ -22,6 +22,7 @@ See the LICENSE.txt file in the project root for more information.
 #include <cstdint>
 #include <filesystem>
 #include <limits>
+#include <map>
 #include <optional>
 #include <sstream>
 #include <tuple>
@@ -3222,36 +3223,83 @@ TEST_CASE("Checked publication certifies the complete ERC721 operator row set [s
     const std::string snapshotPath = path + "/erc721-operator-certified-set";
     state.saveSnapshot(snapshotPath);
 
-    uint64_t declaredRows = 0;
-    uint64_t storedRows = 0;
     {
       DB published(snapshotPath);
       REQUIRE(published.has(std::string("rows_"), DBPrefix::snapshotMetadata));
       REQUIRE(published.has(std::string("digest_"), DBPrefix::snapshotMetadata));
-      declaredRows = UintConv::bytesToUint64(
+      const uint64_t declaredRows = UintConv::bytesToUint64(
         published.get(std::string("rows_"), DBPrefix::snapshotMetadata)
       );
+      const std::string historyKey = "blockHashHistory_v1_";
+      const std::string contextKey = "blockExecutionContext_v1_";
+      Bytes historyPrefix = DBPrefix::snapshotMetadata;
+      Utils::appendBytes(historyPrefix, StrConv::stringToBytes(historyKey));
+      Bytes contextPrefix = DBPrefix::snapshotMetadata;
+      Utils::appendBytes(contextPrefix, StrConv::stringToBytes(contextKey));
+
+      REQUIRE(published.has(historyKey, DBPrefix::snapshotMetadata));
+      REQUIRE(published.has(contextKey, DBPrefix::snapshotMetadata));
+      const Bytes expectedHistory = Utils::makeBytes(UintConv::uint64ToBytes(21));
+      Bytes expectedContext = expectedHistory;
+      Utils::appendBytes(expectedContext, UintConv::uint64ToBytes(21'000'000));
+      expectedContext.resize(16 + ADDRESS_SIZE + HASH_SIZE, 0);
+      CHECK(published.get(historyKey, DBPrefix::snapshotMetadata) == expectedHistory);
+      CHECK(published.get(contextKey, DBPrefix::snapshotMetadata) == expectedContext);
+      CHECK_FALSE(published.has(std::string("nativeRegistryGenesis_v1_"), DBPrefix::snapshotMetadata));
+
+      std::map<Bytes, Bytes> certifiedRows;
       for (const Bytes& prefix : {
              DBPrefix::validatorSets, DBPrefix::nativeAccounts, DBPrefix::evmContracts,
-             DBPrefix::vmStorage, DBPrefix::contractManager, DBPrefix::contracts}) {
-        storedRows += static_cast<uint64_t>(published.getBatch(prefix).size());
+             DBPrefix::vmStorage, DBPrefix::contractManager, DBPrefix::contracts,
+             historyPrefix, contextPrefix}) {
+        const std::string countKey = "count." + Hex::fromBytes(prefix).get();
+        CAPTURE(countKey);
+        REQUIRE(published.has(countKey, DBPrefix::snapshotMetadata));
+        const auto rows = published.getBatch(prefix);
+        CHECK(UintConv::bytesToUint64(published.get(countKey, DBPrefix::snapshotMetadata)) == rows.size());
+        if (prefix == DBPrefix::contracts) CHECK(rows.size() >= 2);
+        if (prefix == historyPrefix || prefix == contextPrefix) CHECK(rows.size() == 1);
+        for (const DBEntry& entry : rows) {
+          Bytes fullKey = prefix;
+          Utils::appendBytes(fullKey, entry.key);
+          REQUIRE(certifiedRows.emplace(std::move(fullKey), entry.value).second);
+        }
       }
-      REQUIRE(published.has(std::string("count.0006"), DBPrefix::snapshotMetadata));
-      const uint64_t declaredContracts = UintConv::bytesToUint64(
-        published.get(std::string("count.0006"), DBPrefix::snapshotMetadata)
-      );
-      CHECK(declaredContracts == static_cast<uint64_t>(published.getBatch(DBPrefix::contracts).size()));
-      CHECK(declaredContracts >= 2);
+      CHECK(declaredRows == certifiedRows.size());
+
+      // The v2 digest folds each sorted full key and value with a boundary
+      // marker, then stores the two accumulators in little-endian order.
+      uint64_t first = 1469598103934665603ULL;
+      uint64_t second = 1099511628211ULL;
+      const auto digestField = [&](const Bytes& bytes) {
+        for (uint8_t byte : bytes) {
+          first = 1099511628211ULL * (first ^ byte);
+          second = 1099511628211ULL * (second + byte + 0x9eU);
+          second ^= second >> 29;
+        }
+        first ^= 0xffU;
+        second += 0x9e3779b97f4a7c15ULL;
+      };
+      for (const auto& [key, value] : certifiedRows) {
+        digestField(key);
+        digestField(value);
+      }
+      Bytes expectedDigest;
+      for (uint64_t accumulator : {first, second}) {
+        for (unsigned shift = 0; shift < 64; shift += 8) {
+          expectedDigest.push_back(static_cast<uint8_t>(accumulator >> shift));
+        }
+      }
+      CHECK(published.get(std::string("digest_"), DBPrefix::snapshotMetadata) == expectedDigest);
+
       Bytes approvalPrefix = DBPrefix::contracts;
       Utils::appendBytes(approvalPrefix, contractAddress.asBytes());
       Utils::appendBytes(approvalPrefix, StrConv::stringToBytes("operatorAddressApprovals_"));
-      bool approvalPersisted = false;
-      for (const DBEntry& entry : published.getBatch(approvalPrefix)) {
-        if (entry.key == operatorKey && entry.value == operatorValue) approvalPersisted = true;
-      }
-      CHECK(approvalPersisted);
+      const auto approvals = published.getBatch(approvalPrefix);
+      REQUIRE(approvals.size() == 1);
+      CHECK(approvals.front().key == operatorKey);
+      CHECK(approvals.front().value == operatorValue);
     }
-    CHECK(declaredRows == storedRows);
 
     // The seed generation is a genesis generation (it deliberately carries no
     // SystemContract row), so its certified descendant must be reloaded through
