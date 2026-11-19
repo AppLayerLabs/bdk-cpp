@@ -851,7 +851,9 @@ namespace THTTPJsonRPC {
         //REQUIRE(eth_getTransactionByHashResponse["result"]["blockNumber"] == Hex::fromUint(newBestBlock.getNHeight(), true).get());
         REQUIRE(eth_getTransactionByHashResponse["result"]["from"] == tx.getFrom().hex(true));
         REQUIRE(eth_getTransactionByHashResponse["result"]["gas"] == Hex::fromBytes(Utils::uintToBytes(tx.getGasLimit()),true).forRPC());
-        REQUIRE(eth_getTransactionByHashResponse["result"]["gasPrice"] == Hex::fromBytes(Utils::uintToBytes(tx.getMaxFeePerGas()),true).forRPC());
+        REQUIRE(eth_getTransactionByHashResponse["result"]["gasPrice"] == "0x9502f900");
+        REQUIRE(eth_getTransactionByHashResponse["result"]["maxFeePerGas"] == "0xb2d05e00");
+        REQUIRE(eth_getTransactionByHashResponse["result"]["maxPriorityFeePerGas"] == "0x0");
         REQUIRE(eth_getTransactionByHashResponse["result"]["hash"] == tx.hash().hex(true));
         REQUIRE(eth_getTransactionByHashResponse["result"]["input"] == Hex::fromBytes(tx.getData(),true));
         REQUIRE(eth_getTransactionByHashResponse["result"]["nonce"] == Hex::fromBytes(Utils::uintToBytes(tx.getNonce()),true).forRPC());
@@ -908,11 +910,6 @@ namespace THTTPJsonRPC {
         const auto txInfo = sdk.getTx(tx.hash());
         REQUIRE(txInfo.txBlockPtr != nullptr);
         REQUIRE(txInfo.txBlockPtr->rlpSerialize() == tx.rlpSerialize());
-        const auto txJson = requestMethod("eth_getTransactionByHash", json::array({tx.hash().hex(true)}));
-        CHECK(txJson["result"]["hash"] == tx.hash().hex(true));
-        CHECK(txJson["result"]["maxFeePerGas"] == "0xb2d05e00");
-        CHECK(txJson["result"]["gasPrice"] == "0x9502f900");
-
         json eth_getTransactionReceiptResponse = requestMethod("eth_getTransactionReceipt", json::array({tx.hash().hex(true)}));
         REQUIRE(eth_getTransactionReceiptResponse["result"]["transactionHash"] == tx.hash().hex(true));
         REQUIRE(eth_getTransactionReceiptResponse["result"]["transactionIndex"] == Hex::fromUint(txInfo.blockIndex, true).forRPC());
