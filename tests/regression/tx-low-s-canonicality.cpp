@@ -759,7 +759,13 @@ TEST_CASE("Block proposal build and validation reject the high-S twin",
 TEST_CASE("Cached block and getTx replay reject the high-S twin",
           "[tx-low-s-canonicality][tx-low-s-canonicality-cache]") {
   const std::string path = SDKTestSuite::createTestDumpPath("lowSCache");
-  const Options options = SDKTestSuite::getOptionsForTest(path);
+  const Options base = SDKTestSuite::getOptionsForTest(path);
+  constexpr uint64_t signedFixtureChainId = 1;
+  const Options options(
+    base.getRootPath(), base.getWeb3ClientVersion(), base.getVersion(), signedFixtureChainId,
+    base.getChainOwner(), base.getChainOwnerInitialBalance(), base.getHttpPort(),
+    base.getEventBlockCap(), base.getEventLogCap(), base.getStateDumpTrigger(),
+    base.getIndexingMode(), base.getCometBFT());
   TxCacheProbe probe(options, path);
 
   const Bytes low = lowTxBytes();
