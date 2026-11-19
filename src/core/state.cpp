@@ -437,8 +437,32 @@ const char* const kSnapshotSchema = "bdk-snapshot-v2";
 const char* const kSnapshotActivation = "native-snapshot-v2";
 const std::string kBlockHashHistoryKey = "blockHashHistory_v1_";
 const std::string kBlockExecutionContextKey = "blockExecutionContext_v1_";
+const std::string kNativeRegistryGenesisKey = "nativeRegistryGenesis_v1_";
+const std::string kReleaseRegistry = "release-v1";
+
 Bytes blockContextPrefix() {
   return Utils::makeBytes(bytes::join(DBPrefix::snapshotMetadata, StrConv::stringToBytes(kBlockExecutionContextKey)));
+}
+
+const Bytes& nativeRegistryGenesisPrefix() {
+  static const Bytes prefix =
+    Utils::makeBytes(bytes::join(DBPrefix::snapshotMetadata, StrConv::stringToBytes(kNativeRegistryGenesisKey)));
+  return prefix;
+}
+
+bool releaseRegistryAtGenesis(const Options& options) {
+  return std::is_same_v<ActiveNativeRegistry, NativeRegistry::ReleaseV1>
+    && options.usesReleaseNativeRegistryAtGenesis();
+}
+
+bool snapshotMatchesRegistry(const DB& snapshot, bool releaseGenesis) {
+  if (!snapshot.has(kNativeRegistryGenesisKey, DBPrefix::snapshotMetadata)) return !releaseGenesis;
+  return releaseGenesis
+    && snapshot.get(kNativeRegistryGenesisKey, DBPrefix::snapshotMetadata) == StrConv::stringToBytes(kReleaseRegistry);
+}
+
+bool mayOmitSnapshotCount(const Bytes& prefix) {
+  return prefix == blockContextPrefix() || prefix == nativeRegistryGenesisPrefix();
 }
 
 /// Core relational prefixes whose rows the loader can reconstruct independently.
@@ -456,7 +480,8 @@ const std::vector<Bytes>& snapshotCertifiedPrefixes() {
     DBPrefix::contractManager,
     DBPrefix::contracts,
     Utils::makeBytes(bytes::join(DBPrefix::snapshotMetadata, StrConv::stringToBytes(kBlockHashHistoryKey))),
-    blockContextPrefix()
+    blockContextPrefix(),
+    nativeRegistryGenesisPrefix()
   };
   return prefixes;
 }
@@ -519,9 +544,10 @@ std::string snapshotUniqueNonce() {
 /// This re-derives the logical row set from RocksDB and compares it with the
 /// generation's own completeness metadata, i.e. it uses the same certification
 /// rule as the loader instead of trusting the presence of a directory name.
-bool snapshotGenerationComplete(const std::filesystem::path& dir, uint64_t expectedHeight) {
+bool snapshotGenerationComplete(const std::filesystem::path& dir, uint64_t expectedHeight, bool releaseGenesis) {
   try {
     DB in(dir, DB::OpenMode::OpenExisting);
+    if (!snapshotMatchesRegistry(in, releaseGenesis)) return false;
     if (!in.has(std::string("__END__"), DBPrefix::snapshotMetadata)) return false;
     if (!in.has(std::string("schema_"), DBPrefix::snapshotMetadata)) return false;
     if (StrConv::bytesToString(in.get(std::string("schema_"), DBPrefix::snapshotMetadata)) != kSnapshotSchema) {
@@ -551,7 +577,7 @@ bool snapshotGenerationComplete(const std::filesystem::path& dir, uint64_t expec
       }
       const std::string countKey = snapshotPrefixCountKey(prefix);
       if (!in.has(countKey, DBPrefix::snapshotMetadata)) {
-        if (prefix == blockContextPrefix() && prefixRows.empty()) continue;
+        if (prefixRows.empty() && mayOmitSnapshotCount(prefix)) continue;
         return false;
       }
       if (UintConv::bytesToUint64(in.get(countKey, DBPrefix::snapshotMetadata))
@@ -632,6 +658,7 @@ void State::writeSnapshotLocked(const std::string& where) {
     throw DynamicException("Cannot snapshot State after failed block application; reconstruct and recover State");
   }
   blockHashHistory_->validate(height_);
+  const bool releaseGenesis = releaseRegistryAtGenesis(blockchain_.opt());
   // Publish through a unique, nonnumeric staging directory in the same parent as
   // the final numeric snapshot directory. The final name therefore only ever
   // appears via one atomic rename after every batch has been written, synced and
@@ -655,6 +682,10 @@ void State::writeSnapshotLocked(const std::string& where) {
   }
   auto historyBatch = std::make_unique<DBBatch>();
   historyBatch->push_back(StrConv::stringToBytes(kBlockHashHistoryKey), historyData, DBPrefix::snapshotMetadata);
+  if (releaseGenesis) {
+    historyBatch->push_back(StrConv::stringToBytes(kNativeRegistryGenesisKey),
+                            StrConv::stringToBytes(kReleaseRegistry), DBPrefix::snapshotMetadata);
+  }
   dataBatches.push_back(std::move(historyBatch));
   if (executionContext_) {
     const auto& context = *executionContext_;
@@ -818,6 +849,8 @@ void State::writeSnapshotLocked(const std::string& where) {
     DBPrefix::snapshotMetadata
   );
   for (const Bytes& prefix : snapshotCertifiedPrefixes()) {
+    // Preserve the historical row set for snapshots of unmarked genesis.
+    if (!releaseGenesis && prefix == nativeRegistryGenesisPrefix()) continue;
     metaBatch->push_back(
       StrConv::stringToBytes(snapshotPrefixCountKey(prefix)),
       UintConv::uint64ToBytes(prefixCounts[prefix]),
@@ -875,7 +908,7 @@ void State::writeSnapshotLocked(const std::string& where) {
   // preserved as nonnumeric evidence before the new generation is published.
   std::error_code existsEc;
   if (std::filesystem::exists(targetPath, existsEc) && !existsEc) {
-    if (snapshotGenerationComplete(targetPath, height_)) {
+    if (snapshotGenerationComplete(targetPath, height_, releaseGenesis)) {
       std::error_code removeEc;
       std::filesystem::remove_all(stagingPath, removeEc);
       return;
@@ -1014,6 +1047,13 @@ void State::loadSnapshot(
   if (!in.has(std::string("__END__"), DBPrefix::snapshotMetadata)) {
     throw DynamicException("Read corrupt snapshot; missing __END__ field (snapshot is likely truncated).");
   }
+  // InitChain has already verified the agreed marker when loading an embedded
+  // genesis seed. A recovery snapshot must carry that proof itself, since
+  // CometBFT can resume at a nonzero app height without calling InitChain.
+  if ((!genesisSnapshot || in.has(kNativeRegistryGenesisKey, DBPrefix::snapshotMetadata))
+      && !snapshotMatchesRegistry(in, releaseRegistryAtGenesis(blockchain_.opt()))) {
+    throw DynamicException("Read snapshot with a different genesis native registry");
+  }
   const bool hasHeight = in.has(std::string("height_"), DBPrefix::snapshotMetadata);
   const bool hasTimeMicros = in.has(std::string("timeMicros_"), DBPrefix::snapshotMetadata);
   if (hasHeight != hasTimeMicros) {
@@ -1090,7 +1130,7 @@ void State::loadSnapshot(
       }
       const std::string countKey = snapshotPrefixCountKey(prefix);
       if (!in.has(countKey, DBPrefix::snapshotMetadata)) {
-        if (prefix == blockContextPrefix() && rows.empty()) continue;
+        if (rows.empty() && mayOmitSnapshotCount(prefix)) continue;
         throw DynamicException("Refusing to certify snapshot; missing per-relation row count.");
       }
       const uint64_t declared = UintConv::bytesToUint64(in.get(countKey, DBPrefix::snapshotMetadata));
