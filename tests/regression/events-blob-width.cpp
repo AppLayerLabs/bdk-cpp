@@ -13,6 +13,7 @@ See the LICENSE.txt file in the project root for more information.
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
+#include <future>
 #include <stdexcept>
 #include <string>
 #include <system_error>
@@ -81,6 +82,54 @@ Event makeEvent(std::uint64_t blockIndex, Byte seed, std::size_t topicCount, Byt
   return Event(0, makeHash(static_cast<Byte>(seed + 40)), 0,
                makeHash(static_cast<Byte>(seed + 20)), blockIndex,
                makeAddress(seed), std::move(data), std::move(topics), false);
+}
+
+TEST_CASE("Event reads wait for a concurrent writer to release the index",
+          "[regression][event-index-read-contention]") {
+  using namespace std::chrono_literals;
+  TempDir dir;
+  EventsDB events(dir.prefix());
+  const auto event = makeEvent(7, 0x21, 2, Bytes{0x01, 0x02, 0x03});
+  const Hash blockHash = event.getBlockHash();
+  {
+    EventsDB::BlockWriter writer(events, 7);
+    writer.putEvent(event);
+    writer.commit(&blockHash);
+  }
+
+  // Exercise a read during the exclusive phase of SQLite's regular journal
+  // mode. The prior event and trace marker must both be visible afterward.
+  SQLite::Database connection(dir.dbFile(), SQLite::OPEN_READWRITE);
+  connection.exec("BEGIN EXCLUSIVE");
+  std::promise<void> started;
+  auto startedReading = started.get_future();
+  auto pending = std::async(std::launch::async, [&] {
+    started.set_value();
+    return events.getEvents({.blockHash = blockHash, .txIndex = 0}, 10);
+  });
+  startedReading.wait();
+  const auto resultWhileLocked = pending.wait_for(150ms);
+  connection.exec("COMMIT");
+  CHECK(resultWhileLocked == std::future_status::timeout);
+
+  std::vector<Event> rows;
+  try {
+    rows = pending.get();
+  } catch (const SQLite::Exception& error) {
+    FAIL("EventsDB::getEvents returned SQLite error " << error.getErrorCode()
+         << '/' << error.getExtendedErrorCode() << ": " << error.what());
+  }
+  REQUIRE(rows.size() == 1);
+  const auto& row = rows.front();
+  CHECK(row.getAddress() == event.getAddress());
+  CHECK(row.getLogIndex() == 0);
+  CHECK(row.getBlockIndex() == 7);
+  CHECK(row.getBlockHash() == blockHash);
+  CHECK(row.getTxIndex() == 0);
+  CHECK(row.getTxHash() == event.getTxHash());
+  CHECK(row.getData() == event.getData());
+  CHECK(row.getTopics() == event.getTopics());
+  CHECK(events.hasAppliedTraceBlock(7, blockHash.asBytes()));
 }
 
 /// Store one valid row, corrupt it through a direct SQLite connection, and
