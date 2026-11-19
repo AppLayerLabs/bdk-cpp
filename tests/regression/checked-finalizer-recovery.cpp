@@ -1,8 +1,10 @@
 #include "libs/catch2/catch_amalgamated.hpp"
 
 #include "contract/common.h"
+#include "contract/contracthost.h"
 #include "core/blockchain.h"
 #include "core/feeprofile.h"
+#include "evmone/evmone.h"
 #include "utils/finalizedblock.h"
 
 #include "../sdktestsuite.hpp"
@@ -55,6 +57,15 @@ std::vector<uint64_t> apply(Blockchain& chain, const FinalizedBlock& finalized) 
   REQUIRE(std::all_of(succeeded.begin(), succeeded.end(), [](bool success) { return success; }));
   REQUIRE(gas.size() == succeeded.size());
   return gas;
+}
+
+template<class Host>
+void stageTransfer(Host& host, EncodedCallMessage&& message) {
+  if constexpr (requires { host.stage(std::move(message)); }) {
+    host.stage(std::move(message));
+  } else {
+    host.execute(std::move(message));
+  }
 }
 
 } // namespace
@@ -111,4 +122,38 @@ TEST_CASE("Reopening and replaying a committed snapshot preserves event identity
   const auto replayedRows = DB(replayedImage).getBatch(Bytes{});
   CHECK(std::equal(committedRows.begin(), committedRows.end(), replayedRows.begin(), replayedRows.end(),
     [](const auto& a, const auto& b) { return a.key == b.key && a.value == b.value; }));
+}
+
+TEST_CASE("Abandoning a staged host aborts its provisional balance change",
+          "[checked-finalizer-abort]") {
+  const auto root = SDKTestSuite::createTestDumpPath("checkedFinalizerAbort");
+  const auto options = indexedOptions(root);
+  Blockchain chain(options, "checked-finalizer-abort");
+  std::unique_ptr<evmc_vm, decltype(&evmc_destroy)> vm(evmc_create_evmone(), evmc_destroy);
+  REQUIRE(vm != nullptr);
+
+  ExecutionContext::Storage slots;
+  ExecutionContext::Accounts accounts;
+  ExecutionContext::Contracts contracts;
+  ExecutionContext::EVMContracts code;
+  auto context = ExecutionContext::Builder().storage(slots).accounts(accounts)
+    .contracts(contracts).evmContracts(code).blockGasLimit(30'000'000)
+    .blockNumber(1).blockTimestamp(0).txIndex(0).blockCoinbase(Address{})
+    .txOrigin(signer).blockHash(Hash{}).txHash(Hash{}).chainId(uint256_t(options.getChainID()))
+    .txGasPrice(FeeProfile::price).build();
+  context.createAccount(signer).setBalance(9);
+  context.commit();
+
+  struct Abandoned {};
+  const auto abandon = [&] {
+    ContractHost host(vm.get(), chain.storage(), Hash{}, context);
+    Gas gas(200'000);
+    stageTransfer(host, EncodedCallMessage(signer, recipient, gas, uint256_t(7), Bytes{}));
+    CHECK(context.getAccount(signer).getBalance() == 2);
+    CHECK(context.getAccount(recipient).getBalance() == 7);
+    throw Abandoned{};
+  };
+  CHECK_THROWS_AS(abandon(), Abandoned);
+  CHECK(context.getAccount(signer).getBalance() == 9);
+  CHECK_FALSE(context.accountExists(recipient));
 }
