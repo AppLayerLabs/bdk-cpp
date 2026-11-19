@@ -1893,20 +1893,70 @@ TEST_CASE("Native internal creator overflow rejects before construction and neve
       }
     }
   }
-  SECTION("MAX-1 succeeds once; a later native failure aborts that entire root") {
-    ManagerPretransferFrame frame(SDKTestSuite::createTestDumpPath("nativeNonceMaxMinusOne"), false);
+  SECTION("A later root preserves the committed MAX-1 creation") {
+    ManagerPretransferFrame frame(SDKTestSuite::createTestDumpPath("nativeNonceCommitted"), false);
     frame.fixture.accounts.at(frame.creator)->contractType = ContractType::CPP;
     frame.fixture.accounts.at(frame.creator)->nonce = maximum - 1;
-    Gas gas(3'000'000);
     const auto destination = generateContractAddress(maximum - 1, frame.creator);
-    REQUIRE_NOTHROW(encoded(frame, gas));
+    const unsigned before = StorageSeedProbe::constructionCount;
+    Gas createGas(3'000'000);
+    REQUIRE_NOTHROW(encoded(frame, createGas));
     CHECK(frame.fixture.context.getAccount(frame.creator).getNonce() == maximum);
     REQUIRE(frame.fixture.contracts.contains(destination));
-    CHECK_THROWS(packed(frame, gas));
+    REQUIRE(frame.fixture.accounts.contains(destination));
+    const auto* identity = frame.fixture.contracts.at(destination).get();
+    const Bytes committedCreator = frame.fixture.accounts.at(frame.creator)->serialize();
+    const Bytes committedDestination = frame.fixture.accounts.at(destination)->serialize();
+
     frame.host.reset();
-    CHECK(frame.fixture.context.getAccount(frame.creator).getNonce() == maximum - 1);
+    frame.host = std::make_unique<ContractHost>(
+      frame.fixture.vm.get(), frame.chain.storage(), Hash{}, frame.fixture.context);
+    Gas failureGas(3'000'000);
+    REQUIRE_THROWS_WITH(packed(frame, failureGas),
+      Catch::Matchers::ContainsSubstring("creator nonce exhausted"));
+    frame.host.reset();
+
+    CHECK(StorageSeedProbe::constructionCount == before + 1);
+    CHECK(frame.fixture.accounts.at(frame.creator)->serialize() == committedCreator);
+    REQUIRE(frame.fixture.contracts.contains(destination));
+    REQUIRE(frame.fixture.accounts.contains(destination));
+    CHECK(frame.fixture.contracts.at(destination).get() == identity);
+    CHECK(frame.fixture.accounts.at(destination)->serialize() == committedDestination);
+    CHECK(frame.fixture.contracts.size() == 2); // manager and committed child
+    CHECK_FALSE(frame.fixture.accounts.contains(generateContractAddress(maximum, frame.creator)));
+    CHECK_FALSE(frame.fixture.accounts.contains(frame.destination));
+    CHECK(frame.fixture.context.getEvents().empty());
+  }
+  SECTION("A failure in the same root rolls back the staged MAX-1 creation") {
+    ManagerPretransferFrame frame(SDKTestSuite::createTestDumpPath("nativeNonceStaged"), false);
+    frame.fixture.accounts.at(frame.creator)->contractType = ContractType::CPP;
+    frame.fixture.accounts.at(frame.creator)->nonce = maximum - 1;
+    const auto destination = generateContractAddress(maximum - 1, frame.creator);
+    const Bytes originalCreator = frame.fixture.accounts.at(frame.creator)->serialize();
+    const unsigned before = StorageSeedProbe::constructionCount;
+    const Bytes input = frame.creationInput();
+    Gas createGas(3'000'000);
+    EncodedCallMessage create(frame.creator, frame.manager, createGas, uint256_t(0), input);
+    REQUIRE_NOTHROW(frame.host->stage(create));
+    CHECK(frame.fixture.context.getAccount(frame.creator).getNonce() == maximum);
+    REQUIRE(frame.fixture.contracts.contains(destination));
+    REQUIRE(frame.fixture.accounts.contains(destination));
+
+    Gas failureGas(3'000'000);
+    BaseContract caller("NonceCaller", frame.creator, frame.creator, uint64_t(1));
+    PackedCreateMessage<StorageSeedProbe> fail(frame.creator, failureGas, uint256_t(0), caller);
+    REQUIRE_THROWS_WITH(frame.host->stage(fail),
+      Catch::Matchers::ContainsSubstring("creator nonce exhausted"));
+    REQUIRE_NOTHROW(frame.host->finalize(ContractHost::Outcome::Failure));
+    frame.host.reset();
+
+    CHECK(StorageSeedProbe::constructionCount == before + 1);
+    CHECK(frame.fixture.accounts.at(frame.creator)->serialize() == originalCreator);
+    CHECK(frame.fixture.contracts.size() == 1); // manager only
     CHECK_FALSE(frame.fixture.contracts.contains(destination));
     CHECK_FALSE(frame.fixture.accounts.contains(destination));
+    CHECK_FALSE(frame.fixture.accounts.contains(generateContractAddress(maximum, frame.creator)));
+    CHECK_FALSE(frame.fixture.accounts.contains(frame.destination));
     CHECK(frame.fixture.context.getEvents().empty());
   }
 }
