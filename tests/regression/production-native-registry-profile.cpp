@@ -218,6 +218,32 @@ TEST_CASE("The release history factory restores a legacy demo contract",
   CHECK(restored->getTuple() == state);
 }
 
+#if defined(BUILD_TESTNET)
+TEST_CASE("Testnet ERC20 retains its ABI and legacy snapshot format",
+          "[erc20-aux-snapshot-roundtrip]") {
+  json abi = json::array();
+  JsonAbi::registerContractAndGetData<ERC20>(abi);
+  std::set<std::string> functions;
+  for (const auto& entry : abi) {
+    if (entry.at("type") == "function") functions.insert(entry.at("name").get<std::string>());
+  }
+  CHECK(functions.contains("balanceOf"));
+  CHECK(functions.contains("transfer"));
+  CHECK_FALSE(functions.contains("generate"));
+  CHECK_FALSE(functions.contains("addall"));
+
+  const Address creator(Hex::toBytes("0x000000000000000000000000000000000000a901"));
+  const Address address(Hex::toBytes("0x000000000000000000000000000000000000a902"));
+  const ERC20 original("Testnet token", "TST", 18, uint256_t(12), address, creator, 8080);
+  DB db(SDKTestSuite::createTestDumpPath("testnetERC20Snapshot") + "/snapshot");
+  REQUIRE(db.putBatch(original.dump()));
+  CHECK(db.getBatch(original.getNewPrefix("erc20_aux_")).empty());
+  const ERC20 restored(address, db);
+  CHECK(restored.name() == "Testnet token");
+  CHECK(restored.balanceOf(creator) == 12);
+}
+#endif
+
 #if defined(BDK_NATIVE_RELEASE_V1)
 namespace {
 

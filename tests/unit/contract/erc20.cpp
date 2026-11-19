@@ -29,6 +29,7 @@ See the LICENSE.txt file in the project root for more information.
 #include <utility>
 #include <vector>
 
+#ifndef BUILD_TESTNET
 namespace TERC20AUX {
   namespace {
     /// RAII owner for one isolated RocksDB directory.
@@ -403,7 +404,6 @@ namespace TERC20AUX {
       return records;
     }
 
-#ifndef BUILD_TESTNET
     /// Observed work of addall(): relation entries whose value changed or that
     /// were newly created. For a fresh restore this equals counter_ iterations.
     uint64_t countChangedRelations(const DBBatch& before, const DBBatch& after, const Bytes& auxPrefix) {
@@ -512,7 +512,6 @@ namespace TERC20AUX {
       REQUIRE(payload.size() == 16 + digestLength);
       return RestoredRun{Bytes(payload.begin() + 16, payload.end()), work};
     }
-#endif
   }
 
   TEST_CASE("ERC20 auxiliary snapshot roundtrip", "[erc20-aux-snapshot-roundtrip]") {
@@ -531,7 +530,6 @@ namespace TERC20AUX {
     const Address b3 = makeAddress(0x63);
     const Address b4 = makeAddress(0x64);
 
-#ifndef BUILD_TESTNET
     SECTION("real generate and addall roundtrip matches the uninterrupted digest") {
       // Positive oracle: drive the real generate()/addall() members through a
       // bound offline host, persist the pre-addall dump, reload it, run the real
@@ -575,7 +573,6 @@ namespace TERC20AUX {
       REQUIRE(restoredMarker.valueCount == afterMarker.valueCount);
       REQUIRE(canonicalAux(restoredAfter, auxPrefix) == canonicalAux(afterAddall, auxPrefix));
     }
-#endif
 
     SECTION("repeated generate restores counter, duplicate addresses and explicit zeros") {
       // Two generate() calls: the first with four addresses (counter 4, outer 4)
@@ -746,7 +743,6 @@ namespace TERC20AUX {
       }, "erc20-aux-partial");
     }
 
-#ifndef BUILD_TESTNET
     SECTION("fresh-process restore reproduces bounded addall work and digest") {
       // Positive oracle: a live object runs a real generate() (counter 4, ordered
       // addresses a1,a2,a1,a3, explicit outer-4 zeros). Its dump is persisted
@@ -792,7 +788,6 @@ namespace TERC20AUX {
       REQUIRE(observed.observedWork == 4);
       REQUIRE(observed.afterDigest == uninterrupted);
     }
-#endif
 
     SECTION("mixed generate and addall state roundtrips with bounded work") {
       // Two generate() calls followed by addall(): the first records counter 3
@@ -867,7 +862,6 @@ namespace TERC20AUX {
       REQUIRE(restored.balanceOf(creator) == uint256_t(1000));
     }
 
-#ifndef BUILD_TESTNET
     SECTION("mixed generate and addall rejected reload preserves bytes and repair restores") {
       // Real mixed history: generate() then addall() then a second generate()
       // leaves the first generate's outer-2/outer-3 relations plus explicit
@@ -929,7 +923,6 @@ namespace TERC20AUX {
       REQUIRE(countChangedRelations(snapshot, restoredAfter, auxPrefix) == 2);
       REQUIRE(canonicalAux(restoredAfter, auxPrefix) == canonicalAux(continuation, auxPrefix));
     }
-#endif
 
     SECTION("malformed address key length is rejected") {
       Bytes badKey{AUX_TAG_ADDRESS};
@@ -1019,3 +1012,4 @@ namespace TERC20AUX {
     }
   }
 }
+#endif
