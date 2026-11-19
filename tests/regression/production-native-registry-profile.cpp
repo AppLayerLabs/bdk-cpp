@@ -14,6 +14,7 @@
 #include "../sdktestsuite.hpp"
 
 #include <algorithm>
+#include <cstdint>
 #include <memory>
 #include <set>
 #include <string>
@@ -389,6 +390,20 @@ TEST_CASE("A new release genesis applies release-v1 before height 11",
   SECTION("configured genesis cannot override InitChain") {
     CHECK_THROWS(initializeRegistryChain(chain, options, 1, {}));
   }
+}
+
+TEST_CASE("Pebble construction aligns its native base subobjects",
+          "[native-registry-history]") {
+  const auto pebble = std::make_unique<Pebble>(
+    uint256_t(100), Address{}, activationSigner, uint64_t(8080));
+  const auto checkAlignment = []<typename Base>(const Base& base) {
+    const auto address = reinterpret_cast<std::uintptr_t>(std::addressof(base));
+    CHECK(address % alignof(Base) == 0);
+  };
+  checkAlignment(static_cast<const ERC721URIStorage&>(*pebble));
+  checkAlignment(static_cast<const ERC721&>(*pebble));
+  checkAlignment(static_cast<const Ownable&>(*pebble));
+  checkAlignment(static_cast<const DynamicContract&>(*pebble));
 }
 
 TEST_CASE("A release binary restores every deployable workload-v1 native type",
