@@ -837,7 +837,11 @@ namespace THTTPJsonRPC {
         randomAccounts.begin()->first
       );
 
-      json eth_sendRawTransactionResponse = requestMethod("eth_sendRawTransaction", json::array({Hex::fromBytes(txToSend.rlpSerialize(),true).forRPC()}));
+      // Raw transaction input is DATA, so keep the leading 0 nibble in the type byte.
+      const auto rawTx = Hex::fromBytes(txToSend.rlpSerialize(), true).get();
+      const auto eth_sendRawTransactionResponse = requestMethod("eth_sendRawTransaction", json::array({rawTx}));
+      CAPTURE(eth_sendRawTransactionResponse);
+      REQUIRE_FALSE(eth_sendRawTransactionResponse.contains("error"));
       REQUIRE(eth_sendRawTransactionResponse["result"] == txToSend.hash().hex(true));
 
       // TODO: commented parts below are failing due to unpredictability of Comet, adapt somehow or give up
