@@ -10,8 +10,16 @@
 #include "../sdktestsuite.hpp"
 
 #include <algorithm>
+#include <cerrno>
+#include <cstdlib>
+#include <exception>
+#include <filesystem>
 #include <memory>
+#include <spawn.h>
+#include <sys/wait.h>
 #include <vector>
+
+extern char** environ;
 
 namespace {
 
@@ -156,4 +164,62 @@ TEST_CASE("Abandoning a staged host aborts its provisional balance change",
   CHECK_THROWS_AS(abandon(), Abandoned);
   CHECK(context.getAccount(signer).getBalance() == 9);
   CHECK_FALSE(context.accountExists(recipient));
+}
+
+TEST_CASE("A synthetic event write fault escapes through the checked block boundary",
+          "[.checked-finalizer-event-fault-worker]") {
+  std::set_terminate([] { std::_Exit(90); });
+  const auto root = SDKTestSuite::createTestDumpPath("checkedFinalizerFault");
+  const auto options = indexedOptions(root);
+  Blockchain chain(options, "checked-finalizer-fault");
+  chain.state().initChain(0, 1'700'000'000ULL, {{validator, 10}});
+  chain.state().setBalance(signer, uint256_t("1000000000000000000000"));
+  const auto token = generateContractAddress(uint64_t(0), signer);
+  const auto deployment = calldata("createNewERC20Contract(string,string,uint8,uint256)",
+    ABI::Encoder::encodeData(std::string("Storage fixture"), std::string("STR"), uint8_t(18), uint256_t(100)));
+  apply(chain, block(1, {signedCall(options, ProtocolContractAddresses.at("ContractManager"), 0, deployment)}));
+
+  {
+    SQLite::Database faultDb(root + "/newEventsDb/events.db3", SQLite::OPEN_READWRITE);
+    faultDb.exec("CREATE TRIGGER fixture_reject_second_event BEFORE INSERT ON events "
+                 "WHEN NEW.tx_index = 1 BEGIN SELECT RAISE(ABORT, 'fixture event write failed'); END");
+  }
+
+  const auto transfer = calldata("transfer(address,uint256)",
+    ABI::Encoder::encodeData(recipient, uint256_t(7)));
+  const auto transfers = block(2, {
+    signedCall(options, token, 1, transfer),
+    signedCall(options, token, 2, transfer),
+  });
+  std::vector<bool> succeeded;
+  std::vector<uint64_t> gas;
+  std::vector<CometValidatorUpdate> updates;
+  CHECK_THROWS_WITH(chain.state().processBlock(transfers, succeeded, gas, updates),
+    Catch::Matchers::ContainsSubstring("fixture event write failed"));
+  CHECK(succeeded.empty());
+  CHECK(gas.empty());
+  CHECK(chain.state().getHeight() == 1);
+  CHECK_THROWS_WITH(chain.state().processBlock(transfers, succeeded, gas, updates),
+    Catch::Matchers::ContainsSubstring("recover State"));
+  EventsDB::Filters filters;
+  filters.blockHash = transfers.getHash();
+  CHECK(chain.storage().events().getEvents(filters, 10).empty());
+}
+
+TEST_CASE("Event index IO errors fail the block without terminating the process",
+          "[checked-finalizer-event-fault]") {
+  auto executable = std::filesystem::read_symlink("/proc/self/exe").string();
+  std::string selection = "[.checked-finalizer-event-fault-worker]";
+  char* args[]{executable.data(), selection.data(), nullptr};
+  pid_t child = -1;
+  REQUIRE(::posix_spawn(&child, executable.c_str(), nullptr, nullptr, args, environ) == 0);
+
+  int status = 0;
+  pid_t waited;
+  do {
+    waited = ::waitpid(child, &status, 0);
+  } while (waited < 0 && errno == EINTR);
+  REQUIRE(waited == child);
+  REQUIRE(WIFEXITED(status));
+  CHECK(WEXITSTATUS(status) == 0);
 }
