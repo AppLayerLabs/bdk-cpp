@@ -18,7 +18,7 @@ See the LICENSE.txt file in the project root for more information.
 // This oracle hand-builds snapshot databases from independent literal key
 // material and drives the real product paths only: State::loadSnapshot() and
 // State::saveSnapshot(), plus State::getValidatorSet(),
-// State::validatorCometAddressToEthAddress(), ContractGlobals::getCoinbase()
+// State::validatorCometAddressToEthAddress(), State::ethCall() for EVMC coinbase,
 // and, for the uninterrupted-execution comparison, State::initChain() and
 // State::processBlock(). Every expected byte string is derived from the test
 // fixture inputs (public keys and powers), never from the product serializer,
@@ -42,7 +42,7 @@ See the LICENSE.txt file in the project root for more information.
 #include "libs/catch2/catch_amalgamated.hpp"
 
 #include "../sdktestsuite.hpp"
-#include "contract/contract.h"
+#include "contract/encodedmessages.h"
 #include "core/blockchain.h"
 #include "core/comet.h"
 #include "libs/base64.hpp"
@@ -141,6 +141,15 @@ namespace {
       rows[UintConv::bytesToUint64(entry.key)] = entry.value;
     }
     return rows;
+  }
+
+  Bytes rvsiCoinbaseWord(State& state, uint64_t height) {
+    // Simulated initcode returns COINBASE as a full EVM word.
+    const Bytes initcode{0x41, 0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3};
+    const Address sender{};
+    Gas gas(100'000);
+    const EncodedCreateMessage create(sender, gas, uint256_t(0), initcode);
+    return state.ethCall(EncodedMessageVariant{create}, height);
   }
 
   void rvsiRequireSameSet(
@@ -285,7 +294,6 @@ TEST_CASE(
     std::vector<CometValidatorUpdate> proxySet;
     uint64_t proxySetHeight = 0;
     proxy.state().getValidatorSet(proxySet, proxySetHeight);
-    const Address proxyCoinbase = ContractGlobals::getCoinbase();
     REQUIRE(proxy.state().getHeight() == 6);
     REQUIRE(proxy.state().getTimeMicros() == 6'000'000ULL);
     REQUIRE(proxySetHeight == 6);
@@ -305,9 +313,16 @@ TEST_CASE(
     std::vector<CometValidatorUpdate> validatorUpdates;
     REQUIRE_NOTHROW(state.processBlock(block, succeeded, gasUsed, validatorUpdates));
     REQUIRE(succeeded.empty());
-    const Address executedCoinbase = ContractGlobals::getCoinbase();
-    CHECK(executedCoinbase == Secp256k1::toAddress(PubKey(rvsiPubKey(0))));
-    CHECK_FALSE(executedCoinbase == Address());
+    const Address expectedProposer = Secp256k1::toAddress(PubKey(rvsiPubKey(0)));
+    REQUIRE(expectedProposer != Address{});
+    Bytes expectedExecutedCoinbase(12, 0);
+    Utils::appendBytes(expectedExecutedCoinbase, expectedProposer);
+    const Bytes executedCoinbase = rvsiCoinbaseWord(state, 1);
+    CHECK(executedCoinbase == expectedExecutedCoinbase);
+
+    // Query the genesis proxy after the other State has published a proposer.
+    const Bytes proxyCoinbase = rvsiCoinbaseWord(proxy.state(), 6);
+    CHECK(proxyCoinbase == Bytes(32, 0));
 
     const std::string snapshotPath = path + "/future-activation";
     rvsiWriteSnapshot(snapshotPath, 6, 6'000'000ULL, schedule);
@@ -316,14 +331,14 @@ TEST_CASE(
     std::vector<CometValidatorUpdate> restoredSet;
     uint64_t restoredSetHeight = 0;
     state.getValidatorSet(restoredSet, restoredSetHeight);
-    const Address restoredCoinbase = ContractGlobals::getCoinbase();
+    const Bytes restoredCoinbase = rvsiCoinbaseWord(state, 6);
 
     CHECK(state.getHeight() == proxy.state().getHeight());
     CHECK(state.getTimeMicros() == proxy.state().getTimeMicros());
     rvsiRequireSameSet(restoredSet, proxySet);
     CHECK(restoredSetHeight == proxySetHeight);
-    // The restored EVMC coinbase must match uninterrupted execution and must no
-    // longer be the stale proposer coinbase from before the restore.
+    // The legacy genesis import has the same zero coinbase as the proxy.
+    CHECK(restoredCoinbase == Bytes(32, 0));
     CHECK(restoredCoinbase == proxyCoinbase);
     CHECK_FALSE(restoredCoinbase == executedCoinbase);
   }
