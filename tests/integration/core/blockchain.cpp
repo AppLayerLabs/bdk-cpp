@@ -4710,6 +4710,7 @@ TEST_CASE("Type-2 access list admission is deterministic across heights and repl
 // ---------------------------------------------------------------------------
 namespace {
   constexpr uint64_t brbBudget = 30'000'000;
+  constexpr uint64_t brbOsakaTxCap = 16'777'216;
 
   TestAccount brbSenderA() {
     return TestAccount(PrivKey(Hex::toBytes(
@@ -5139,7 +5140,7 @@ namespace {
 
   Bytes brbCreateRaw(
     const TestAccount& sender, const Options& options, const uint64_t nonce,
-    const uint64_t gasLimit, const Bytes& initcode, const uint64_t maxFee = 1
+    const uint64_t gasLimit, const Bytes& initcode, const uint64_t maxFee
   ) {
     return TxBlock(
       std::optional<Address>(), sender.address, initcode, options.getChainID(),
@@ -5152,15 +5153,14 @@ namespace {
 TEST_CASE("CheckTx gas_wanted domain is checked and never zero or negative [block-resource-budget]",
           "[integration][core][block-resource-budget]") {
   const TestAccount a = brbSenderA();
-  const std::string path = SDKTestSuite::createTestDumpPath("brbCheckTxDomain");
-  const Options options = SDKTestSuite::getOptionsForTest(path);
-  Blockchain blockchain(options, path);
-  stmInitChain(blockchain, options, 10, 1'000);
-  // 2^100 is comfortably above maxRepresentableGasLimit * maxFeePerGas.
-  blockchain.state().setBalance(a.address, uint256_t("1267650600228229401496703205376"));
-
-  const auto submit = [&](const uint256_t& gasLimit, bool& accepted, int64_t& gasWanted) {
-    const Bytes raw = brbRawGas256(a, options, 0, gasLimit, uint256_t(1));
+  const auto submit = [&](uint64_t height, const uint256_t& gasLimit, bool& accepted, int64_t& gasWanted) {
+    const std::string path = SDKTestSuite::createTestDumpPath("brbCheckTxDomain");
+    const Options options = SDKTestSuite::getOptionsForTest(path);
+    Blockchain blockchain(options, path);
+    stmInitChain(blockchain, options, height - 1, 1'000);
+    // 2^100 covers the fixed-price reservation even for INT64_MAX gas.
+    blockchain.state().setBalance(a.address, uint256_t("1267650600228229401496703205376"));
+    const Bytes raw = brbRawGas256(a, options, 0, gasLimit, uint256_t(fixedPrice));
     accepted = false;
     gasWanted = -1;
     blockchain.checkTx(raw, false, gasWanted, accepted);
@@ -5169,7 +5169,7 @@ TEST_CASE("CheckTx gas_wanted domain is checked and never zero or negative [bloc
   SECTION("zero gas is rejected") {
     bool accepted = true;
     int64_t gasWanted = -1;
-    submit(uint256_t(0), accepted, gasWanted);
+    submit(10, uint256_t(0), accepted, gasWanted);
     CHECK_FALSE(accepted);
     CHECK_FALSE(gasWanted > 0);
   }
@@ -5177,7 +5177,7 @@ TEST_CASE("CheckTx gas_wanted domain is checked and never zero or negative [bloc
   SECTION("negative (high-bit) gas is rejected") {
     bool accepted = true;
     int64_t gasWanted = -1;
-    submit(uint256_t("57896044618658097711785492504343953926634992332820282019728792003956564819968"),
+    submit(10, uint256_t("57896044618658097711785492504343953926634992332820282019728792003956564819968"),
            accepted, gasWanted);
     CHECK_FALSE(accepted);
     CHECK_FALSE(gasWanted > 0);
@@ -5186,7 +5186,7 @@ TEST_CASE("CheckTx gas_wanted domain is checked and never zero or negative [bloc
   SECTION("maxRepresentableGasLimit + 1 is rejected") {
     bool accepted = true;
     int64_t gasWanted = -1;
-    submit(uint256_t(uint64_t(1) << 63), accepted, gasWanted);
+    submit(10, uint256_t(uint64_t(1) << 63), accepted, gasWanted);
     CHECK_FALSE(accepted);
     CHECK_FALSE(gasWanted > 0);
   }
@@ -5194,10 +5194,21 @@ TEST_CASE("CheckTx gas_wanted domain is checked and never zero or negative [bloc
   SECTION("maxRepresentableGasLimit is accepted with exact signed gas_wanted") {
     bool accepted = false;
     int64_t gasWanted = -1;
-    submit(uint256_t("9223372036854775807"), accepted, gasWanted);
+    submit(10, uint256_t("9223372036854775807"), accepted, gasWanted);
     REQUIRE(accepted);
     CHECK(gasWanted == int64_t(9223372036854775807LL));
     CHECK(gasWanted > 0);
+  }
+
+  SECTION("height 11 accepts exactly the Osaka cap and rejects one more") {
+    bool accepted = false;
+    int64_t gasWanted = -1;
+    submit(11, uint256_t(brbOsakaTxCap), accepted, gasWanted);
+    REQUIRE(accepted);
+    CHECK(gasWanted == static_cast<int64_t>(brbOsakaTxCap));
+    submit(11, uint256_t(brbOsakaTxCap + 1), accepted, gasWanted);
+    CHECK_FALSE(accepted);
+    CHECK_FALSE(gasWanted > 0);
   }
 }
 
@@ -5205,6 +5216,8 @@ TEST_CASE("Failed transaction bodies still count toward the block gas budget [bl
           "[integration][core][block-resource-budget]") {
   const TestAccount a = brbSenderA();
   const Bytes revertingCreate = Hex::toBytes("60006000fd");
+  constexpr uint64_t createGas = 16'000'000;
+  constexpr uint64_t remaining = brbBudget - createGas;
 
   SECTION("PrepareProposal counts a failed CREATE declared gas") {
     const std::string path = SDKTestSuite::createTestDumpPath("brbFailedPrepare");
@@ -5213,8 +5226,8 @@ TEST_CASE("Failed transaction bodies still count toward the block gas budget [bl
     stmInitChain(blockchain, options, 10, 1'000);
     brbFund(blockchain.state());
     std::vector<Bytes> txs{
-      brbCreateRaw(a, options, 0, 20'000'000, revertingCreate),
-      brbRaw(a, options, 1, 10'000'001, 1),
+      brbCreateRaw(a, options, 0, createGas, revertingCreate, fixedPrice),
+      brbRaw(a, options, 1, remaining + 1, fixedPrice),
     };
     CometBlock block;
     brbCometBlock(block, txs, 11);
@@ -5238,8 +5251,8 @@ TEST_CASE("Failed transaction bodies still count toward the block gas budget [bl
     stmInitChain(blockchain, options, 10, 1'000);
     brbFund(blockchain.state());
     std::vector<Bytes> txs{
-      brbCreateRaw(a, options, 0, 20'000'000, revertingCreate),
-      brbRaw(a, options, 1, 10'000'000, 1),
+      brbCreateRaw(a, options, 0, createGas, revertingCreate, fixedPrice),
+      brbRaw(a, options, 1, remaining, fixedPrice),
     };
     CometBlock block;
     brbCometBlock(block, txs, 11);
@@ -5247,7 +5260,7 @@ TEST_CASE("Failed transaction bodies still count toward the block gas budget [bl
     std::vector<size_t> txIds;
     std::vector<Bytes> injectTxs;
     blockchain.buildBlockProposal(100'000'000, block, noChange, txIds, injectTxs);
-    CHECK(txIds.size() == 2);
+    CHECK(txIds == std::vector<size_t>{0, 1});
   }
 
   SECTION("ProcessProposal rejects a failed-body body over budget") {
@@ -5256,16 +5269,20 @@ TEST_CASE("Failed transaction bodies still count toward the block gas budget [bl
     Blockchain blockchain(options, path);
     stmInitChain(blockchain, options, 10, 1'000);
     brbFund(blockchain.state());
-    std::vector<Bytes> txs{
-      brbCreateRaw(a, options, 0, 20'000'000, revertingCreate),
-      brbRaw(a, options, 1, 10'000'001, 1),
-      Bytes(32, 0x42),
+    const auto acceptsBody = [&](uint64_t callGas) {
+      const std::vector<Bytes> txs{
+        brbCreateRaw(a, options, 0, createGas, revertingCreate, fixedPrice),
+        brbRaw(a, options, 1, callGas, fixedPrice),
+        Bytes(32, 0x42),
+      };
+      CometBlock block;
+      brbCometBlock(block, txs, 11);
+      bool accepted = false;
+      blockchain.validateBlockProposal(block, accepted);
+      return accepted;
     };
-    CometBlock block;
-    brbCometBlock(block, txs, 11);
-    bool accept = true;
-    blockchain.validateBlockProposal(block, accept);
-    CHECK_FALSE(accept);
+    CHECK(acceptsBody(remaining));
+    CHECK_FALSE(acceptsBody(remaining + 1));
   }
 
   SECTION("processBlock charges gas for a failed body without aborting the block") {
@@ -5274,10 +5291,12 @@ TEST_CASE("Failed transaction bodies still count toward the block gas budget [bl
     Blockchain blockchain(options, path);
     stmInitChain(blockchain, options, 10, 1'000);
     brbFund(blockchain.state());
+    const auto balanceBefore = blockchain.state().getNativeBalance(a.address);
     std::vector<std::shared_ptr<TxBlock>> txs{
       std::make_shared<TxBlock>(
-        brbCreateRaw(a, options, 0, 20'000'000, revertingCreate), options.getChainID()
+        brbCreateRaw(a, options, 0, createGas, revertingCreate, fixedPrice), options.getChainID()
       ),
+      brbParsed(a, options, 1, 21'000, fixedPrice),
     };
     std::vector<bool> succeeded;
     std::vector<uint64_t> gasUsed;
@@ -5286,10 +5305,14 @@ TEST_CASE("Failed transaction bodies still count toward the block gas budget [bl
       blockchain.state().processBlock(brbFinalized(txs, 11), succeeded, gasUsed, validatorUpdates)
     );
     CHECK(blockchain.state().getHeight() == 11);
-    REQUIRE(succeeded.size() == 1);
-    REQUIRE(gasUsed.size() == 1);
-    CHECK(succeeded[0] == false);
+    CHECK(succeeded == std::vector<bool>{false, true});
+    REQUIRE(gasUsed.size() == 2);
     CHECK(gasUsed[0] > 0);
+    CHECK(gasUsed[0] <= createGas);
+    CHECK(gasUsed[1] == 21'000);
+    CHECK(blockchain.state().getNativeNonce(a.address) == 2);
+    CHECK(blockchain.state().getNativeBalance(a.address) ==
+          balanceBefore - uint256_t(gasUsed[0] + gasUsed[1]) * fixedPrice);
   }
 }
 
@@ -5402,14 +5425,17 @@ TEST_CASE("Block byte limit and gas budget are enforced independently [block-res
     Blockchain blockchain(options, path);
     stmInitChain(blockchain, options, 10, 1'000);
     brbFund(blockchain.state());
-    std::vector<Bytes> txs{brbRaw(a, options, 0, 30'000'001, 1)};
+    const std::vector<Bytes> txs{
+      brbRaw(a, options, 0, 15'000'000, fixedPrice),
+      brbRaw(a, options, 1, 15'000'001, fixedPrice),
+    };
     CometBlock block;
     brbCometBlock(block, txs, 11);
     bool noChange = true;
     std::vector<size_t> txIds;
     std::vector<Bytes> injectTxs;
     blockchain.buildBlockProposal(100'000'000, block, noChange, txIds, injectTxs);
-    CHECK(txIds.empty());
+    CHECK(txIds == std::vector<size_t>{0});
   }
 
   SECTION("byte-over but gas-under is excluded") {
@@ -5418,7 +5444,7 @@ TEST_CASE("Block byte limit and gas budget are enforced independently [block-res
     Blockchain blockchain(options, path);
     stmInitChain(blockchain, options, 10, 1'000);
     brbFund(blockchain.state());
-    const Bytes raw = brbRaw(a, options, 0, 30'000'000, 1);
+    const Bytes raw = brbRaw(a, options, 0, 15'000'000, fixedPrice);
     std::vector<Bytes> txs{raw};
     CometBlock block;
     brbCometBlock(block, txs, 11);
@@ -5437,14 +5463,15 @@ TEST_CASE("Block byte limit and gas budget are enforced independently [block-res
     Blockchain blockchain(options, path);
     stmInitChain(blockchain, options, 10, 1'000);
     brbFund(blockchain.state());
-    std::vector<Bytes> txs{brbRaw(a, options, 0, 30'000'000, 1)};
+    const Bytes raw = brbRaw(a, options, 0, 15'000'000, fixedPrice);
+    const std::vector<Bytes> txs{raw};
     CometBlock block;
     brbCometBlock(block, txs, 11);
     bool noChange = true;
     std::vector<size_t> txIds;
     std::vector<Bytes> injectTxs;
-    blockchain.buildBlockProposal(100'000'000, block, noChange, txIds, injectTxs);
-    CHECK(txIds.size() == 1);
+    blockchain.buildBlockProposal(raw.size() + 32, block, noChange, txIds, injectTxs);
+    CHECK(txIds == std::vector<size_t>{0});
   }
 }
 
