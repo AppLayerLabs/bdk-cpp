@@ -182,14 +182,22 @@ TEST_CASE("A synthetic event write fault escapes through the checked block bound
           "[.checked-finalizer-event-fault-worker]") {
   std::set_terminate([] { std::_Exit(90); });
   const auto root = SDKTestSuite::createTestDumpPath("checkedFinalizerFault");
-  const auto options = indexedOptions(root);
+  const auto options = indexedOptions(root, IndexingMode::RPC_TRACE);
   Blockchain chain(options, "checked-finalizer-fault");
   chain.state().initChain(0, 1'700'000'000ULL, {{validator, 10}});
   chain.state().setBalance(signer, uint256_t("1000000000000000000000"));
   const auto token = generateContractAddress(uint64_t(0), signer);
   const auto deployment = calldata("createNewERC20Contract(string,string,uint8,uint256)",
     ABI::Encoder::encodeData(std::string("Storage fixture"), std::string("STR"), uint8_t(18), uint256_t(100)));
-  apply(chain, block(1, {signedCall(options, ProtocolContractAddresses.at("ContractManager"), 0, deployment)}));
+  const auto deployTx = signedCall(options, ProtocolContractAddresses.at("ContractManager"), 0, deployment);
+  apply(chain, block(1, {deployTx}));
+  const auto trace = [&](const Hash& hash) {
+    return chain.debug_traceTransaction({
+      {"params", json::array({hash.hex(true).get(), json{{"tracer", "callTracer"}}})}
+    });
+  };
+  const auto appliedTrace = trace(deployTx->hash());
+  REQUIRE(appliedTrace.is_object());
 
   {
     SQLite::Database faultDb(root + "/newEventsDb/events.db3", SQLite::OPEN_READWRITE);
@@ -216,6 +224,11 @@ TEST_CASE("A synthetic event write fault escapes through the checked block bound
   EventsDB::Filters filters;
   filters.blockHash = transfers.getHash();
   CHECK(chain.storage().events().getEvents(filters, 10).empty());
+  for (const auto& tx : transfers.getTxs()) {
+    REQUIRE(chain.storage().getCallTrace(tx->hash()).has_value());
+    CHECK(trace(tx->hash()).is_null());
+  }
+  CHECK(trace(deployTx->hash()) == appliedTrace);
 }
 
 TEST_CASE("Event index IO errors fail the block without terminating the process",
