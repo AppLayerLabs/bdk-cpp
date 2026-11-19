@@ -59,6 +59,18 @@ namespace {
     return json{{"method", "eth_getLogs"}, {"params", json::array({filter})}};
   }
 
+  // Seed a genesis validator set and execution context for offline snapshots.
+  void initSnapshotFixtureChain(Blockchain& blockchain, const Options& options) {
+    const Bytes validatorKeyBytes = base64::decode_into<Bytes>(cometTestKeys[0].priv_key);
+    const PrivKey validatorKey(validatorKeyBytes);
+    const Bytes validatorPubKey = Secp256k1::toPub(validatorKey).asBytes();
+    Bytes appHash;
+    blockchain.initChain(
+      0, std::to_string(options.getChainID()), {}, 1,
+      {{validatorPubKey, 10}}, appHash
+    );
+  }
+
 }
 
 // Overflow-safe log range: the inclusive block span of eth_getLogs must be
@@ -158,6 +170,7 @@ TEST_CASE("Discarded account simulation preserves snapshot keys",
   const std::string path = SDKTestSuite::createTestDumpPath("accountPresenceSnapshot");
   const Options options = SDKTestSuite::getOptionsForTest(path);
   Blockchain blockchain(options, path);
+  initSnapshotFixtureChain(blockchain, options);
   State& state = blockchain.state();
   const Address sender = bytes::hex("0x4200000000000000000000000000000000000001");
   const Address absent = bytes::hex("0x4200000000000000000000000000000000000002");
@@ -198,29 +211,13 @@ TEST_CASE("Discarded account simulation preserves snapshot keys",
   REQUIRE(state.getNativeBalance(absent) == uint256_t(0));
 }
 
-namespace {
-  // Seed a genesis validator set so a snapshot written by State::saveSnapshot()
-  // in this process is structurally loadable. No CometBFT node, RPC listener or
-  // P2P endpoint is started: initChain() only initializes the machine state.
-  void initSnapshotDiscoveryChain(Blockchain& blockchain, const Options& options) {
-    const Bytes validatorKeyBytes = base64::decode_into<Bytes>(cometTestKeys[0].priv_key);
-    const PrivKey validatorKey(validatorKeyBytes);
-    const Bytes validatorPubKey = Secp256k1::toPub(validatorKey).asBytes();
-    Bytes appHash;
-    blockchain.initChain(
-      0, std::to_string(options.getChainID()), {}, 1,
-      {{validatorPubKey, 10}}, appHash
-    );
-  }
-}
-
 TEST_CASE("Snapshot discovery selects only canonical generations [snapshot-db-status]",
           "[integration][core][snapshot-db-status]") {
   // No Comet/RPC/P2P process is started; discovery is exercised directly.
   const std::string path = SDKTestSuite::createTestDumpPath("snapshotDiscoveryStatus");
   const Options options = SDKTestSuite::getOptionsForTest(path);
   Blockchain blockchain(options, path);
-  initSnapshotDiscoveryChain(blockchain, options);
+  initSnapshotFixtureChain(blockchain, options);
 
   const std::filesystem::path snapshots = std::filesystem::path(path) / "snapshots";
   std::filesystem::create_directories(snapshots);
@@ -292,7 +289,7 @@ TEST_CASE("Snapshot discovery rejects a lone numeric-prefix alias [snapshot-db-s
   const std::string path = SDKTestSuite::createTestDumpPath("snapshotDiscoveryAliasOnly");
   const Options options = SDKTestSuite::getOptionsForTest(path);
   Blockchain blockchain(options, path);
-  initSnapshotDiscoveryChain(blockchain, options);
+  initSnapshotFixtureChain(blockchain, options);
 
   const std::filesystem::path snapshots = std::filesystem::path(path) / "snapshots";
   std::filesystem::create_directories(snapshots);
