@@ -863,7 +863,7 @@ TEST_CASE(
 
 // Included-transaction settlement: State::processBlock (the public entry point
 // that drives State::processTransaction) must still advance the sender nonce and
-// charge exactly gasUsed * maxFeePerGas when the included transaction fails, and
+// burn the fixed price for every unit of gross gas when the included transaction fails, and
 // must persist the matching TxAdditionalData metadata.
 TEST_CASE(
   "included transaction preserves sender nonce and fixed burned fee on a failed call",
@@ -880,12 +880,13 @@ TEST_CASE(
   state.initChain(9, 1'700'000'000ULL, {{validatorPub, 10}});
 
   TestAccount account = TestAccount::newRandomAccount();
-  const uint256_t initialBalance = uint256_t(1'000'000'000);
+  const uint256_t initialBalance = uint256_t(1'000'000'000'000'000ULL);
   state.setBalance(account.address, initialBalance);
 
   const Bytes initCode{0x60, 0x00, 0x60, 0x00, 0xfd}; // REVERT(0, 0)
   const uint256_t gasLimit = uint256_t(100'000);
-  const uint256_t maxFeePerGas = uint256_t(3);
+  const uint256_t expectedFixedPrice = uint256_t(2'500'000'000ULL);
+  const uint256_t maxFeePerGas = uint256_t(3'000'000'000ULL);
   auto tx = std::make_shared<TxBlock>(
     std::nullopt, account.address, initCode, options.getChainID(), uint256_t(0),
     uint256_t(0), uint256_t(1), maxFeePerGas, gasLimit, account.privKey);
@@ -908,7 +909,7 @@ TEST_CASE(
   CHECK(gasUsed[0] <= 100'000);
   CHECK(state.getNativeNonce(account.address) == uint64_t(1));
   CHECK(state.getNativeBalance(account.address)
-        == initialBalance - uint256_t(gasUsed[0]) * maxFeePerGas);
+        == initialBalance - uint256_t(gasUsed[0]) * expectedFixedPrice);
 
   const auto metadata = chain.storage().getTxAdditionalData(txHash);
   REQUIRE(metadata.has_value());
