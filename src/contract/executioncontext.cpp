@@ -51,7 +51,7 @@ ExecutionContext::AccountPointer ExecutionContext::createAccount(View<Address> a
     try {
       // Field undo records are pushed afterwards, so rollback restores fields
       // before removing a newly created account.
-      auto undo = transactional::BasicTransactional(accounts_, [address, insertedAccount](auto& accounts) noexcept {
+      auto undo = transactional::BasicTransactional(accounts_, [address = Address(address), insertedAccount](auto& accounts) noexcept {
         const auto current = accounts.find(address);
         if (current != accounts.end() && &*current->second == insertedAccount) {
           accounts.erase(current);
@@ -111,7 +111,7 @@ std::shared_ptr<Bytes> ExecutionContext::checkEVMContract(const Hash& codeHash, 
     Bytes* const insertedCode = itInsert.first->second.get();
     // As it is the first contract with this code hash, we need
     // to add a transaction to delete it from the map in case of revert
-    transactions_.push(transactional::AnyTransactional(transactional::BasicTransactional(evmContracts_, [codeHash, insertedCode] (auto& evmContracts) noexcept {
+    transactions_.push(transactional::AnyTransactional(transactional::BasicTransactional(evmContracts_, [codeHash = Hash(codeHash), insertedCode] (auto& evmContracts) noexcept {
       const auto current = evmContracts.find(codeHash);
       if (current != evmContracts.end() && current->second.get() == insertedCode) {
         evmContracts.erase(current);
@@ -170,7 +170,7 @@ void ExecutionContext::registerDestruction(View<Address> accountAddress) {
   // registration of the same address carries a different token, so rolling
   // back this earlier registration leaves that later registration in place.
   auto undo = transactional::BasicTransactional(destructedAccounts_,
-    [address, existed, previous, token](DestructedAccounts& destructed) noexcept {
+    [address = Address(address), existed, previous, token](DestructedAccounts& destructed) noexcept {
       const auto current = destructed.find(address);
       if (current == destructed.end() || current->second != token) return;
       if (existed) {
@@ -333,7 +333,7 @@ void ExecutionContext::notifyNewContract(View<Address> address, BaseContract* co
   }
 
   const Address contractAddress(address);
-  auto undo = transactional::BasicTransactional(contracts_, [contractAddress, contract] (auto& contracts) noexcept {
+  auto undo = transactional::BasicTransactional(contracts_, [contractAddress = Address(contractAddress), contract] (auto& contracts) noexcept {
     const auto it = contracts.find(contractAddress);
     // Erase only the object this record was installed for. A later occupant of
     // the same address must survive the rollback of the earlier publication.
@@ -431,7 +431,7 @@ void ExecutionContext::writePersistentStorage(const StorageKey& key, const Hash&
   // if journal allocation fails; restoring the same previous value/count is
   // harmless. Existing words are restored by assignment, new rows by erase.
   auto undo = transactional::BasicTransactional(storage_,
-    [this, key, existed, previous, transition, previousCount](Storage& storage) noexcept {
+    [this, key = StorageKey(key), existed, previous = Hash(previous), transition, previousCount](Storage& storage) noexcept {
       if (existed) {
         const auto it = storage.find(key);
         if (it != storage.end()) it->second = previous;
@@ -529,7 +529,7 @@ void ExecutionContext::storeTransient(View<Address> addr, View<Hash> slot, View<
   // the map assignment throws, the map is still at its previous value and no
   // partial successful write can be observed or reported by the EVMC layer.
   auto undo = transactional::BasicTransactional(transientStorage_,
-    [key, existed, previous](TransientStorage& transient) noexcept {
+    [key = StorageKey(key), existed, previous = Hash(previous)](TransientStorage& transient) noexcept {
       if (existed) {
         const auto current = transient.find(key);
         if (current != transient.end()) current->second = previous;
