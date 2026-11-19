@@ -229,11 +229,15 @@ int scenario(const std::string& path,int number) {
           !response.has_exception() || response.exception().error()!="Unknown request type") return 27;
     }
     const bool closed=eof(peer);
-    const bool retired=waitUntil([&] { return weak.expired() && f.count()==0; },250ms);
+    // A weak pointer can expire before the destructor records completion.
+    const bool terminalComplete=waitUntil([&] {
+      return weak.expired() && f.count()==0 && f.destroyed()==1;
+    },250ms);
+    const bool retired=weak.expired() && f.count()==0;
     std::cerr<<"terminal="<<number<<" peer_eof="<<closed<<" retired="<<retired<<" destroyed="<<f.destroyed()<<'\n';
     // Transport/protocol failures stay isolated to their peer; the frame ceilings remain.
     const bool expectedRunning=true;
-    return closed && retired && f.destroyed()==1 && f.server->running()==expectedRunning?0:28;
+    return closed && terminalComplete && f.server->running()==expectedRunning?0:28;
   }
   if(number==9) { // failure writing a real response to a nonreading peer
     f.handler.mode=3;
