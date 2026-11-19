@@ -1,7 +1,18 @@
 #include "libs/catch2/catch_amalgamated.hpp"
 
 #include "contract/common.h"
+#include "utils/db.h"
+#include "utils/eventsdb.h"
+#include "utils/options.h"
+#include "utils/randomgen.h"
+#include "utils/safehash.h"
+#include "contract/calltracer.h"
+#include "contract/event.h"
+#define private public
+#include "core/storage.h"
+#undef private
 #include "contract/contracthost.h"
+#include "contract/variables/safemultiset.h"
 #include "core/blockchain.h"
 #include "core/feeprofile.h"
 #include "evmone/evmone.h"
@@ -17,6 +28,7 @@
 #include <memory>
 #include <spawn.h>
 #include <sys/wait.h>
+#include <utility>
 #include <vector>
 
 extern char** environ;
@@ -29,12 +41,12 @@ const Address recipient(Hex::toBytes("0xac00000000000000000000000000000000000001
 const Bytes validator = Secp256k1::toPub(PrivKey(Hash(uint256_t(2)))).asBytes();
 const Address proposer(Comet::getCometAddressFromPubKey(validator));
 
-Options indexedOptions(const std::string& root) {
+Options indexedOptions(const std::string& root, IndexingMode mode = IndexingMode::RPC) {
   const auto base = SDKTestSuite::getOptionsForTest(root);
   return Options(root, base.getWeb3ClientVersion(), base.getVersion(), base.getChainID(),
     base.getChainOwner(), base.getChainOwnerInitialBalance(), base.getHttpPort(),
     base.getEventBlockCap(), base.getEventLogCap(), base.getStateDumpTrigger(),
-    IndexingMode::RPC, base.getCometBFT());
+    mode, base.getCometBFT());
 }
 
 Bytes calldata(const std::string& signature, const Bytes& arguments) {
@@ -222,4 +234,218 @@ TEST_CASE("Event index IO errors fail the block without terminating the process"
   REQUIRE(waited == child);
   REQUIRE(WIFEXITED(status));
   CHECK(WEXITSTATUS(status) == 0);
+}
+
+namespace {
+
+template <typename Undo>
+concept AdmissibleUndo = requires(int& value, Undo undo) {
+  transactional::BasicTransactional(value, undo);
+};
+
+static_assert(AdmissibleUndo<decltype([](int&) noexcept {})>);
+static_assert(!AdmissibleUndo<decltype([](int&) {})>);
+static_assert(std::is_nothrow_destructible_v<ContractHost>);
+
+struct CopyProbe {
+  inline static bool failNextCopy = false;
+  int value;
+  explicit CopyProbe(int value) : value(value) {}
+  CopyProbe(const CopyProbe& other) : value(other.value) {
+    if (std::exchange(failNextCopy, false)) throw std::bad_alloc();
+  }
+  bool operator<(const CopyProbe& other) const noexcept { return value < other.value; }
+};
+
+struct RollbackProbe : SafeBase {
+  bool& attempted;
+  bool shouldThrow;
+
+  RollbackProbe(bool& attempted, bool shouldThrow) : attempted(attempted), shouldThrow(shouldThrow) {}
+
+  void applyCommit() noexcept override {}
+
+  void revert() override {
+    attempted = true;
+    if (shouldThrow) throw std::bad_alloc();
+  }
+};
+
+struct LocalExecution {
+  Blockchain chain;
+  ExecutionContext::Storage slots;
+  ExecutionContext::Accounts accounts;
+  ExecutionContext::Contracts contracts;
+  ExecutionContext::EVMContracts code;
+  ExecutionContext context;
+
+  explicit LocalExecution(const Options& options)
+    : chain(options, "checked-finalizer-native"),
+      context(ExecutionContext::Builder().storage(slots).accounts(accounts)
+        .contracts(contracts).evmContracts(code).blockGasLimit(30'000'000)
+        .blockNumber(1).blockTimestamp(0).txIndex(0).blockCoinbase(Address{})
+        .txOrigin(signer).blockHash(Hash{}).txHash(Hash{}).chainId(uint256_t(options.getChainID()))
+        .txGasPrice(FeeProfile::price).build()) {
+    context.createAccount(signer).setBalance(9);
+    context.commit();
+  }
+};
+
+} // namespace
+
+TEST_CASE("Every native preparation precedes journal publication",
+          "[checked-finalizer-native-prepare]") {
+  const auto root = SDKTestSuite::createTestDumpPath("checkedFinalizerNativePrepare");
+  LocalExecution fixture(indexedOptions(root));
+  SafeUint_t<256> first(uint256_t(3));
+  SafeMultiSet<CopyProbe> second{CopyProbe(11)};
+
+  {
+    ContractHost host(nullptr, fixture.chain.storage(), Hash{}, fixture.context);
+    Gas gas(200'000);
+    host.stage(EncodedCallMessage(signer, recipient, gas, uint256_t(7), Bytes{}));
+    first = uint256_t(19);
+    second.emplace(27);
+    host.registerVariableUse(first);
+    host.registerVariableUse(second);
+    CopyProbe::failNextCopy = true;
+    CHECK_THROWS_AS(host.finalize(ContractHost::Outcome::Success), std::bad_alloc);
+    CHECK(first.get() == 19);
+    CHECK(second.size() == 2);
+    CHECK(fixture.context.getAccount(recipient).getBalance() == 7);
+  }
+
+  CHECK(first.get() == 3);
+  REQUIRE(second.size() == 1);
+  CHECK(second.cbegin()->value == 11);
+  CHECK(fixture.context.getAccount(signer).getBalance() == 9);
+  CHECK_FALSE(fixture.context.accountExists(recipient));
+}
+
+TEST_CASE("A native restoration fault drains the remaining undo records and requires recovery",
+          "[checked-finalizer-native-rollback]") {
+  const auto root = SDKTestSuite::createTestDumpPath("checkedFinalizerNativeRollback");
+  LocalExecution fixture(indexedOptions(root));
+  bool firstReverted = false;
+  bool failedRevertAttempted = false;
+  bool recoveryRequired = false;
+  RollbackProbe first(firstReverted, false);
+  RollbackProbe second(failedRevertAttempted, true);
+
+  {
+    ContractHost host(nullptr, fixture.chain.storage(), Hash{}, fixture.context,
+                      ContractHost::ExecutionMode::IncludedTransaction, &recoveryRequired);
+    Gas gas(200'000);
+    host.stage(EncodedCallMessage(signer, recipient, gas, uint256_t(7), Bytes{}));
+    host.registerVariableUse(first);
+    host.registerVariableUse(second);
+    CHECK_THROWS_WITH(host.finalize(ContractHost::Outcome::Failure),
+      Catch::Matchers::ContainsSubstring("Native variable rollback failed"));
+  }
+
+  CHECK(firstReverted);
+  CHECK(failedRevertAttempted);
+  CHECK(recoveryRequired);
+  CHECK(fixture.context.getAccount(signer).getBalance() == 9);
+  CHECK_FALSE(fixture.context.accountExists(recipient));
+}
+
+TEST_CASE("A required trace or metadata write error leaves the block unpublished",
+          "[checked-finalizer-db-fault]") {
+  const auto mode = GENERATE(IndexingMode::RPC, IndexingMode::RPC_TRACE);
+  const auto root = SDKTestSuite::createTestDumpPath("checkedFinalizerDbFault");
+  const auto options = indexedOptions(root, mode);
+  Blockchain chain(options, "checked-finalizer-db-fault");
+  chain.state().initChain(0, 1'700'000'000ULL, {{validator, 10}});
+  chain.state().setBalance(signer, uint256_t("1000000000000000000000"));
+
+  const auto tx = signedCall(options, recipient, 0, Bytes{});
+  const auto finalized = block(1, {tx});
+  std::vector<bool> succeeded;
+  std::vector<uint64_t> gas;
+  std::vector<CometValidatorUpdate> updates;
+  {
+    DB::StatusInjection fault(chain.storage().blocksDb_, "put",
+      rocksdb::Status::IOError("fixture auxiliary write failed"));
+    CHECK_THROWS_WITH(chain.state().processBlock(finalized, succeeded, gas, updates),
+      Catch::Matchers::ContainsSubstring("fixture auxiliary write failed"));
+  }
+  CHECK(succeeded.empty());
+  CHECK(gas.empty());
+  CHECK(updates.empty());
+  CHECK(chain.state().getHeight() == 0);
+  CHECK_THROWS_WITH(chain.state().getNativeNonce(signer),
+    Catch::Matchers::ContainsSubstring("requires recovery"));
+  CHECK_THROWS_WITH(chain.state().getNativeBalance(recipient),
+    Catch::Matchers::ContainsSubstring("requires recovery"));
+  CHECK_FALSE(chain.storage().getTxAdditionalData(tx->hash()).has_value());
+  CHECK_FALSE(chain.storage().getCallTrace(tx->hash()).has_value());
+}
+
+TEST_CASE("A block event replacement is visible only after commit",
+          "[checked-finalizer-event-visibility]") {
+  const auto root = SDKTestSuite::createTestDumpPath("checkedFinalizerEventVisibility");
+  EventsDB events(root + "/events/");
+  const Hash blockHash(uint256_t(1));
+  const Hash txHash(uint256_t(2));
+  const Hash topic(uint256_t(3));
+  const Event before(0, txHash, 0, blockHash, 1, recipient, Bytes{1}, {topic}, false);
+  const Event after(0, txHash, 0, blockHash, 1, recipient, Bytes{2}, {topic}, false);
+  EventsDB::Filters filters;
+  filters.blockHash = blockHash;
+  events.putEvent(before);
+
+  const auto checkVisible = [&](const Bytes& expected) {
+    const auto rows = events.getEvents(filters, 10);
+    REQUIRE(rows.size() == 1);
+    CHECK(rows[0].getLogIndex() == 0);
+    CHECK(rows[0].getData() == expected);
+  };
+  {
+    EventsDB::BlockWriter abandoned(events, 1);
+    abandoned.putEvent(after);
+    checkVisible(Bytes{1});
+  }
+  checkVisible(Bytes{1});
+
+  EventsDB::BlockWriter committed(events, 1);
+  committed.putEvent(after);
+  committed.commit();
+  checkVisible(Bytes{2});
+}
+
+TEST_CASE("Replay overwrites trace and receipt metadata with the same bytes",
+          "[checked-finalizer-aux-replay]") {
+  const auto root = SDKTestSuite::createTestDumpPath("checkedFinalizerAuxReplay");
+  const auto options = indexedOptions(root, IndexingMode::RPC_TRACE);
+  const auto prior = root + "/before-call";
+  const auto tx = signedCall(options, recipient, 0, Bytes{});
+  const auto finalized = block(2, {tx});
+  std::vector<uint64_t> originalGas;
+  Bytes trace;
+  Bytes metadata;
+  {
+    Blockchain original(options, "checked-finalizer-aux-original");
+    original.state().initChain(0, 1'700'000'000ULL, {{validator, 10}});
+    original.state().setBalance(signer, uint256_t("1000000000000000000000"));
+    apply(original, block(1, {}));
+    original.state().saveSnapshot(prior);
+    originalGas = apply(original, finalized);
+    DB& db = original.storage().blocksDb_;
+    trace = db.get(tx->hash(), DBPrefix::txToCallTrace);
+    metadata = db.get(tx->hash(), DBPrefix::txToAdditionalData);
+    REQUIRE_FALSE(trace.empty());
+    REQUIRE_FALSE(metadata.empty());
+  }
+
+  Blockchain replayed(options, "checked-finalizer-aux-replay");
+  replayed.state().loadSnapshot(prior, false);
+  CHECK(apply(replayed, finalized) == originalGas);
+  DB& db = replayed.storage().blocksDb_;
+  CHECK(db.get(tx->hash(), DBPrefix::txToCallTrace) == trace);
+  CHECK(db.get(tx->hash(), DBPrefix::txToAdditionalData) == metadata);
+  CHECK(db.getBatch(DBPrefix::txToCallTrace).size() == 1);
+  CHECK(db.getBatch(DBPrefix::txToAdditionalData).size() == 1);
+  CHECK(replayed.state().getNativeNonce(signer) == 1);
+  CHECK(replayed.state().getHeight() == 2);
 }

@@ -109,7 +109,9 @@ void insertEvent(SQLite::Database& db, const Event& event, int64_t index) {
     }
   }
 
-  query.exec();
+  if (query.exec() != 1) {
+    throw std::runtime_error("Event insert did not write a row");
+  }
 }
 
 } // namespace
