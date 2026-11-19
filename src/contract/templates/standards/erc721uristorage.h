@@ -14,8 +14,7 @@
 class ERC721URIStorage : virtual public ERC721 {
   protected:
     /// Solidity: mapping(uint256 tokenId => string) private _tokenURIs;
-    // Preserve ERC721's alignment when both bases are laid out separately.
-    alignas(ERC721) SafeUnorderedMap<uint256_t, std::string> _tokenURIs;
+    SafeUnorderedMap<uint256_t, std::string> _tokenURIs;
 
     /**
      * Set the token URI for a given token.

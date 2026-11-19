@@ -14,7 +14,7 @@ See the LICENSE.txt file in the project root for more information.
 /// Template for an ownable contract. Based on OpenZeppelin v5.0.2 Ownable contract
 class Ownable : virtual public DynamicContract {
   private:
-    alignas(DynamicContract) SafeAddress owner_; ///< Owner of the contract.
+    SafeAddress owner_; ///< Owner of the contract.
 
     /**
      * Check that the contract caller is the owner.

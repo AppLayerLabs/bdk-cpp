@@ -24,9 +24,7 @@ See the LICENSE.txt file in the project root for more information.
 class ERC721 : virtual public DynamicContract {
 protected:
   /// Solidity: string internal name_;
-  // Keep the base subobject aligned when DynamicContract is shared by
-  // several branches of a derived native contract.
-  alignas(DynamicContract) SafeString name_;
+  SafeString name_;
 
   /// Solidity: string internal symbol_;
   SafeString symbol_;
