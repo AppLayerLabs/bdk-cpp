@@ -1642,6 +1642,7 @@ uint64_t nextAdmissionHeight(uint64_t committedHeight) {
 bool State::validateTransaction(const TxBlock& tx, bool affectsMempool, MempoolModel *mm,
                                 std::optional<uint64_t> blockHeight) {
   std::unique_lock lock(this->stateMutex_);
+  if (blockApplicationFailed_) return false;
   return validateTransactionInternal(tx, affectsMempool, mm,
                                      blockHeight.value_or(nextAdmissionHeight(height_)));
 }
@@ -2010,6 +2011,7 @@ bool State::validateProposalTransaction(
   // ejects from the real mempoolModel_, so PrepareProposal/RPC preflight and local
   // replacement/ejection policy cannot poison a later consensus decision.
   std::shared_lock<std::shared_mutex> lock(this->stateMutex_);
+  if (blockApplicationFailed_) return false;
   if (!TxGas::allowsType2GasLimit(tx.getGasLimit(), blockHeight.value_or(nextAdmissionHeight(height_)))) {
     return false;
   }
