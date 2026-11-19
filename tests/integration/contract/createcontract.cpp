@@ -1107,12 +1107,13 @@ TEST_CASE("Restored sparse storage rejects a signed creation without prewarming"
   const Hash value(uint256_t(1));
   Address probeAddress;
   uint64_t lastGasUsed = 0;
+  constexpr uint64_t fixedPrice = 2'500'000'000ULL;
 
   const auto apply = [&](State& state, const PrivKey& key, const Address& from,
                          std::optional<Address> to, const Bytes& input,
                          uint64_t nonce, uint64_t height, uint256_t txValue = 0) {
     TxBlock tx(to, from, input, options.getChainID(), uint256_t(nonce),
-      txValue, uint256_t(0), uint256_t(2'500'000'000ULL), uint256_t(1'000'000), key, {});
+      txValue, uint256_t(0), uint256_t(fixedPrice), uint256_t(1'000'000), key, {});
     std::vector<std::shared_ptr<TxBlock>> transactions;
     transactions.push_back(std::make_shared<TxBlock>(tx.rlpSerialize(), options.getChainID()));
     FinalizedBlock block(Address(Comet::getCometAddressFromPubKey(validatorPub)),
@@ -1229,7 +1230,7 @@ TEST_CASE("Restored sparse storage rejects a signed creation without prewarming"
   CHECK(restored.state().debugStorageOccupancyMatchesMap());
   CHECK(restored.state().getNativeNonce(creator) == 1);
   CHECK(lastGasUsed > 0);
-  CHECK(restored.state().getNativeBalance(creator) + uint256_t(lastGasUsed) == creatorBalanceBefore);
+  CHECK(restored.state().getNativeBalance(creator) + uint256_t(lastGasUsed) * fixedPrice == creatorBalanceBefore);
   CHECK(restored.state().getNativeBalance(destination) == 0);
   CHECK(restored.state().debugStorageOccupancyCount(destination) == 1);
 
@@ -1308,7 +1309,7 @@ TEST_CASE("Restored sparse storage rejects a signed creation without prewarming"
     nativeCreateInput, 0, 12, 17));
   CHECK(nativeReload.state().getNativeNonce(creator) == nativeCreatorNonceBefore + 1);
   CHECK(lastGasUsed > 0);
-  CHECK(nativeReload.state().getNativeBalance(creator) + uint256_t(lastGasUsed) ==
+  CHECK(nativeReload.state().getNativeBalance(creator) + uint256_t(lastGasUsed) * fixedPrice ==
     nativeCreatorBalanceBefore);
   CHECK(nativeReload.state().getNativeBalance(manager) == managerBalanceBefore);
   CHECK(nativeReload.state().getNativeBalance(destination) == destinationBalanceBefore);

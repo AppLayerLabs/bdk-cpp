@@ -1089,14 +1089,16 @@ TEST_CASE("FinalizeBlock charges the exact type-2 intrinsic composition once",
     bool expectedSucceeded;
   };
 
+  // The no-code call fix makes all three code-less CALLs succeed. The
+  // intrinsic floor is checked for admission while gross execution stays 21,000.
   const std::vector<ChargeCase> cases{
     {"empty call", std::optional<Address>(recipient()), Bytes{}, {},
      uint256_t(21000), uint256_t(21000), 21000, true},
     {"one nonzero byte call", std::optional<Address>(recipient()), Bytes{0x01}, {},
-     uint256_t(21016), uint256_t(21016), 21000, false},
+     uint256_t(21016), uint256_t(21016), 21000, true},
     {"access-list call", std::optional<Address>(recipient()),
      Bytes{0x01, 0x02, 0x03, 0x04}, {accessEntry},
-     uint256_t(25364), uint256_t(25364), 21000, false},
+     uint256_t(25364), uint256_t(25364), 21000, true},
     {"empty initcode create", std::nullopt, Bytes{}, {},
      uint256_t(121000), uint256_t(21000), 121000, true},
   };
@@ -1132,6 +1134,7 @@ TEST_CASE("FinalizeBlock charges the exact type-2 intrinsic composition once",
     const auto metadata = blockchain.storage().getTxAdditionalData(txHash);
     REQUIRE(metadata.has_value());
     REQUIRE(metadata->gasUsed == item.expectedGasUsed);
+    REQUIRE(metadata->succeeded == item.expectedSucceeded);
     runningBalance = state.getNativeBalance(sender.address);
   }
 

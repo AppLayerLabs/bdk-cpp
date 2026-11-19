@@ -656,7 +656,15 @@ namespace THTTPJsonRPC {
       std::vector<TxBlock> txsCopy = txs;
 
       sdk.advanceChain(std::move(txsCopy));
-      FinalizedBlock newBestBlock = (*sdk.latest());
+      REQUIRE_FALSE(txs.empty());
+      const auto included = sdk.getTx(txs.front().hash());
+      REQUIRE(included.txBlockPtr != nullptr);
+      const auto includedBlock = sdk.getBlock(included.blockHeight);
+      REQUIRE(includedBlock != nullptr);
+      const auto& newBestBlock = *includedBlock;
+      REQUIRE_FALSE(newBestBlock.getTxs().empty());
+      const auto blockGas = newBestBlock.getTxs().size() * transferGas;
+      const std::string emptyBloom = "0x" + std::string(512, '0');
 
       sdk.getHttp().start();
       std::this_thread::sleep_for(std::chrono::milliseconds(100));
@@ -693,7 +701,7 @@ namespace THTTPJsonRPC {
       REQUIRE(eth_getBlockByHashResponse["result"]["parentHash"] == newBestBlock.getPrevBlockHash().hex(true));
       REQUIRE(eth_getBlockByHashResponse["result"]["nonce"] == "0x0000000000000000");
       REQUIRE(eth_getBlockByHashResponse["result"]["sha3Uncles"] == Hash().hex(true));
-      REQUIRE(eth_getBlockByHashResponse["result"]["logsBloom"] == Hash().hex(true));
+      REQUIRE(eth_getBlockByHashResponse["result"]["logsBloom"] == emptyBloom);
       REQUIRE(eth_getBlockByHashResponse["result"]["transactionsRoot"] == newBestBlock.getTxMerkleRoot().hex(true));
       REQUIRE(eth_getBlockByHashResponse["result"]["stateRoot"] == Hash().hex(true));
       REQUIRE(eth_getBlockByHashResponse["result"]["receiptsRoot"] == Hash().hex(true));
@@ -703,10 +711,12 @@ namespace THTTPJsonRPC {
       REQUIRE(eth_getBlockByHashResponse["result"]["extraData"] == "0x0000000000000000000000000000000000000000000000000000000000000000");
       //REQUIRE(eth_getBlockByHashResponse["result"]["size"] == Hex::fromBytes(Utils::uintToBytes(newBestBlock.serializeBlock().size()),true).forRPC());
       REQUIRE(eth_getBlockByHashResponse["result"]["size"] == Hex::fromBytes(Utils::uintToBytes(size_t(0)), true).forRPC());  // TODO: see Blockchain::getBlockJson()
-      REQUIRE(eth_getBlockByHashResponse["result"]["gasLimit"] == Hex::fromBytes(Utils::uintToBytes(std::numeric_limits<uint64_t>::max()),true).forRPC());
-      REQUIRE(eth_getBlockByHashResponse["result"]["gasUsed"] == Hex::fromBytes(Utils::uintToBytes(uint64_t(1000000000)),true).forRPC());
+      REQUIRE(eth_getBlockByHashResponse["result"]["gasLimit"] == Hex::fromUint(blockGasLimit, true).forRPC());
+      REQUIRE(eth_getBlockByHashResponse["result"]["gasUsed"] == Hex::fromUint(blockGas, true).forRPC());
       REQUIRE(eth_getBlockByHashResponse["result"]["timestamp"] == Hex::fromBytes(Utils::uintToBytes((newBestBlock.getTimestamp()/1000000)),true).forRPC());
       REQUIRE(eth_getBlockByHashResponse["result"]["uncles"] == json::array());
+      REQUIRE(eth_getBlockByHashResponse["result"]["baseFeePerGas"] == "0x9502f900");
+      REQUIRE(eth_getBlockByHashResponse["result"]["transactions"].size() == newBestBlock.getTxs().size());
       for (const json& txJson : eth_getBlockByHashResponse["result"]["transactions"]) {
         const auto txIt = std::find_if(txs.begin(), txs.end(),
           [&txJson](const TxBlock& tx){ return txJson["hash"] == tx.hash().hex(true); }
@@ -722,7 +732,7 @@ namespace THTTPJsonRPC {
         REQUIRE(txJson["gas"] == Hex::fromBytes(Utils::uintToBytes(tx.getGasLimit()),true).forRPC());
         REQUIRE(txJson["value"] == Hex::fromBytes(Utils::uintToBytes(tx.getValue()),true).forRPC());
         REQUIRE(txJson["input"] == Hex::fromBytes(tx.getData(), true));
-        REQUIRE(txJson["gasPrice"] == Hex::fromBytes(Utils::uintToBytes(tx.getMaxFeePerGas()),true).forRPC());
+        REQUIRE(txJson["gasPrice"] == "0x9502f900");
         REQUIRE(txJson["v"] == Hex::fromBytes(Utils::uintToBytes(tx.getV()),true).forRPC());
         REQUIRE(txJson["r"] == Hex::fromBytes(Utils::uintToBytes(tx.getR()),true).forRPC());
         REQUIRE(txJson["s"] == Hex::fromBytes(Utils::uintToBytes(tx.getS()),true).forRPC());
@@ -734,7 +744,7 @@ namespace THTTPJsonRPC {
       REQUIRE(eth_getBlockByNumberResponse["result"]["parentHash"] == newBestBlock.getPrevBlockHash().hex(true));
       REQUIRE(eth_getBlockByNumberResponse["result"]["nonce"] == "0x0000000000000000");
       REQUIRE(eth_getBlockByNumberResponse["result"]["sha3Uncles"] == Hash().hex(true));
-      REQUIRE(eth_getBlockByNumberResponse["result"]["logsBloom"] == Hash().hex(true));
+      REQUIRE(eth_getBlockByNumberResponse["result"]["logsBloom"] == emptyBloom);
       REQUIRE(eth_getBlockByNumberResponse["result"]["transactionsRoot"] == newBestBlock.getTxMerkleRoot().hex(true));
       REQUIRE(eth_getBlockByNumberResponse["result"]["stateRoot"] == Hash().hex(true));
       REQUIRE(eth_getBlockByNumberResponse["result"]["receiptsRoot"] == Hash().hex(true));
@@ -744,10 +754,12 @@ namespace THTTPJsonRPC {
       REQUIRE(eth_getBlockByNumberResponse["result"]["extraData"] == "0x0000000000000000000000000000000000000000000000000000000000000000");
       //REQUIRE(eth_getBlockByNumberResponse["result"]["size"] == Hex::fromBytes(Utils::uintToBytes(newBestBlock.serializeBlock().size()),true).forRPC());
       REQUIRE(eth_getBlockByNumberResponse["result"]["size"] == Hex::fromBytes(Utils::uintToBytes(size_t(0)), true).forRPC());  // TODO: see Blockchain::getBlockJson()
-      REQUIRE(eth_getBlockByNumberResponse["result"]["gasLimit"] == Hex::fromBytes(Utils::uintToBytes(std::numeric_limits<uint64_t>::max()),true).forRPC());
-      REQUIRE(eth_getBlockByNumberResponse["result"]["gasUsed"] == Hex::fromBytes(Utils::uintToBytes(uint64_t(1000000000)),true).forRPC());
+      REQUIRE(eth_getBlockByNumberResponse["result"]["gasLimit"] == Hex::fromUint(blockGasLimit, true).forRPC());
+      REQUIRE(eth_getBlockByNumberResponse["result"]["gasUsed"] == Hex::fromUint(blockGas, true).forRPC());
       REQUIRE(eth_getBlockByNumberResponse["result"]["timestamp"] == Hex::fromBytes(Utils::uintToBytes(newBestBlock.getTimestamp()/1000000),true).forRPC());
       REQUIRE(eth_getBlockByNumberResponse["result"]["uncles"] == json::array());
+      REQUIRE(eth_getBlockByNumberResponse["result"]["baseFeePerGas"] == "0x9502f900");
+      REQUIRE(eth_getBlockByNumberResponse["result"]["transactions"].size() == newBestBlock.getTxs().size());
       for (const json& txJson : eth_getBlockByNumberResponse["result"]["transactions"]) {
         const auto txIt = std::find_if(txs.begin(), txs.end(),
           [&txJson](const TxBlock& tx){ return txJson["hash"] == tx.hash().hex(true); }
@@ -763,7 +775,7 @@ namespace THTTPJsonRPC {
         REQUIRE(txJson["gas"] == Hex::fromBytes(Utils::uintToBytes(tx.getGasLimit()),true).forRPC());
         REQUIRE(txJson["value"] == Hex::fromBytes(Utils::uintToBytes(tx.getValue()),true).forRPC());
         REQUIRE(txJson["input"] == Hex::fromBytes(tx.getData(), true));
-        REQUIRE(txJson["gasPrice"] == Hex::fromBytes(Utils::uintToBytes(tx.getMaxFeePerGas()),true).forRPC());
+        REQUIRE(txJson["gasPrice"] == "0x9502f900");
         REQUIRE(txJson["v"] == Hex::fromBytes(Utils::uintToBytes(tx.getV()),true).forRPC());
         REQUIRE(txJson["r"] == Hex::fromBytes(Utils::uintToBytes(tx.getR()),true).forRPC());
         REQUIRE(txJson["s"] == Hex::fromBytes(Utils::uintToBytes(tx.getS()),true).forRPC());
@@ -910,26 +922,16 @@ namespace THTTPJsonRPC {
         REQUIRE(eth_getTransactionReceiptResponse["result"]["gasUsed"] == "0x5208");
         REQUIRE(eth_getTransactionReceiptResponse["result"]["contractAddress"] == json::value_t::null);
         REQUIRE(eth_getTransactionReceiptResponse["result"]["logs"] == json::array());
-        REQUIRE(eth_getTransactionReceiptResponse["result"]["logsBloom"] == "0x" + std::string(512, '0'));
+        REQUIRE(eth_getTransactionReceiptResponse["result"]["logsBloom"] == emptyBloom);
         REQUIRE(eth_getTransactionReceiptResponse["result"]["type"] == "0x2");
         REQUIRE(eth_getTransactionReceiptResponse["result"]["status"] == "0x1");
       }
 
-      REQUIRE_FALSE(txs.empty());
-      const auto included = sdk.getTx(txs.front().hash());
-      const auto includedBlock = sdk.getBlock(included.blockHeight);
-      REQUIRE(includedBlock != nullptr);
-      REQUIRE_FALSE(includedBlock->getTxs().empty());
-      for (const auto& tx : includedBlock->getTxs()) {
-        REQUIRE(std::any_of(txs.begin(), txs.end(),
-          [&](const TxBlock& fixtureTx) { return fixtureTx.hash() == tx->hash(); }));
-      }
       const std::string height = Hex::fromUint(included.blockHeight, true).forRPC();
       const auto history = requestMethod("eth_feeHistory", json::array({"0x1", height}))["result"];
       REQUIRE(history["oldestBlock"] == height);
       REQUIRE((history["baseFeePerGas"] == json::array({"0x9502f900", "0x9502f900"})));
       REQUIRE(history["gasUsedRatio"].size() == 1);
-      const auto blockGas = includedBlock->getTxs().size() * transferGas;
       CHECK(history["gasUsedRatio"][0] == static_cast<double>(blockGas) / blockGasLimit);
 
       // Last part - cover the catch cases
