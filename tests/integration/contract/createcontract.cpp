@@ -210,6 +210,7 @@ namespace TContractRandomness {
       auto createContractAddress = sdk.deployBytecode(contractCreateAnotherContractBytecode);
       Hash salt = bytes::random();
       REQUIRE(sdk.getState().getEvmContracts().size() == 1);
+      REQUIRE(sdk.getNativeNonce(createContractAddress) == 1);
       sdk.callFunction(createContractAddress, &SolCreateContract::deployWithNew, uint256_t(100));
       Address newContractAddress = Address();
       // We need to actually loop the list of contracts to find the new contract address
@@ -220,6 +221,8 @@ namespace TContractRandomness {
         }
       }
       REQUIRE(sdk.getState().getEvmContracts().size() == 2);
+      REQUIRE(newContractAddress == generateContractAddress(1, createContractAddress));
+      REQUIRE(sdk.getNativeNonce(createContractAddress) == 2);
       sdk.callFunction(createContractAddress, &SolCreateContract::deployWithCreate2, uint256_t(100), salt);
       auto newContractAddressCreate2 = Address();
       // As above, we have to loop the list of contracts to find the new contract address
@@ -230,13 +233,14 @@ namespace TContractRandomness {
         }
       }
       REQUIRE(sdk.getState().getEvmContracts().size() == 3);
-      REQUIRE(sdk.getNativeNonce(createContractAddress) == 2); // 1 when contract was created + 1 when contract called CREATE, CREATE2 does **NOT** increment nonce
-      REQUIRE(newContractAddress == generateContractAddress(1, createContractAddress));
+      // CREATE2 derives its destination from the salt and initcode and still advances the creator nonce.
+      REQUIRE(sdk.getNativeNonce(createContractAddress) == 3);
       Bytes init_code = Hex::toBytes("6080604052348015600e575f80fd5b506040516101493803806101498339818101604052810190602e9190606b565b805f81905550506091565b5f80fd5b5f819050919050565b604d81603d565b81146056575f80fd5b50565b5f815190506065816046565b92915050565b5f60208284031215607d57607c6039565b5b5f6088848285016059565b91505092915050565b60ac8061009d5f395ff3fe6080604052348015600e575f80fd5b50600436106026575f3560e01c80633fa4f24514602a575b5f80fd5b60306044565b604051603b9190605f565b60405180910390f35b5f5481565b5f819050919050565b6059816049565b82525050565b5f60208201905060705f8301846052565b9291505056fea2646970667358221220800668e87144b8625a7e59ac82528e013d51d6ed08562ba8b641f0a2e66c0f3764736f6c634300081a00330000000000000000000000000000000000000000000000000000000000000064");
       REQUIRE(newContractAddressCreate2 == generateContractAddress(createContractAddress, salt, init_code));
 
       // For coverage
       std::string contractCode = "6080604052348015600e575f80fd5b50600436106026575f3560e01c80633fa4f24514602a575b5f80fd5b60306044565b604051603b9190605f565b60405180910390f35b5f5481565b5f819050919050565b6059816049565b82525050565b5f60208201905060705f8301846052565b9291505056fea2646970667358221220800668e87144b8625a7e59ac82528e013d51d6ed08562ba8b641f0a2e66c0f3764736f6c634300081a0033";
+      REQUIRE(Hex::fromBytes(sdk.getState().getContractCode(newContractAddress)).get() == contractCode);
       REQUIRE(Hex::fromBytes(sdk.getState().getContractCode(newContractAddressCreate2)).get() == contractCode);
       Address randAdd(bytes::hex("0x1234567890123456789012345678901234567890"));
       REQUIRE(Hex::fromBytes(sdk.getState().getContractCode(randAdd)).get() == "");
