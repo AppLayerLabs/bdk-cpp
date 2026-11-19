@@ -380,6 +380,21 @@ TEST_CASE("A required trace or metadata write error leaves the block unpublished
     Catch::Matchers::ContainsSubstring("requires recovery"));
   CHECK_FALSE(chain.storage().getTxAdditionalData(tx->hash()).has_value());
   CHECK_FALSE(chain.storage().getCallTrace(tx->hash()).has_value());
+  if (mode == IndexingMode::RPC) {
+    // The metadata write failed after settlement. The next nonce must not
+    // be accepted against the partially applied in-memory account.
+    const auto next = signedCall(options, recipient, 1, Bytes{});
+    CHECK_FALSE(chain.state().validateTransaction(*next, false));
+    ProposalModel model;
+    CHECK_FALSE(chain.state().validateProposalTransaction(*next, model));
+    CHECK(model.senders.empty());
+
+    int64_t gasWanted = 0;
+    bool accepted = true;
+    chain.checkTx(next->rlpSerialize(), false, gasWanted, accepted);
+    CHECK_FALSE(accepted);
+    CHECK(chain.getUnconfirmedTx(next->hash()) == nullptr);
+  }
 }
 
 TEST_CASE("A block event replacement is visible only after commit",
