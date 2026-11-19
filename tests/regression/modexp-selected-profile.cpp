@@ -297,7 +297,7 @@ TEST_CASE("Osaka MODEXP enforces full-width header boundaries through every host
 
 TEST_CASE("Both MODEXP profiles agree with pinned evmone output vectors",
           "[osaka-modexp-host]") {
-  // evmone v0.24.0 (d4ade7f), test/unittests/precompiles_expmod_test.cpp.
+  // evmone v0.24.0 (2a4decd), test/unittests/precompiles_expmod_test.cpp.
   constexpr struct {
     const char* base;
     const char* exponent;
