@@ -13,6 +13,7 @@
 #include <map>
 #include <memory>
 #include <utility>
+#include <vector>
 
 // Every reused alias refers to one existing scalar bucket, with no intervening
 // insertion, erasure, rehash, owner destruction, or nested-object replacement.
@@ -42,9 +43,24 @@ private:
   }
 };
 
+struct NestedValue {
+  std::vector<uint64_t> values{3, 5};
+  static inline size_t assignments = 0;
+
+  NestedValue() = default;
+  NestedValue(const NestedValue&) = default;
+  NestedValue& operator=(const NestedValue& other) {
+    ++assignments;
+    values = other.values;
+    return *this;
+  }
+  bool operator==(const NestedValue&) const = default;
+};
+
 class AliasProbe final : public DynamicContract {
 public:
   CountedMap values;
+  SafeUnorderedMap<uint64_t, NestedValue> nested{this, {{1, NestedValue{}}}};
   uint64_t* cached=nullptr; // Deliberately transient test cache; never serialized.
   bool entered=false;
   AliasProbe(const Address& self,const Address& creator,uint64_t chain,uint64_t initial=7)
@@ -68,6 +84,21 @@ public:
   void act(const uint64_t& operation) {
     entered=true;
     if(operation==0) {cached=&values.at(1);return;}
+    if (operation == 10) {
+      (void)nested.at(1);
+      return;
+    }
+    if (operation == 12) {
+      callContractFunction(getContractAddress(), &AliasProbe::act, uint64_t(11));
+      return;
+    }
+    if (operation == 13 || operation == 14) {
+      Map replacement(Raw{{2, 23}});
+      replacement.at(2) = 29;
+      static_cast<Map&>(values) = replacement;
+      if (operation == 14) throw DynamicException("Alias diagnostic controlled failure");
+      return;
+    }
     if(operation==4 || operation==5 || operation==7 || operation==9) {
       uint64_t& fresh=values.at(1);
       if(operation==5) cached=&fresh;
@@ -77,6 +108,10 @@ public:
     }
     // This const read neither enrolls the map nor creates an undo entry.
     if(cached==nullptr || cached!=currentAddress()) throw DynamicException("Alias diagnostic invalid cache precondition");
+    if (operation == 11) {
+      *cached = 19;
+      throw DynamicException("Alias diagnostic controlled failure");
+    }
     if(operation==3 || operation==8) (void)values.end();
     *cached=operation==6?11:9;
     if(operation==1 || operation==3 || operation==6) throw DynamicException("Alias diagnostic controlled failure");
@@ -84,6 +119,7 @@ public:
 private:
   void initialize() {
     values.commit();values.enableRegister();values.resetCounts();registerContractFunctions();
+    nested.enableRegister();
   }
   void registerContractFunctions() override {
     registerMemberFunctions(std::make_tuple("act",&AliasProbe::act,FunctionTypes::NonPayable,this));
@@ -296,6 +332,53 @@ TEST_CASE("Copy and get are independent scalar values",
   Map original(Raw{{1,7}});Map copied(original);auto extracted=original.get();
   REQUIRE(address(original)!=address(copied));copied.at(1)=13;copied.commit();extracted.at(1)=17;
   CHECK(value(original)==7);CHECK(value(copied)==13);CHECK(extracted.at(1)==17);
+}
+
+TEST_CASE("Map assignment preserves the destination undo journal and owner",
+          "[regression][persistent-alias-diagnostic][persistent-alias]") {
+  using namespace PersistentAliases;
+  const auto outcome = GENERATE(ContractHost::Outcome::Success, ContractHost::Outcome::Failure,
+                                ContractHost::Outcome::DiscardSimulation);
+  DYNAMIC_SECTION("outcome=" << static_cast<int>(outcome)) {
+    Harness fixture;
+    REQUIRE_FALSE(fixture.invoke(0));
+    auto& map = fixture.probe->values;
+    map.resetCounts();
+    const bool failure = outcome == ContractHost::Outcome::Failure;
+    const bool success = outcome == ContractHost::Outcome::Success;
+    CHECK(fixture.invoke(failure ? 14 : 13, !success && !failure) == failure);
+    const Raw expected = success ? Raw{{2, 29}} : Raw{{1, 7}};
+    CHECK(map.get() == expected);
+    CHECK(map.commits == (success ? 1 : 0));
+    CHECK(map.reverts == (success ? 0 : 1));
+
+    if (!success) {
+      // The next root registers a fresh mutable access after replacement invalidated the alias.
+      REQUIRE(map.get() == expected);
+      map.resetCounts();
+      CHECK(fixture.invoke(4));
+      CHECK(map.get() == expected);
+      CHECK(map.reverts == 1);
+    }
+  }
+}
+
+TEST_CASE("Rollback leaves untouched nested map values in place beside an alias write",
+          "[regression][persistent-alias-diagnostic][persistent-alias]") {
+  using namespace PersistentAliases;
+  const auto operation = GENERATE(uint64_t(11), uint64_t(12));
+  DYNAMIC_SECTION("nested frame=" << (operation == 12)) {
+    Harness fixture;
+    REQUIRE_FALSE(fixture.invoke(0));
+    REQUIRE_FALSE(fixture.invoke(10));
+    NestedValue::assignments = 0;
+
+    REQUIRE(fixture.invoke(operation));
+    CHECK(fixture.probe->current() == 7);
+    const auto& nested = std::as_const(fixture.probe->nested).at(1);
+    CHECK(nested.values == std::vector<uint64_t>{3, 5});
+    CHECK(NestedValue::assignments == 0);
+  }
 }
 
 TEST_CASE("Actual DB reload restores scalar data with an empty transient alias cache",
