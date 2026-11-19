@@ -6,6 +6,7 @@
 
 struct EncodedCallMessage : BaseMessage<FromField, ToField, GasField, ValueField, InputField> {
   using BaseMessage::BaseMessage;
+  bool nativePayout = false;
 };
 
 struct EncodedStaticCallMessage : BaseMessage<FromField, ToField, GasField, InputField> {

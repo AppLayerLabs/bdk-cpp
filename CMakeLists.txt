@@ -275,6 +275,8 @@ target_link_libraries(bdk_lib
     SQLiteCpp
   PUBLIC
     gen-proto
+    "${CMAKE_SOURCE_DIR}/deps/target/lib/libevmone.a"
+    "${CMAKE_SOURCE_DIR}/deps/target/lib/libblst.a"
 )
 
 add_subdirectory(src/bins)

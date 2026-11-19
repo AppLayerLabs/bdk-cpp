@@ -7,6 +7,10 @@
 #include "contract/abi.h"
 #include "contract/costs.h"
 
+struct PrecompileFailure final : std::exception {
+  const char* what() const noexcept override { return "EVM precompile execution failed"; }
+};
+
 class PrecompiledContractExecutor {
 public:
   explicit PrecompiledContractExecutor(RandomGen randomGen) : randomGen_(std::move(randomGen)) {}
@@ -40,6 +44,11 @@ public:
   RandomGen& randomGenerator() { return randomGen_; }
 
   bool isPrecompiled(View<Address> address) const;
+
+  static constexpr int64_t lastLegacyHeight = 10;
+  static constexpr bool usesOsaka(int64_t height) noexcept { return height > lastLegacyHeight; }
+  static bool isOsakaPrecompile(View<Address> address);
+  static Bytes executeOsaka(View<Address> address, View<Bytes> input, Gas& gas);
 
 private:
   RandomGen randomGen_;

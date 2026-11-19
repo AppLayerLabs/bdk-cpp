@@ -105,6 +105,18 @@ public:
       transferFunds(msg);
     }
 
+    if constexpr (concepts::EncodedMessage<decltype(msg)>) {
+      const auto codeAddress = messageCodeAddress(msg);
+      bool nativePayout = false;
+      if constexpr (std::same_as<std::remove_cvref_t<decltype(msg)>, EncodedCallMessage>) {
+        nativePayout = msg.nativePayout;
+      }
+      if (!nativePayout && PrecompiledContractExecutor::usesOsaka(context_.getBlockNumber()) &&
+          PrecompiledContractExecutor::isOsakaPrecompile(codeAddress)) {
+        return PrecompiledContractExecutor::executeOsaka(codeAddress, msg.input(), msg.gas());
+      }
+    }
+
     // CALLCODE executes the code found at codeAddress() in the recipient's
     // context, so it selects its precompile from codeAddress(). Every other
     // call kind keeps selecting by the recipient (to()).

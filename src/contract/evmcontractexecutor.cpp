@@ -184,7 +184,7 @@ Bytes EvmContractExecutor::executeEvmcMessage(evmc_vm* vm, const evmc_host_inter
     vm,
     host,
     context,
-    evmc_revision::EVMC_PRAGUE,
+    PrecompiledContractExecutor::usesOsaka(context_.getBlockNumber()) ? EVMC_OSAKA : EVMC_PRAGUE,
     &msg,
     code.data(),
     code.size()));
@@ -364,6 +364,10 @@ Bytes EvmContractExecutor::execute(EncodedStaticCallMessage& msg) {
 }
 
 Bytes EvmContractExecutor::execute(EncodedDelegateCallMessage& msg) {
+  if (PrecompiledContractExecutor::usesOsaka(context_.getBlockNumber()) &&
+      PrecompiledContractExecutor::isOsakaPrecompile(msg.codeAddress())) {
+    return PrecompiledContractExecutor::executeOsaka(msg.codeAddress(), msg.input(), msg.gas());
+  }
   // msg.gas().use(EVM_CONTRACT_CALL_COST); When executing a EVM contract
   // We let the VM handle the gas usage
   auto depthGuard = transactional::copy(depth_);
@@ -374,6 +378,10 @@ Bytes EvmContractExecutor::execute(EncodedDelegateCallMessage& msg) {
 }
 
 Bytes EvmContractExecutor::execute(EncodedCallCodeMessage& msg) {
+  if (PrecompiledContractExecutor::usesOsaka(context_.getBlockNumber()) &&
+      PrecompiledContractExecutor::isOsakaPrecompile(msg.codeAddress())) {
+    return PrecompiledContractExecutor::executeOsaka(msg.codeAddress(), msg.input(), msg.gas());
+  }
   // CALLCODE runs the code at codeAddress() in the recipient's (to()) storage,
   // balance and address context. The value is passed to the frame but no
   // balance transfer happens: sender and recipient are the same account.
@@ -729,6 +737,8 @@ evmc::Result EvmContractExecutor::call(const evmc_message& msg) noexcept {
       } catch (const OutOfGas&) {
         // TODO: ExecutionReverted exception is important
         return evmc::Result(EVMC_OUT_OF_GAS);
+      } catch (const PrecompileFailure&) {
+        return evmc::Result(EVMC_PRECOMPILE_FAILURE);
       } catch (const ContractValidationFailure&) {
         return evmc::Result(EVMC_CONTRACT_VALIDATION_FAILURE);
       } catch (const ContractCollisionFailure&) {

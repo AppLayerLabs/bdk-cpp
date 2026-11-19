@@ -342,6 +342,7 @@ public:
         this->getCurrentGas(),
         value,
         View<Bytes>(ExecutionContext::emptyBytes));
+      msg.nativePayout = true;
       this->dispatchMessage(std::move(msg));
       return;
     }
