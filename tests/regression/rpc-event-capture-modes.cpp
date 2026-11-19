@@ -1,6 +1,7 @@
 #include "libs/catch2/catch_amalgamated.hpp"
 #include "contract/common.h"
 #include "contract/contractfactory.h"
+#include "contract/dynamiccontract.h"
 #include "core/blockchain.h"
 #include "core/comet.h"
 #include "core/feeprofile.h"
@@ -674,10 +675,10 @@ TEST_CASE("Event readers see a complete block across concurrent finalization and
   fixture.chain.state().saveSnapshot(concurrentSnapshot);
   serial.state().saveSnapshot(serialSnapshot);
   CHECK(rows(serialSnapshot) == rows(concurrentSnapshot));
+  const DB serialDb(serialRoot + "/blocksDb/", DB::OpenMode::ReadOnly);
+  const DB concurrentDb(fixture.root + "/blocksDb/", DB::OpenMode::ReadOnly);
   for (const auto& tx : signedTxs) {
     const auto key = tx->hash();
-    const auto& serialDb = serial.storage().blocksDb_;
-    const auto& concurrentDb = fixture.chain.storage().blocksDb_;
     CHECK(serialDb.get(key, DBPrefix::txToAdditionalData) ==
           concurrentDb.get(key, DBPrefix::txToAdditionalData));
   }
