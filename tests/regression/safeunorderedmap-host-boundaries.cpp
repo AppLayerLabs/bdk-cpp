@@ -176,6 +176,12 @@ Bytes databaseKey(Bytes prefix, const auto& suffix) {
   return prefix;
 }
 
+Bytes traceBlockIdentity(const FinalizedBlock& block) {
+  auto identity = Utils::makeBytes(UintConv::uint64ToBytes(block.getNHeight()));
+  Utils::appendBytes(identity, block.getHash());
+  return identity;
+}
+
 struct Fixture {
   const std::string root;
   const Options options;
@@ -280,15 +286,22 @@ struct Fixture {
   }
 };
 
-void checkReplayIndexes(Fixture& replay, Rows beforeReplay, const Fixture& original, const Hash& hash) {
+void checkReplayIndexes(Fixture& replay, Rows beforeReplay, const Fixture& original,
+                        const FinalizedBlock& block) {
   // A state snapshot does not carry pre-snapshot transaction indexes. Replay
-  // must add exactly the original receipt and trace for the replayed body.
+  // must add exactly the receipt, trace and block identity for the replayed body.
+  const auto hash = block.getTxs().front()->hash();
   const auto originalRows = original.durable();
   for (const auto& prefix : {DBPrefix::txToAdditionalData, DBPrefix::txToCallTrace}) {
     const auto row = originalRows.find(databaseKey(prefix, hash));
     REQUIRE(row != originalRows.end());
     REQUIRE(beforeReplay.emplace(row->first, row->second).second);
   }
+  const auto provenanceKey = databaseKey(DBPrefix::txToTraceBlock, hash);
+  const auto expectedIdentity = traceBlockIdentity(block);
+  REQUIRE(originalRows.contains(provenanceKey));
+  CHECK(originalRows.at(provenanceKey) == expectedIdentity);
+  REQUIRE(beforeReplay.emplace(provenanceKey, expectedIdentity).second);
   CHECK(replay.durable() == beforeReplay);
 }
 
@@ -375,6 +388,10 @@ TEST_CASE("A cancelled mixed fixture restores the map and leaves only outer sett
   auto remaining = actual.durable();
   CHECK(remaining.erase(databaseKey(DBPrefix::txToAdditionalData, receipt.hash)) == 1);
   CHECK(remaining.erase(databaseKey(DBPrefix::txToCallTrace, receipt.hash)) == 1);
+  const auto provenance = remaining.extract(databaseKey(DBPrefix::txToTraceBlock,
+    block->getTxs().front()->hash()));
+  REQUIRE_FALSE(provenance.empty());
+  CHECK(provenance.mapped() == traceBlockIdentity(*block));
   CHECK(remaining == durable);
 
   Fixture control("mapNoBodyControl", origin);
@@ -392,7 +409,7 @@ TEST_CASE("A cancelled mixed fixture restores the map and leaves only outer sett
   REQUIRE_FALSE(replay.apply(*block).succeeded);
   CHECK(replay.events() == logs);
   CHECK(replay.snapshotRows() == expectedState);
-  checkReplayIndexes(replay, replayBefore, actual, receipt.hash);
+  checkReplayIndexes(replay, replayBefore, actual, *block);
 }
 
 TEST_CASE("Map changes made by either simulation method are discarded", "[regression][map-host]") {
@@ -418,7 +435,7 @@ TEST_CASE("Committed map state replays and survives continuation in a fresh proc
   replay.checkMap(baseline);
   CHECK(replay.events() == fixture.events());
   CHECK(replay.snapshotRows() == fixture.snapshotRows());
-  checkReplayIndexes(replay, replayBefore, fixture, receipt.hash);
+  checkReplayIndexes(replay, replayBefore, fixture, *committed);
 
   const auto snapshot = fixture.root + "/fresh-start";
   fixture.chain.state().saveSnapshot(snapshot);

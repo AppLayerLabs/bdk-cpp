@@ -282,6 +282,13 @@ TEST_CASE("Payout callback outcomes survive replay and a failed snapshot publica
     replayIndexes.emplace(entry->first, entry->second);
     txIndexes.erase(entry);
   }
+  const auto provenance = txIndexes.extract(fullKey(DBPrefix::txToTraceBlock,
+    signedBlock->getTxs().front()->hash()));
+  REQUIRE_FALSE(provenance.empty());
+  auto expectedIdentity = Utils::makeBytes(UintConv::uint64ToBytes(signedBlock->getNHeight()));
+  Utils::appendBytes(expectedIdentity, signedBlock->getHash());
+  CHECK(provenance.mapped() == expectedIdentity);
+  REQUIRE(replayIndexes.emplace(provenance.key(), expectedIdentity).second);
   CHECK(txIndexes == db);
 
   const auto canonical = actual.image();

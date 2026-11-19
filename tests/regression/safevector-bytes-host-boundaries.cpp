@@ -209,9 +209,18 @@ TEST_CASE("Owner backed vector failures retain only outer settlement and match n
       CHECK(env.chain.state().getNativeBalance(env.native)==0);CHECK(events(env.root)==ev);
       auto storedTrace=env.chain.storage().getCallTrace(receipt->hash);REQUIRE(storedTrace.has_value());
       CHECK(storedTrace->status==trace::CallStatus::EXECUTION_REVERTED);
-      auto afterDb=rows(env.root+"/blocksDb/");
-      CHECK(afterDb.erase(fullKey(DBPrefix::txToAdditionalData,receipt->hash))==1);
-      CHECK(afterDb.erase(fullKey(DBPrefix::txToCallTrace,receipt->hash))==1);CHECK(afterDb==durable);
+      auto afterDb = rows(env.root + "/blocksDb/");
+      auto receiptRow = afterDb.extract(fullKey(DBPrefix::txToAdditionalData, receipt->hash));
+      auto traceRow = afterDb.extract(fullKey(DBPrefix::txToCallTrace, receipt->hash));
+      auto provenanceRow = afterDb.extract(fullKey(DBPrefix::txToTraceBlock,
+        block->getTxs().front()->hash()));
+      REQUIRE_FALSE(receiptRow.empty());
+      REQUIRE_FALSE(traceRow.empty());
+      REQUIRE_FALSE(provenanceRow.empty());
+      auto expectedIdentity = Utils::makeBytes(UintConv::uint64ToBytes(block->getNHeight()));
+      Utils::appendBytes(expectedIdentity, block->getHash());
+      CHECK(provenanceRow.mapped() == expectedIdentity);
+      CHECK(afterDb == durable);
       Fixture control("vectorNoCall"+std::to_string(kind),before);
       // No contract body: a zero-value, empty EOA call advances the outer
       // nonce in the same block. Normalize only its independently checked fee
@@ -229,7 +238,12 @@ TEST_CASE("Owner backed vector failures retain only outer settlement and match n
       CHECK(rows(actualPath)==rows(controlPath));
       CHECK(env.chain.state().simulationInventoryForTest()==control.chain.state().simulationInventoryForTest());
       Fixture replay("vectorReplay"+std::to_string(kind),before);
+      auto expectedReplay = rows(replay.root + "/blocksDb/");
+      REQUIRE(expectedReplay.insert(std::move(receiptRow)).inserted);
+      REQUIRE(expectedReplay.insert(std::move(traceRow)).inserted);
+      REQUIRE(expectedReplay.emplace(provenanceRow.key(), expectedIdentity).second);
       REQUIRE_FALSE(Fixture::apply(replay.chain,*block));replay.check(initial());
+      CHECK(rows(replay.root + "/blocksDb/") == expectedReplay);
       const auto replayPath=replay.root+"/after";replay.chain.state().saveSnapshot(replayPath);
       CHECK(rows(replayPath)==rows(actualPath));
     }

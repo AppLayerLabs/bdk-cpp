@@ -238,15 +238,28 @@ TEST_CASE("Admitted SimpleContract tuple mutation is undone by an outer native f
   REQUIRE(trace->calls.size() == 1); CHECK(trace->calls.front().to == simpleAddress);
   CHECK(trace->calls.front().status == trace::CallStatus::SUCCEEDED);
   auto remaining = actual.durable();
-  CHECK(remaining.erase(fullKey(DBPrefix::txToAdditionalData, receipt.hash)) == 1);
-  CHECK(remaining.erase(fullKey(DBPrefix::txToCallTrace, receipt.hash)) == 1);
+  auto receiptRow = remaining.extract(fullKey(DBPrefix::txToAdditionalData, receipt.hash));
+  auto traceRow = remaining.extract(fullKey(DBPrefix::txToCallTrace, receipt.hash));
+  auto provenanceRow = remaining.extract(fullKey(DBPrefix::txToTraceBlock,
+    block->getTxs().front()->hash()));
+  REQUIRE_FALSE(receiptRow.empty());
+  REQUIRE_FALSE(traceRow.empty());
+  REQUIRE_FALSE(provenanceRow.empty());
+  auto expectedIdentity = Utils::makeBytes(UintConv::uint64ToBytes(block->getNHeight()));
+  Utils::appendBytes(expectedIdentity, block->getHash());
+  CHECK(provenanceRow.mapped() == expectedIdentity);
   CHECK(remaining == durable);
   Fixture control("tupleNoBody", origin);
   const auto empty = control.apply(*control.block(Address{}, Bytes{})); REQUIRE(empty.succeeded);
   control.chain.state().setBalance(sender, balance - uint256_t(receipt.gasUsed) * FeeProfile::price);
   const auto expectedState = actual.snapshotRows(); CHECK(control.snapshotRows() == expectedState);
   Fixture replay("tupleFailureReplay", origin);
+  auto expectedReplay = replay.durable();
+  REQUIRE(expectedReplay.insert(std::move(receiptRow)).inserted);
+  REQUIRE(expectedReplay.insert(std::move(traceRow)).inserted);
+  REQUIRE(expectedReplay.emplace(provenanceRow.key(), expectedIdentity).second);
   REQUIRE_FALSE(replay.apply(*block).succeeded); replay.checkTuple(initial);
+  CHECK(replay.durable() == expectedReplay);
   CHECK(replay.events() == logs); CHECK(replay.snapshotRows() == expectedState);
 }
 
