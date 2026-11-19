@@ -14,7 +14,6 @@
 #include <memory>
 #include <utility>
 
-// Conditional safety assertions intentionally remain red on both variants.
 // Every reused alias refers to one existing scalar bucket, with no intervening
 // insertion, erasure, rehash, owner destruction, or nested-object replacement.
 namespace PersistentAliases {
@@ -163,6 +162,29 @@ TEST_CASE("Valid singleton iterators across commit retain rollback safety",
     iterator->second=9;map.revert();
     INFO("Post-commit iterator observed="<<value(map));CHECK(value(map)==7);
   }
+}
+
+TEST_CASE("Explicit commit advances the baseline for a retained scalar reference",
+          "[regression][persistent-alias-diagnostic]") {
+  using namespace PersistentAliases;
+  Map map(Raw{{1, 7}});
+  uint64_t* alias = &map.at(1);
+  map.commit();
+  REQUIRE(alias == address(map));
+
+  *alias = 17;
+  map.commit();
+  REQUIRE(alias == address(map));
+  REQUIRE(value(map) == 17);
+
+  *alias = 23;
+  map.revert();
+  REQUIRE(value(map) == 17);
+  REQUIRE(alias == address(map));
+
+  *alias = 29;
+  map.revert();
+  CHECK(value(map) == 17);
 }
 
 TEST_CASE("Valid existing scalar aliases across nonstructural revert remain safe",
