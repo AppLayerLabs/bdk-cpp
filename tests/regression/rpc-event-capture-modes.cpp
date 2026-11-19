@@ -1,5 +1,6 @@
 #include "libs/catch2/catch_amalgamated.hpp"
 #include "contract/common.h"
+#include "contract/contractfactory.h"
 #include "core/blockchain.h"
 #include "core/comet.h"
 #include "core/feeprofile.h"
@@ -7,8 +8,11 @@
 #include "utils/finalizedblock.h"
 #include "../sdktestsuite.hpp"
 #include <algorithm>
+#include <chrono>
 #include <format>
+#include <future>
 #include <map>
+#include <mutex>
 #include <optional>
 
 namespace {
@@ -395,5 +399,286 @@ TEST_CASE("Indexing mode leaves gross gas and every canonical snapshot row equal
       {created, 2, {Hash(word(3))}, word(44)},
     };
     for (size_t i = 0; i < expected.size(); ++i) checkEvent(events.at(i), expected.at(i), i, *block);
+  }
+}
+
+namespace {
+
+using namespace std::chrono_literals;
+
+struct PublicationGate {
+  std::promise<void> reached;
+  std::shared_future<void> resume;
+};
+
+} // namespace
+
+class EventPublicationPause final : public DynamicContract {
+public:
+  using ConstructorArguments = std::tuple<>;
+  inline static thread_local PublicationGate* gate = nullptr;
+
+  EventPublicationPause(const Address& self, const Address& creator, const uint64_t& chainId)
+    : DynamicContract("EventPublicationPause", self, creator, chainId) {
+    registerContractFunctions();
+  }
+
+  EventPublicationPause(const Address& self, const DB& db) : DynamicContract(self, db) {
+    registerContractFunctions();
+  }
+
+  void pause() {
+    if (!gate) return;
+    gate->reached.set_value();
+    if (gate->resume.wait_for(5s) != std::future_status::ready) {
+      throw DynamicException("Event publication fixture timed out");
+    }
+  }
+
+  static void registerContract() {
+    static std::once_flag once;
+    std::call_once(once, [] {
+      DynamicContract::registerContractMethods<EventPublicationPause>(
+        std::vector<std::string>{},
+        std::make_tuple("pause", &EventPublicationPause::pause,
+                        FunctionTypes::NonPayable, std::vector<std::string>{}));
+    });
+  }
+
+private:
+  void registerContractFunctions() override {
+    registerMemberFunctions(
+      std::make_tuple("pause", &EventPublicationPause::pause,
+                      FunctionTypes::NonPayable, this));
+  }
+};
+
+namespace {
+
+void installPublicationPause() {
+  // Other cases may already have initialized State's one-time registration.
+  EventPublicationPause::registerContract();
+  State::installNativeContractFixture(NativeContractFixture{
+    Utils::getRealTypeName<EventPublicationPause>(),
+    [] { EventPublicationPause::registerContract(); },
+    [](CreateContractFuncsType& funcs) {
+      ContractFactory::addAllContractFuncs<std::tuple<EventPublicationPause>>(funcs);
+    },
+    [](const Address& address, const DB& db) -> std::unique_ptr<BaseContract> {
+      return std::make_unique<EventPublicationPause>(address, db);
+    }});
+}
+
+CometBlock finalizedBody(uint64_t height, const std::vector<std::shared_ptr<TxBlock>>& txs) {
+  CometBlock block{
+    .height = height,
+    .timeNanos = (1'700'000'000'000'000ULL + height) * 1'000,
+    .proposerAddr = Comet::getCometAddressFromPubKey(validator),
+    .hash = Hash(uint256_t(height)).asBytes(),
+    .prevHash = Hash(uint256_t(height - 1)).asBytes(),
+  };
+  for (const auto& tx : txs) block.txs.push_back(tx->rlpSerialize());
+  block.txs.push_back(Bytes(32, 0));
+  return block;
+}
+
+using ExecutionResults = std::vector<std::pair<int64_t, int64_t>>;
+
+ExecutionResults deliver(EventChain& chain, const CometBlock& block) {
+  Bytes appHash;
+  std::vector<CometExecTxResult> results;
+  std::vector<CometValidatorUpdate> updates;
+  chain.incomingBlock(std::make_unique<CometBlock>(block), appHash, results, updates);
+  if (results.size() != block.txs.size() || !updates.empty()) {
+    throw std::logic_error("Unexpected event fixture block result");
+  }
+  ExecutionResults out;
+  for (const auto& result : results) out.emplace_back(result.code, result.gasUsed);
+  return out;
+}
+
+json indexedLogs(EventChain& chain, const Hash& blockHash) {
+  return chain.eth_getLogs(json{{"params", json::array({
+    json{{"blockHash", blockHash.hex(true).get()}}})}});
+}
+
+json receipts(EventChain& chain, const std::vector<std::shared_ptr<TxBlock>>& txs) {
+  auto result = json::array();
+  for (const auto& tx : txs) {
+    result.push_back(chain.eth_getTransactionReceipt(
+      json{{"params", json::array({tx->hash().hex(true).get()})}}));
+  }
+  return result;
+}
+
+json traceRows(EventChain& chain, const std::vector<std::shared_ptr<TxBlock>>& txs) {
+  auto result = json::array();
+  for (const auto& tx : txs) {
+    const auto trace = chain.storage().getCallTrace(tx->hash());
+    result.push_back(trace ? trace->toJson() : json(nullptr));
+  }
+  return result;
+}
+
+} // namespace
+
+TEST_CASE("Restart rebuild and retained-index replay preserve canonical RPC logs and receipts",
+          "[event-index-lifecycle]") {
+  const auto mode = GENERATE(IndexingMode::RPC, IndexingMode::RPC_TRACE);
+  auto fixture = std::make_unique<Fixture>(mode, "LifecycleRestart");
+  const auto root = fixture->root;
+  const auto before = root + "/lifecycle-prior";
+  const auto after = root + "/lifecycle-committed";
+  const Hash identity(uint256_t(5));
+  const std::vector<std::shared_ptr<TxBlock>> signedTxs{
+    fixture->transaction(fixture->token, transfer(), 4),
+    fixture->transaction(fixture->logger, Bytes{1}, 5),
+    fixture->transaction(fixture->logger, Bytes{}, 6),
+  };
+  const auto block = finalizedBody(5, signedTxs);
+  fixture->chain.state().saveSnapshot(before);
+  const auto originalResults = deliver(fixture->chain, block);
+  REQUIRE(originalResults.size() == 4);
+  CHECK(originalResults[0].first == 0);
+  CHECK(originalResults[1].first == 1);
+  CHECK(originalResults[2].first == 0);
+
+  const auto originalLogs = indexedLogs(fixture->chain, identity);
+  const auto originalReceipts = receipts(fixture->chain, signedTxs);
+  const auto committedTraces = traceRows(fixture->chain, signedTxs);
+  REQUIRE(originalLogs.size() == 2);
+  REQUIRE(originalReceipts.size() == 3);
+  REQUIRE(originalReceipts[1].is_object());
+  CHECK(originalReceipts[1].at("logs").empty());
+  const Hash transferTopic(Hex::toBytes("0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"));
+  const ExpectedEvent native{fixture->token, 0,
+    {transferTopic, Hash(addressWord(sender)), Hash(addressWord(beneficiary))}, word(7)};
+  const ExpectedEvent evm{fixture->logger, 2, {Hash(word(1))}, word(42)};
+  const auto finalized = fixture->chain.latest();
+  REQUIRE(finalized);
+  CHECK(originalLogs[0] == expectedRpcLog(native, 0, *finalized));
+  CHECK(originalLogs[1] == expectedRpcLog(evm, 1, *finalized));
+  CHECK(originalReceipts[0].at("logs") == json::array({originalLogs[0]}));
+  CHECK(originalReceipts[2].at("logs") == json::array({originalLogs[1]}));
+  for (const auto& trace : committedTraces) {
+    CHECK(trace.is_object() == (mode == IndexingMode::RPC_TRACE));
+  }
+  fixture->chain.state().saveSnapshot(after);
+  fixture.reset();
+
+  {
+    EventChain reopened(optionsFor(root, mode), "event-index-lifecycle-reopen");
+    reopened.state().loadSnapshot(after, false);
+    CHECK(indexedLogs(reopened, identity) == originalLogs);
+    CHECK(traceRows(reopened, signedTxs) == committedTraces);
+  }
+
+  const auto rebuild = SDKTestSuite::createTestDumpPath("lifecycleIndexRebuild" + std::string(mode.toString()));
+  for (const auto& target : {root, rebuild}) {
+    CAPTURE(target);
+    EventChain restored(optionsFor(target, mode), "event-index-lifecycle-restart");
+    restored.setGetTxCacheSize(64);
+    restored.state().loadSnapshot(before, false);
+    EventsDB::Filters filter;
+    filter.blockHash = identity;
+    CHECK(restored.storage().events().getEvents(filter, 10).size() == (target == root ? 2 : 0));
+
+    CHECK(deliver(restored, block) == originalResults);
+    CHECK(indexedLogs(restored, identity) == originalLogs);
+    CHECK(receipts(restored, signedTxs) == originalReceipts);
+    CHECK(traceRows(restored, signedTxs) == committedTraces);
+    const auto snapshot = target + "/lifecycle-replayed";
+    restored.state().saveSnapshot(snapshot);
+    CHECK(rows(snapshot) == rows(after));
+  }
+}
+
+TEST_CASE("Event readers see a complete block across concurrent finalization and simulations",
+          "[event-index-lifecycle]") {
+  const auto mode = GENERATE(IndexingMode::RPC, IndexingMode::RPC_TRACE);
+  installPublicationPause();
+  Fixture fixture(mode, "LifecycleConcurrency");
+  const auto pauseAddress = generateContractAddress(uint64_t(4), sender);
+  fixture.apply({fixture.transaction(ProtocolContractAddresses.at("ContractManager"),
+    input("createNewEventPublicationPauseContract()"), 4)}, {true});
+  const auto before = fixture.root + "/concurrent-prior";
+  fixture.chain.state().saveSnapshot(before);
+  const std::vector<std::shared_ptr<TxBlock>> signedTxs{
+    fixture.transaction(fixture.token, transfer(), 5),
+    fixture.transaction(pauseAddress, input("pause()"), 6),
+    fixture.transaction(fixture.logger, Bytes{}, 7),
+    fixture.transaction(fixture.logger, Bytes{1}, 8),
+  };
+  const auto block = finalizedBody(6, signedTxs);
+  const Hash identity(uint256_t(6));
+
+  std::promise<void> release;
+  PublicationGate gate{.resume = release.get_future().share()};
+  auto reached = gate.reached.get_future();
+  auto writer = std::async(std::launch::async, [&] {
+    EventPublicationPause::gate = &gate;
+    return deliver(fixture.chain, block);
+  });
+  REQUIRE(reached.wait_for(5s) == std::future_status::ready);
+
+  // The first transfer finished before the second transaction entered the gate.
+  // Its event must remain private while the rest of the block is pending.
+  CHECK(indexedLogs(fixture.chain, identity).empty());
+  const auto successRequest = fixture.request(fixture.logger, Bytes{});
+  const auto failureRequest = fixture.request(fixture.logger, Bytes{1});
+  std::promise<void> simulationStarted;
+  auto started = simulationStarted.get_future();
+  auto simulations = std::async(std::launch::async, [&] {
+    simulationStarted.set_value();
+    const bool call = fixture.chain.eth_call(successRequest).is_string();
+    const bool estimate = fixture.chain.eth_estimateGas(successRequest).get<std::string>() != "0x0";
+    bool failure = false;
+    try {
+      fixture.chain.eth_call(failureRequest);
+    } catch (const VMExecutionError&) {
+      failure = true;
+    }
+    return call && estimate && failure;
+  });
+  CHECK(started.wait_for(2s) == std::future_status::ready);
+  CHECK(simulations.wait_for(25ms) == std::future_status::timeout);
+  release.set_value();
+
+  const auto concurrentResults = writer.get();
+  CHECK(simulations.get());
+  REQUIRE(concurrentResults.size() == 5);
+  CHECK(concurrentResults[0].first == 0);
+  CHECK(concurrentResults[1].first == 0);
+  CHECK(concurrentResults[2].first == 0);
+  CHECK(concurrentResults[3].first == 1);
+  const auto logRows = indexedLogs(fixture.chain, identity);
+  REQUIRE(logRows.size() == 2);
+  CHECK(logRows[0].at("transactionHash") == signedTxs[0]->hash().hex(true).get());
+  CHECK(logRows[1].at("transactionHash") == signedTxs[2]->hash().hex(true).get());
+  const auto concurrentReceipts = receipts(fixture.chain, signedTxs);
+  REQUIRE(concurrentReceipts[3].is_object());
+  CHECK(concurrentReceipts[3].at("logs").empty());
+  CHECK_FALSE(fixture.chain.storage().getCallTrace(Hash{}).has_value());
+  CHECK_FALSE(fixture.chain.storage().getTxAdditionalData(Hash{}).has_value());
+
+  const auto serialRoot = SDKTestSuite::createTestDumpPath("lifecycleSerial" + std::string(mode.toString()));
+  EventChain serial(optionsFor(serialRoot, mode), "event-index-lifecycle-serial");
+  serial.setGetTxCacheSize(64);
+  serial.state().loadSnapshot(before, false);
+  CHECK(deliver(serial, block) == concurrentResults);
+  CHECK(indexedLogs(serial, identity) == logRows);
+  CHECK(receipts(serial, signedTxs) == concurrentReceipts);
+  CHECK(traceRows(serial, signedTxs) == traceRows(fixture.chain, signedTxs));
+  const auto concurrentSnapshot = fixture.root + "/concurrent-after";
+  const auto serialSnapshot = serialRoot + "/serial-after";
+  fixture.chain.state().saveSnapshot(concurrentSnapshot);
+  serial.state().saveSnapshot(serialSnapshot);
+  CHECK(rows(serialSnapshot) == rows(concurrentSnapshot));
+  for (const auto& tx : signedTxs) {
+    const auto key = tx->hash();
+    const auto& serialDb = serial.storage().blocksDb_;
+    const auto& concurrentDb = fixture.chain.storage().blocksDb_;
+    CHECK(serialDb.get(key, DBPrefix::txToAdditionalData) ==
+          concurrentDb.get(key, DBPrefix::txToAdditionalData));
   }
 }
