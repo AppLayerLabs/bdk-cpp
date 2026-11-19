@@ -9,6 +9,7 @@
 #include "../../src/contract/abi.h"
 #include "../../src/utils/options.h"
 #include "../../src/contract/contractmanager.h"
+#include "core/feeprofile.h"
 #include "../../src/libs/catch2/catch_amalgamated.hpp"
 
 #include "../../src/contract/templates/orderbook/orderbook.h"
@@ -1262,7 +1263,7 @@ namespace TORDERBOOK {
       failingBook, bidOwner.address,
       encodeCallData("addBidLimitOrder", uint256_t("100"), uint256_t("20")),
       sdk.getOptions().getChainID(), bidNonceBefore, uint256_t(0),
-      uint256_t(1000000000), uint256_t(1000000000), uint256_t(9000000),
+      uint256_t(0), FeeProfile::price, uint256_t(9000000),
       bidOwner.privKey
     );
     const auto included = sdk.advanceChainWithStatus({failingBid});
@@ -1277,7 +1278,7 @@ namespace TORDERBOOK {
     REQUIRE(stored->gasUsed == static_cast<uint64_t>(included.front().gasUsed));
     REQUIRE(sdk.getNativeNonce(bidOwner.address) == bidNonceBefore + 1);
     REQUIRE(bidNativeBefore - sdk.getNativeBalance(bidOwner.address) ==
-            uint256_t(included.front().gasUsed) * uint256_t(1000000000));
+            uint256_t(included.front().gasUsed) * FeeProfile::price);
 
     // The ask keeps its exact identity, owner, amount, price and escrow.
     const auto asksAfter = sdk.callViewFunction(failingBook, &OrderBook::getAsks);
@@ -2806,7 +2807,7 @@ namespace TORDERBOOK {
                encodeCallData("addAskLimitOrder",
                               uint256_t(failFirstALeg ? 40 : 80), uint256_t("10")),
                sdk.getOptions().getChainID(), nonceBefore, uint256_t(0),
-               uint256_t(1000000000), uint256_t(1000000000),
+               uint256_t(0), FeeProfile::price,
                uint256_t(9000000), seller.privKey);
     const auto receipts = sdk.advanceChainWithStatus({tx});
     REQUIRE(receipts.size() == 1);
@@ -2820,7 +2821,7 @@ namespace TORDERBOOK {
     REQUIRE(stored->gasUsed == static_cast<uint64_t>(receipts.front().gasUsed));
     REQUIRE(sdk.getNativeNonce(seller.address) == nonceBefore + 1);
     REQUIRE(nativeBefore - sdk.getNativeBalance(seller.address) ==
-            uint256_t(receipts.front().gasUsed) * uint256_t(1000000000));
+            uint256_t(receipts.front().gasUsed) * FeeProfile::price);
 
     const auto bidsAfter = sdk.callViewFunction(book, &OrderBook::getBids);
     REQUIRE(bidsAfter.size() == bidsBefore.size());
@@ -2907,7 +2908,7 @@ namespace TORDERBOOK {
     TxBlock ask(book, seller.address,
                 encodeCallData("addAskLimitOrder", uint256_t("40"), uint256_t("10")),
                 sdk.getOptions().getChainID(), nonceBefore, uint256_t(0),
-                uint256_t(1000000000), uint256_t(1000000000),
+                uint256_t(0), FeeProfile::price,
                 uint256_t(9000000), seller.privKey);
     const auto receipts = sdk.advanceChainWithStatus({ask});
     REQUIRE(receipts.size() == 1);
@@ -2921,7 +2922,7 @@ namespace TORDERBOOK {
     REQUIRE(stored->gasUsed == static_cast<uint64_t>(receipts.front().gasUsed));
     REQUIRE(sdk.getNativeNonce(seller.address) == nonceBefore + 1);
     REQUIRE(nativeBefore - sdk.getNativeBalance(seller.address) ==
-            uint256_t(receipts.front().gasUsed) * uint256_t(1000000000));
+            uint256_t(receipts.front().gasUsed) * FeeProfile::price);
 
     const auto bidsAfter = sdk.callViewFunction(book, &OrderBook::getBids);
     REQUIRE(bidsAfter.size() == 1);
@@ -3110,11 +3111,11 @@ namespace TORDERBOOK {
                                         uint256_t("60"), uint256_t("10"));
     TxBlock firstBid(book, first.address, bidData, sdk.getOptions().getChainID(),
                      sdk.getNativeNonce(first.address), uint256_t(0),
-                     uint256_t(1000000000), uint256_t(1000000000),
+                     uint256_t(0), FeeProfile::price,
                      uint256_t(9000000), first.privKey);
     TxBlock secondBid(book, second.address, bidData, sdk.getOptions().getChainID(),
                       sdk.getNativeNonce(second.address), uint256_t(0),
-                      uint256_t(1000000000), uint256_t(1000000000),
+                      uint256_t(0), FeeProfile::price,
                       uint256_t(9000000), second.privKey);
     const auto pair = sdk.advanceChainWithStatus({firstBid, secondBid});
     REQUIRE(pair.size() == 2);
@@ -3185,7 +3186,7 @@ namespace TORDERBOOK {
     TxBlock ask(book, seller.address,
                 encodeCallData("addAskLimitOrder", uint256_t("30"), uint256_t("10")),
                 sdk.getOptions().getChainID(), sellerNonce, uint256_t(0),
-                uint256_t(1000000000), uint256_t(1000000000),
+                uint256_t(0), FeeProfile::price,
                 uint256_t(9000000), seller.privKey);
     const auto fill = sdk.advanceChainWithStatus({ask});
     REQUIRE(fill.size() == 1);
@@ -3268,11 +3269,11 @@ namespace TORDERBOOK {
                                         uint256_t("60"), uint256_t("10"));
     TxBlock firstAsk(book, first.address, askData, sdk.getOptions().getChainID(),
                      sdk.getNativeNonce(first.address), uint256_t(0),
-                     uint256_t(1000000000), uint256_t(1000000000),
+                     uint256_t(0), FeeProfile::price,
                      uint256_t(9000000), first.privKey);
     TxBlock secondAsk(book, second.address, askData, sdk.getOptions().getChainID(),
                       sdk.getNativeNonce(second.address), uint256_t(0),
-                      uint256_t(1000000000), uint256_t(1000000000),
+                      uint256_t(0), FeeProfile::price,
                       uint256_t(9000000), second.privKey);
     const auto pair = sdk.advanceChainWithStatus({firstAsk, secondAsk});
     REQUIRE(pair.size() == 2);
@@ -3345,7 +3346,7 @@ namespace TORDERBOOK {
     TxBlock bid(book, buyer.address,
                 encodeCallData("addBidLimitOrder", uint256_t("30"), uint256_t("10")),
                 sdk.getOptions().getChainID(), sdk.getNativeNonce(buyer.address),
-                uint256_t(0), uint256_t(1000000000), uint256_t(1000000000),
+                uint256_t(0), uint256_t(0), FeeProfile::price,
                 uint256_t(9000000), buyer.privKey);
     const auto fill = sdk.advanceChainWithStatus({bid});
     REQUIRE(fill.size() == 1);
