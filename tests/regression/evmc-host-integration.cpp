@@ -33,6 +33,13 @@ DEPS_INSTALL=$DEPS_ROOT/target
 source "$2"
 mkdir -p "$EVMONE_ROOT/build" "$EVMONE_ROOT/evmc/include/evmc" \
   "$DEPS_INSTALL/include/evmc" "$DEPS_INSTALL/lib/cmake/evmc"
+mkdir -p "$EVMONE_ROOT/lib/evmone_precompiles" "$EVMONE_ROOT/build/deps/src/blst" \
+  "$DEPS_ROOT/intx/lib/cmake/intx" "$DEPS_ROOT/intx/include/intx"
+printf 'intx_DIR:PATH=%s/intx/lib/cmake/intx\n' "$DEPS_ROOT" > "$EVMONE_ROOT/build/CMakeCache.txt"
+printf 'header\n' > "$DEPS_ROOT/intx/include/intx/intx.hpp"
+printf 'source archive\n' > "$EVMONE_ROOT/build/deps/src/v0.3.17.tar.gz"
+printf 'static runtime\n' > "$EVMONE_ROOT/build/deps/src/blst/libblst.a"
+printf 'declaration\n' > "$EVMONE_ROOT/lib/evmone_precompiles/bls.hpp"
 printf 'enum { EVMC_ABI_VERSION = %s };\n' "$4" > "$EVMONE_ROOT/evmc/include/evmc/evmc.h"
 touch "$DEPS_INSTALL/include/evmc/"{instructions.h,loader.h,tooling.hpp} \
   "$DEPS_INSTALL/lib/libevmc-instructions.a" "$DEPS_INSTALL/lib/cmake/evmc/evmcConfig.cmake" \
@@ -57,8 +64,20 @@ git() {
         printf ' 1111111111111111111111111111111111111111 evmc\n'
       fi
       ;;
+    'ls-files -- lib/evmone_precompiles')
+      printf 'lib/evmone_precompiles/bls.hpp\n'
+      ;;
     *) return 90 ;;
   esac
+}
+sha256sum() {
+  [[ "$*" == '--check --status' ]]
+  local intx_sum blst_sum intx_header blst_archive
+  read -r intx_sum intx_header
+  read -r blst_sum blst_archive
+  [[ "$intx_sum" == 1326cfff3c13b5498d2b41e49411f81834918af80c4f6798bcc845de4727a5f3 ]]
+  [[ "$blst_sum" == c3fef37b566b67419703b2bbb648e15176276af9a880c22aa8f5f2e8cecc2e4d ]]
+  [[ -s "$intx_header" && -s "$blst_archive" && "$fixture_state" != bad-osaka-pin ]]
 }
 cmake() {
   [[ $# == 2 && $1 == --install && $2 == . && $PWD == "$EVMONE_ROOT/build" ]] || return 91
@@ -80,6 +99,7 @@ install_evmone
   SECTION("an incompatible vendored header cannot install") { abi = "12"; }
   SECTION("modified tracked files at the pinned commit cannot install") { sourceState = "tracked-change"; }
   SECTION("a mismatched recursive submodule cannot install") { sourceState = "recursive-mismatch"; }
+  SECTION("an unpinned Osaka dependency cannot install") { sourceState = "bad-osaka-pin"; }
 
   namespace fs = std::filesystem;
   auto root = (fs::current_path() / ("legacy-evmone-" + revision + "-" + abi + "-" + sourceState)).string();
@@ -104,6 +124,7 @@ install_evmone
     CHECK(WEXITSTATUS(status) == 1);
     CHECK_FALSE(fs::exists(fs::path(root) / "install-started"));
     CHECK(fs::is_regular_file(prefix / "include/evmc/instructions.h"));
+    CHECK_FALSE(fs::exists(prefix / "lib/libblst.a"));
     return;
   }
 
@@ -111,6 +132,9 @@ install_evmone
   CHECK(fs::is_regular_file(prefix / "include/evmc/evmc.h"));
   CHECK(fs::is_regular_file(prefix / "lib/libevmone-core.a"));
   CHECK(fs::is_regular_file(prefix / "lib/libevmone-standalone.a"));
+  CHECK(fs::is_regular_file(prefix / "lib/libblst.a"));
+  CHECK(fs::is_regular_file(prefix / "include/intx/intx.hpp"));
+  CHECK(fs::is_regular_file(prefix / "include/evmone_precompiles/bls.hpp"));
   CHECK_FALSE(fs::exists(prefix / "include/evmc/instructions.h"));
   CHECK_FALSE(fs::exists(prefix / "include/evmc/loader.h"));
   CHECK_FALSE(fs::exists(prefix / "include/evmc/tooling.hpp"));
