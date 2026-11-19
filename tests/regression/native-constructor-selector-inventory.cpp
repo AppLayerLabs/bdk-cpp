@@ -15,13 +15,16 @@ using Normal = std::tuple<ERC20, ERC20Wrapper, NativeWrapper, SimpleContract, DE
  TestThrowVars, RandomnessTest, SnailTracer, SnailTracerOptimized, Pebble, OrderBook, ERC20Mintable>;
 using Testnet = std::tuple<ERC20, NativeWrapper, DEXV2Pair, DEXV2Factory, DEXV2Router02,
  ERC721, ERC721URIStorage, Ownable, Pebble, ERC20Mintable>;
-#ifdef BUILD_TESTNET
+using Release = std::tuple<ERC20, ERC20Wrapper, NativeWrapper, DEXV2Pair, DEXV2Factory,
+ DEXV2Router02, ERC721, Pebble, OrderBook, ERC20Mintable>;
+#if defined(BDK_NATIVE_RELEASE_V1)
+static_assert(std::is_same_v<ContractTypes, Release>);
+#elif defined(BUILD_TESTNET)
 static_assert(std::is_same_v<ContractTypes, Testnet>);
 #else
 static_assert(std::is_same_v<ContractTypes, Normal>);
 #endif
-// These aliases pin source-selected membership. Both sets of constructor types
-// are exercised in the normal build; BUILD_TESTNET is not built here.
+// The aliases pin source-selected membership independently of the production tuples.
 using Callback = CreateContractFuncsType::mapped_type;
 
 template<class T>
