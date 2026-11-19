@@ -56,7 +56,14 @@ struct NestedValue {
   }
   bool operator==(const NestedValue&) const = default;
 };
+} // namespace PersistentAliases
 
+// The tracked fixture's equality covers its entire stored vector. Its static
+// assignment counter observes the same conditional restore as the native maps.
+template <> inline constexpr bool
+  SafeUnorderedMapDetail::hasExactComparison<PersistentAliases::NestedValue> = true;
+
+namespace PersistentAliases {
 class AliasProbe final : public DynamicContract {
 public:
   CountedMap values;
@@ -379,6 +386,19 @@ TEST_CASE("Rollback leaves untouched nested map values in place beside an alias 
     CHECK(nested.values == std::vector<uint64_t>{3, 5});
     CHECK(NestedValue::assignments == 0);
   }
+}
+
+TEST_CASE("Rollback supports nested map values whose elements have no equality",
+          "[regression][persistent-alias-diagnostic][persistent-alias]") {
+  struct Value { uint64_t amount; };
+  using Values = std::vector<Value>;
+  using Raw = boost::unordered_flat_map<uint64_t, Values, SafeHash>;
+  SafeUnorderedMap<uint64_t, Values> map(Raw{{1, Values{{7}}}});
+  map.at(1).front().amount = 19;
+  REQUIRE(std::as_const(map).at(1).front().amount == 19);
+  map.revert();
+  REQUIRE(std::as_const(map).at(1).size() == 1);
+  CHECK(std::as_const(map).at(1).front().amount == 7);
 }
 
 TEST_CASE("Actual DB reload restores scalar data with an empty transient alias cache",

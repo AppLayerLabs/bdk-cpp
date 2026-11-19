@@ -8,12 +8,24 @@ See the LICENSE.txt file in the project root for more information.
 #ifndef SAFEUNORDEREDMAP_H
 #define SAFEUNORDEREDMAP_H
 
-#include <concepts>
 #include <memory>
+#include <type_traits>
+#include <unordered_map>
 #include <unordered_set>
 #include "safealiasregistry.h"
 #include "safebase.h"
 #include "../../utils/safehash.h"
+
+namespace SafeUnorderedMapDetail {
+// Equality for these native nested maps describes their full stored state.
+// Generic mapped types retain the saved copy even if they define equality.
+template <typename T> inline constexpr bool hasExactComparison =
+  std::is_same_v<T, boost::unordered_flat_map<Address, Address, SafeHash>> ||
+  std::is_same_v<T, boost::unordered_flat_map<Address, bool, SafeHash>> ||
+  std::is_same_v<T, boost::unordered_flat_map<Address, uint256_t, SafeHash>> ||
+  std::is_same_v<T, boost::unordered_flat_map<PubKey, uint64_t, SafeHash>> ||
+  std::is_same_v<T, std::unordered_map<Address, uint256_t, SafeHash>>;
+}
 
 // TODO: somehow figure out a way to make loops work with this class (for (const auto& [key, value] : map) { ... })
 /**
@@ -43,7 +55,7 @@ template <typename Key, typename T> class SafeUnorderedMap : public SafeBase {
       }
       // Replacing a logically unchanged nested container could invalidate
       // references into it even when the frame never used the map.
-      if constexpr (requires(const T& a, const T& b) { { a == b } -> std::convertible_to<bool>; }) {
+      if constexpr (SafeUnorderedMapDetail::hasExactComparison<T>) {
         if (current->second == saved) return;
       }
       current->second = saved;
