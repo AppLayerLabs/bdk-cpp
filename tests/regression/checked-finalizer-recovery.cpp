@@ -408,6 +408,18 @@ TEST_CASE("A block event replacement is visible only after commit",
   }
   checkVisible(Bytes{1});
 
+  // An independent reader keeps SQLite's shared lock until its statement
+  // closes, so the writer's commit fails while the previous rows stay visible.
+  {
+    SQLite::Database reader(root + "/events/events.db3", SQLite::OPEN_READONLY);
+    SQLite::Statement read(reader, "SELECT data FROM events");
+    REQUIRE(read.executeStep());
+    EventsDB::BlockWriter blocked(events, 1);
+    blocked.putEvent(after);
+    CHECK_THROWS_AS(blocked.commit(), SQLite::Exception);
+  }
+  checkVisible(Bytes{1});
+
   EventsDB::BlockWriter committed(events, 1);
   committed.putEvent(after);
   committed.commit();

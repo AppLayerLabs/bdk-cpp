@@ -68,9 +68,7 @@ void ContractHost::finalize(Outcome outcome, EventsDB::BlockWriter* blockEvents)
     if (blockEvents != nullptr) {
       for (const auto& event : context_.getEvents()) blockEvents->putEvent(event);
     } else if (storage_.getIndexingMode() != IndexingMode::DISABLED && !context_.getEvents().empty()) {
-      auto transaction = storage_.events().transaction();
-      for (const auto& event : context_.getEvents()) storage_.events().putEvent(event);
-      transaction.commit();
+      storage_.events().appendEvents(context_.getEvents());
     }
 
     stack_.applyCommit();

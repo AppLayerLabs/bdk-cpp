@@ -19,7 +19,7 @@ public:
 
   private:
     SQLite::Database db_;
-    SQLite::Transaction transaction_;
+    bool committed_ = false;
     int64_t height_;
     int64_t nextIndex_ = 0;
   };
@@ -43,7 +43,7 @@ public:
 
   void putEvent(const Event& event);
 
-  SQLite::Transaction transaction();
+  void appendEvents(const std::vector<Event>& events);
 
 private:
   void visitEvents(const Filters& filters, int64_t limit,

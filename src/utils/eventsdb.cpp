@@ -147,14 +147,17 @@ void EventsDB::putEvent(const Event& event) {
 }
 
 EventsDB::BlockWriter::BlockWriter(const EventsDB& events, int64_t height)
-  : db_(events.db_.getFilename(), SQLite::OPEN_READWRITE, 5'000),
-    transaction_(db_), height_(height) {
+  : db_(events.db_.getFilename(), SQLite::OPEN_READWRITE, 5'000), height_(height) {
+  // Closing this dedicated connection rolls back an uncommitted transaction
+  // in SQLite itself, without constructing an exception during unwinding.
+  db_.exec("BEGIN IMMEDIATE");
   SQLite::Statement remove(db_, "DELETE FROM events WHERE block_number = ?");
   remove.bind(1, height_);
   remove.exec();
 }
 
 void EventsDB::BlockWriter::putEvent(const Event& event) {
+  if (committed_) throw std::logic_error("Block events are already committed");
   if (event.getBlockIndex() != static_cast<uint64_t>(height_)) {
     throw std::logic_error("Event does not belong to the block being written");
   }
@@ -163,7 +166,9 @@ void EventsDB::BlockWriter::putEvent(const Event& event) {
 }
 
 void EventsDB::BlockWriter::commit() {
-  transaction_.commit();
+  if (committed_) throw std::logic_error("Block events are already committed");
+  db_.exec("COMMIT");
+  committed_ = true;
 }
 
 std::vector<Event> EventsDB::getEvents(const EventsDB::Filters& filters, const int64_t& limit) const {
@@ -322,4 +327,11 @@ void EventsDB::visitEvents(const EventsDB::Filters& filters, int64_t limit,
   }
 }
 
-SQLite::Transaction EventsDB::transaction() { return SQLite::Transaction(db_); }
+void EventsDB::appendEvents(const std::vector<Event>& events) {
+  SQLite::Database writer(db_.getFilename(), SQLite::OPEN_READWRITE, 5'000);
+  writer.exec("BEGIN IMMEDIATE");
+  for (const auto& event : events) {
+    insertEvent(writer, event, getLogIndex(writer, event.getBlockIndex()));
+  }
+  writer.exec("COMMIT");
+}
