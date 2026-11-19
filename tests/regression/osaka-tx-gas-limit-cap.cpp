@@ -182,3 +182,23 @@ TEST_CASE("CheckTx recheck drops a legacy-sized pending type-2 transaction at Os
   chain.checkTx(fixture.call(false, cap), false, gasWanted, accepted);
   CHECK(accepted);
 }
+
+TEST_CASE("Proposal selection and validation apply the same explicit height",
+          "[osaka-tx-gas-limit-cap][osaka-proposal-height]") {
+  Fixture fixture(10);
+  auto& chain = fixture.chain;
+  const auto raw = fixture.call(GENERATE(false, true), cap + 1);
+  REQUIRE(chain.state().getHeight() == 10);
+  // The pending height is Osaka. Both proposal paths are given a legacy height
+  // and must use the same gas cap for that supplied height.
+  auto prepare = blockAt(10, {raw});
+  prepare.txs.pop_back();
+  bool noChange = true;
+  std::vector<size_t> selected;
+  std::vector<Bytes> injected;
+  chain.buildBlockProposal(1'000'000, prepare, noChange, selected, injected);
+  CHECK(selected == std::vector<size_t>{0});
+  bool accepted = false;
+  chain.validateBlockProposal(blockAt(10, {raw}), accepted);
+  CHECK(accepted);
+}
