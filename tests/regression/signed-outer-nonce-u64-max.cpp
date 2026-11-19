@@ -760,18 +760,33 @@ TEST_CASE("A terminal UINT64_MAX account never admits a signed nonce-zero replay
   REQUIRE_FALSE(propose(blockchain, {zeroRaw}));
   REQUIRE(blockchain.getUnconfirmedTx(zeroHash) == nullptr);
 
-  REQUIRE_THROWS_AS(
+  requireAccountUnchanged(state, sender.address, initialBalance, kUint64Max);
+  const std::string healthySnapshot = path + "/healthy";
+  state.saveSnapshot(healthySnapshot);
+
+  REQUIRE_THROWS_MATCHES(
     state.processBlock(
       makeFinalizedBlock(validatorPub(), 10, {zeroRaw}, options.getChainID()),
       succeeded, gasUsed, validatorUpdates),
-    DynamicException);
+    DynamicException, Catch::Matchers::Message("Transaction nonce mismatch"));
   REQUIRE(succeeded.empty());
   REQUIRE(gasUsed.empty());
-
-  REQUIRE(state.getNativeNonce(sender.address) == kUint64Max);
-  REQUIRE(state.getNativeBalance(sender.address) == initialBalance);
+  REQUIRE(validatorUpdates.empty());
   REQUIRE(state.getHeight() == 9);
   REQUIRE_FALSE(blockchain.storage().getTxAdditionalData(zeroHash).has_value());
+
+  // A failure during block application latches recovery and refuses account reads.
+  const auto recovery = Catch::Matchers::Message("State requires recovery after failed execution");
+  REQUIRE_THROWS_MATCHES(state.getNativeNonce(sender.address), DynamicException, recovery);
+  REQUIRE_THROWS_MATCHES(state.getNativeBalance(sender.address), DynamicException, recovery);
+
+  const std::string recoveredPath = SDKTestSuite::createTestDumpPath("nonceMaxReplayZeroRecovered");
+  const Options recoveredOptions = SDKTestSuite::getOptionsForTest(recoveredPath);
+  Blockchain recovered(recoveredOptions, recoveredPath);
+  State& recoveredState = recovered.state();
+  recoveredState.loadSnapshot(healthySnapshot, false);
+  REQUIRE(recoveredState.getHeight() == 9);
+  requireAccountUnchanged(recoveredState, sender.address, initialBalance, kUint64Max);
 }
 
 // (d) Ordinary nonce k keeps exactly one outer increment and a legitimate fee for
