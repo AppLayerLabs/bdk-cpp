@@ -28,6 +28,7 @@ See the LICENSE.txt file in the project root for more information.
 #include "core/blockchain.h"
 #include "core/state.h"
 #include "net/http/jsonrpc/error.h"
+#include "utils/ecdsa.h"
 #include "utils/utils.h"
 #include "../sdktestsuite.hpp"
 
@@ -40,8 +41,9 @@ See the LICENSE.txt file in the project root for more information.
 
 namespace {
 
-// Counts nested bounded-failure scopes. Zero means entropy behaves normally.
-int g_boundedRandFailures = 0;
+// Only the calling test thread participates in the observation and failure scope.
+thread_local int g_boundedRandFailures = 0;
+thread_local std::size_t g_randRequests = 0;
 
 struct BoundedRandFailure {
   BoundedRandFailure() { ++g_boundedRandFailures; }
@@ -50,11 +52,17 @@ struct BoundedRandFailure {
   BoundedRandFailure& operator=(const BoundedRandFailure&) = delete;
 };
 
+void initializeSimulationContext(State& state) {
+  const Bytes validator = Secp256k1::toPub(PrivKey(Hash(uint256_t(2)))).asBytes();
+  state.initChain(0, 1'700'000'000ULL, {{validator, 10}});
+}
+
 }  // namespace
 
 namespace bytes {
 // Definition of the BUILD_TESTS-only hook declared in bytes/random.h.
 extern "C" bool bdk_random_bytes_should_fail() {
+  ++g_randRequests;
   return g_boundedRandFailures > 0;
 }
 }  // namespace bytes
@@ -111,6 +119,7 @@ TEST_CASE("Simulation RNG: eth_call seed failure is a bounded observable error",
   const Options options = SDKTestSuite::getOptionsForTest(path);
   Blockchain blockchain(options, path);
   State& state = blockchain.state();
+  initializeSimulationContext(state);
 
   // Any native contract reaches the simulation-seed construction in ethCall().
   const auto contracts = state.getCppContracts();
@@ -125,6 +134,7 @@ TEST_CASE("Simulation RNG: eth_call seed failure is a bounded observable error",
 
   {
     BoundedRandFailure failure;
+    const auto requestsBefore = g_randRequests;
     bool boundedError = false;
     try {
       state.ethCall(message);
@@ -135,6 +145,7 @@ TEST_CASE("Simulation RNG: eth_call seed failure is a bounded observable error",
       CHECK(std::string(error.message()).find("RAND_bytes") != std::string::npos);
     }
     CHECK(boundedError);
+    CHECK(g_randRequests == requestsBefore + 1);
   }
 
   // The failed simulation is discarded: the caller's account is unchanged.
@@ -148,6 +159,7 @@ TEST_CASE("Simulation RNG: estimateGas seed failure is a bounded observable erro
   const Options options = SDKTestSuite::getOptionsForTest(path);
   Blockchain blockchain(options, path);
   State& state = blockchain.state();
+  initializeSimulationContext(state);
 
   const Address sender = bytes::hex("0x4200000000000000000000000000000000000021");
   const Address absent = bytes::hex("0x4200000000000000000000000000000000000022");
@@ -158,6 +170,7 @@ TEST_CASE("Simulation RNG: estimateGas seed failure is a bounded observable erro
 
   {
     BoundedRandFailure failure;
+    const auto requestsBefore = g_randRequests;
     bool boundedError = false;
     try {
       state.estimateGas(EncodedMessageVariant{message});
@@ -168,6 +181,7 @@ TEST_CASE("Simulation RNG: estimateGas seed failure is a bounded observable erro
       CHECK(std::string(error.message()).find("RAND_bytes") != std::string::npos);
     }
     CHECK(boundedError);
+    CHECK(g_randRequests == requestsBefore + 1);
   }
 
   // The failed simulation is discarded: no balance moved to the destination.
@@ -182,6 +196,7 @@ TEST_CASE("Simulation RNG: fresh seed keeps simulation discard semantics",
   const Options options = SDKTestSuite::getOptionsForTest(path);
   Blockchain blockchain(options, path);
   State& state = blockchain.state();
+  initializeSimulationContext(state);
 
   const Address sender = bytes::hex("0x4200000000000000000000000000000000000031");
   const Address absent = bytes::hex("0x4200000000000000000000000000000000000032");
@@ -192,7 +207,9 @@ TEST_CASE("Simulation RNG: fresh seed keeps simulation discard semantics",
 
   // With no bounded failure the ordinary fresh seed is generated and the
   // discarded simulation neither funds nor creates the destination.
+  const auto requestsBefore = g_randRequests;
   REQUIRE_NOTHROW(state.estimateGas(EncodedMessageVariant{message}));
+  CHECK(g_randRequests == requestsBefore + 1);
   CHECK(state.getNativeBalance(sender) == uint256_t(1'000));
   CHECK(state.getNativeBalance(absent) == uint256_t(0));
   CHECK(state.getNativeNonce(sender) == 0);

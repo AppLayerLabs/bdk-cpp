@@ -15,6 +15,7 @@ See the LICENSE.txt file in the project root for more information.
 #include "core/blockchain.h"
 #include "core/state.h"
 #include "evmone/evmone.h"
+#include "utils/ecdsa.h"
 
 #include "../sdktestsuite.hpp"
 
@@ -454,9 +455,9 @@ TEST_CASE(
 }
 
 // Independent RPC-route oracle: Blockchain::eth_call -> State::ethCall ->
-// ContractHost -> ContractManager::evmEthCall. A bare reset state installs the
-// real ContractManager (creator == chain owner), so the RPC route is exercised
-// end-to-end without starting CometBFT or HTTP.
+// ContractHost -> ContractManager::evmEthCall. Chain initialization publishes
+// a simulation context and installs both protocol contracts with the chain
+// owner as creator, without starting CometBFT or HTTP.
 TEST_CASE(
   "ContractManager advertised views dispatch through RPC eth_call",
   "[contractmanager-encoded-view-dispatch]"
@@ -465,13 +466,17 @@ TEST_CASE(
     SDKTestSuite::createTestDumpPath("contractManagerEncodedViewDispatchRpc");
   const Options options = SDKTestSuite::getOptionsForTest(root);
   Blockchain blockchain(options, root);
-  blockchain.state().resetState();
+  const Bytes validator = Secp256k1::toPub(PrivKey(Hash(uint256_t(2)))).asBytes();
+  blockchain.state().initChain(0, 1'700'000'000ULL, {{validator, 10}});
 
   const Address managerAddress = ProtocolContractAddresses.at("ContractManager");
   const Address owner = options.getChainOwner();
   const Address unknownCreator = rawAddress(0xC3, 0x33);
 
-  const std::vector<ContractListEntry> expectedAll{{"ContractManager", managerAddress}};
+  const std::vector<ContractListEntry> expectedAll{
+    {"ContractManager", managerAddress},
+    {"SystemContract", ProtocolContractAddresses.at("SystemContract")},
+  };
 
   const Bytes allData = selectorCalldata(0xaa9a068f);
   const Bytes ownerData = selectorCalldata(0x73474f5a, ABI::Encoder::encodeData(owner));
