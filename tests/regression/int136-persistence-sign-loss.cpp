@@ -270,3 +270,24 @@ TEST_CASE("Optimized tracer requires positive dimensions beginning at height 11"
     }
   }
 }
+
+TEST_CASE("Optimized tracer zero dimensions remain rejected across height 11",
+          "[regression][int136-persistence]") {
+  using namespace TInt136Persistence;
+  const auto height = GENERATE(uint64_t(10), uint64_t(11));
+  const auto dimensions = GENERATE(
+    std::make_pair(0, 1), std::make_pair(1, 0), std::make_pair(0, 0));
+  const auto [width, imageHeight] = dimensions;
+  DYNAMIC_SECTION("height=" << height << " dimensions=" << width << 'x' << imageHeight) {
+    Fixture env("int136ZeroDimension", height - 1);
+    const Address native = env.nextAddress();
+    const auto creation = env.body(ProtocolContractAddresses.at("ContractManager"),
+                                   constructorInput(width, imageHeight));
+    CHECK_FALSE(Fixture::apply(env.chain, *creation));
+    CHECK_FALSE(env.enrolled(native));
+    CHECK(env.chain.state().getNativeNonce(native) == 0);
+    const auto snapshot = env.root + "/snapshot";
+    env.chain.state().saveSnapshot(snapshot);
+    CHECK(contractRows(snapshot, native).empty());
+  }
+}
