@@ -224,7 +224,8 @@ class State : public Log::LogicalLocationProvider {
     /**
      * Doesn't acquire the state mutex.
      */
-    bool validateTransactionInternal(const TxBlock& tx, bool affectsMempool, MempoolModel *mm = nullptr);
+    bool validateTransactionInternal(const TxBlock& tx, bool affectsMempool, MempoolModel *mm,
+                                     uint64_t blockHeight);
 
     void requireHealthyState() const; ///< Caller holds stateMutex_.
 
@@ -504,9 +505,11 @@ class State : public Log::LogicalLocationProvider {
      * this means this method is being called internally and won't affect the CometBFT mempool.
      * @param mm Optional in/out param that, if set, causes validateTransaction() to operate
      * with the given MempoolModel instead.
+     * @param blockHeight Proposed height, defaulting to the next canonical block.
      * @return `true` if the transaction is valid, `false` otherwise.
      */
-    bool validateTransaction(const TxBlock& tx, bool affectsMempool, MempoolModel *mm = nullptr);
+    bool validateTransaction(const TxBlock& tx, bool affectsMempool, MempoolModel *mm = nullptr,
+                             std::optional<uint64_t> blockHeight = std::nullopt);
 
     /**
      * Validate one transaction as part of a consensus block proposal against the canonical

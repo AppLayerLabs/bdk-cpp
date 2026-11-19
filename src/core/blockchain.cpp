@@ -1009,7 +1009,7 @@ void Blockchain::buildBlockProposal(
       //   and NOT from the given temporary mm, as validateTransaction() always removes/ejects
       //   txs from the real mempool model, never from the custom temporary mm (as it would
       //   make zero sense to do maintenance in a throwaway, temporary mempool model anyways).
-      if (!state_.validateTransaction(parsedTx, false, &mm)) {
+      if (!state_.validateTransaction(parsedTx, false, &mm, block.height)) {
         // LOGXTRACE("tx " + parsedTx.hash().hex().get() + " for account is invalid, continuing to next nonce");
         // Skip txs that are invalid for whatever reason.
         // We need to continue; here instead of break; mostly because testing becomes a pain otherwise.

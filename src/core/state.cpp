@@ -1639,9 +1639,11 @@ uint64_t nextAdmissionHeight(uint64_t committedHeight) {
 
 } // namespace
 
-bool State::validateTransaction(const TxBlock& tx, bool affectsMempool, MempoolModel *mm) {
+bool State::validateTransaction(const TxBlock& tx, bool affectsMempool, MempoolModel *mm,
+                                std::optional<uint64_t> blockHeight) {
   std::unique_lock lock(this->stateMutex_);
-  return validateTransactionInternal(tx, affectsMempool, mm);
+  return validateTransactionInternal(tx, affectsMempool, mm,
+                                     blockHeight.value_or(nextAdmissionHeight(height_)));
 }
 
 void State::removeTxFromMempoolModel(const TxBlock& tx) {
@@ -1684,7 +1686,8 @@ void State::removeTxFromMempoolModel(const TxBlock& tx, MempoolModelIt& fromIt, 
   }
 }
 
-bool State::validateTransactionInternal(const TxBlock& tx, bool affectsMempool, MempoolModel *mm) {
+bool State::validateTransactionInternal(const TxBlock& tx, bool affectsMempool, MempoolModel *mm,
+                                        uint64_t blockHeight) {
   // NOTE: Caller must have stateMutex_ locked.
   // NOTE: Signature of the originating account and other constraints are checked in TxBlock().
   const auto fee = FeeProfile::checkAdmission(tx);
@@ -1787,7 +1790,7 @@ bool State::validateTransactionInternal(const TxBlock& tx, bool affectsMempool, 
       tx.getGasLimit(), tx.getData(), !tx.hasTo(), tx.getAccessList(),
       TxGas::selectedRuleset
     );
-    if (!TxGas::allowsType2GasLimit(tx.getGasLimit(), nextAdmissionHeight(height_))
+    if (!TxGas::allowsType2GasLimit(tx.getGasLimit(), blockHeight)
         || !admission.representable || admission.initcodeTooLarge || !admission.sufficient) {
       if (alreadyInMempool) {
         if (affectsMempool) {
