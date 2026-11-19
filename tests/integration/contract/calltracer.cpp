@@ -288,15 +288,28 @@ namespace TCallTracer {
       REQUIRE(depositCallTrace->value == FixedBytes<32>());
       REQUIRE(depositCallTrace->input == Hex::toBytes("0x47e7ef240000000000000000000000005c9bb9e1271b23795d9431174842fc5c52912d7100000000000000000000000000000000000000000000000006f05b59d3b20000"));
       REQUIRE(depositCallTrace->output == Bytes());
-      REQUIRE(!depositCallTrace->calls.empty());
-      REQUIRE(depositCallTrace->calls[0].type == trace::CallType::CALL);
-      REQUIRE(depositCallTrace->calls[0].status == trace::CallStatus::SUCCEEDED);
-      REQUIRE(depositCallTrace->calls[0].from == erc20Wrapper);
-      REQUIRE(depositCallTrace->calls[0].to == erc20);
-      REQUIRE(depositCallTrace->calls[0].value == FixedBytes<32>());
-      REQUIRE(depositCallTrace->calls[0].input == Hex::toBytes("0x23b872dd00000000000000000000000000dead00665771855a34155f5e7405489df2c3c60000000000000000000000009787db777ee6ee9ea1097dad27f20128b2e9d08600000000000000000000000000000000000000000000000006f05b59d3b20000"));
-      REQUIRE(depositCallTrace->calls[0].output == Hex::toBytes("0x0000000000000000000000000000000000000000000000000000000000000001"));
-      REQUIRE(depositCallTrace->calls[0].calls.empty());
+      REQUIRE(depositCallTrace->calls.size() == 3);
+      const auto requireTokenCall = [&](std::size_t index, trace::CallType type, const Bytes& input, const Bytes& output) {
+        CAPTURE(index);
+        const auto& call = depositCallTrace->calls[index];
+        REQUIRE(call.type == type);
+        REQUIRE(call.status == trace::CallStatus::SUCCEEDED);
+        REQUIRE(call.from == erc20Wrapper);
+        REQUIRE(call.to == erc20);
+        REQUIRE(call.value == FixedBytes<32>());
+        REQUIRE(call.input == input);
+        REQUIRE(call.output == output);
+        REQUIRE(call.calls.empty());
+      };
+
+      // The wrapper checks its reserve on both sides of the token movement.
+      const Bytes reserveRead = Hex::toBytes("0x70a082310000000000000000000000009787db777ee6ee9ea1097dad27f20128b2e9d086");
+      requireTokenCall(0, trace::CallType::STATICCALL, reserveRead, Bytes(32));
+      requireTokenCall(1, trace::CallType::CALL,
+        Hex::toBytes("0x23b872dd00000000000000000000000000dead00665771855a34155f5e7405489df2c3c60000000000000000000000009787db777ee6ee9ea1097dad27f20128b2e9d08600000000000000000000000000000000000000000000000006f05b59d3b20000"),
+        Hex::toBytes("0x0000000000000000000000000000000000000000000000000000000000000001"));
+      requireTokenCall(2, trace::CallType::STATICCALL, reserveRead,
+        Hex::toBytes("0x00000000000000000000000000000000000000000000000006f05b59d3b20000"));
     }
 
     SECTION("Errors and payable functions") {
