@@ -73,6 +73,9 @@ namespace TxGas {
   inline constexpr uint64_t calldataZeroByteGas = 4;
   inline constexpr uint64_t calldataNonZeroByteGas = 16;
 
+  /// EIP-7825 limits every admitted type-2 envelope starting at Osaka activation.
+  bool allowsType2GasLimit(const uint256_t& gasLimit, uint64_t blockHeight);
+
   /// Result of the checked gas-domain and intrinsic-gas preflight.
   struct Admission {
     bool representable;       ///< `gasLimit` fits the EVMC `int64_t` gas field.

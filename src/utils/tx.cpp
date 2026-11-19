@@ -7,6 +7,7 @@ See the LICENSE.txt file in the project root for more information.
 
 #include "tx.h"
 #include "bytes/cast.h"
+#include "contract/activation.h"
 #include "dynamicexception.h"
 #include "evmcconv.h"
 #include <limits>
@@ -481,6 +482,12 @@ void TxBlock::serializeVRS(Bytes& ret, const uint64_t& reqBytesR, const uint64_t
     ret.insert(ret.end(), char(reqBytesS + 0x80));
     Utils::appendBytes(ret, Utils::uintToBytes(this->s_));
   }
+}
+
+bool TxGas::allowsType2GasLimit(const uint256_t& gasLimit, uint64_t blockHeight) {
+  constexpr uint64_t osakaGasLimit = 16'777'216;
+  return blockHeight <= static_cast<uint64_t>(ContractActivation::lastLegacyHeight)
+      || gasLimit <= osakaGasLimit;
 }
 
 TxGas::Admission TxGas::checkAdmission(

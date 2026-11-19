@@ -523,9 +523,12 @@ class State : public Log::LogicalLocationProvider {
      * @param tx The proposed transaction to verify.
      * @param model Call-local proposal admission state (per-sender next nonce, reserved
      * cost and admitted hashes). Mutated only when the transaction is accepted.
+     * @param blockHeight Proposed height, defaulting to the next canonical block.
      * @return `true` if the transaction may be included at this point of the proposal.
      */
-    bool validateProposalTransaction(const TxBlock& tx, ProposalModel& model);
+    bool validateProposalTransaction(
+      const TxBlock& tx, ProposalModel& model, std::optional<uint64_t> blockHeight = std::nullopt
+    );
 
     /**
      * Simulate an `eth_call` to a contract.

@@ -815,6 +815,9 @@ void Blockchain::incomingBlock(
       uint64_t totalBlockGas = 0;
       for (size_t i = 0; i + 1 < block->txs.size(); ++i) {
         const TxBlock preflightTx(block->txs[i], options_.getChainID(), false);
+        if (!TxGas::allowsType2GasLimit(preflightTx.getGasLimit(), block->height)) {
+          throw DynamicException("Incoming block transaction exceeds the Osaka transaction gas limit");
+        }
         const TxGas::Admission admission = TxGas::checkAdmission(
           preflightTx.getGasLimit(), preflightTx.getData(), !preflightTx.hasTo(),
           preflightTx.getAccessList(), TxGas::selectedRuleset
@@ -950,6 +953,8 @@ void Blockchain::buildBlockProposal(
       continue;
     }
     const TxBlock& txBlock = *parsedTxs[i];
+    // Exclude an oversized candidate before ranking replacements for the same nonce.
+    if (!TxGas::allowsType2GasLimit(txBlock.getGasLimit(), block.height)) continue;
     const Address& fromAddr = txBlock.getFrom();
     const uint256_t& nonce = txBlock.getNonce();
     // We will compare how much transactions with the same nonce pay, ignoring the value transferred.
@@ -1069,7 +1074,8 @@ void Blockchain::validateBlockProposal(const CometBlock& block, bool& accept) {
         accept = false;
         return;
       }
-      if (!state_.validateProposalTransaction(parsedTx, proposalModel)) {
+      if (!state_.validateProposalTransaction(parsedTx, proposalModel,
+          block.height == 0 ? std::nullopt : std::optional{block.height})) {
         accept = false;
         return;
       }

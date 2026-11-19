@@ -1631,6 +1631,14 @@ Bytes State::getContractCode(const Address &addr) const {
   return AccountCodeIdentity(ExecutionContext::AccountView(it->second.get()), true, native).bytes();
 }
 
+namespace {
+
+uint64_t nextAdmissionHeight(uint64_t committedHeight) {
+  return committedHeight == std::numeric_limits<uint64_t>::max() ? committedHeight : committedHeight + 1;
+}
+
+} // namespace
+
 bool State::validateTransaction(const TxBlock& tx, bool affectsMempool, MempoolModel *mm) {
   std::unique_lock lock(this->stateMutex_);
   return validateTransactionInternal(tx, affectsMempool, mm);
@@ -1779,7 +1787,8 @@ bool State::validateTransactionInternal(const TxBlock& tx, bool affectsMempool, 
       tx.getGasLimit(), tx.getData(), !tx.hasTo(), tx.getAccessList(),
       TxGas::selectedRuleset
     );
-    if (!admission.representable || admission.initcodeTooLarge || !admission.sufficient) {
+    if (!TxGas::allowsType2GasLimit(tx.getGasLimit(), nextAdmissionHeight(height_))
+        || !admission.representable || admission.initcodeTooLarge || !admission.sufficient) {
       if (alreadyInMempool) {
         if (affectsMempool) {
           removeTxFromMempoolModel(tx, stateFromIt, stateNonceIt, stateHashIt);
@@ -1990,12 +1999,17 @@ bool State::validateTransactionInternal(const TxBlock& tx, bool affectsMempool, 
   return true;
 }
 
-bool State::validateProposalTransaction(const TxBlock& tx, ProposalModel& model) {
+bool State::validateProposalTransaction(
+  const TxBlock& tx, ProposalModel& model, std::optional<uint64_t> blockHeight
+) {
   // NOTE: This is the ProcessProposal path. It is a deterministic read of the canonical
   // accounts plus the caller-owned proposal model: it never looks up, removes from, or
   // ejects from the real mempoolModel_, so PrepareProposal/RPC preflight and local
   // replacement/ejection policy cannot poison a later consensus decision.
   std::shared_lock<std::shared_mutex> lock(this->stateMutex_);
+  if (!TxGas::allowsType2GasLimit(tx.getGasLimit(), blockHeight.value_or(nextAdmissionHeight(height_)))) {
+    return false;
+  }
   const auto fee = FeeProfile::checkAdmission(tx);
   if (!fee) return false;
 
@@ -2120,6 +2134,9 @@ void State::processBlock(
   // body leaves the state completely unmutated instead of failing midway.
   uint64_t totalBlockGas = 0;
   for (const auto& txPtr : block.getTxs()) {
+    if (!TxGas::allowsType2GasLimit(txPtr->getGasLimit(), block.getNHeight())) {
+      throw DynamicException("Block transaction exceeds the Osaka transaction gas limit");
+    }
     if (!FeeProfile::checkAdmission(*txPtr)) {
       throw DynamicException("Block transaction fails fixed-price fee preflight");
     }
