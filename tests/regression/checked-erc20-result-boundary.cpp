@@ -21,6 +21,11 @@ See the LICENSE.txt file in the project root for more information.
 #include <tuple>
 #include <vector>
 
+// Standard Solidity ERC20 fixture from tests/integration/contract/evm.cpp.
+namespace TEVM {
+  extern Bytes erc20bytecode;
+}
+
 namespace {
   // Prefix init code that installs `runtime` verbatim and returns it.
   Bytes initCode(const Bytes& runtime) {
@@ -30,11 +35,8 @@ namespace {
     return code;
   }
 
-  // Runtime that ignores calldata and returns a single 32-byte word 0 or 1.
-  Bytes boolRuntime(const bool value) {
-    if (value) {
-      return Bytes{0x60, 0x01, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3};
-    }
+  // Runtime that ignores calldata and returns canonical false.
+  Bytes falseRuntime() {
     return Bytes{0x60, 0x00, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3};
   }
 
@@ -54,14 +56,28 @@ namespace {
   }
 
   // Runtime that returns canonical true only for transferFrom(address,address,uint256)
-  // (calldata size 100) and canonical false for every other selector. Used to make
-  // deposit succeed and then force withdraw/transferTo to fail after their claim
-  // decrement, so the rollback of that decrement is observable.
-  Bytes transferFromOnlyTrueRuntime() {
+  // (calldata size 100), leaving the reserve reported by balanceOf at zero.
+  Bytes transferFromWithoutMovementRuntime() {
     return Bytes{
       0x36, 0x60, 0x64, 0x14, 0x60, 0x11, 0x57,
       0x60, 0x00, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3,
       0x5b,
+      0x60, 0x01, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3
+    };
+  }
+
+  // The reserve fixture used by the ERC20Wrapper selective-false payout test.
+  // balanceOf reads the stored reserve, transferFrom adds the requested amount,
+  // and transfer returns false without changing that reserve.
+  Bytes depositThenFalseTransferRuntime() {
+    return Bytes{
+      0x36, 0x60, 0x24, 0x14, 0x60, 0x18, 0x57, // balanceOf
+      0x36, 0x60, 0x64, 0x14, 0x60, 0x24, 0x57, // transferFrom
+      0x60, 0x00, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3,
+      0x5b,
+      0x60, 0x00, 0x54, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3,
+      0x5b,
+      0x60, 0x00, 0x54, 0x60, 0x44, 0x35, 0x01, 0x60, 0x00, 0x55,
       0x60, 0x01, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3
     };
   }
@@ -193,7 +209,7 @@ TEST_CASE(
   SECTION("wrapper: canonical false transferFrom is rejected before the credit") {
     SDKTestSuite sdk = SDKTestSuite::createNewEnvironment(
       "testCheckedERC20WrapperFalseDeposit");
-    Address falseToken = sdk.deployBytecode(initCode(boolRuntime(false)));
+    Address falseToken = sdk.deployBytecode(initCode(falseRuntime()));
     Address wrapper = sdk.deployContract<ERC20Wrapper>();
     Address owner = sdk.getChainOwnerAccount().address;
 
@@ -211,38 +227,69 @@ TEST_CASE(
     REQUIRE(sdk.callViewFunction(wrapper, &ERC20Wrapper::getUserBalance, goodToken, owner) == amount);
   }
 
-  SECTION("wrapper: false transfer is rejected and rolls back the claim decrement") {
+  SECTION("wrapper: false transfer is rejected and preserves the funded claim") {
     SDKTestSuite sdk = SDKTestSuite::createNewEnvironment(
       "testCheckedERC20WrapperRollback");
-    Address dispatchToken = sdk.deployBytecode(initCode(transferFromOnlyTrueRuntime()));
+    Address dispatchToken = sdk.deployBytecode(initCode(depositThenFalseTransferRuntime()));
     Address wrapper = sdk.deployContract<ERC20Wrapper>();
     Address owner = sdk.getChainOwnerAccount().address;
     Address recipient = TestAccount::newRandomAccount().address;
 
-    sdk.callFunction(wrapper, &ERC20Wrapper::deposit, dispatchToken, amount);
+    REQUIRE(sdk.callViewFunction(wrapper, &ERC20Wrapper::getContractBalance, dispatchToken) == 0);
+    const Hash deposit = sdk.callFunction(wrapper, &ERC20Wrapper::deposit, dispatchToken, amount);
+    const auto receipt = sdk.getStorage().getTxAdditionalData(deposit);
+    REQUIRE(receipt.has_value());
+    REQUIRE(receipt->succeeded);
     REQUIRE(sdk.callViewFunction(wrapper, &ERC20Wrapper::getUserBalance, dispatchToken, owner) == amount);
+    REQUIRE(sdk.callViewFunction(wrapper, &ERC20Wrapper::getContractBalance, dispatchToken) == amount);
 
-    // withdraw decrements the claim before calling transfer; the false result must
-    // abort the whole call so the decrement is rolled back.
-    REQUIRE_THROWS(
-      sdk.callFunction(wrapper, &ERC20Wrapper::withdraw, dispatchToken, amount / 2));
+    REQUIRE_THROWS_WITH(
+      sdk.callFunction(wrapper, &ERC20Wrapper::withdraw, dispatchToken, amount / 2),
+      Catch::Matchers::ContainsSubstring("Contract call returned false"));
     REQUIRE(sdk.callViewFunction(wrapper, &ERC20Wrapper::getUserBalance, dispatchToken, owner) == amount);
+    REQUIRE(sdk.callViewFunction(wrapper, &ERC20Wrapper::getContractBalance, dispatchToken) == amount);
 
-    // Same for transferTo, the other wrapper consumer of the checked boundary.
-    REQUIRE_THROWS(
-      sdk.callFunction(wrapper, &ERC20Wrapper::transferTo, dispatchToken, recipient, amount / 2));
+    REQUIRE_THROWS_WITH(
+      sdk.callFunction(wrapper, &ERC20Wrapper::transferTo, dispatchToken, recipient, amount / 2),
+      Catch::Matchers::ContainsSubstring("Contract call returned false"));
     REQUIRE(sdk.callViewFunction(wrapper, &ERC20Wrapper::getUserBalance, dispatchToken, owner) == amount);
+    REQUIRE(sdk.callViewFunction(wrapper, &ERC20Wrapper::getContractBalance, dispatchToken) == amount);
   }
 
   SECTION("wrapper: canonical true from an external token still credits") {
     SDKTestSuite sdk = SDKTestSuite::createNewEnvironment(
       "testCheckedERC20WrapperCanonicalTrue");
-    Address trueToken = sdk.deployBytecode(initCode(boolRuntime(true)));
+    Address trueToken = sdk.deployBytecode(TEVM::erc20bytecode);
     Address wrapper = sdk.deployContract<ERC20Wrapper>();
     Address owner = sdk.getChainOwnerAccount().address;
 
-    sdk.callFunction(wrapper, &ERC20Wrapper::deposit, trueToken, amount);
+    const auto openingBalance = sdk.callViewFunction(trueToken, &ERC20::balanceOf, owner);
+    REQUIRE(openingBalance == uint256_t("10000000000000000000000"));
+    REQUIRE(sdk.callViewFunction(wrapper, &ERC20Wrapper::getContractBalance, trueToken) == 0);
+    sdk.callFunction(trueToken, &ERC20::approve, wrapper, amount);
+    const Hash deposit = sdk.callFunction(wrapper, &ERC20Wrapper::deposit, trueToken, amount);
+    const auto receipt = sdk.getStorage().getTxAdditionalData(deposit);
+    REQUIRE(receipt.has_value());
+    REQUIRE(receipt->succeeded);
     REQUIRE(sdk.callViewFunction(wrapper, &ERC20Wrapper::getUserBalance, trueToken, owner) == amount);
+    REQUIRE(sdk.callViewFunction(wrapper, &ERC20Wrapper::getContractBalance, trueToken) == amount);
+    REQUIRE(sdk.callViewFunction(trueToken, &ERC20::balanceOf, wrapper) == amount);
+    REQUIRE(sdk.callViewFunction(trueToken, &ERC20::balanceOf, owner) == openingBalance - amount);
+  }
+
+  SECTION("wrapper: canonical true without reserve movement is rejected") {
+    SDKTestSuite sdk = SDKTestSuite::createNewEnvironment(
+      "testCheckedERC20WrapperNoReserveMovement");
+    Address token = sdk.deployBytecode(initCode(transferFromWithoutMovementRuntime()));
+    Address wrapper = sdk.deployContract<ERC20Wrapper>();
+    Address owner = sdk.getChainOwnerAccount().address;
+
+    REQUIRE(sdk.callViewFunction(wrapper, &ERC20Wrapper::getContractBalance, token) == 0);
+    REQUIRE_THROWS_WITH(
+      sdk.callFunction(wrapper, &ERC20Wrapper::deposit, token, amount),
+      Catch::Matchers::ContainsSubstring("ERC20Wrapper: Reserve movement does not match deposit amount"));
+    REQUIRE(sdk.callViewFunction(wrapper, &ERC20Wrapper::getUserBalance, token, owner) == 0);
+    REQUIRE(sdk.callViewFunction(wrapper, &ERC20Wrapper::getContractBalance, token) == 0);
   }
 
   SECTION("wrapper: revert returndata is still rejected") {
