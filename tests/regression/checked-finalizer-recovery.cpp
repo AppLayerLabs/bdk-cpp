@@ -429,6 +429,7 @@ TEST_CASE("A block event replacement is visible only after commit",
     CHECK(rows[0].getLogIndex() == 0);
     CHECK(rows[0].getData() == expected);
   };
+  const View<Bytes> blockIdentity(blockHash.data(), blockHash.size());
   {
     EventsDB::BlockWriter abandoned(events, 1);
     abandoned.putEvent(after);
@@ -444,14 +445,17 @@ TEST_CASE("A block event replacement is visible only after commit",
     REQUIRE(read.executeStep());
     EventsDB::BlockWriter blocked(events, 1);
     blocked.putEvent(after);
-    CHECK_THROWS_AS(blocked.commit(), SQLite::Exception);
+    CHECK_THROWS_AS(blocked.commit(&blockHash), SQLite::Exception);
   }
   checkVisible(Bytes{1});
+  CHECK_FALSE(events.hasAppliedTraceBlock(1, blockIdentity));
 
   EventsDB::BlockWriter committed(events, 1);
   committed.putEvent(after);
-  committed.commit();
+  committed.commit(&blockHash);
   checkVisible(Bytes{2});
+  CHECK(events.hasAppliedTraceBlock(1, blockIdentity));
+  CHECK_FALSE(events.hasAppliedTraceBlock(2, blockIdentity));
 }
 
 TEST_CASE("Replay overwrites trace and receipt metadata with the same bytes",
