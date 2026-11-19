@@ -8,9 +8,12 @@ See the LICENSE.txt file in the project root for more information.
 #ifndef STACKTRACE_H
 #define STACKTRACE_H
 
+#include <algorithm>
+
 // leave it in to avoid "AddressSanitizer unknown-crash" runtime errors
 #include "contract.h"
 #include "event.h"
+#include "variables/safealiasregistry.h"
 
 /**
  * ContractStack is a class/object required to initialize a sequence of contract executions (1 tx == 1 contract stack).
@@ -34,6 +37,30 @@ class ContractStack {
 
     /// Snapshot of the transaction-global reference list at the start of a frame.
     inline Size checkpoint() const noexcept { return this->usedVars_.size(); }
+
+    void preparePersistentAliases(const ExecutionContext& context) {
+      auto snapshots = SafeAliasRegistry::snapshot(context, SafeAliasRegistry::Boundary::Root);
+      // Complete every fallible copy and allocation before enrolling maps.
+      usedVars_.reserve(usedVars_.size() + snapshots.size());
+      for (auto& snapshot : snapshots) {
+        const auto registered = std::ranges::find_if(usedVars_, [&](const auto& used) {
+          return &used.get() == snapshot.variable;
+        });
+        if (registered != usedVars_.end()) continue;
+        snapshot.apply();
+        registerVariableUse(*snapshot.variable);
+      }
+    }
+
+    void restorePersistentAliases(std::vector<SafeAliasRegistry::Snapshot>& snapshots) noexcept {
+      for (auto it = snapshots.rbegin(); it != snapshots.rend(); ++it) {
+        try {
+          it->apply();
+        } catch (...) {
+          rollbackFailed_ = true;
+        }
+      }
+    }
 
     /**
      * Finalize and remove every reference enrolled at or after @p mark. This

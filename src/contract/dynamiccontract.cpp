@@ -6,8 +6,88 @@ See the LICENSE.txt file in the project root for more information.
 */
 
 #include "dynamiccontract.h"
+#include "variables/safealiasregistry.h"
+
+#include <algorithm>
+#include <atomic>
+#include <mutex>
+#include <unordered_map>
 
 void registerVariableUse(DynamicContract& contract, SafeBase& variable) {
   contract.registerVariableUse(variable);
 }
 
+namespace {
+struct AliasEntry {
+  SafeBase* variable;
+  const BaseContract* owner;
+  Address address;
+  SafeAliasRegistry::Capture capture;
+  uint64_t sequence;
+};
+
+struct AliasRegistry {
+  std::mutex mutex;
+  std::unordered_map<const SafeBase*, AliasEntry> entries;
+  uint64_t nextSequence = 0;
+};
+
+constinit std::atomic<AliasRegistry*> aliases = nullptr;
+
+AliasRegistry& aliasRegistry() {
+  // A map with static lifetime can outlive the first call that exposed an alias.
+  static auto& registry = *new AliasRegistry;
+  aliases.store(&registry, std::memory_order_release);
+  return registry;
+}
+}
+
+bool SafeAliasRegistry::contains(const SafeBase& variable) {
+  const auto registry = aliases.load(std::memory_order_acquire);
+  if (registry == nullptr) return false;
+  std::lock_guard lock(registry->mutex);
+  return registry->entries.contains(&variable);
+}
+
+void SafeAliasRegistry::remember(SafeBase& variable, DynamicContract* owner, Capture capture) {
+  const auto address = owner == nullptr ? Address{} : owner->getContractAddress();
+  auto& registry = aliasRegistry();
+  std::lock_guard lock(registry.mutex);
+  const auto result = registry.entries.try_emplace(
+    &variable, AliasEntry{&variable, owner, address, capture, registry.nextSequence});
+  if (result.second) ++registry.nextSequence;
+}
+
+void SafeAliasRegistry::forget(const SafeBase& variable) noexcept {
+  const auto registry = aliases.load(std::memory_order_acquire);
+  if (registry == nullptr) return;
+  std::lock_guard lock(registry->mutex);
+  registry->entries.erase(&variable);
+}
+
+std::vector<SafeAliasRegistry::Snapshot> SafeAliasRegistry::snapshot(
+  const ExecutionContext& context, Boundary boundary
+) {
+  const auto registry = aliases.load(std::memory_order_acquire);
+  if (registry == nullptr) return {};
+  std::vector<AliasEntry> live;
+  {
+    std::lock_guard lock(registry->mutex);
+    for (const auto& [_, entry] : registry->entries) {
+      if (entry.owner == nullptr) continue;
+      const auto owner = context.contracts_.find(entry.address);
+      if (owner != context.contracts_.end() && owner->second.get() == entry.owner) {
+        live.push_back(entry);
+      }
+    }
+  }
+  // The context keeps matching owners live through this frame. Copy values
+  // outside the registry lock so mapped-value code cannot block other States.
+  std::ranges::sort(live, {}, &AliasEntry::sequence);
+  std::vector<Snapshot> saved;
+  saved.reserve(live.size());
+  for (const auto& entry : live) {
+    saved.push_back(Snapshot{entry.variable, entry.capture(*entry.variable, boundary)});
+  }
+  return saved;
+}

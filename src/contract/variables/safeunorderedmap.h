@@ -10,6 +10,7 @@ See the LICENSE.txt file in the project root for more information.
 
 #include <memory>
 #include <unordered_set>
+#include "safealiasregistry.h"
 #include "safebase.h"
 #include "../../utils/safehash.h"
 
@@ -22,8 +23,52 @@ See the LICENSE.txt file in the project root for more information.
  */
 template <typename Key, typename T> class SafeUnorderedMap : public SafeBase {
   private:
-    boost::unordered_flat_map<Key, T, SafeHash> value_; ///< Current ("original") value.
-    boost::unordered_flat_map<Key, std::optional<T>, SafeHash> copy_; ///< Previous ("temporary") value. Stores changed keys only.
+    using Map = boost::unordered_flat_map<Key, T, SafeHash>;
+    using Journal = boost::unordered_flat_map<Key, std::optional<T>, SafeHash>;
+    Map value_; ///< Current value.
+    Journal copy_; ///< First values for changed or exposed entries.
+
+    void retainValues(Journal& journal) const {
+      for (const auto& [key, value] : value_) {
+        journal.try_emplace(key, std::in_place, value);
+      }
+    }
+
+    // Full frame restore writes existing entries in place so a valid raw alias
+    // survives a nonstructural rollback. Erased entries still follow Boost's
+    // reference and iterator invalidation rules.
+    void restoreFrame(const Map& saved) {
+      for (auto it = value_.begin(); it != value_.end();) {
+        auto current = it++;
+        if (!saved.contains(current->first)) value_.erase(current);
+      }
+      for (const auto& [key, value] : saved) value_.insert_or_assign(key, value);
+    }
+
+    static SafeAliasRegistry::Action captureAlias(SafeBase& variable, SafeAliasRegistry::Boundary boundary) {
+      auto& map = static_cast<SafeUnorderedMap&>(variable);
+      if (boundary == SafeAliasRegistry::Boundary::Root) {
+        Journal undo(map.copy_);
+        map.retainValues(undo);
+        return [&map, undo = std::move(undo)]() mutable {
+          map.copy_.swap(undo);
+          map.registered_ = true;
+        };
+      }
+      return [&map, saved = map.value_] { map.restoreFrame(saved); };
+    }
+
+    void rememberMutableAlias() {
+      if (getOwner() == nullptr && !SafeAliasRegistry::contains(*this)) {
+        // Preserve any earlier first-state entries from ordinary mutations.
+        retainValues(copy_);
+      }
+      SafeAliasRegistry::remember(*this, getOwner(), captureAlias);
+    }
+
+    bool hasStandaloneBaseline() const {
+      return getOwner() == nullptr && SafeAliasRegistry::contains(*this);
+    }
 
     /**
      * Retain the transaction-start value of every element before exposing a
@@ -35,9 +80,8 @@ template <typename Key, typename T> class SafeUnorderedMap : public SafeBase {
       // Enroll before any allocation or value copy can throw so a failed
       // snapshot cannot leave partial undo state outside host finalization.
       markAsUsed();
-      for (const auto& [key, value] : this->value_) {
-        this->copy_.try_emplace(key, std::in_place, value);
-      }
+      retainValues(copy_);
+      rememberMutableAlias();
     }
 
     /** Undo a genuine insertion if enrollment or its new-key marker fails. */
@@ -71,6 +115,19 @@ template <typename Key, typename T> class SafeUnorderedMap : public SafeBase {
 
     /// Copy constructor. Copies only the CURRENT value.
     SafeUnorderedMap(const SafeUnorderedMap& other) : SafeBase(nullptr), value_(other.value_), copy_() {}
+
+    SafeUnorderedMap& operator=(const SafeUnorderedMap& other) {
+      if (this == &other) return *this;
+      Map values(other.value_);
+      Journal undo(other.copy_);
+      SafeBase::operator=(other);
+      value_.swap(values);
+      copy_.swap(undo);
+      SafeAliasRegistry::forget(*this);
+      return *this;
+    }
+
+    ~SafeUnorderedMap() { SafeAliasRegistry::forget(*this); }
 
     /// Get the current value.
     boost::unordered_flat_map<Key, T, SafeHash> get() const { return this->value_; }
@@ -556,6 +613,7 @@ template <typename Key, typename T> class SafeUnorderedMap : public SafeBase {
       requireMutableAccess();
       if (auto valueIt = this->value_.find(key); valueIt != this->value_.end()) {
         this->copy_.try_emplace(key, std::in_place, (*valueIt).second);
+        rememberMutableAlias();
       } else {
         this->copy_.try_emplace(key, std::nullopt);
       }
@@ -568,6 +626,7 @@ template <typename Key, typename T> class SafeUnorderedMap : public SafeBase {
     /** Subscript/indexing operator. Creates the key if it doesn't exist. */
     T& operator[](const Key& key) {
       requireMutableAccess();
+      rememberMutableAlias();
       if (auto valueIt = this->value_.find(key); valueIt != this->value_.end()) {
         this->copy_.try_emplace(key, std::in_place, valueIt->second);
       } else {
@@ -577,6 +636,7 @@ template <typename Key, typename T> class SafeUnorderedMap : public SafeBase {
     }
     T& operator[](Key&& key) {
       requireMutableAccess();
+      rememberMutableAlias();
       if (auto valueIt = this->value_.find(key); valueIt != this->value_.end()) {
         this->copy_.try_emplace(key, std::in_place, valueIt->second);
       } else {
@@ -593,7 +653,19 @@ template <typename Key, typename T> class SafeUnorderedMap : public SafeBase {
     ///@}
 
   protected:
-    void applyCommit() noexcept override { this->copy_.clear(); this->registered_ = false; }
+    void prepareCommit() override {
+      requireMutableAccess();
+      if (hasStandaloneBaseline()) {
+        Journal baseline;
+        retainValues(baseline);
+        copy_.swap(baseline);
+      }
+    }
+
+    void applyCommit() noexcept override {
+      if (!hasStandaloneBaseline()) copy_.clear();
+      registered_ = false;
+    }
 
   public:
     /// Revert the value.
@@ -606,7 +678,16 @@ template <typename Key, typename T> class SafeUnorderedMap : public SafeBase {
           this->value_.insert_or_assign(key, value.value());
         }
       }
-      this->copy_.clear(); this->registered_ = false;
+      if (hasStandaloneBaseline()) {
+        // Keys introduced since the explicit boundary have already been erased.
+        for (auto it = copy_.begin(); it != copy_.end();) {
+          auto current = it++;
+          if (!current->second) copy_.erase(current);
+        }
+      } else {
+        copy_.clear();
+      }
+      registered_ = false;
     }
 };
 

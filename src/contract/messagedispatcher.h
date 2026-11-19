@@ -26,10 +26,23 @@ public:
   public:
     ContractStackFrame(ContractStack& stack, ContractStack::Size mark) noexcept
       : stack_(stack), mark_(mark) {}
+
+    ContractStackFrame(ContractStack& stack, const ExecutionContext& context, size_t& depth)
+      : ContractStackFrame(stack, stack.checkpoint()) {
+      if (depth != 0) {
+        snapshots_ = SafeAliasRegistry::snapshot(context, SafeAliasRegistry::Boundary::Frame);
+      }
+      depth_ = &depth;
+      ++depth;
+    }
     ContractStackFrame(const ContractStackFrame&) = delete;
     ContractStackFrame& operator=(const ContractStackFrame&) = delete;
     ~ContractStackFrame() noexcept {
-      if (!this->committed_) this->stack_.revertFrom(this->mark_);
+      if (depth_ != nullptr) --*depth_;
+      if (!this->committed_) {
+        stack_.revertFrom(mark_);
+        stack_.restorePersistentAliases(snapshots_);
+      }
     }
     void commit() noexcept {
       this->committed_ = true;
@@ -38,6 +51,8 @@ public:
   private:
     ContractStack& stack_;
     ContractStack::Size mark_;
+    size_t* depth_ = nullptr;
+    std::vector<SafeAliasRegistry::Snapshot> snapshots_;
     bool committed_ = false;
   };
 
@@ -56,7 +71,7 @@ public:
     }
     ExecutionContext::MessageFrame messageFrame(context_);
     auto checkpoint = context_.checkpoint();
-    ContractStackFrame stackFrame(stack_, stack_.checkpoint());
+    ContractStackFrame stackFrame(stack_, context_, frameDepth_);
 
     if constexpr (std::same_as<R, void>) {
       dispatchMessage(std::forward<M>(msg));
@@ -213,6 +228,7 @@ private:
   EvmContractExecutor evmExecutor_;
   PrecompiledContractExecutor precompiledExecutor_;
   bool cppContractReverted_ = false;
+  size_t frameDepth_ = 0;
 };
 
 #endif // BDK_MESSAGES_MESSAGEDISPATCHER_H

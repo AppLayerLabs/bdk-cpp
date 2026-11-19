@@ -121,6 +121,7 @@ class ContractHost {
       dispatched_ = false;
       try {
         msg.gas().use(CONTRACT_EXECUTION_COST);
+        stack_.preparePersistentAliases(context_);
         dispatched_ = true;
         using Result = traits::MessageResult<std::remove_reference_t<decltype(msg)>>;
         if constexpr (std::same_as<Result, void>) {

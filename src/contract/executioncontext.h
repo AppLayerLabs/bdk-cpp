@@ -354,6 +354,7 @@ public:
 
 private:
   friend class ContractHost;
+  friend class SafeAliasRegistry;
   void applyCommit() noexcept;
   void abort() noexcept;
 
