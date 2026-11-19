@@ -12,7 +12,9 @@
 #include "utils/tx.h"
 #include "../sdktestsuite.hpp"
 #include <algorithm>
+#include <barrier>
 #include <fstream>
+#include <future>
 #include <iterator>
 #include <memory>
 #include <optional>
@@ -91,6 +93,17 @@ void install() {
     [](CreateContractFuncsType& funcs){ContractFactory::addAllContractFuncs<std::tuple<NoCodePoisonProbe>>(funcs);},
     [](const Address& address,const DB& db)->std::unique_ptr<BaseContract>{return std::make_unique<NoCodePoisonProbe>(address,db);}});
 }
+struct ReplayChain : Blockchain {
+  using Blockchain::Blockchain;
+
+  void remember(const std::shared_ptr<const FinalizedBlock>& block) {
+    fbCache_.insert(block);
+    blockHeightToHashCache_.put(block->getNHeight(), block->getHash());
+    for (size_t index = 0; index < block->getTxs().size(); ++index) {
+      txCache_.put(block->getTxs()[index]->hash(), TxCacheValueType{block->getNHeight(), index});
+    }
+  }
+};
 struct Fixture {
   const std::string root=SDKTestSuite::createTestDumpPath("noCodeCross");
   const Options options=SDKTestSuite::getOptionsForTest(root);
@@ -99,16 +112,16 @@ struct Fixture {
   const Address sender=Secp256k1::toAddress(Secp256k1::toUPub(key));
   const Bytes validator=Secp256k1::toPub(PrivKey(bytes::hex(
     "0x0000000000000000000000000000000000000000000000000000000000000002"))).asBytes();
-  std::unique_ptr<Blockchain> chain;
-  uint64_t height=10;
-  Fixture() {
-    open();chain->state().initChain(9,1'700'000'000ULL,{{validator,10}});
+  std::unique_ptr<ReplayChain> chain;
+  uint64_t height;
+  explicit Fixture(uint64_t initialHeight = 9) : height(initialHeight + 1) {
+    open();chain->state().initChain(initialHeight,1'700'000'000ULL,{{validator,10}});
     chain->state().setBalance(sender,uint256_t("1000000000000000000000"));
   }
-  void open() { chain=std::make_unique<Blockchain>(options,root); }
-  std::shared_ptr<FinalizedBlock> body(std::optional<Address> target,const Bytes& input) {
+  void open() { chain=std::make_unique<ReplayChain>(options,root); }
+  std::shared_ptr<FinalizedBlock> body(std::optional<Address> target,const Bytes& input,uint64_t value=0) {
     const uint64_t nonce=chain->state().getNativeNonce(sender),number=height++;
-    const TxBlock tx(target,sender,input,options.getChainID(),nonce,0,0,2'500'000'000ULL,1'000'000,key,{});
+    const TxBlock tx(target,sender,input,options.getChainID(),nonce,value,0,2'500'000'000ULL,1'000'000,key,{});
     std::vector<std::shared_ptr<TxBlock>> txs{std::make_shared<TxBlock>(tx.rlpSerialize(),options.getChainID())};
     return std::make_shared<FinalizedBlock>(Address(Comet::getCometAddressFromPubKey(validator)),
       Hash{},Hash{},1'700'000'000'000'000ULL+number,number,std::move(txs),Hash(uint256_t(number)),Hash{});
@@ -248,4 +261,136 @@ TEST_CASE("No-code RPC simulations leave complete canonical and durable index ro
       CHECK(durableEvents(env.root)==eventImage);
     }
   }
+}
+
+TEST_CASE("Selected precompile routing and no-code effects survive snapshot reload and replay",
+          "[nocode-replay-routing]") {
+  using namespace TNoCodeCross;
+  Fixture env(6);
+  const Address reverter = env.deploy(Bytes{0x5f, 0x5f, 0xfd});
+  const Address router = env.deploy(outerCode(reverter));
+  env.chain->state().setBalance(router, 7);
+  const auto initial = env.root + "/routing-height-8";
+  env.chain->state().saveSnapshot(initial);
+
+  const Address bls = bytes::hex("0x000000000000000000000000000000000000000b");
+  const Bytes points(256, 0);
+  struct Step {
+    Address target;
+    Bytes input;
+    uint64_t value;
+    std::optional<uint64_t> gas;
+  };
+  const Step steps[] = {
+    {Address{}, {0xab}, 0, 21'000},
+    {bls, points, 0, 21'000},
+    {bls, points, 0, 21'375},
+    {router, {}, 0, std::nullopt},
+    {Address{}, {0xcd}, 7, 21'000},
+  };
+  std::vector<std::shared_ptr<FinalizedBlock>> history;
+  std::vector<Fixture::Outcome> uninterrupted;
+  for (const auto& step : steps) {
+    const auto block = env.body(step.target, step.input, step.value);
+    const auto height = block->getNHeight();
+    CAPTURE(height);
+    const auto balance = env.chain->state().getNativeBalance(env.sender);
+    const auto nonce = env.chain->state().getNativeNonce(env.sender);
+    const auto result = [&] {
+      if (height != 11) return Fixture::execute(*env.chain, *block);
+      // Both simulations and block execution enter the State lock. A read
+      // racing the block sees one complete profile, and the estimate discards
+      // the router's writes, event and value transfer.
+      std::barrier<> start(3);
+      auto query = std::async(std::launch::async, [&] {
+        start.arrive_and_wait();
+        Gas gas(1'000'000);
+        EncodedStaticCallMessage call(env.sender, bls, gas, points);
+        auto output = env.chain->state().ethCall(call);
+        return std::pair(std::move(output), 1'000'000 - uint64_t(gas));
+      });
+      auto estimate = std::async(std::launch::async, [&] {
+        start.arrive_and_wait();
+        Gas gas(1'000'000);
+        const Bytes input;
+        EncodedCallMessage call(env.sender, router, gas, uint256_t(0), input);
+        return env.chain->state().estimateGas(call);
+      });
+      start.arrive_and_wait();
+      const auto executed = Fixture::execute(*env.chain, *block);
+      const auto [output, used] = query.get();
+      CHECK(used == (output.empty() ? 21'000 : 21'375));
+      if (!output.empty()) CHECK(output == Bytes(128, 0));
+      CHECK(estimate.get() > 21'000);
+      CHECK(env.chain->state().getNativeBalance(router) == 7);
+      CHECK(env.chain->state().getNativeBalance(recipient) == 0);
+      CHECK(env.chain->storage().events().getEvents({}, 10).empty());
+      return executed;
+    }();
+    CHECK(result.success);
+    if (step.gas) CHECK(result.used == *step.gas);
+    CHECK(env.chain->state().getNativeNonce(env.sender) == nonce + 1);
+    CHECK(env.chain->state().getNativeBalance(env.sender) ==
+      balance - uint256_t(result.used) * 2'500'000'000ULL - step.value);
+    const auto trace = env.chain->storage().getCallTrace(block->getTxs().front()->hash());
+    REQUIRE(trace.has_value());
+    CHECK(trace->status == trace::CallStatus::SUCCEEDED);
+    CHECK(trace->to == step.target);
+    const Bytes output = height == 11 ? Bytes(128, 0) : height == 12 ? word(1) : Bytes{};
+    CHECK(trace->output == output);
+    if (height == 11) {
+      const auto snapshot = env.root + "/routing-height-11";
+      env.chain->state().saveSnapshot(snapshot);
+      const DB image(snapshot);
+      CHECK(image.get(Address{}, DBPrefix::nativeAccounts).empty());
+      CHECK(image.get(bls, DBPrefix::nativeAccounts).empty());
+      CHECK(image.get(recipient, DBPrefix::nativeAccounts).empty());
+      CHECK(image.get(Utils::makeBytes(bytes::join(router, Hash{})), DBPrefix::vmStorage).empty());
+    }
+    env.chain->remember(block);
+    history.push_back(block);
+    uninterrupted.push_back(result);
+  }
+
+  const auto replayRoot = SDKTestSuite::createTestDumpPath("routingReplay");
+  const auto options = SDKTestSuite::getOptionsForTest(replayRoot);
+  auto replay = std::make_unique<ReplayChain>(options, replayRoot);
+  replay->state().loadSnapshot(initial, false);
+  for (size_t index = 0; index < history.size(); ++index) {
+    const auto& block = history[index];
+    const auto repeated = Fixture::execute(*replay, *block);
+    CHECK(repeated.used == uninterrupted[index].used);
+    CHECK(repeated.success == uninterrupted[index].success);
+    if (block->getNHeight() == 11) {
+      const auto restartImage = replayRoot + "/restart-at-11";
+      replay->state().saveSnapshot(restartImage);
+      replay.reset();
+      replay = std::make_unique<ReplayChain>(options, replayRoot);
+      replay->state().loadSnapshot(restartImage, false);
+    }
+  }
+  for (const auto& block : history) {
+    replay->remember(block);
+    const auto txHash = block->getTxs().front()->hash();
+    const json request{{"params", json::array({txHash.hex(true).get()})}};
+    const auto expected = env.chain->eth_getTransactionReceipt(request);
+    REQUIRE(expected.is_object());
+    CHECK(expected["status"] == "0x1");
+    CHECK(expected["logs"].size() == (block->getNHeight() == 12 ? 1 : 0));
+    CHECK(replay->eth_getTransactionReceipt(request) == expected);
+    const auto originalTrace = env.chain->storage().getCallTrace(txHash);
+    const auto repeatedTrace = replay->storage().getCallTrace(txHash);
+    REQUIRE(originalTrace.has_value());
+    REQUIRE(repeatedTrace.has_value());
+    CHECK(repeatedTrace->toJson() == originalTrace->toJson());
+  }
+  const auto expected = env.root + "/routing-after";
+  const auto actual = replayRoot + "/routing-after";
+  env.chain->state().saveSnapshot(expected);
+  replay->state().saveSnapshot(actual);
+  CHECK(equalSnapshots(expected, actual));
+  CHECK(replay->state().getNativeBalance(Address{}) == 7);
+  CHECK(replay->state().getNativeBalance(recipient) == 7);
+  CHECK(replay->state().getNativeBalance(router) == 0);
+  CHECK(replay->state().getNativeBalance(bls) == 0);
 }
