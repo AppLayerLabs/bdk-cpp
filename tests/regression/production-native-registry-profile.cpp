@@ -3,16 +3,23 @@
 #include "contract/common.h"
 #include "contract/contractfactory.h"
 #include "core/blockchain.h"
+#include "core/comet.h"
 #include "evmone/evmone.h"
+#include "utils/db.h"
+#include "utils/ecdsa.h"
+#include "utils/finalizedblock.h"
 #include "utils/jsonabi.h"
+#include "utils/tx.h"
 
 #include "../sdktestsuite.hpp"
 
+#include <algorithm>
 #include <memory>
 #include <set>
 #include <string>
 #include <tuple>
 #include <type_traits>
+#include <vector>
 
 namespace NativeRegistry {
 struct ReleaseV1;
@@ -209,3 +216,151 @@ TEST_CASE("The release history factory restores a legacy demo contract",
   CHECK(restored->getNumber() == 17);
   CHECK(restored->getTuple() == state);
 }
+
+#if defined(BDK_NATIVE_RELEASE_V1)
+namespace {
+
+const json releaseGenesis{{"bdk_native_registry", "release-v1"}};
+const PrivKey activationKey(Hex::toBytes(
+  "0000000000000000000000000000000000000000000000000000000000000004"));
+const Address activationSigner = Secp256k1::toAddress(Secp256k1::toUPub(activationKey));
+const Bytes validator = Secp256k1::toPub(PrivKey(Hex::toBytes(
+  "0000000000000000000000000000000000000000000000000000000000000002"))).asBytes();
+const Address proposer(Comet::getCometAddressFromPubKey(validator));
+const uint256_t startingBalance("1000000000000000000000");
+
+Options genesisOptions(const std::string& root, bool fromGenesis) {
+  const json overrides = fromGenesis
+    ? json{{"genesis.json", {{"app_state", releaseGenesis}}}}
+    : json{};
+  return SDKTestSuite::getOptionsForTest(root, false, "", 26656, 26657, 0, 1,
+    {}, 0, 1000, "1s", "0s", 8545, {}, "", "", overrides);
+}
+
+Bytes genesisBytes() {
+  const auto encoded = releaseGenesis.dump();
+  return Bytes(encoded.begin(), encoded.end());
+}
+
+const std::vector<Bytes> historicalCreationCalls{
+  input("createNewSimpleContractContract(string,uint256,(string,uint256))",
+        ABI::Encoder::encodeData(std::string("Legacy"), uint256_t(3),
+                                 std::make_tuple(std::string("Item"), uint256_t(4)))),
+  input("createNewThrowTestAContract()", {}),
+  input("createNewThrowTestBContract()", {}),
+  input("createNewThrowTestCContract()", {}),
+  input("createNewERC721TestContract(string,string,uint64)",
+        ABI::Encoder::encodeData(std::string("Legacy NFT"), std::string("NFT"), uint64_t(7))),
+  input("createNewTestThrowVarsContract(string,string,string)",
+        ABI::Encoder::encodeData(std::string("a"), std::string("b"), std::string("c"))),
+  input("createNewRandomnessTestContract()", {}),
+  input("createNewSnailTracerContract(int256,int256)", ABI::Encoder::encodeData(int256_t(2), int256_t(2))),
+  input("createNewSnailTracerOptimizedContract(int136,int136)", ABI::Encoder::encodeData(int136_t(2), int136_t(2))),
+};
+
+const Bytes createToken = input("createNewERC20Contract(string,string,uint8,uint256)",
+  ABI::Encoder::encodeData(std::string("Token"), std::string("TKN"), uint8_t(18), uint256_t(12)));
+
+void initializeRegistryChain(Blockchain& chain, const Options& options, uint64_t firstHeight,
+                             const Bytes& appState) {
+  Bytes appHash;
+  chain.initChain(1'700'000'000, std::to_string(options.getChainID()),
+    appState, firstHeight, {{validator, 10}}, appHash);
+  chain.state().setBalance(activationSigner, startingBalance);
+}
+
+FinalizedBlock creationBlock(const Options& options, uint64_t height, uint64_t nonce,
+                             const std::vector<Bytes>& calls) {
+  const auto& managerAddress = ProtocolContractAddresses.at("ContractManager");
+  std::vector<std::shared_ptr<TxBlock>> txs;
+  for (const auto& data : calls) {
+    const TxBlock signedTx(managerAddress, activationSigner, data, options.getChainID(),
+                           nonce++, uint256_t(0), uint256_t(0), uint256_t(2'500'000'000),
+                           1'000'000, activationKey, {});
+    txs.push_back(std::make_shared<TxBlock>(signedTx.rlpSerialize(), options.getChainID()));
+  }
+  return FinalizedBlock(Address(proposer), Hash{}, Hash{}, 1'700'000'000'000'000ULL + height, height,
+                       std::move(txs), Hash(uint256_t(height)), Hash{});
+}
+
+std::vector<bool> applyCreations(Blockchain& chain, const FinalizedBlock& block) {
+  std::vector<bool> succeeded;
+  std::vector<uint64_t> gas;
+  std::vector<CometValidatorUpdate> updates;
+  chain.state().processBlock(block, succeeded, gas, updates);
+  REQUIRE(gas.size() == block.getTxs().size());
+  return succeeded;
+}
+
+} // namespace
+
+TEST_CASE("A release binary replays workload creation at height 10 and switches at height 11",
+          "[native-registry-activation]") {
+  const auto root = SDKTestSuite::createTestDumpPath("nativeRegistryActivation");
+  const auto options = genesisOptions(root, false);
+  Blockchain live(options, "native-registry-activation");
+  initializeRegistryChain(live, options, 10, {});
+  const auto prior = root + "/prior";
+  live.state().saveSnapshot(prior);
+
+  const auto historical = creationBlock(options, 10, 0, historicalCreationCalls);
+  const std::vector<bool> historicalStatuses{
+    true, true, true, true, true, false, true, true, true
+  }; // TestThrowVars throws from its own constructor.
+  REQUIRE(applyCreations(live, historical) == historicalStatuses);
+  const auto heightTen = root + "/height-10";
+  live.state().saveSnapshot(heightTen);
+
+  auto activatedCalls = historicalCreationCalls;
+  activatedCalls.push_back(createToken);
+  const auto activated = creationBlock(options, 11, historicalCreationCalls.size(), activatedCalls);
+  std::vector<bool> activatedStatuses(activatedCalls.size(), false);
+  activatedStatuses.back() = true;
+  REQUIRE(applyCreations(live, activated) == activatedStatuses);
+
+  const auto restoreRoot = SDKTestSuite::createTestDumpPath("nativeRegistryRestore");
+  const auto restoreOptions = genesisOptions(restoreRoot, false);
+  Blockchain restored(restoreOptions, "native-registry-restore");
+  restored.state().loadSnapshot(heightTen, false);
+  REQUIRE(applyCreations(restored, activated) == activatedStatuses);
+
+  const auto replayRoot = SDKTestSuite::createTestDumpPath("nativeRegistryReplay");
+  const auto replayOptions = genesisOptions(replayRoot, false);
+  Blockchain replay(replayOptions, "native-registry-replay");
+  replay.state().loadSnapshot(prior, false);
+  REQUIRE(applyCreations(replay, historical) == historicalStatuses);
+  REQUIRE(applyCreations(replay, activated) == activatedStatuses);
+
+  const auto demo = generateContractAddress(uint64_t(0), activationSigner);
+  const auto query = input("getName()", {});
+  const auto finalImage = root + "/height-11";
+  live.state().saveSnapshot(finalImage);
+  const auto expectedRows = DB(finalImage).getBatch(Bytes{});
+  for (auto* chain : {&live, &restored, &replay}) {
+    Gas gas(1'000'000);
+    EncodedStaticCallMessage call(activationSigner, demo, gas, query);
+    CHECK(chain->state().ethCall(call) == ABI::Encoder::encodeData(std::string("Legacy")));
+    const auto image = chain->opt().getRootPath() + "/current";
+    chain->state().saveSnapshot(image);
+    const auto actualRows = DB(image).getBatch(Bytes{});
+    CHECK(std::equal(expectedRows.begin(), expectedRows.end(), actualRows.begin(), actualRows.end(),
+      [](const auto& a, const auto& b) { return a.key == b.key && a.value == b.value; }));
+  }
+}
+
+TEST_CASE("A new release genesis applies release-v1 before height 11",
+          "[native-registry-activation]") {
+  const auto root = SDKTestSuite::createTestDumpPath("nativeRegistryNewGenesis");
+  const auto options = genesisOptions(root, true);
+  Blockchain chain(options, "native-registry-genesis");
+  SECTION("configured genesis agrees with InitChain") {
+    initializeRegistryChain(chain, options, 1, genesisBytes());
+    const auto block = creationBlock(options, 1, 0, {historicalCreationCalls.front(), createToken});
+    const std::vector<bool> expected{false, true};
+    CHECK(applyCreations(chain, block) == expected);
+  }
+  SECTION("configured genesis cannot override InitChain") {
+    CHECK_THROWS(initializeRegistryChain(chain, options, 1, {}));
+  }
+}
+#endif
