@@ -10,6 +10,7 @@ See the LICENSE.txt file in the project root for more information.
 #include "contract/variables/safeunorderedmap.h" // safehash.h
 #include "contract/dynamiccontract.h"
 
+#include <cmath>
 #include <functional>
 #include <iterator>
 #include <limits>
@@ -20,6 +21,17 @@ See the LICENSE.txt file in the project root for more information.
 #include <vector>
 
 namespace TSafeUnorderedMap {
+  TEST_CASE("SafeUnorderedMap restores the sign of a zero value", "[unit][safevars][safeunorderedmap]") {
+    SafeUnorderedMap<uint64_t, double> map;
+    map.insert_or_assign(uint64_t(1), 0.0);
+    map.commit();
+
+    map.at(1) = -0.0;
+    REQUIRE(std::signbit(std::as_const(map).at(1)));
+    map.revert();
+    CHECK_FALSE(std::signbit(std::as_const(map).at(1)));
+  }
+
   TEST_CASE("SafeUnorderedMap Class", "[unit][safevars][safeunorderedmap]") {
     SECTION("Constructor") {
       Address add1(Utils::randBytes(20));
