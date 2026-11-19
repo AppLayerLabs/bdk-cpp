@@ -1527,9 +1527,9 @@ namespace TFixedArrayRegistered {
    public:
     using ConstructorArguments = std::tuple<const Numbers&, const Strings&>;
     static inline unsigned constructions = 0;
+    static inline unsigned invocations = 0;
     Numbers numbers;
     Strings strings;
-    unsigned invocations = 0;
 
     Probe(const Numbers& a, const Strings& b, const Address& address,
           const Address& creator, const uint64_t& chainId)
@@ -1627,6 +1627,7 @@ TEST_CASE("Registered native fixed arrays construct dispatch return and emit lit
 #if defined(BDK_ABI_HAS_EXPLICIT_FIXED_ARRAY)
   using namespace TFixedArrayRegistered;
   Probe::constructions = 0;
+  Probe::invocations = 0;
   Probe::registerContract();
   const Numbers numbers{1, 2};
   const Strings strings{"A", "BC"};
@@ -1667,6 +1668,9 @@ TEST_CASE("Registered native fixed arrays construct dispatch return and emit lit
     message.input_size = input.size();
     factories.begin()->second(message, target, contracts, uint64_t(1), &host);
   };
+  const auto publishedEvents = [&] {
+    return chain.storage().events().getEvents(EventsDB::Filters{.address = target}, 3);
+  };
 
   SECTION("registered factory encoded and packed calls return and emit literal words") {
     create(literalArguments());
@@ -1676,7 +1680,7 @@ TEST_CASE("Registered native fixed arrays construct dispatch return and emit lit
     auto& probe = dynamic_cast<Probe&>(context.getContract(target));
     REQUIRE(probe.numbers == numbers);
     REQUIRE(probe.strings == strings);
-    REQUIRE(probe.invocations == 0);
+    REQUIRE(Probe::invocations == 0);
 
     // Keccak("fixedRegistered(uint256[2],string[2])") begins bccc2a0a.
     Bytes input = Hex::toBytes("bccc2a0a");
@@ -1687,22 +1691,37 @@ TEST_CASE("Registered native fixed arrays construct dispatch return and emit lit
       "0000000000000000000000000000000000000000000000000000000000000002");
     Gas encodedGas(1'000'000);
     EncodedCallMessage encoded(owner, target, encodedGas, uint256_t(0), input);
-    REQUIRE(host.execute(encoded) == expectedReturn);
-    REQUIRE(probe.invocations == 1);
+    const auto encodedReturn = host.stage(encoded);
+    const auto encodedStagedEvents = context.getEvents();
+    host.finalize(ContractHost::Outcome::Success);
+    REQUIRE(encodedReturn == expectedReturn);
+    REQUIRE(Probe::invocations == 1);
     REQUIRE(probe.numbers == numbers);
     REQUIRE(probe.strings == strings);
-    REQUIRE(context.getEvents().size() == 1);
-    requireLiteralEvent(context.getEvents()[0], target);
+    REQUIRE(encodedStagedEvents.size() == 1);
+    requireLiteralEvent(encodedStagedEvents[0], target);
+    REQUIRE(context.getEvents().empty());
+    const auto encodedEvents = publishedEvents();
+    REQUIRE(encodedEvents.size() == 1);
+    requireLiteralEvent(encodedEvents[0], target);
 
     BaseContract caller("FixedArrayTestCaller", owner, owner, uint64_t(1));
     Gas packedGas(1'000'000);
     PackedCallMessage<decltype(&Probe::fixedRegistered), const Numbers&, const Strings&> packed(
       owner, target, packedGas, uint256_t(0), caller, &Probe::fixedRegistered, numbers, strings);
     REQUIRE(messageInputEncoded(packed) == input);
-    REQUIRE(host.execute(packed) == numbers);
-    REQUIRE(probe.invocations == 2);
-    REQUIRE(context.getEvents().size() == 2);
-    requireLiteralEvent(context.getEvents()[1], target);
+    const auto packedReturn = host.stage(packed);
+    const auto packedStagedEvents = context.getEvents();
+    host.finalize(ContractHost::Outcome::Success);
+    REQUIRE(packedReturn == numbers);
+    REQUIRE(Probe::invocations == 2);
+    REQUIRE(packedStagedEvents.size() == 1);
+    requireLiteralEvent(packedStagedEvents[0], target);
+    REQUIRE(context.getEvents().empty());
+    const auto packedEvents = publishedEvents();
+    REQUIRE(packedEvents.size() == 2);
+    requireLiteralEvent(packedEvents[0], target);
+    requireLiteralEvent(packedEvents[1], target);
   }
 
   SECTION("truncated fixed constructor rejects before construction or publication") {
@@ -1727,20 +1746,25 @@ TEST_CASE("Registered native fixed arrays construct dispatch return and emit lit
 
   SECTION("truncated registered method rejects before invocation or event") {
     create(literalArguments());
-    auto& probe = dynamic_cast<Probe&>(context.getContract(target));
+    REQUIRE(Probe::constructions == 1);
+    REQUIRE(contracts.contains(target));
     Bytes input = Hex::toBytes("bccc2a0a");
     const Bytes arguments = literalArguments();
     input.insert(input.end(), arguments.begin(), arguments.begin() + 33);
     Gas gas(1'000'000);
     EncodedCallMessage message(owner, target, gas, uint256_t(0), input);
     REQUIRE_THROWS(host.execute(message));
-    REQUIRE(probe.invocations == 0);
+    REQUIRE(Probe::invocations == 0);
+    REQUIRE_FALSE(contracts.contains(target));
+    REQUIRE_FALSE(context.accountExists(target));
     REQUIRE(context.getEvents().empty());
+    REQUIRE(publishedEvents().empty());
   }
 
   SECTION("unaligned registered method rejects before invocation or event") {
     create(literalArguments());
-    auto& probe = dynamic_cast<Probe&>(context.getContract(target));
+    REQUIRE(Probe::constructions == 1);
+    REQUIRE(contracts.contains(target));
     Bytes input = Hex::toBytes("bccc2a0a");
     Bytes arguments = literalArguments();
     arguments[2 * 32 + 31] = 0x61;
@@ -1748,8 +1772,11 @@ TEST_CASE("Registered native fixed arrays construct dispatch return and emit lit
     Gas gas(1'000'000);
     EncodedCallMessage message(owner, target, gas, uint256_t(0), input);
     REQUIRE_THROWS(host.execute(message));
-    REQUIRE(probe.invocations == 0);
+    REQUIRE(Probe::invocations == 0);
+    REQUIRE_FALSE(contracts.contains(target));
+    REQUIRE_FALSE(context.accountExists(target));
     REQUIRE(context.getEvents().empty());
+    REQUIRE(publishedEvents().empty());
   }
 #else
   FAIL("Registered native fixed-array fixture requires the additive ABI::FixedArray capability");
