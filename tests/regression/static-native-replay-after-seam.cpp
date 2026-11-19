@@ -273,7 +273,7 @@ TEST_CASE("Signed EVM static bridge rejects native capability attacks and replay
     auto sendSigned = [&](const Address& to) {
       const uint64_t nonce = sdk.getNativeNonce(owner.address);
       TxBlock tx(to, owner.address, Bytes{}, sdk.getOptions().getChainID(),
-                 nonce, 0, 1'000'000'000, 1'000'000'000, 6'000'000, owner.privKey);
+                 nonce, 0, 0, 2'500'000'000ULL, 6'000'000, owner.privKey);
       const Hash hash = tx.hash();
       sdk.advanceChain({tx});
       return std::pair<Hash, uint64_t>(hash, nonce);

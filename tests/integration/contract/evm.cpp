@@ -563,8 +563,8 @@ namespace TStaticCapabilityEdge {
     const auto& owner = sdk.getChainOwnerAccount();
     // Construct directly so estimateGas cannot perform an extra simulated call.
     TxBlock tx(outer, owner.address, data, sdk.getOptions().getChainID(),
-               sdk.getNativeNonce(owner.address), value, 1'000'000'000,
-               1'000'000'000, 2'000'000, owner.privKey);
+               sdk.getNativeNonce(owner.address), value, 0,
+               2'500'000'000ULL, 2'000'000, owner.privKey);
     const Hash hash = tx.hash();
     sdk.advanceChain({tx});
     const auto receipt = sdk.getStorage().getTxAdditionalData(hash);

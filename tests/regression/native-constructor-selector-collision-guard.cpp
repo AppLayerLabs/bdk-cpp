@@ -90,11 +90,11 @@ TEST_CASE("Historical literal creation calldata deploys distinct native types an
   const Bytes validator = Secp256k1::toPub(PrivKey(bytes::hex(
     "0x0000000000000000000000000000000000000000000000000000000000000002"))).asBytes();
   chain.state().initChain(9, 1'700'000'000ULL, {{validator, 10}});
-  chain.state().setBalance(sender, uint256_t(1'000'000'000));
+  chain.state().setBalance(sender, uint256_t(1'000'000'000'000'000'000ULL));
   const auto initial = chain.state().getCppContracts();
   const auto apply = [&](const Bytes& input, uint64_t nonce, uint64_t height, bool expected) {
     TxBlock tx(ProtocolContractAddresses.at("ContractManager"), sender, input,
-      options.getChainID(), uint256_t(nonce), uint256_t(0), uint256_t(1), uint256_t(1),
+      options.getChainID(), uint256_t(nonce), uint256_t(0), uint256_t(0), uint256_t(2'500'000'000ULL),
       uint256_t(1'000'000), key, {});
     std::vector<std::shared_ptr<TxBlock>> txs;
     txs.push_back(std::make_shared<TxBlock>(tx.rlpSerialize(), options.getChainID()));

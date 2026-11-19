@@ -30,6 +30,8 @@ See the LICENSE.txt file in the project root for more information.
 
 namespace {
 
+  constexpr uint64_t fixedPrice = 2'500'000'000ULL;
+
   // Detects the eth_getLogs backend-query observation seam. The discarded branch is
   // dependent, so this translation unit also compiles against a tree without the seam.
   template <class T>
@@ -326,7 +328,7 @@ TEST_CASE("State admits only signed-representable type-2 gas [gas-width-edge]", 
   const TestAccount sender(PrivKey(Hex::toBytes(
     "ce974dad85cf9593db9d5c3e89ca8c67ca0f841dc97c2c58c6ea2038e4fa6d8d")));
   const Address recipient(Hex::toBytes("13b5c424686de186bc5268d5cfe6aa4200ca9aee"));
-  const uint256_t fundedBalance(1'000'000);
+  const uint256_t fundedBalance = uint256_t(1) << 100;
   state.setBalance(sender.address, fundedBalance);
   REQUIRE(state.getNativeBalance(sender.address) == fundedBalance);
   REQUIRE(state.getNativeNonce(sender.address) == 0);
@@ -343,9 +345,9 @@ TEST_CASE("State admits only signed-representable type-2 gas [gas-width-edge]", 
   for (const auto& [label, gasLimit, expectedAdmission] : cases) {
     INFO(label << " declared gas=" << gasLimit);
     // A real signature and canonical type-2 RLP roundtrip establish that the
-    // full-width field reaches admission; zero fees isolate the width rule.
+    // full-width field reaches admission with an affordable, valid fee cap.
     const TxBlock signedTx(recipient, sender.address, {}, options.getChainID(),
-      0, 0, 0, 0, gasLimit, sender.privKey);
+      0, 0, 0, fixedPrice, gasLimit, sender.privKey);
     const Bytes raw = signedTx.rlpSerialize();
     REQUIRE(raw.front() == 0x02);
     const TxBlock parsed(raw, options.getChainID());
@@ -453,7 +455,7 @@ inline std::vector<Bytes> alBaseFields(
     alScalar(chainId),
     alBytes(Bytes{}),
     alBytes(Bytes{}),
-    alBytes(Bytes{}),
+    alScalar(fixedPrice),
     alScalar(gasLimit),
     toItem,
     alBytes(Bytes{}),
@@ -504,7 +506,7 @@ TEST_CASE("State admits type-2 nonempty access lists at the intrinsic boundary [
   const TestAccount sender(PrivKey(Hex::toBytes(
     "ce974dad85cf9593db9d5c3e89ca8c67ca0f841dc97c2c58c6ea2038e4fa6d8d")));
   const Address recipient(Hex::toBytes("13b5c424686de186bc5268d5cfe6aa4200ca9aee"));
-  const uint256_t fundedBalance(1'000'000);
+  const uint256_t fundedBalance = uint256_t(1) << 100;
   state.setBalance(sender.address, fundedBalance);
   REQUIRE(state.getNativeBalance(sender.address) == fundedBalance);
   REQUIRE(state.getNativeNonce(sender.address) == 0);
@@ -611,8 +613,8 @@ void blockchainCallCpp(
     blockchain.opt().getChainID(),
     blockchain.state().getNativeNonce(callerTestAccount.address),
     value,
-    1000000000,
-    1000000000,
+    0,
+    fixedPrice,
     gasUsed,
     callerTestAccount.privKey
   ).rlpSerialize();
@@ -637,7 +639,7 @@ TEST_CASE("Type-2 gas limit admission preserves execution domain [gas-guard]", "
   const TestAccount sender(PrivKey(Hex::toBytes(
     "ce974dad85cf9593db9d5c3e89ca8c67ca0f841dc97c2c58c6ea2038e4fa6d8d")));
   const Address recipient(Hex::toBytes("13b5c424686de186bc5268d5cfe6aa4200ca9aee"));
-  const uint256_t fundedBalance(1'000'000);
+  const uint256_t fundedBalance = uint256_t(1) << 100;
   state.setBalance(sender.address, fundedBalance);
   REQUIRE(state.getNativeBalance(sender.address) == fundedBalance);
   REQUIRE(state.getNativeNonce(sender.address) == 0);
@@ -650,10 +652,9 @@ TEST_CASE("Type-2 gas limit admission preserves execution domain [gas-guard]", "
   }};
   for (const auto& [label, gasLimit] : cases) {
     DYNAMIC_SECTION(label) {
-      // Zero fees and value isolate representability from affordability. The
-      // sender still exists and has a positive balance and its current nonce.
+      // The sender can fund the largest signed gas value at the fixed price.
       const TxBlock signedTx(recipient, sender.address, {}, options.getChainID(),
-        0, 0, 0, 0, gasLimit, sender.privKey);
+        0, 0, 0, fixedPrice, gasLimit, sender.privKey);
       const Bytes raw = signedTx.rlpSerialize();
       REQUIRE(raw[0] == 0x02);
       const TxBlock parsed(raw, options.getChainID());
@@ -695,11 +696,11 @@ TEST_CASE("Oversized canonical type-2 gas is rejected before pending insertion [
   const TestAccount sender(PrivKey(Hex::toBytes(
     "ce974dad85cf9593db9d5c3e89ca8c67ca0f841dc97c2c58c6ea2038e4fa6d8d")));
   const Address recipient(Hex::toBytes("13b5c424686de186bc5268d5cfe6aa4200ca9aee"));
-  const uint256_t fundedBalance(1'000'000);
+  const uint256_t fundedBalance = uint256_t(1) << 100;
   state.setBalance(sender.address, fundedBalance);
   const uint256_t highGas = uint256_t(1) << 63;
   const TxBlock signedTx(recipient, sender.address, {}, options.getChainID(),
-    0, 0, 0, 0, highGas, sender.privKey);
+    0, 0, 0, fixedPrice, highGas, sender.privKey);
   const Bytes raw = signedTx.rlpSerialize();
   REQUIRE(raw[0] == 0x02);
   const TxBlock parsed(raw, options.getChainID());
@@ -736,8 +737,8 @@ void blockchainSendNativeTokens(
     blockchain.opt().getChainID(),
     blockchain.state().getNativeNonce(fromAccount.address),
     value,
-    1000000000,
-    1000000000,
+    0,
+    fixedPrice,
     gasUsed,
     fromAccount.privKey
   ).rlpSerialize();
@@ -788,7 +789,7 @@ namespace TBlockchain {
     )));
     const Address recipient(Hex::toBytes("0x000000000000000000000000000000000000dead"));
     const uint256_t balance("1000000000000000000");
-    const uint256_t cost("21000000000000"); // 21,000 gas at a cap of 1,000,000,000.
+    const uint256_t cost = uint256_t(21'000) * fixedPrice;
     const uint256_t nonce2To64("18446744073709551616");
     const uint256_t nonce2To64Plus1("18446744073709551617");
     blockchain.state().setBalance(sender.address, balance);
@@ -798,7 +799,7 @@ namespace TBlockchain {
 
     auto signedAndParsed = [&](const uint256_t& nonce) {
       const TxBlock signedTx(recipient, sender.address, {}, options.getChainID(),
-                             nonce, 0, 0, 1000000000, 21000, sender.privKey);
+                             nonce, 0, 0, fixedPrice, 21000, sender.privKey);
       const Bytes wire = signedTx.rlpSerialize();
       const TxBlock parsed(wire, options.getChainID());
       REQUIRE(parsed.getNonce() == nonce);
@@ -999,9 +1000,9 @@ namespace TBlockchain {
         options.getChainID(), // chainId
         0, // nonce
         1000000000000000000, // value
-        21000, // maxPriorityFeePerGas
-        1000000000, // maxFeePerGas
-        1000000000, // gasLimit
+        0, // maxPriorityFeePerGas
+        fixedPrice, // maxFeePerGas
+        21'000, // gasLimit
         accA.privKey // privKey
       );
 
@@ -1012,9 +1013,9 @@ namespace TBlockchain {
         options.getChainID(), // chainId
         1, // nonce
         1000000000000000000, // value
-        21000, // maxPriorityFeePerGas
-        1000000000, // maxFeePerGas
-        1000000000, // gasLimit
+        0, // maxPriorityFeePerGas
+        fixedPrice, // maxFeePerGas
+        21'000, // gasLimit
         accA.privKey // privKey
       );
 
@@ -1025,9 +1026,9 @@ namespace TBlockchain {
         options.getChainID(), // chainId
         2, // nonce
         1000000000000000000, // value
-        21000, // maxPriorityFeePerGas
-        1000000000, // maxFeePerGas
-        1000000000, // gasLimit
+        0, // maxPriorityFeePerGas
+        fixedPrice, // maxFeePerGas
+        21'000, // gasLimit
         accA.privKey // privKey
       );
 
@@ -1038,9 +1039,9 @@ namespace TBlockchain {
         options.getChainID(), // chainId
         3, // nonce
         1000000000000000000, // value
-        21000, // maxPriorityFeePerGas
-        1000000000, // maxFeePerGas
-        1000000000, // gasLimit
+        0, // maxPriorityFeePerGas
+        fixedPrice, // maxFeePerGas
+        21'000, // gasLimit
         accA.privKey // privKey
       );
 
@@ -1086,7 +1087,7 @@ namespace TBlockchain {
       uint256_t accAAbal1 = blockchain.state().getNativeBalance(accAA.address);
       GLOGDEBUG("TEST: accA block 1 balance: " + accAbal1.str());
       GLOGDEBUG("TEST: accAA block 1 balance: " + accAAbal1.str());
-      REQUIRE(accAbal1 == uint256_t("995999916000000000000")); // REVIEW: 21 * 4 = 84; 100 - 84 = 16 (21K * 1M = gasPrice for each tx)
+      REQUIRE(accAbal1 == accAbal0 - uint256_t(4'000'000'000'000'000'000ULL) - uint256_t(84'000) * fixedPrice);
       REQUIRE(accAAbal1 == uint256_t("1004000000000000000000"));
 
       // For the next tests, we will go even deeper and pretend we are the ABCI, and call
@@ -1106,9 +1107,9 @@ namespace TBlockchain {
         options.getChainID(), // chainId
         3, // nonce
         1000000000000000000, // value
-        21000, // maxPriorityFeePerGas
-        1000000000, // maxFeePerGas
-        1000000000, // gasLimit
+        0, // maxPriorityFeePerGas
+        fixedPrice, // maxFeePerGas
+        21'000, // gasLimit
         accA.privKey // privKey
       );
 
@@ -1119,9 +1120,9 @@ namespace TBlockchain {
         options.getChainID(), // chainId
         4, // nonce
         1000000000000000000, // value
-        21000, // maxPriorityFeePerGas
-        1000000000, // maxFeePerGas
-        1000000000, // gasLimit
+        0, // maxPriorityFeePerGas
+        fixedPrice, // maxFeePerGas
+        21'000, // gasLimit
         accA.privKey // privKey
       );
 
@@ -1132,9 +1133,9 @@ namespace TBlockchain {
         options.getChainID(), // chainId
         5, // nonce
         1000000000000000000, // value
-        21000, // maxPriorityFeePerGas
-        1000000000, // maxFeePerGas
-        1000000000, // gasLimit
+        0, // maxPriorityFeePerGas
+        fixedPrice, // maxFeePerGas
+        21'000, // gasLimit
         accA.privKey // privKey
       );
 
@@ -1145,9 +1146,9 @@ namespace TBlockchain {
         options.getChainID(), // chainId
         6, // nonce
         uint256_t("10000000000000000000000"), // value 10,000 eth: can't pay so will reject
-        21000, // maxPriorityFeePerGas
-        1000000000, // maxFeePerGas
-        1000000000, // gasLimit
+        0, // maxPriorityFeePerGas
+        fixedPrice, // maxFeePerGas
+        21'000, // gasLimit
         accA.privKey // privKey
       );
 
@@ -1159,9 +1160,9 @@ namespace TBlockchain {
         options.getChainID(), // chainId
         7, // nonce
         1000000000000000000, // value
-        21000, // maxPriorityFeePerGas
-        1000000000, // maxFeePerGas
-        1000000000, // gasLimit
+        0, // maxPriorityFeePerGas
+        fixedPrice, // maxFeePerGas
+        21'000, // gasLimit
         accA.privKey // privKey
       );
 
@@ -1180,9 +1181,9 @@ namespace TBlockchain {
         options.getChainID(), // chainId
         4, // nonce
         100000000000000000, // value (10x smaller than value of tx_A_AA_4_PresentNonce)
-        21000, // maxPriorityFeePerGas
-        2000000000, // maxFeePerGas
-        2000000000, // gasLimit
+        0, // maxPriorityFeePerGas
+        fixedPrice, // maxFeePerGas
+        25'000, // gasLimit and larger fixed-price reservation
         accA.privKey // privKey
       );
       REQUIRE(blockchain.state().validateTransaction(tx_A_AA_4_PresentNonce_MoreProfitable, true) == true);
@@ -1230,7 +1231,9 @@ namespace TBlockchain {
       uint256_t accAAbal2 = blockchain.state().getNativeBalance(accAA.address);
       GLOGDEBUG("TEST: accA block 2 balance: " + accAbal2.str());
       GLOGDEBUG("TEST: accAA block 2 balance: " + accAAbal2.str());
-      REQUIRE(accAbal2 == uint256_t("994899853000000000000"));
+      REQUIRE((succeeded == std::vector<bool>{true, true}));
+      REQUIRE((gasUsed == std::vector<uint64_t>{21'000, 21'000}));
+      REQUIRE(accAbal2 == accAbal1 - uint256_t(1'100'000'000'000'000'000ULL) - uint256_t(42'000) * fixedPrice);
       REQUIRE(accAAbal2 == uint256_t("1005100000000000000000"));
 
       // Test eject tx from memory model then build a nonce sequence that depends on it.
@@ -1243,9 +1246,9 @@ namespace TBlockchain {
         options.getChainID(), // chainId
         6, // nonce
         uint256_t("900000000000000000000"), // value is 900 ETH, account A has 994.89... ETH right now
-        21000, // maxPriorityFeePerGas
-        1000000000, // maxFeePerGas
-        1000000000, // gasLimit
+        0, // maxPriorityFeePerGas
+        fixedPrice, // maxFeePerGas
+        21'000, // gasLimit
         accA.privKey // privKey
       );
 
@@ -1257,9 +1260,9 @@ namespace TBlockchain {
         options.getChainID(), // chainId
         7, // nonce
         1000000000000000000, // value
-        21000, // maxPriorityFeePerGas
-        1000000000, // maxFeePerGas
-        1000000000, // gasLimit
+        0, // maxPriorityFeePerGas
+        fixedPrice, // maxFeePerGas
+        21'000, // gasLimit
         accA.privKey // privKey
       );
 
@@ -1273,7 +1276,7 @@ namespace TBlockchain {
       blockchain.state().setBalance(accA.address, hackedBalance); // -900 eth
       uint256_t accAbal2hacked = blockchain.state().getNativeBalance(accA.address);
       GLOGDEBUG("TEST: accA block 2 balance (after -900 eth hack): " + accAbal2hacked.str());
-      REQUIRE(accAbal2hacked == uint256_t("94899853000000000000"));
+      REQUIRE(accAbal2hacked == hackedBalance);
 
       // Do a recheck for tx 6, but turn off affectsMempool so it will flag it as
       //   ejected in the State's mempoolModel_ instead of just removing it.
@@ -2345,12 +2348,12 @@ TEST_CASE("State advances and restores the block height/time metadata pair",
     stmInitChain(blockchain, options, 1, 1);
     const TestAccount sender(PrivKey(Hex::toBytes(
       "ce974dad85cf9593db9d5c3e89ca8c67ca0f841dc97c2c58c6ea2038e4fa6d8d")));
-    state.setBalance(sender.address, uint256_t(1'000'000'000));
+    state.setBalance(sender.address, uint256_t(1'000'000'000'000'000'000ULL));
 
     std::vector<std::shared_ptr<TxBlock>> txs;
     txs.push_back(std::make_shared<TxBlock>(
-      Address(), sender.address, Hex::toBytes("60006000fd"), options.getChainID(),
-      uint256_t(0), uint256_t(0), uint256_t(0), uint256_t(0), uint256_t(1'000'000), sender.privKey
+      std::nullopt, sender.address, Hex::toBytes("60006000fd"), options.getChainID(),
+      uint256_t(0), uint256_t(0), uint256_t(0), uint256_t(fixedPrice), uint256_t(1'000'000), sender.privKey
     ));
     FinalizedBlock block(
       Address(stmProposerAddress()), Hash(), Hash(), 2'000'000ULL, 2,
@@ -3935,6 +3938,8 @@ TEST_CASE("All rejected snapshot candidates fail before block lookup [snapshot-t
 // ---------------------------------------------------------------------------
 namespace {
   constexpr uint64_t sccbScale = 1000000000ULL;
+  constexpr uint64_t sccbGasLimit = 1'000'000;
+  constexpr uint64_t sccbMaxFee = sccbGasLimit * fixedPrice;
 
   Bytes sccbValidatorPubKey(const std::string& privKeyB64) {
     return Secp256k1::toPub(PrivKey(base64::decode_into<Bytes>(privKeyB64))).asBytes();
@@ -3978,13 +3983,14 @@ namespace {
 
   bool sccbRunTx(
     State& state, const TestAccount& from, const Bytes& data, const uint256_t& value,
-    const uint64_t& chainId, const uint64_t& height, const uint64_t& timestamp
+    const uint64_t& chainId, const uint64_t& height, const uint64_t& timestamp,
+    uint256_t* burnedFees = nullptr
   ) {
     std::vector<std::shared_ptr<TxBlock>> txs;
     txs.push_back(std::make_shared<TxBlock>(
       ProtocolContractAddresses.at("SystemContract"), from.address, data, chainId,
       uint256_t(state.getNativeNonce(from.address)), value,
-      uint256_t(0), uint256_t(0), uint256_t(1'000'000), from.privKey
+      uint256_t(0), uint256_t(fixedPrice), uint256_t(sccbGasLimit), from.privKey
     ));
     FinalizedBlock block(
       Address(Comet::getCometAddressFromPubKey(sccbValidatorPubKey(cometTestKeys[0].priv_key))),
@@ -3995,6 +4001,9 @@ namespace {
     std::vector<CometValidatorUpdate> validatorUpdates;
     state.processBlock(block, succeeded, gasUsed, validatorUpdates);
     REQUIRE(succeeded.size() == 1);
+    REQUIRE(gasUsed.size() == 1);
+    REQUIRE(gasUsed[0] > 0);
+    if (burnedFees) *burnedFees += uint256_t(gasUsed[0]) * fixedPrice;
     return succeeded[0];
   }
 
@@ -4021,6 +4030,7 @@ namespace {
     State& state;
     uint64_t chainId;
     TestAccount caller;
+    uint256_t callerBurnedFees = 0;
 
     SccbEnv(const std::string& name, const PrivKey& callerKey)
       : path(SDKTestSuite::createTestDumpPath(name)),
@@ -4029,6 +4039,10 @@ namespace {
         state(blockchain.state()),
         chainId(options.getChainID()),
         caller(callerKey) {}
+
+    bool run(const Bytes& data, const uint256_t& value, const uint64_t height) {
+      return sccbRunTx(state, caller, data, value, chainId, height, height, &callerBurnedFees);
+    }
   };
 
   const Bytes sccbValidatorA = sccbValidatorPubKey(cometTestKeys[0].priv_key);
@@ -4052,7 +4066,7 @@ namespace {
     SccbEnv& env, const PrivKey& validatorKey, const std::string& validatorStr, const uint64_t& height
   ) {
     const TestAccount validator(validatorKey);
-    env.state.setBalance(validator.address, uint256_t(1'000) * uint256_t(sccbScale));
+    env.state.setBalance(validator.address, uint256_t(1'000) * sccbScale + 2 * sccbMaxFee);
     REQUIRE(sccbRunTx(env.state, validator, sccbStakeData(),
                       uint256_t(1) * uint256_t(sccbScale), env.chainId, height, height));
     REQUIRE(sccbRunTx(env.state, validator,
@@ -4065,6 +4079,7 @@ TEST_CASE("Cumulative SystemContract claims stay within uint64 bounds [system-cu
           "[integration][core][system-cumulative-claim-bounds]") {
   const Address systemContract = ProtocolContractAddresses.at("SystemContract");
   const uint256_t unit(sccbScale);
+  const uint256_t feeBudget = 8 * sccbMaxFee;
   const uint256_t maxEncoded(std::numeric_limits<uint64_t>::max());
   const std::string validatorAStr = sccbPubKeyString(sccbValidatorA);
   const std::string validatorBStr = sccbPubKeyString(sccbValidatorB);
@@ -4072,23 +4087,23 @@ TEST_CASE("Cumulative SystemContract claims stay within uint64 bounds [system-cu
   SECTION("repeated individually encodable stakes cannot wrap the liquid claim") {
     SccbEnv env("sccbStakeOverflow", sccbCallerKey);
     sccbInitChain(env.state);
-    env.state.setBalance(env.caller.address, (maxEncoded + uint256_t(10)) * unit);
+    env.state.setBalance(env.caller.address, (maxEncoded + uint256_t(10)) * unit + feeBudget);
 
     const uint64_t firstStake = std::numeric_limits<uint64_t>::max() / 2 + 1;
     const uint64_t secondStake = firstStake; // firstStake + secondStake == UINT64_MAX + 1
 
-    REQUIRE(sccbRunTx(env.state, env.caller, sccbStakeData(),
-                      uint256_t(firstStake) * unit, env.chainId, 2, 2));
+    REQUIRE(env.run(sccbStakeData(),
+      uint256_t(firstStake) * unit, 2));
     CHECK(env.state.getNativeBalance(systemContract) == uint256_t(firstStake) * unit);
 
-    const bool secondAccepted = sccbRunTx(
-      env.state, env.caller, sccbStakeData(), uint256_t(secondStake) * unit, env.chainId, 3, 3);
+    const bool secondAccepted = env.run(sccbStakeData(), uint256_t(secondStake) * unit, 3);
     // Fixed: the over-width cumulative claim is rejected and the message checkpoint
     // discards its value transfer. Baseline: the sum wraps to zero and the stake is kept.
     CHECK_FALSE(secondAccepted);
     CHECK(env.state.getNativeBalance(systemContract) == uint256_t(firstStake) * unit);
     CHECK(env.state.getNativeBalance(env.caller.address)
-          == (maxEncoded + uint256_t(10) - uint256_t(firstStake)) * unit);
+          == (maxEncoded + uint256_t(10) - uint256_t(firstStake)) * unit
+            + feeBudget - env.callerBurnedFees);
 
     // Read back the stored uint64 liquid claim through one accepted top-up, one
     // rejected over-width deposit and one accepted withdrawal. The native reserve
@@ -4096,52 +4111,48 @@ TEST_CASE("Cumulative SystemContract claims stay within uint64 bounds [system-cu
     // stakes_ cell had already wrapped, so this sequence fails unless the rejected
     // message left the claim exactly at firstStake.
     const uint64_t topUp = std::numeric_limits<uint64_t>::max() - firstStake;
-    REQUIRE(sccbRunTx(env.state, env.caller, sccbStakeData(),
-                      uint256_t(topUp) * unit, env.chainId, 4, 4));
+    REQUIRE(env.run(sccbStakeData(),
+      uint256_t(topUp) * unit, 4));
     CHECK(env.state.getNativeBalance(systemContract) == maxEncoded * unit);
 
-    const bool overWidthAccepted = sccbRunTx(
-      env.state, env.caller, sccbStakeData(), uint256_t(1) * unit, env.chainId, 5, 5);
+    const bool overWidthAccepted = env.run(sccbStakeData(), uint256_t(1) * unit, 5);
     CHECK_FALSE(overWidthAccepted);
     CHECK(env.state.getNativeBalance(systemContract) == maxEncoded * unit);
 
-    REQUIRE(sccbRunTx(env.state, env.caller, sccbUnstakeData(uint256_t(topUp) * unit),
-                      uint256_t(0), env.chainId, 6, 6));
+    REQUIRE(env.run(sccbUnstakeData(uint256_t(topUp) * unit),
+      uint256_t(0), 6));
     CHECK(env.state.getNativeBalance(systemContract) == uint256_t(firstStake) * unit);
   }
 
   SECTION("exact uint64 boundary deposits are accepted without loss") {
     SccbEnv env("sccbStakeBoundary", sccbCallerKey);
     sccbInitChain(env.state);
-    env.state.setBalance(env.caller.address, (maxEncoded + uint256_t(10)) * unit);
+    env.state.setBalance(env.caller.address, (maxEncoded + uint256_t(10)) * unit + feeBudget);
 
     const uint64_t firstStake = std::numeric_limits<uint64_t>::max() / 2;
     const uint64_t secondStake = std::numeric_limits<uint64_t>::max() - firstStake;
 
-    REQUIRE(sccbRunTx(env.state, env.caller, sccbStakeData(),
-                      uint256_t(firstStake) * unit, env.chainId, 2, 2));
-    REQUIRE(sccbRunTx(env.state, env.caller, sccbStakeData(),
-                      uint256_t(secondStake) * unit, env.chainId, 3, 3));
+    REQUIRE(env.run(sccbStakeData(),
+      uint256_t(firstStake) * unit, 2));
+    REQUIRE(env.run(sccbStakeData(),
+      uint256_t(secondStake) * unit, 3));
 
     CHECK(env.state.getNativeBalance(systemContract) == maxEncoded * unit);
-    CHECK(env.state.getNativeBalance(env.caller.address) == uint256_t(10) * unit);
+    CHECK(env.state.getNativeBalance(env.caller.address)
+          == uint256_t(10) * unit + feeBudget - env.callerBurnedFees);
   }
 
   SECTION("oversized undelegate debits only the clamped claim from delegation and votes") {
     SccbEnv env("sccbUndelegateClamp", sccbCallerKey);
     sccbInitChain(env.state);
-    env.state.setBalance(env.caller.address, uint256_t(10'000) * unit);
+    env.state.setBalance(env.caller.address, uint256_t(10'000) * unit + feeBudget);
     sccbRegisterSelfDelegation(env, sccbValidatorAKey, validatorAStr, 2);
     sccbRegisterSelfDelegation(env, sccbValidatorBKey, validatorBStr, 4);
 
-    REQUIRE(sccbRunTx(env.state, env.caller, sccbStakeData(),
-                      uint256_t(1'000) * unit, env.chainId, 6, 6));
-    REQUIRE(sccbRunTx(env.state, env.caller,
-                      sccbDelegateData(validatorAStr, uint256_t(100) * unit), uint256_t(0),
-                      env.chainId, 7, 7));
-    REQUIRE(sccbRunTx(env.state, env.caller,
-                      sccbDelegateData(validatorBStr, uint256_t(200) * unit), uint256_t(0),
-                      env.chainId, 8, 8));
+    REQUIRE(env.run(sccbStakeData(),
+      uint256_t(1'000) * unit, 6));
+    REQUIRE(env.run(sccbDelegateData(validatorAStr, uint256_t(100) * unit), uint256_t(0), 7));
+    REQUIRE(env.run(sccbDelegateData(validatorBStr, uint256_t(200) * unit), uint256_t(0), 8));
     // Validator A's aggregate votes are its 1-unit self-delegation plus the
     // caller's 100-unit claim.
     REQUIRE(sccbValidatorVotes(env.state, sccbValidatorA) == 101);
@@ -4150,18 +4161,16 @@ TEST_CASE("Cumulative SystemContract claims stay within uint64 bounds [system-cu
     // still inside A's 101 aggregate votes) is accepted by the unfixed code as
     // well; that code subtracts the raw 101 from the 100-unit per-user destination,
     // which wraps it to UINT64_MAX and records a 101 vote delta.
-    const bool clampedAccepted = sccbRunTx(
-      env.state, env.caller, sccbUndelegateData(validatorAStr, uint256_t(101) * unit),
-      uint256_t(0), env.chainId, 9, 9);
+    const bool clampedAccepted = env.run(sccbUndelegateData(validatorAStr, uint256_t(101) * unit),
+      uint256_t(0), 9);
     CHECK(clampedAccepted);
 
     // The clamped 100-unit debit must erase the claim destination, so a follow-up
     // undelegate has no destination and is rejected. A partial fix that clamps
     // only the vote delta and the liquid credit but leaves the raw per-user
     // subtraction would still accept this and mint another unit of stake.
-    const bool followUpAccepted = sccbRunTx(
-      env.state, env.caller, sccbUndelegateData(validatorAStr, uint256_t(1) * unit),
-      uint256_t(0), env.chainId, 10, 10);
+    const bool followUpAccepted = env.run(sccbUndelegateData(validatorAStr, uint256_t(1) * unit),
+      uint256_t(0), 10);
     CHECK_FALSE(followUpAccepted);
 
     // The single effective amount is also the vote delta, so only the caller's
@@ -4170,62 +4179,54 @@ TEST_CASE("Cumulative SystemContract claims stay within uint64 bounds [system-cu
     CHECK(sccbValidatorVotes(env.state, sccbValidatorA) == 1);
 
     // Liquid claim after the clamp is 800 units, so withdrawing 750 must succeed.
-    const bool unstakeAccepted = sccbRunTx(
-      env.state, env.caller, sccbUnstakeData(uint256_t(750) * unit), uint256_t(0),
-      env.chainId, 11, 11);
+    const bool unstakeAccepted = env.run(sccbUnstakeData(uint256_t(750) * unit), uint256_t(0), 11);
     CHECK(unstakeAccepted);
     // 250 units of caller claim plus the two 1-unit validator self-stakes.
     CHECK(env.state.getNativeBalance(systemContract) == uint256_t(252) * unit);
-    CHECK(env.state.getNativeBalance(env.caller.address) == uint256_t(9'750) * unit);
+    CHECK(env.state.getNativeBalance(env.caller.address)
+          == uint256_t(9'750) * unit + feeBudget - env.callerBurnedFees);
   }
 
   SECTION("returned multi-validator claim that would wrap is rejected atomically") {
     SccbEnv env("sccbReturnedClaimOverflow", sccbCallerKey);
     sccbInitChain(env.state);
-    env.state.setBalance(env.caller.address, (maxEncoded + uint256_t(1'000)) * unit);
+    env.state.setBalance(env.caller.address, (maxEncoded + uint256_t(1'000)) * unit + feeBudget);
     sccbRegisterSelfDelegation(env, sccbValidatorAKey, validatorAStr, 2);
     sccbRegisterSelfDelegation(env, sccbValidatorBKey, validatorBStr, 4);
 
-    REQUIRE(sccbRunTx(env.state, env.caller, sccbStakeData(),
-                      maxEncoded * unit, env.chainId, 6, 6));
-    REQUIRE(sccbRunTx(env.state, env.caller,
-                      sccbDelegateData(validatorAStr, uint256_t(100) * unit), uint256_t(0),
-                      env.chainId, 7, 7));
-    REQUIRE(sccbRunTx(env.state, env.caller,
-                      sccbDelegateData(validatorBStr, uint256_t(200) * unit), uint256_t(0),
-                      env.chainId, 8, 8));
-    REQUIRE(sccbRunTx(env.state, env.caller, sccbStakeData(),
-                      uint256_t(100) * unit, env.chainId, 9, 9));
+    REQUIRE(env.run(sccbStakeData(),
+                      maxEncoded * unit, 6));
+    REQUIRE(env.run(sccbDelegateData(validatorAStr, uint256_t(100) * unit), uint256_t(0), 7));
+    REQUIRE(env.run(sccbDelegateData(validatorBStr, uint256_t(200) * unit), uint256_t(0), 8));
+    REQUIRE(env.run(sccbStakeData(),
+      uint256_t(100) * unit, 9));
 
     // Return A's own 100-unit claim exactly: stakes_ becomes UINT64_MAX - 100 and
     // A's aggregate votes drop from 101 to 1, so the unfixed vote check accepts
     // this step and does not mask the returned-claim overflow below.
-    REQUIRE(sccbRunTx(env.state, env.caller,
-                      sccbUndelegateData(validatorAStr, uint256_t(100) * unit), uint256_t(0),
-                      env.chainId, 10, 10));
+    REQUIRE(env.run(sccbUndelegateData(validatorAStr, uint256_t(100) * unit), uint256_t(0), 10));
 
     // Returning B's 200-unit claim would make stakes_ UINT64_MAX + 100: the
     // checked credit must reject the whole message. The old code instead
     // wraps the liquid claim to 99 and accepts, so this assertion isolates the
     // cumulative liquid-stake overflow rather than a vote-delta underflow.
-    const bool returnedAccepted = sccbRunTx(
-      env.state, env.caller, sccbUndelegateData(validatorBStr, uint256_t(200) * unit),
-      uint256_t(0), env.chainId, 11, 11);
+    const bool returnedAccepted = env.run(sccbUndelegateData(validatorBStr, uint256_t(200) * unit),
+      uint256_t(0), 11);
     CHECK_FALSE(returnedAccepted);
 
     // The message checkpoint must roll back the delegation debit that runs before
     // the throwing credit: B's destination and aggregate votes survive the
     // rejected message, and a smaller follow-up claim is still payable.
     CHECK(sccbValidatorVotes(env.state, sccbValidatorB) == 201);
-    const bool followUpAccepted = sccbRunTx(
-      env.state, env.caller, sccbUndelegateData(validatorBStr, uint256_t(1) * unit),
-      uint256_t(0), env.chainId, 12, 12);
+    const bool followUpAccepted = env.run(sccbUndelegateData(validatorBStr, uint256_t(1) * unit),
+      uint256_t(0), 12);
     CHECK(followUpAccepted);
     CHECK(sccbValidatorVotes(env.state, sccbValidatorB) == 200);
 
     // Caller claims plus the two 1-unit validator self-stakes.
     CHECK(env.state.getNativeBalance(systemContract) == (maxEncoded + uint256_t(102)) * unit);
-    CHECK(env.state.getNativeBalance(env.caller.address) == uint256_t(900) * unit);
+    CHECK(env.state.getNativeBalance(env.caller.address)
+          == uint256_t(900) * unit + feeBudget - env.callerBurnedFees);
   }
 }
 
@@ -4260,7 +4261,7 @@ TEST_CASE("Type-2 access list survives admission and output pipelines [access-li
   const TestAccount sender(PrivKey(Hex::toBytes(
     "ce974dad85cf9593db9d5c3e89ca8c67ca0f841dc97c2c58c6ea2038e4fa6d8d")));
   const Address recipient(Hex::toBytes("13b5c424686de186bc5268d5cfe6aa4200ca9aee"));
-  const uint256_t fundedBalance(1'000'000);
+  const uint256_t fundedBalance = uint256_t(1) << 100;
   state.setBalance(sender.address, fundedBalance);
   REQUIRE(state.getNativeBalance(sender.address) == fundedBalance);
 
@@ -4426,7 +4427,7 @@ TEST_CASE("Malformed and unsupported envelopes are rejected at every admission p
   const TestAccount sender(PrivKey(Hex::toBytes(
     "ce974dad85cf9593db9d5c3e89ca8c67ca0f841dc97f2c58c6ea2038e4fa6d8d")));
   const Address recipient(Hex::toBytes("13b5c424686de186bc5268d5cfe6aa4200ca9aee"));
-  state.setBalance(sender.address, uint256_t(1'000'000));
+  state.setBalance(sender.address, uint256_t(1'000'000'000'000'000'000ULL));
   const Bytes address = alAddressBytes(recipient);
   const Bytes key1(32, 0x11);
   const Bytes canonicalList = alAccessList({alEntry(address, {key1})});
@@ -4554,7 +4555,7 @@ TEST_CASE("Type-2 access list charges duplicate and multi-address entries exactl
     "ce974dad85cf9593db9d5c3e89ca8c67ca0f841dc97f2c58c6ea2038e4fa6d8d")));
   const Address recipient(Hex::toBytes("13b5c424686de186bc5268d5cfe6aa4200ca9aee"));
   const Address other(Hex::toBytes("00000000000000000000000000000000000000aa"));
-  state.setBalance(sender.address, uint256_t(1'000'000));
+  state.setBalance(sender.address, uint256_t(1'000'000'000'000'000'000ULL));
 
   const Bytes key1(32, 0x11);
   const Bytes key2(32, 0x22);
@@ -4634,7 +4635,7 @@ TEST_CASE("Type-2 access list admission is deterministic across heights and repl
   const TestAccount sender(PrivKey(Hex::toBytes(
     "ce974dad85cf9593db9d5c3e89ca8c67ca0f841dc97f2c58c6ea2038e4fa6d8d")));
   const Address recipient(Hex::toBytes("13b5c424686de186bc5268d5cfe6aa4200ca9aee"));
-  state.setBalance(sender.address, uint256_t(1'000'000));
+  state.setBalance(sender.address, uint256_t(1'000'000'000'000'000'000ULL));
 
   const Bytes key1(32, 0x11);
   const Bytes key2(32, 0x22);
@@ -4667,7 +4668,7 @@ TEST_CASE("Type-2 access list admission is deterministic across heights and repl
   Blockchain replay(replayOptions, replayPath);
   replay.state().loadSnapshot(snapshotPath, false);
   CHECK(replay.state().getHeight() == 5);
-  CHECK(replay.state().getNativeBalance(sender.address) == uint256_t(1'000'000));
+  CHECK(replay.state().getNativeBalance(sender.address) == uint256_t(1'000'000'000'000'000'000ULL));
 
   const TxBlock reparsed(nonemptyRaw, options.getChainID());
   CHECK(reparsed.rlpSerialize() == nonemptyRaw);
@@ -4688,7 +4689,7 @@ TEST_CASE("Type-2 access list admission is deterministic across heights and repl
   const Options laterOptions = SDKTestSuite::getOptionsForTest(laterPath);
   Blockchain later(laterOptions, laterPath);
   stmInitChain(later, laterOptions, 100, 1'000);
-  later.state().setBalance(sender.address, uint256_t(1'000'000));
+  later.state().setBalance(sender.address, uint256_t(1'000'000'000'000'000'000ULL));
   const TxBlock laterTx(nonemptyRaw, options.getChainID());
   MempoolModel laterModel;
   CHECK(later.state().validateTransaction(laterTx, true, &laterModel));
@@ -4730,7 +4731,7 @@ namespace {
   ) {
     return TxBlock(
       brbRecipient(), sender.address, Bytes{}, options.getChainID(),
-      uint256_t(nonce), uint256_t(0), uint256_t(maxFeePerGas),
+      uint256_t(nonce), uint256_t(0), uint256_t(0),
       uint256_t(maxFeePerGas), uint256_t(gasLimit), sender.privKey
     ).rlpSerialize();
   }
@@ -4829,7 +4830,7 @@ namespace {
 TEST_CASE("CheckTx populates gas_wanted for every accepted transaction [block-resource-budget]",
           "[integration][core][block-resource-budget]") {
   const TestAccount sender = brbSenderA();
-  const std::array<uint64_t, 3> gasLimits{{21'000, 25'000, 29'999'999}};
+  const std::array<uint64_t, 3> gasLimits{{21'000, 25'000, 16'777'216}};
   for (const uint64_t gasLimit : gasLimits) {
     INFO("gasLimit=" << gasLimit);
     const std::string path = SDKTestSuite::createTestDumpPath(
@@ -4838,7 +4839,7 @@ TEST_CASE("CheckTx populates gas_wanted for every accepted transaction [block-re
     Blockchain blockchain(options, path);
     stmInitChain(blockchain, options, 10, 1'000);
     brbFund(blockchain.state());
-    const Bytes raw = brbRaw(sender, options, 0, gasLimit, 1);
+    const Bytes raw = brbRaw(sender, options, 0, gasLimit, fixedPrice);
     int64_t gasWanted = -1;
     bool accepted = false;
     REQUIRE_NOTHROW(blockchain.checkTx(raw, false, gasWanted, accepted));
@@ -4854,7 +4855,7 @@ TEST_CASE("CheckTx populates gas_wanted for every accepted transaction [block-re
   Blockchain blockchain(options, path);
   stmInitChain(blockchain, options, 10, 1'000);
   brbFund(blockchain.state());
-  const Bytes raw = brbRaw(sender, options, 0, 20'999, 1);
+  const Bytes raw = brbRaw(sender, options, 0, 20'999, fixedPrice);
   int64_t gasWanted = -1;
   bool accepted = true;
   REQUIRE_NOTHROW(blockchain.checkTx(raw, false, gasWanted, accepted));
@@ -4879,7 +4880,7 @@ TEST_CASE("PrepareProposal enforces the cumulative block gas budget [block-resou
 
   SECTION("exactly at budget") {
     const BrbProposal result = brbBuildProposal("exact", {
-      {&a, 0, 15'000'000, 1}, {&a, 1, 15'000'000, 1}
+      {&a, 0, 15'000'000, fixedPrice}, {&a, 1, 15'000'000, fixedPrice}
     });
     CHECK(result.txIds.size() == 2);
     CHECK_FALSE(result.noChange);
@@ -4890,7 +4891,7 @@ TEST_CASE("PrepareProposal enforces the cumulative block gas budget [block-resou
 
   SECTION("one below budget") {
     const BrbProposal result = brbBuildProposal("below", {
-      {&a, 0, 15'000'000, 1}, {&a, 1, 14'999'999, 1}
+      {&a, 0, 15'000'000, fixedPrice}, {&a, 1, 14'999'999, fixedPrice}
     });
     CHECK(result.txIds.size() == 2);
     checkIncludedGas(result);
@@ -4898,7 +4899,7 @@ TEST_CASE("PrepareProposal enforces the cumulative block gas budget [block-resou
 
   SECTION("one above budget") {
     const BrbProposal result = brbBuildProposal("above", {
-      {&a, 0, 15'000'000, 1}, {&a, 1, 15'000'001, 1}
+      {&a, 0, 15'000'000, fixedPrice}, {&a, 1, 15'000'001, fixedPrice}
     });
     CHECK(result.txIds.size() == 1);
     checkIncludedGas(result);
@@ -4906,7 +4907,7 @@ TEST_CASE("PrepareProposal enforces the cumulative block gas budget [block-resou
 
   SECTION("third transaction over budget") {
     const BrbProposal result = brbBuildProposal("third", {
-      {&a, 0, 11'000'000, 1}, {&a, 1, 11'000'000, 1}, {&a, 2, 11'000'000, 1}
+      {&a, 0, 11'000'000, fixedPrice}, {&a, 1, 11'000'000, fixedPrice}, {&a, 2, 11'000'000, fixedPrice}
     });
     CHECK(result.txIds.size() == 2);
     checkIncludedGas(result);
@@ -4914,7 +4915,7 @@ TEST_CASE("PrepareProposal enforces the cumulative block gas budget [block-resou
 
   SECTION("across accounts exactly at budget") {
     const BrbProposal result = brbBuildProposal("accountsExact", {
-      {&a, 0, 15'000'000, 1}, {&b, 0, 15'000'000, 1}
+      {&a, 0, 15'000'000, fixedPrice}, {&b, 0, 15'000'000, fixedPrice}
     });
     CHECK(result.txIds.size() == 2);
     checkIncludedGas(result);
@@ -4922,15 +4923,17 @@ TEST_CASE("PrepareProposal enforces the cumulative block gas budget [block-resou
 
   SECTION("across accounts one above budget") {
     const BrbProposal result = brbBuildProposal("accountsAbove", {
-      {&a, 0, 15'000'000, 1}, {&b, 0, 15'000'001, 1}
+      {&a, 0, 15'000'000, fixedPrice}, {&b, 0, 15'000'001, fixedPrice}
     });
     CHECK(result.txIds.size() == 1);
     checkIncludedGas(result);
   }
 
-  SECTION("same-nonce replacement picks the higher fee") {
+  SECTION("same-nonce replacement ranks by fixed-price reservation") {
     const BrbProposal result = brbBuildProposal("replacement", {
-      {&a, 0, 10'000'000, 1}, {&a, 0, 12'000'000, 2}, {&a, 1, 10'000'000, 1}
+      {&a, 0, 10'000'000, 4'000'000'000ULL},
+      {&a, 0, 12'000'000, fixedPrice},
+      {&a, 1, 10'000'000, fixedPrice}
     });
     REQUIRE(result.txIds.size() == 2);
     CHECK(result.txIds[0] == 1);
@@ -4940,7 +4943,7 @@ TEST_CASE("PrepareProposal enforces the cumulative block gas budget [block-resou
 
   SECTION("proposer input order does not change nonce ordering") {
     const BrbProposal result = brbBuildProposal("nonceOrder", {
-      {&a, 1, 10'000'000, 1}, {&a, 0, 10'000'000, 1}
+      {&a, 1, 10'000'000, fixedPrice}, {&a, 0, 10'000'000, fixedPrice}
     });
     REQUIRE(result.txIds.size() == 2);
     CHECK(result.txIds[0] == 1);
@@ -4956,43 +4959,43 @@ TEST_CASE("ProcessProposal independently recomputes the block gas budget [block-
 
   SECTION("exactly at budget with randomness is accepted") {
     CHECK(brbValidateProposal("exact", {
-      {&a, 0, 15'000'000, 1}, {&a, 1, 15'000'000, 1}
+      {&a, 0, 15'000'000, fixedPrice}, {&a, 1, 15'000'000, fixedPrice}
     }, 32));
   }
 
   SECTION("one below budget is accepted") {
     CHECK(brbValidateProposal("below", {
-      {&a, 0, 15'000'000, 1}, {&a, 1, 14'999'999, 1}
+      {&a, 0, 15'000'000, fixedPrice}, {&a, 1, 14'999'999, fixedPrice}
     }, 32));
   }
 
   SECTION("one above budget is rejected") {
     CHECK_FALSE(brbValidateProposal("above", {
-      {&a, 0, 15'000'000, 1}, {&a, 1, 15'000'001, 1}
+      {&a, 0, 15'000'000, fixedPrice}, {&a, 1, 15'000'001, fixedPrice}
     }, 32));
   }
 
   SECTION("cumulative over-budget across transactions is rejected") {
     CHECK_FALSE(brbValidateProposal("cumulative", {
-      {&a, 0, 11'000'000, 1}, {&a, 1, 11'000'000, 1}, {&a, 2, 11'000'000, 1}
+      {&a, 0, 11'000'000, fixedPrice}, {&a, 1, 11'000'000, fixedPrice}, {&a, 2, 11'000'000, fixedPrice}
     }, 32));
   }
 
   SECTION("over-budget across accounts is rejected") {
     CHECK_FALSE(brbValidateProposal("accounts", {
-      {&a, 0, 15'000'000, 1}, {&b, 0, 15'000'001, 1}
+      {&a, 0, 15'000'000, fixedPrice}, {&b, 0, 15'000'001, fixedPrice}
     }, 32));
   }
 
   SECTION("nonce order is not trusted") {
     CHECK_FALSE(brbValidateProposal("nonceOrder", {
-      {&a, 1, 10'000'000, 1}, {&a, 0, 10'000'000, 1}
+      {&a, 1, 10'000'000, fixedPrice}, {&a, 0, 10'000'000, fixedPrice}
     }, 32));
   }
 
   SECTION("randomness must be a 32-byte payload") {
     CHECK_FALSE(brbValidateProposal("randomness", {
-      {&a, 0, 15'000'000, 1}
+      {&a, 0, 15'000'000, fixedPrice}
     }, 31));
   }
 }
@@ -5010,9 +5013,9 @@ TEST_CASE("FinalizeBlock and replay reject over-budget bodies before mutation [b
     const uint256_t balanceBefore = blockchain.state().getNativeBalance(a.address);
     const uint64_t nonceBefore = blockchain.state().getNativeNonce(a.address);
     std::vector<std::shared_ptr<TxBlock>> txs{
-      brbParsed(a, options, 0, 11'000'000, 1),
-      brbParsed(a, options, 1, 11'000'000, 1),
-      brbParsed(a, options, 2, 11'000'000, 1),
+      brbParsed(a, options, 0, 11'000'000, fixedPrice),
+      brbParsed(a, options, 1, 11'000'000, fixedPrice),
+      brbParsed(a, options, 2, 11'000'000, fixedPrice),
     };
     std::vector<bool> succeeded;
     std::vector<uint64_t> gasUsed;
@@ -5047,8 +5050,8 @@ TEST_CASE("FinalizeBlock and replay reject over-budget bodies before mutation [b
     stmInitChain(blockchain, options, 10, 1'000);
     brbFund(blockchain.state());
     std::vector<std::shared_ptr<TxBlock>> txs{
-      brbParsed(a, options, 0, 15'000'000, 1),
-      brbParsed(a, options, 1, 15'000'000, 1),
+      brbParsed(a, options, 0, 15'000'000, fixedPrice),
+      brbParsed(a, options, 1, 15'000'000, fixedPrice),
     };
     std::vector<bool> succeeded;
     std::vector<uint64_t> gasUsed;
@@ -5068,8 +5071,8 @@ TEST_CASE("FinalizeBlock and replay reject over-budget bodies before mutation [b
     stmInitChain(twin, twinOptions, 10, 1'000);
     brbFund(twin.state());
     std::vector<std::shared_ptr<TxBlock>> twinTxs{
-      brbParsed(a, twinOptions, 0, 15'000'000, 1),
-      brbParsed(a, twinOptions, 1, 15'000'000, 1),
+      brbParsed(a, twinOptions, 0, 15'000'000, fixedPrice),
+      brbParsed(a, twinOptions, 1, 15'000'000, fixedPrice),
     };
     std::vector<bool> twinSucceeded;
     std::vector<uint64_t> twinGasUsed;
@@ -5097,9 +5100,9 @@ TEST_CASE("Incoming finalized block rejects over-budget bodies before publicatio
   const uint64_t nonceBefore = blockchain.state().getNativeNonce(a.address);
 
   std::vector<Bytes> rawTxs{
-    brbRaw(a, options, 0, 11'000'000, 1),
-    brbRaw(a, options, 1, 11'000'000, 1),
-    brbRaw(a, options, 2, 11'000'000, 1),
+    brbRaw(a, options, 0, 11'000'000, fixedPrice),
+    brbRaw(a, options, 1, 11'000'000, fixedPrice),
+    brbRaw(a, options, 2, 11'000'000, fixedPrice),
     Bytes(32, 0x42), // block randomness, not a transaction
   };
   std::unique_ptr<CometBlock> block = std::make_unique<CometBlock>();
@@ -5129,18 +5132,18 @@ namespace {
   ) {
     return TxBlock(
       brbRecipient(), sender.address, Bytes{}, options.getChainID(),
-      uint256_t(nonce), uint256_t(0), maxFeePerGas, maxFeePerGas,
+      uint256_t(nonce), uint256_t(0), uint256_t(0), maxFeePerGas,
       gasLimit, sender.privKey
     ).rlpSerialize();
   }
 
   Bytes brbCreateRaw(
     const TestAccount& sender, const Options& options, const uint64_t nonce,
-    const uint64_t gasLimit, const Bytes& initcode
+    const uint64_t gasLimit, const Bytes& initcode, const uint64_t maxFee = 1
   ) {
     return TxBlock(
       std::optional<Address>(), sender.address, initcode, options.getChainID(),
-      uint256_t(nonce), uint256_t(0), uint256_t(1), uint256_t(1),
+      uint256_t(nonce), uint256_t(0), uint256_t(0), uint256_t(maxFee),
       uint256_t(gasLimit), sender.privKey
     ).rlpSerialize();
   }
@@ -5304,7 +5307,7 @@ TEST_CASE("EVMC context exposes the activation-bound block gas limit [block-reso
   brbFund(blockchain.state());
   std::vector<std::shared_ptr<TxBlock>> txs{
     std::make_shared<TxBlock>(
-      brbCreateRaw(a, options, 0, 1'000'000, gasLimitCheck), options.getChainID()
+      brbCreateRaw(a, options, 0, 1'000'000, gasLimitCheck, fixedPrice), options.getChainID()
     ),
   };
   std::vector<bool> succeeded;
@@ -5328,8 +5331,8 @@ TEST_CASE("ProcessProposal over-budget rejection leaves state untouched [block-r
   const uint256_t balanceBefore = blockchain.state().getNativeBalance(a.address);
   const uint64_t nonceBefore = blockchain.state().getNativeNonce(a.address);
   std::vector<Bytes> txs{
-    brbRaw(a, options, 0, 15'000'000, 1),
-    brbRaw(a, options, 1, 15'000'001, 1),
+    brbRaw(a, options, 0, 15'000'000, fixedPrice),
+    brbRaw(a, options, 1, 15'000'001, fixedPrice),
     Bytes(32, 0x42),
   };
   CometBlock block;
@@ -5354,8 +5357,8 @@ TEST_CASE("Restart and replay reproduce an accepted block identically [block-res
   node.state().saveSnapshot(snapshotPath);
 
   std::vector<std::shared_ptr<TxBlock>> txs{
-    brbParsed(a, options, 0, 15'000'000, 1),
-    brbParsed(a, options, 1, 15'000'000, 1),
+    brbParsed(a, options, 0, 15'000'000, fixedPrice),
+    brbParsed(a, options, 1, 15'000'000, fixedPrice),
   };
   std::vector<bool> succeeded;
   std::vector<uint64_t> gasUsed;
@@ -5371,8 +5374,8 @@ TEST_CASE("Restart and replay reproduce an accepted block identically [block-res
   replay.state().loadSnapshot(snapshotPath, false);
   REQUIRE(replay.state().getHeight() == 10);
   std::vector<std::shared_ptr<TxBlock>> replayTxs{
-    brbParsed(a, replayOptions, 0, 15'000'000, 1),
-    brbParsed(a, replayOptions, 1, 15'000'000, 1),
+    brbParsed(a, replayOptions, 0, 15'000'000, fixedPrice),
+    brbParsed(a, replayOptions, 1, 15'000'000, fixedPrice),
   };
   std::vector<bool> replaySucceeded;
   std::vector<uint64_t> replayGasUsed;
@@ -5454,8 +5457,8 @@ TEST_CASE("RPC block JSON reports the activation-bound block gas limit [block-re
   stmInitChain(blockchain, options, 10, 1'000);
   brbFund(blockchain.state());
   std::vector<Bytes> rawTxs{
-    brbRaw(a, options, 0, 15'000'000, 1),
-    brbRaw(a, options, 1, 15'000'000, 1),
+    brbRaw(a, options, 0, 15'000'000, fixedPrice),
+    brbRaw(a, options, 1, 15'000'000, fixedPrice),
     Bytes(32, 0x42),
   };
   std::unique_ptr<CometBlock> block = std::make_unique<CometBlock>();
@@ -5488,8 +5491,8 @@ TEST_CASE("RPC block gasUsed is the checked accounted block execution gas [rpc-b
   brbFund(blockchain.state());
   // Exactly-at-budget declared limits: two transfers of 15,000,000 gas each.
   std::vector<Bytes> rawTxs{
-    brbRaw(a, options, 0, 15'000'000, 1),
-    brbRaw(a, options, 1, 15'000'000, 1),
+    brbRaw(a, options, 0, 15'000'000, fixedPrice),
+    brbRaw(a, options, 1, 15'000'000, fixedPrice),
     Bytes(32, 0x42),
   };
   std::unique_ptr<CometBlock> block = std::make_unique<CometBlock>();

@@ -290,8 +290,8 @@ HpTxResult hpSend(
     sdk.getOptions().getChainID(),
     sdk.getState().getNativeNonce(owner.address),
     value,
-    uint256_t(1000000000),
-    uint256_t(1000000000),
+    uint256_t(0),
+    uint256_t(2'500'000'000ULL),
     uint256_t(9000000),
     owner.privKey
   );

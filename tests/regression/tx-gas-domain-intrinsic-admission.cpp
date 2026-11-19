@@ -54,6 +54,8 @@ See the LICENSE.txt file in the project root for more information.
 
 namespace {
 
+constexpr uint64_t fixedPrice = 2'500'000'000ULL;
+
 // Test-local hexadecimal decoder, independent of Hex/UintConv so that the
 // numeric boundary literals do not pass through the code under test.
 uint256_t hexToUint256(const char* hex) {
@@ -131,11 +133,11 @@ Bytes makeRaw(
   const TestSigner& from, const std::optional<Address>& to, const Bytes& data,
   const uint64_t chainId, const uint256_t& gasLimit,
   const std::vector<AccessListEntry>& accessList = {},
-  const uint256_t& maxFeePerGas = uint256_t(0)
+  const uint256_t& maxFeePerGas = uint256_t(fixedPrice)
 ) {
   TxBlock tx(
     to, from.address, data, chainId, uint256_t(0), uint256_t(0),
-    maxFeePerGas, maxFeePerGas, gasLimit, from.priv, accessList);
+    uint256_t(0), maxFeePerGas, gasLimit, from.priv, accessList);
   return tx.rlpSerialize();
 }
 
@@ -146,11 +148,11 @@ Bytes makeRawNonce(
   const TestSigner& from, const std::optional<Address>& to, const Bytes& data,
   const uint64_t chainId, const uint256_t& nonce, const uint256_t& gasLimit,
   const std::vector<AccessListEntry>& accessList = {},
-  const uint256_t& maxFeePerGas = uint256_t(0)
+  const uint256_t& maxFeePerGas = uint256_t(fixedPrice)
 ) {
   TxBlock tx(
     to, from.address, data, chainId, nonce, uint256_t(0),
-    maxFeePerGas, maxFeePerGas, gasLimit, from.priv, accessList);
+    uint256_t(0), maxFeePerGas, gasLimit, from.priv, accessList);
   return tx.rlpSerialize();
 }
 
@@ -233,7 +235,7 @@ TEST_CASE("Type-2 intrinsic base gas boundary is enforced",
   State& state = blockchain.state();
 
   const TestSigner sender = accountFor(1);
-  state.setBalance(sender.address, uint256_t(1'000'000));
+  state.setBalance(sender.address, uint256_t(1'000'000'000'000'000'000ULL));
   const uint256_t balanceBefore = state.getNativeBalance(sender.address);
   const uint64_t nonceBefore = state.getNativeNonce(sender.address);
 
@@ -282,7 +284,7 @@ TEST_CASE("Type-2 calldata zero and nonzero byte costs are enforced",
   State& state = blockchain.state();
 
   const TestSigner sender = accountFor(2);
-  state.setBalance(sender.address, uint256_t(1'000'000));
+  state.setBalance(sender.address, uint256_t(1'000'000'000'000'000'000ULL));
   const uint256_t balanceBefore = state.getNativeBalance(sender.address);
   const uint64_t nonceBefore = state.getNativeNonce(sender.address);
 
@@ -344,7 +346,7 @@ TEST_CASE("Top-level CREATE initcode length and word cost are enforced",
   State& state = blockchain.state();
 
   const TestSigner sender = accountFor(3);
-  state.setBalance(sender.address, uint256_t(1'000'000));
+  state.setBalance(sender.address, uint256_t(1'000'000'000'000'000'000ULL));
   const uint256_t balanceBefore = state.getNativeBalance(sender.address);
   const uint64_t nonceBefore = state.getNativeNonce(sender.address);
 
@@ -429,7 +431,7 @@ TEST_CASE("Type-2 access-list address and storage-key costs are enforced",
   State& state = blockchain.state();
 
   const TestSigner sender = accountFor(4);
-  state.setBalance(sender.address, uint256_t(1'000'000));
+  state.setBalance(sender.address, uint256_t(1'000'000'000'000'000'000ULL));
   const uint256_t balanceBefore = state.getNativeBalance(sender.address);
   const uint64_t nonceBefore = state.getNativeNonce(sender.address);
 
@@ -819,7 +821,7 @@ TEST_CASE("FinalizeBlock and replay deterministically reject a poisoned body wit
   const uint64_t badNonceBefore = state.getNativeNonce(badSender.address);
   const size_t evmContractsBefore = state.getEvmContracts().size();
 
-  const uint256_t maxFee = uint256_t(3);
+  const uint256_t maxFee = uint256_t(3'000'000'000ULL);
   const Bytes validRaw = makeRaw(
     validSender, std::optional<Address>(recipient()), Bytes{}, options.getChainID(),
     uint256_t(21000), {}, maxFee);
@@ -868,7 +870,7 @@ TEST_CASE("FinalizeBlock and replay deterministically reject a poisoned body wit
 }
 
 // Exact-once settlement: a valid included transaction advances the nonce once
-// and charges gasUsed * maxFeePerGas once, with matching durable metadata.
+// and charges gasUsed * fixedPrice once, with matching durable metadata.
 TEST_CASE("FinalizeBlock charges a valid transaction exactly once",
           "[tx-gas-domain-intrinsic-admission]") {
   const std::string path = SDKTestSuite::createTestDumpPath("txGasChargeOnce");
@@ -883,7 +885,7 @@ TEST_CASE("FinalizeBlock charges a valid transaction exactly once",
   const TestSigner sender = accountFor(13);
   const uint256_t initialBalance = uint256_t(1'000'000'000'000'000'000ULL);
   state.setBalance(sender.address, initialBalance);
-  const uint256_t maxFee = uint256_t(3);
+  const uint256_t maxFee = uint256_t(3'000'000'000ULL);
   const Bytes raw = makeRaw(
     sender, std::optional<Address>(recipient()), Bytes{}, options.getChainID(),
     uint256_t(21000), {}, maxFee);
@@ -905,7 +907,7 @@ TEST_CASE("FinalizeBlock charges a valid transaction exactly once",
   REQUIRE(gasUsed[0] > 0);
   REQUIRE(state.getNativeNonce(sender.address) == uint64_t(1));
   REQUIRE(state.getNativeBalance(sender.address)
-          == initialBalance - uint256_t(gasUsed[0]) * maxFee);
+          == initialBalance - uint256_t(gasUsed[0]) * fixedPrice);
   const auto metadata = blockchain.storage().getTxAdditionalData(txHash);
   REQUIRE(metadata.has_value());
   REQUIRE(metadata->gasUsed == gasUsed[0]);
@@ -929,7 +931,7 @@ TEST_CASE("FinalizeBlock rejection preserves the mempool model and mirror mempoo
   const TestSigner sender = accountFor(14);
   const uint256_t initialBalance = uint256_t(1'000'000'000'000'000'000ULL);
   state.setBalance(sender.address, initialBalance);
-  const uint256_t maxFee = uint256_t(3);
+  const uint256_t maxFee = uint256_t(3'000'000'000ULL);
 
   // Admit nonce 0 through the real CheckTx ingress: this populates both the
   // mirror mempool and State::mempoolModel_.
@@ -1072,7 +1074,7 @@ TEST_CASE("FinalizeBlock charges the exact type-2 intrinsic composition once",
   const TestSigner sender = accountFor(15);
   const uint256_t initialBalance = uint256_t(1'000'000'000'000'000'000ULL);
   state.setBalance(sender.address, initialBalance);
-  const uint256_t maxFee = uint256_t(3);
+  const uint256_t maxFee = uint256_t(3'000'000'000ULL);
 
   const AccessListEntry accessEntry = makeEntry(Bytes(20, 0xAA), {Bytes(32, 0xBB)});
 
@@ -1126,7 +1128,7 @@ TEST_CASE("FinalizeBlock charges the exact type-2 intrinsic composition once",
     REQUIRE(gasUsed[0] == item.expectedGasUsed);
     REQUIRE(state.getNativeNonce(sender.address) == nonce + 1);
     REQUIRE(state.getNativeBalance(sender.address)
-            == runningBalance - uint256_t(item.expectedGasUsed) * maxFee);
+            == runningBalance - uint256_t(item.expectedGasUsed) * fixedPrice);
     const auto metadata = blockchain.storage().getTxAdditionalData(txHash);
     REQUIRE(metadata.has_value());
     REQUIRE(metadata->gasUsed == item.expectedGasUsed);

@@ -20,7 +20,7 @@ See the LICENSE.txt file in the project root for more information.
 //   - the nonce sequence is contiguous from the canonical account nonce,
 //   - at most one transaction occupies each nonce (an exact-byte duplicate or a distinct
 //     replacement at an already-used nonce is rejected), and
-//   - the cumulative `value + gasLimit * maxFeePerGas` stays within the balance.
+//   - the cumulative `value + gasLimit * fixedPrice` stays within the balance.
 //
 // Every vector below is built through the real product `TxBlock` constructor and
 // serialized with `rlpSerialize()`, and every decision is driven through the real
@@ -48,6 +48,8 @@ See the LICENSE.txt file in the project root for more information.
 #include <vector>
 
 namespace {
+
+constexpr uint64_t fixedPrice = 2'500'000'000ULL;
 
 // A balance large enough that per-transaction and cumulative cost checks only fire
 // when the test deliberately wants them to (each probe transaction costs 21016).
@@ -83,7 +85,7 @@ Bytes makeRaw(
 ) {
   TxBlock tx(
     std::optional<Address>(recipient()), from.address, data, chainId, nonce,
-    uint256_t(0), maxFeePerGas, maxFeePerGas, gasLimit, from.priv, {});
+    uint256_t(0), uint256_t(0), maxFeePerGas, gasLimit, from.priv, {});
   return tx.rlpSerialize();
 }
 
@@ -149,11 +151,11 @@ TEST_CASE("Proposal rejects two distinct transactions at one nonce",
   const uint64_t heightBefore = state.getHeight();
 
   const Bytes txA = makeRaw(sender, uint256_t(0), Bytes{0x01},
-                            options.getChainID(), oneByteGas(), uint256_t(1));
+                            options.getChainID(), oneByteGas(), uint256_t(fixedPrice));
   const Bytes txB = makeRaw(sender, uint256_t(0), Bytes{0x02},
-                            options.getChainID(), oneByteGas(), uint256_t(1));
+                            options.getChainID(), oneByteGas(), uint256_t(fixedPrice));
   const Bytes txBNext = makeRaw(sender, uint256_t(1), Bytes{0x02},
-                                options.getChainID(), oneByteGas(), uint256_t(1));
+                                options.getChainID(), oneByteGas(), uint256_t(fixedPrice));
   REQUIRE(Utils::sha3(txA) != Utils::sha3(txB));
 
   // The defect: both transactions are accepted at nonce 0.
@@ -186,7 +188,7 @@ TEST_CASE("Proposal rejects an exact-byte duplicate",
   const uint64_t heightBefore = state.getHeight();
 
   const Bytes txA = makeRaw(sender, uint256_t(0), Bytes{0x01},
-                            options.getChainID(), oneByteGas(), uint256_t(1));
+                            options.getChainID(), oneByteGas(), uint256_t(fixedPrice));
 
   REQUIRE_FALSE(propose(blockchain, {txA, txA}));
   requireCanonicalStateUnchanged(state, sender.address, balanceBefore, nonceBefore, heightBefore);
@@ -211,7 +213,7 @@ TEST_CASE("ProcessProposal does not eject an already-admitted transaction",
   state.setBalance(sender.address, fundedBalance());
 
   const Bytes txA = makeRaw(sender, uint256_t(0), Bytes{0x01},
-                            options.getChainID(), oneByteGas(), uint256_t(1));
+                            options.getChainID(), oneByteGas(), uint256_t(fixedPrice));
   const Hash txAHash = Utils::sha3(txA);
 
   // Local CheckTx admits the transaction into the real mempool model.
@@ -245,9 +247,9 @@ TEST_CASE("Proposal accepts one valid replacement without ejecting the local ent
   state.setBalance(sender.address, fundedBalance());
 
   const Bytes txA = makeRaw(sender, uint256_t(0), Bytes{0x01},
-                            options.getChainID(), oneByteGas(), uint256_t(1));
+                            options.getChainID(), oneByteGas(), uint256_t(fixedPrice));
   const Bytes txB = makeRaw(sender, uint256_t(0), Bytes{0x02},
-                            options.getChainID(), oneByteGas(), uint256_t(1));
+                            options.getChainID(), oneByteGas(), uint256_t(fixedPrice));
   const Hash txAHash = Utils::sha3(txA);
 
   REQUIRE(checkTx(blockchain, txA, false));
@@ -275,7 +277,7 @@ TEST_CASE("resetState clears proposal admission coverage",
   state.setBalance(sender.address, fundedBalance());
 
   const Bytes txA = makeRaw(sender, uint256_t(0), Bytes{0x01},
-                            options.getChainID(), oneByteGas(), uint256_t(1));
+                            options.getChainID(), oneByteGas(), uint256_t(fixedPrice));
   REQUIRE(checkTx(blockchain, txA, false));
   REQUIRE(blockchain.getUnconfirmedTx(Utils::sha3(txA)) != nullptr);
 
@@ -285,13 +287,13 @@ TEST_CASE("resetState clears proposal admission coverage",
   // The canonical account nonce is 0 again. A lone nonce-1 transaction is a gap and
   // must be rejected; the baseline still sees the pre-reset nonce-0 coverage.
   const Bytes txBNext = makeRaw(sender, uint256_t(1), Bytes{0x02},
-                                options.getChainID(), oneByteGas(), uint256_t(1));
+                                options.getChainID(), oneByteGas(), uint256_t(fixedPrice));
   REQUIRE_FALSE(checkTx(blockchain, txBNext, false));
   REQUIRE(blockchain.getUnconfirmedTx(Utils::sha3(txBNext)) == nullptr);
 
   // The reconstructed lifetime is usable: nonce 0 is admitted again.
   const Bytes txAFresh = makeRaw(sender, uint256_t(0), Bytes{0x03},
-                                 options.getChainID(), oneByteGas(), uint256_t(1));
+                                 options.getChainID(), oneByteGas(), uint256_t(fixedPrice));
   REQUIRE(checkTx(blockchain, txAFresh, false));
 }
 
@@ -317,7 +319,7 @@ TEST_CASE("Snapshot load into the same object clears proposal admission coverage
   state.saveSnapshot(snapshotPath);
 
   const Bytes txA = makeRaw(sender, uint256_t(0), Bytes{0x01},
-                            options.getChainID(), oneByteGas(), uint256_t(1));
+                            options.getChainID(), oneByteGas(), uint256_t(fixedPrice));
   REQUIRE(checkTx(blockchain, txA, false));
   REQUIRE(blockchain.getUnconfirmedTx(Utils::sha3(txA)) != nullptr);
 
@@ -327,7 +329,7 @@ TEST_CASE("Snapshot load into the same object clears proposal admission coverage
   REQUIRE(state.getNativeNonce(sender.address) == 0);
 
   const Bytes txBNext = makeRaw(sender, uint256_t(1), Bytes{0x02},
-                                options.getChainID(), oneByteGas(), uint256_t(1));
+                                options.getChainID(), oneByteGas(), uint256_t(fixedPrice));
   REQUIRE_FALSE(checkTx(blockchain, txBNext, false));
   REQUIRE(blockchain.getUnconfirmedTx(Utils::sha3(txBNext)) == nullptr);
 }
@@ -343,19 +345,20 @@ TEST_CASE("Proposal enforces cumulative reserved cost across sequential nonces",
   State& state = blockchain.state();
 
   const TestSigner sender = accountFor(7);
-  // 30000 covers one 21016 transaction but not two (42032).
-  state.setBalance(sender.address, uint256_t(30000));
+  // One wei below the total reservation still funds either transaction alone.
+  const uint256_t twoReservations = 2 * oneByteGas() * fixedPrice;
+  state.setBalance(sender.address, twoReservations - 1);
 
   const Bytes txA = makeRaw(sender, uint256_t(0), Bytes{0x01},
-                            options.getChainID(), oneByteGas(), uint256_t(1));
+                            options.getChainID(), oneByteGas(), uint256_t(fixedPrice));
   const Bytes txBNext = makeRaw(sender, uint256_t(1), Bytes{0x02},
-                                options.getChainID(), oneByteGas(), uint256_t(1));
+                                options.getChainID(), oneByteGas(), uint256_t(fixedPrice));
 
   REQUIRE(propose(blockchain, {txA}));
   REQUIRE_FALSE(propose(blockchain, {txA, txBNext}));
 
   // Non-vacuous control: with enough balance the same sequence is accepted.
-  state.setBalance(sender.address, uint256_t(50000));
+  state.setBalance(sender.address, twoReservations);
   REQUIRE(propose(blockchain, {txA, txBNext}));
 }
 
@@ -374,7 +377,7 @@ TEST_CASE("Wrong-domain proposal rejection is independent of mempool history",
 
   const Bytes wrongDomain = makeRaw(
     sender, uint256_t(0), Bytes{0x01}, freshOptions.getChainID() + 1,
-    oneByteGas(), uint256_t(1));
+    oneByteGas(), uint256_t(fixedPrice));
   REQUIRE_FALSE(propose(fresh, {wrongDomain}));
 
   // Populated history: an admitted local transaction must not change the verdict and
@@ -386,13 +389,13 @@ TEST_CASE("Wrong-domain proposal rejection is independent of mempool history",
   usedState.setBalance(sender.address, fundedBalance());
 
   const Bytes txA = makeRaw(sender, uint256_t(0), Bytes{0x01},
-                            usedOptions.getChainID(), oneByteGas(), uint256_t(1));
+                            usedOptions.getChainID(), oneByteGas(), uint256_t(fixedPrice));
   REQUIRE(checkTx(used, txA, false));
   REQUIRE(used.getUnconfirmedTx(Utils::sha3(txA)) != nullptr);
 
   const Bytes wrongDomainUsed = makeRaw(
     sender, uint256_t(0), Bytes{0x01}, usedOptions.getChainID() + 1,
-    oneByteGas(), uint256_t(1));
+    oneByteGas(), uint256_t(fixedPrice));
   REQUIRE_FALSE(propose(used, {wrongDomainUsed}));
   REQUIRE(used.getUnconfirmedTx(Utils::sha3(txA)) != nullptr);
   REQUIRE(checkTx(used, txA, true));
@@ -419,6 +422,6 @@ TEST_CASE("Proposal rejects a non-type-2 envelope",
 
   // Control: the same sender with a well-formed type-2 envelope is accepted.
   const Bytes txA = makeRaw(sender, uint256_t(0), Bytes{0x01},
-                            options.getChainID(), oneByteGas(), uint256_t(1));
+                            options.getChainID(), oneByteGas(), uint256_t(fixedPrice));
   REQUIRE(propose(blockchain, {txA}));
 }

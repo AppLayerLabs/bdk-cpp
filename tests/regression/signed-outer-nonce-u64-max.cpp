@@ -21,7 +21,7 @@ See the LICENSE.txt file in the project root for more information.
 // finalization guard in `State::processBlock()`/`State::processTransaction()` for
 // direct finalization/replay fixtures that bypass the ABCI admission path.
 // `UINT64_MAX - 1` stays executable: it advances the account nonce to exactly
-// `UINT64_MAX` once, charges `gasUsed * maxFeePerGas` once and leaves matching
+// `UINT64_MAX` once, charges `gasUsed * fixedPrice` once and leaves matching
 // durable metadata.
 //
 // Every transaction below is built through the real product `TxBlock` constructor
@@ -60,6 +60,8 @@ See the LICENSE.txt file in the project root for more information.
 
 namespace {
 
+constexpr uint64_t fixedPrice = 2'500'000'000ULL;
+
 constexpr uint64_t kUint64Max = std::numeric_limits<uint64_t>::max();
 
 const uint256_t& fundedBalance() {
@@ -94,7 +96,7 @@ Bytes makeRaw(
 ) {
   TxBlock tx(
     std::optional<Address>(recipient()), from.address, data, chainId, nonce,
-    value, maxFeePerGas, maxFeePerGas, gasLimit, from.priv, {});
+    value, uint256_t(0), maxFeePerGas, gasLimit, from.priv, {});
   return tx.rlpSerialize();
 }
 
@@ -106,7 +108,7 @@ Bytes makeCreateRaw(
 ) {
   TxBlock tx(
     std::nullopt, from.address, initCode, chainId, nonce,
-    value, maxFeePerGas, maxFeePerGas, gasLimit, from.priv, {});
+    value, uint256_t(0), maxFeePerGas, gasLimit, from.priv, {});
   return tx.rlpSerialize();
 }
 
@@ -317,7 +319,7 @@ TEST_CASE("CheckTx and recheck reject a UINT64_MAX nonce before admission",
   const uint64_t heightBefore = state.getHeight();
 
   const Bytes maxRaw = makeRaw(sender, uint256_t(kUint64Max), Bytes{0x01},
-                               options.getChainID(), oneByteGas(), uint256_t(1));
+                               options.getChainID(), oneByteGas(), uint256_t(fixedPrice));
   const Hash maxHash = Utils::sha3(maxRaw);
 
   // Fresh admission.
@@ -334,7 +336,7 @@ TEST_CASE("CheckTx and recheck reject a UINT64_MAX nonce before admission",
 
   // Non-vacuous control: the immediately preceding nonce is admissible.
   const Bytes controlRaw = makeRaw(control, uint256_t(kUint64Max - 1), Bytes{0x01},
-                                   options.getChainID(), oneByteGas(), uint256_t(1));
+                                   options.getChainID(), oneByteGas(), uint256_t(fixedPrice));
   REQUIRE(checkTx(blockchain, controlRaw, false));
   REQUIRE(blockchain.getUnconfirmedTx(Utils::sha3(controlRaw)) != nullptr);
 }
@@ -360,7 +362,7 @@ TEST_CASE("JSON-RPC eth_sendRawTransaction rejects a UINT64_MAX nonce without mu
   const uint64_t heightBefore = state.getHeight();
 
   const Bytes maxRaw = makeRaw(sender, uint256_t(kUint64Max), Bytes{0x01},
-                               options.getChainID(), oneByteGas(), uint256_t(1));
+                               options.getChainID(), oneByteGas(), uint256_t(fixedPrice));
   const Hash maxHash = Utils::sha3(maxRaw);
 
   REQUIRE(captureRpcError([&] {
@@ -375,7 +377,7 @@ TEST_CASE("JSON-RPC eth_sendRawTransaction rejects a UINT64_MAX nonce without mu
   // the relay branch. This test without network never calls `start()`, so the relay
   // error is surfaced instead of "Invalid transaction".
   const Bytes controlRaw = makeRaw(control, uint256_t(kUint64Max - 1), Bytes{0x01},
-                                   options.getChainID(), oneByteGas(), uint256_t(1));
+                                   options.getChainID(), oneByteGas(), uint256_t(fixedPrice));
   REQUIRE(captureRpcError([&] {
     blockchain.eth_sendRawTransaction(json{{
       "params", json::array({Hex::fromBytes(controlRaw, true).get()})}});
@@ -404,9 +406,9 @@ TEST_CASE("PrepareProposal excludes a UINT64_MAX nonce candidate",
   const uint64_t heightBefore = state.getHeight();
 
   const Bytes maxRaw = makeRaw(maxSender, uint256_t(kUint64Max), Bytes{0x01},
-                               options.getChainID(), oneByteGas(), uint256_t(1));
+                               options.getChainID(), oneByteGas(), uint256_t(fixedPrice));
   const Bytes controlRaw = makeRaw(controlSender, uint256_t(kUint64Max - 1), Bytes{0x01},
-                                   options.getChainID(), oneByteGas(), uint256_t(1));
+                                   options.getChainID(), oneByteGas(), uint256_t(fixedPrice));
 
   CometBlock block;
   block.height = 10;
@@ -448,7 +450,7 @@ TEST_CASE("ProcessProposal rejects a UINT64_MAX nonce transaction",
   const uint64_t heightBefore = state.getHeight();
 
   const Bytes maxRaw = makeRaw(sender, uint256_t(kUint64Max), Bytes{0x01},
-                               options.getChainID(), oneByteGas(), uint256_t(1));
+                               options.getChainID(), oneByteGas(), uint256_t(fixedPrice));
   REQUIRE_FALSE(propose(blockchain, {maxRaw}));
   REQUIRE(blockchain.getUnconfirmedTx(Utils::sha3(maxRaw)) == nullptr);
   requireAccountUnchanged(state, sender.address, balanceBefore, kUint64Max);
@@ -456,7 +458,7 @@ TEST_CASE("ProcessProposal rejects a UINT64_MAX nonce transaction",
 
   // Non-vacuous control: UINT64_MAX - 1 is a valid proposal transaction.
   const Bytes controlRaw = makeRaw(control, uint256_t(kUint64Max - 1), Bytes{0x01},
-                                   options.getChainID(), oneByteGas(), uint256_t(1));
+                                   options.getChainID(), oneByteGas(), uint256_t(fixedPrice));
   REQUIRE(propose(blockchain, {controlRaw}));
 }
 
@@ -477,7 +479,7 @@ TEST_CASE("FinalizeBlock rejects a UINT64_MAX nonce body before any mutation",
   const size_t evmContractsBefore = state.getEvmContracts().size();
 
   const Bytes maxRaw = makeRaw(sender, uint256_t(kUint64Max), Bytes{},
-                               options.getChainID(), uint256_t(21000), uint256_t(3));
+                               options.getChainID(), uint256_t(21000), uint256_t(fixedPrice));
   const Hash maxHash = Utils::sha3(maxRaw);
 
   auto makeBlock = [&]() {
@@ -546,9 +548,9 @@ TEST_CASE("FinalizeBlock rejects a mixed body atomically when a later tx is at U
   const uint256_t maxBalanceBefore = state.getNativeBalance(maxSender.address);
 
   const Bytes validRaw = makeRaw(validSender, uint256_t(0), Bytes{},
-                                 options.getChainID(), uint256_t(21000), uint256_t(3));
+                                 options.getChainID(), uint256_t(21000), uint256_t(fixedPrice));
   const Bytes maxRaw = makeRaw(maxSender, uint256_t(kUint64Max), Bytes{},
-                               options.getChainID(), uint256_t(21000), uint256_t(3));
+                               options.getChainID(), uint256_t(21000), uint256_t(fixedPrice));
 
   auto makeBlock = [&]() {
     return makeFinalizedBlock(
@@ -595,7 +597,7 @@ TEST_CASE("Direct State finalization refuses a UINT64_MAX nonce outside ABCI adm
   seedAccounts(state, path + "/seed", {{sender.address, initialBalance, kUint64Max}});
 
   const Bytes maxRaw = makeRaw(sender, uint256_t(kUint64Max), Bytes{},
-                               options.getChainID(), uint256_t(21000), uint256_t(3));
+                               options.getChainID(), uint256_t(21000), uint256_t(fixedPrice));
   const Hash maxHash = Utils::sha3(maxRaw);
 
   std::vector<bool> succeeded;
@@ -628,7 +630,7 @@ TEST_CASE("A UINT64_MAX-1 transaction settles exactly once and reaches the termi
 
   const TestSigner sender = accountFor(13);
   const uint256_t initialBalance = fundedBalance();
-  const uint256_t maxFee = uint256_t(3);
+  const uint256_t maxFee = uint256_t(3'000'000'000ULL);
   seedAccounts(state, path + "/seed", {{sender.address, initialBalance, kUint64Max - 1}});
   REQUIRE(state.getNativeNonce(sender.address) == kUint64Max - 1);
 
@@ -649,7 +651,7 @@ TEST_CASE("A UINT64_MAX-1 transaction settles exactly once and reaches the termi
   REQUIRE(gasUsed[0] == uint64_t(21000));
   REQUIRE(state.getNativeNonce(sender.address) == kUint64Max);
   REQUIRE(state.getNativeBalance(sender.address)
-          == initialBalance - uint256_t(gasUsed[0]) * maxFee);
+          == initialBalance - uint256_t(gasUsed[0]) * fixedPrice);
 
   const auto metadata = blockchain.storage().getTxAdditionalData(txHash);
   REQUIRE(metadata.has_value());
@@ -719,7 +721,7 @@ TEST_CASE("A terminal UINT64_MAX account never admits a signed nonce-zero replay
 
   // Baseline-observable step: a decided body carrying the UINT64_MAX transaction.
   const Bytes maxRaw = makeRaw(sender, uint256_t(kUint64Max), Bytes{},
-                               options.getChainID(), uint256_t(21000), uint256_t(3));
+                               options.getChainID(), uint256_t(21000), uint256_t(fixedPrice));
   const Hash maxHash = Utils::sha3(maxRaw);
 
   std::vector<bool> succeeded;
@@ -746,7 +748,7 @@ TEST_CASE("A terminal UINT64_MAX account never admits a signed nonce-zero replay
   // The signed nonce-zero replay from the terminal account must be rejected by
   // every admission gate and by direct finalization.
   const Bytes zeroRaw = makeRaw(sender, uint256_t(0), Bytes{},
-                                options.getChainID(), uint256_t(21000), uint256_t(3));
+                                options.getChainID(), uint256_t(21000), uint256_t(fixedPrice));
   const Hash zeroHash = Utils::sha3(zeroRaw);
 
   REQUIRE(captureRpcError([&] {
@@ -785,9 +787,9 @@ TEST_CASE("Ordinary nonce k advances once with one fee for success and body fail
   State& state = blockchain.state();
 
   const TestSigner sender = accountFor(14);
-  const uint256_t initialBalance = uint256_t(1'000'000'000);
+  const uint256_t initialBalance = fundedBalance();
   const uint256_t gasLimit = uint256_t(100'000);
-  const uint256_t maxFeePerGas = uint256_t(3);
+  const uint256_t maxFeePerGas = uint256_t(3'000'000'000ULL);
   const uint256_t transferValue = uint256_t(1'000);
   seedAccounts(state, path + "/seed", {
     {sender.address, initialBalance, uint64_t(7)},
@@ -818,7 +820,7 @@ TEST_CASE("Ordinary nonce k advances once with one fee for success and body fail
   REQUIRE(state.getNativeNonce(sender.address) == uint64_t(8));
   REQUIRE(state.getNativeBalance(recipient()) == transferValue);
   REQUIRE(state.getNativeBalance(sender.address)
-          == initialBalance - transferValue - uint256_t(gasUsed[0]) * maxFeePerGas);
+          == initialBalance - transferValue - uint256_t(gasUsed[0]) * fixedPrice);
 
   const auto transferMetadata = blockchain.storage().getTxAdditionalData(transferHash);
   REQUIRE(transferMetadata.has_value());
@@ -856,7 +858,7 @@ TEST_CASE("Ordinary nonce k advances once with one fee for success and body fail
   // Only gas is charged: the CREATE value is rolled back and the recipient's
   // earlier credit is untouched.
   REQUIRE(state.getNativeBalance(sender.address)
-          == balanceBeforeCreate - uint256_t(gasUsed[0]) * maxFeePerGas);
+          == balanceBeforeCreate - uint256_t(gasUsed[0]) * fixedPrice);
   REQUIRE(state.getNativeBalance(recipient()) == transferValue);
   REQUIRE(state.getEvmContracts().size() == contractsBefore);
 

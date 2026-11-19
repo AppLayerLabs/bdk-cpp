@@ -1112,7 +1112,7 @@ TEST_CASE("Restored sparse storage rejects a signed creation without prewarming"
                          std::optional<Address> to, const Bytes& input,
                          uint64_t nonce, uint64_t height, uint256_t txValue = 0) {
     TxBlock tx(to, from, input, options.getChainID(), uint256_t(nonce),
-      txValue, uint256_t(1), uint256_t(1), uint256_t(1'000'000), key, {});
+      txValue, uint256_t(0), uint256_t(2'500'000'000ULL), uint256_t(1'000'000), key, {});
     std::vector<std::shared_ptr<TxBlock>> transactions;
     transactions.push_back(std::make_shared<TxBlock>(tx.rlpSerialize(), options.getChainID()));
     FinalizedBlock block(Address(Comet::getCometAddressFromPubKey(validatorPub)),

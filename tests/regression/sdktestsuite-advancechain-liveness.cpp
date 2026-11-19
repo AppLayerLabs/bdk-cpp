@@ -235,8 +235,8 @@ TEST_CASE("advanceChainWithStatus reports an included execution failure",
     sdk.getOptions().getChainID(),
     sdk.getState().getNativeNonce(owner.address),
     uint256_t(0),
-    uint256_t(1000000000),
-    uint256_t(1000000000),
+    uint256_t(0),
+    uint256_t(2'500'000'000ULL),
     uint256_t(100000),
     owner.privKey
   );
@@ -255,8 +255,8 @@ TEST_CASE("advanceChainWithStatus reports an included execution failure",
     sdk.getOptions().getChainID(),
     sdk.getState().getNativeNonce(owner.address),
     uint256_t(0),
-    uint256_t(1000000000),
-    uint256_t(1000000000),
+    uint256_t(0),
+    uint256_t(2'500'000'000ULL),
     uint256_t(100000),
     owner.privKey
   );

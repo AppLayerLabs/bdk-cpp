@@ -605,6 +605,11 @@ namespace THTTPJsonRPC {
       SDKTestSuite sdk = SDKTestSuite::createNewEnvironment("testHTTPJsonRPC");
       sdkPortRPC = sdk.getOptions().getHttpPort(); // Must be set.
 
+      constexpr uint64_t fixedPrice = 2'500'000'000ULL;
+      constexpr uint64_t offeredCap = 3'000'000'000ULL;
+      constexpr uint64_t transferGas = 21'000;
+      constexpr uint64_t blockGasLimit = 30'000'000;
+
       // Make random txs within a given block, we need to include requests for getting txs and blocks
       Address targetOfTransactions = Address(Utils::randBytes(20));
       uint256_t targetExpectedValue = 0;
@@ -625,16 +630,15 @@ namespace THTTPJsonRPC {
           8080,
           sdk.getNativeNonce(me),
           1000000000000000000,
-          1000000000,
-          1000000000,
-          21000,
+          0,
+          offeredCap,
+          transferGas,
           privkey
         );
 
         // Take note of expected balance and nonce
-        val.first = sdk.getNativeBalance(me) - (
-          txs.back().getMaxFeePerGas() * txs.back().getGasLimit()
-        ) - txs.back().getValue();
+        val.first = sdk.getNativeBalance(me) -
+          uint256_t(fixedPrice) * transferGas - txs.back().getValue();
         val.second = sdk.getNativeNonce(me) + 1;
         targetExpectedValue += txs.back().getValue();
       }
@@ -791,7 +795,7 @@ namespace THTTPJsonRPC {
         {"from", sdk.getOptions().getChainOwner().hex(true) },
         {"to", "0xaaA85B2B2bD0bFdF6Bc5D0d61B6192c53818567b"},
         {"gas", "0xffffff"},
-        {"gasPrice", "0x1"},
+        {"gasPrice", "0x9502f900"},
         {"value", "0x1"}
       }), "latest"}));
 
@@ -815,9 +819,9 @@ namespace THTTPJsonRPC {
         8080,
         sdk.getNativeNonce(Secp256k1::toAddress(Secp256k1::toUPub(randomAccounts.begin()->first))),
         1000000000000000000,
-        1000000000,
-        1000000000,
-        21000,
+        0,
+        offeredCap,
+        transferGas,
         randomAccounts.begin()->first
       );
 
@@ -885,38 +889,48 @@ namespace THTTPJsonRPC {
       */
 
       for (const TxBlock& tx : txs) {
+        const auto txInfo = sdk.getTx(tx.hash());
+        REQUIRE(txInfo.txBlockPtr != nullptr);
+        REQUIRE(txInfo.txBlockPtr->rlpSerialize() == tx.rlpSerialize());
+        const auto txJson = requestMethod("eth_getTransactionByHash", json::array({tx.hash().hex(true)}));
+        CHECK(txJson["result"]["hash"] == tx.hash().hex(true));
+        CHECK(txJson["result"]["maxFeePerGas"] == "0xb2d05e00");
+        CHECK(txJson["result"]["gasPrice"] == "0x9502f900");
+
         json eth_getTransactionReceiptResponse = requestMethod("eth_getTransactionReceipt", json::array({tx.hash().hex(true)}));
         REQUIRE(eth_getTransactionReceiptResponse["result"]["transactionHash"] == tx.hash().hex(true));
-        //REQUIRE(eth_getTransactionReceiptResponse["result"]["transactionIndex"] == Hex::fromBytes(Utils::uintToBytes(i),true).forRPC());
-        //REQUIRE(eth_getTransactionReceiptResponse["result"]["blockHash"] == newBestBlock.getHash().hex(true));
-        //REQUIRE(eth_getTransactionReceiptResponse["result"]["blockNumber"] == Hex::fromUint(newBestBlock.getNHeight(), true).get());
+        REQUIRE(eth_getTransactionReceiptResponse["result"]["transactionIndex"] == Hex::fromUint(txInfo.blockIndex, true).forRPC());
+        REQUIRE(eth_getTransactionReceiptResponse["result"]["blockHash"] == sdk.getBlockHash(txInfo.blockHeight).hex(true));
+        REQUIRE(eth_getTransactionReceiptResponse["result"]["blockNumber"] == Hex::fromUint(txInfo.blockHeight, true).forRPC());
         REQUIRE(eth_getTransactionReceiptResponse["result"]["from"] == tx.getFrom().hex(true));
         REQUIRE(eth_getTransactionReceiptResponse["result"]["to"] == tx.getTo().hex(true));
-        REQUIRE(eth_getTransactionReceiptResponse["result"]["cumulativeGasUsed"] == Hex::fromBytes(Utils::uintToBytes(tx.getGasLimit()), true).forRPC());
-        REQUIRE(eth_getTransactionReceiptResponse["result"]["effectiveGasPrice"] == Hex::fromBytes(Utils::uintToBytes(tx.getMaxFeePerGas()), true).forRPC());
+        const uint64_t cumulativeGas = (txInfo.blockIndex + 1) * transferGas;
+        REQUIRE(eth_getTransactionReceiptResponse["result"]["cumulativeGasUsed"] == Hex::fromUint(cumulativeGas, true).forRPC());
+        REQUIRE(eth_getTransactionReceiptResponse["result"]["effectiveGasPrice"] == "0x9502f900");
         REQUIRE(eth_getTransactionReceiptResponse["result"]["gasUsed"] == "0x5208");
         REQUIRE(eth_getTransactionReceiptResponse["result"]["contractAddress"] == json::value_t::null);
         REQUIRE(eth_getTransactionReceiptResponse["result"]["logs"] == json::array());
-        REQUIRE(eth_getTransactionReceiptResponse["result"]["logsBloom"] == Hash().hex(true));
+        REQUIRE(eth_getTransactionReceiptResponse["result"]["logsBloom"] == "0x" + std::string(512, '0'));
         REQUIRE(eth_getTransactionReceiptResponse["result"]["type"] == "0x2");
         REQUIRE(eth_getTransactionReceiptResponse["result"]["status"] == "0x1");
       }
 
-      /*
-      // TODO: see Blockchain::eth_feeHistory()
-      json eth_feeHistoryResponse = requestMethod("eth_feeHistory", json::array({ "0x2", "latest" }));
-      REQUIRE(eth_feeHistoryResponse["result"]["baseFeePerGas"][0] == "0x9502f900");
-      REQUIRE(eth_feeHistoryResponse["result"]["baseFeePerGas"][1] == "0x9502f900");
-      REQUIRE(eth_feeHistoryResponse["result"]["gasUsedRatio"][0] == 1.0); // TODO: properly compare float pointing values
-      REQUIRE(eth_feeHistoryResponse["result"]["gasUsedRatio"][1] == 1.0);
-      REQUIRE(eth_feeHistoryResponse["result"]["oldestBlock"] == "0x0");
-
-      eth_feeHistoryResponse = requestMethod("eth_feeHistory", json::array({ "0x1", "0x0" }));
-      REQUIRE(eth_feeHistoryResponse["result"]["baseFeePerGas"][0] == "0x9502f900");
-      REQUIRE(eth_feeHistoryResponse["result"]["baseFeePerGas"][1] == "0x9502f900");
-      REQUIRE(eth_feeHistoryResponse["result"]["gasUsedRatio"][0] == 1.0); // TODO: properly compare float pointing values
-      REQUIRE(eth_feeHistoryResponse["result"]["oldestBlock"] == "0x0");
-      */
+      REQUIRE_FALSE(txs.empty());
+      const auto included = sdk.getTx(txs.front().hash());
+      const auto includedBlock = sdk.getBlock(included.blockHeight);
+      REQUIRE(includedBlock != nullptr);
+      REQUIRE_FALSE(includedBlock->getTxs().empty());
+      for (const auto& tx : includedBlock->getTxs()) {
+        REQUIRE(std::any_of(txs.begin(), txs.end(),
+          [&](const TxBlock& fixtureTx) { return fixtureTx.hash() == tx->hash(); }));
+      }
+      const std::string height = Hex::fromUint(included.blockHeight, true).forRPC();
+      const auto history = requestMethod("eth_feeHistory", json::array({"0x1", height}))["result"];
+      REQUIRE(history["oldestBlock"] == height);
+      REQUIRE((history["baseFeePerGas"] == json::array({"0x9502f900", "0x9502f900"})));
+      REQUIRE(history["gasUsedRatio"].size() == 1);
+      const auto blockGas = includedBlock->getTxs().size() * transferGas;
+      CHECK(history["gasUsedRatio"][0] == static_cast<double>(blockGas) / blockGasLimit);
 
       // Last part - cover the catch cases
       // Invalid JSON id type
