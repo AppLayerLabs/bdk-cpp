@@ -657,13 +657,20 @@ template <typename Key, typename T> class SafeUnorderedMap : public SafeBase {
      */
     inline T& at(const Key& key) {
       requireMutableAccess();
+      const bool owned = getOwner() != nullptr;
+      // Register an owned map before a journal copy can throw. Its entry is
+      // transient until an alias has actually become returnable.
+      if (owned) markAsUsed();
       if (auto valueIt = this->value_.find(key); valueIt != this->value_.end()) {
         this->copy_.try_emplace(key, std::in_place, (*valueIt).second);
-        rememberMutableAlias();
+        if (!owned) rememberMutableAlias();
       } else {
         this->copy_.try_emplace(key, std::nullopt);
       }
-      markAsUsed(); return this->value_.at(key);
+      if (!owned) markAsUsed();
+      T& result = this->value_.at(key);
+      if (owned) rememberMutableAlias();
+      return result;
     }
     inline const T& at(const Key& key) const { return this->value_.at(key); }
     ///@}
@@ -672,23 +679,33 @@ template <typename Key, typename T> class SafeUnorderedMap : public SafeBase {
     /** Subscript/indexing operator. Creates the key if it doesn't exist. */
     T& operator[](const Key& key) {
       requireMutableAccess();
-      rememberMutableAlias();
+      const bool owned = getOwner() != nullptr;
+      if (owned) markAsUsed();
+      else rememberMutableAlias();
       if (auto valueIt = this->value_.find(key); valueIt != this->value_.end()) {
         this->copy_.try_emplace(key, std::in_place, valueIt->second);
       } else {
         this->copy_.try_emplace(key, std::nullopt);
       }
-      markAsUsed(); return this->value_[key];
+      if (!owned) markAsUsed();
+      T& result = this->value_[key];
+      if (owned) rememberMutableAlias();
+      return result;
     }
     T& operator[](Key&& key) {
       requireMutableAccess();
-      rememberMutableAlias();
+      const bool owned = getOwner() != nullptr;
+      if (owned) markAsUsed();
+      else rememberMutableAlias();
       if (auto valueIt = this->value_.find(key); valueIt != this->value_.end()) {
         this->copy_.try_emplace(key, std::in_place, valueIt->second);
       } else {
         this->copy_.try_emplace(key, std::nullopt);
       }
-      markAsUsed(); return this->value_[std::move(key)];
+      if (!owned) markAsUsed();
+      T& result = this->value_[std::move(key)];
+      if (owned) rememberMutableAlias();
+      return result;
     }
     ///@}
 
