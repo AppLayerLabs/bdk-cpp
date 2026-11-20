@@ -1540,5 +1540,38 @@ namespace TSafeUnorderedMapRegression {
       REQUIRE(std::as_const(map).at("existing") == 7);
     }
   }
+
+  TEST_CASE(
+    "SafeUnorderedMap retained references roll back to the latest commit",
+    "[unit][safevars][safeunorderedmap][final-map-edge]"
+  ) {
+    constexpr uint64_t key = 47;
+    SafeUnorderedMap<uint64_t, int> map({{key, 13}});
+    SafeUnorderedMap<uint64_t, int> control({{key, 13}});
+    int& retained = map.at(key);
+    map.commit();
+    control.commit();
+
+    for (const int committed : {37, 61}) {
+      CAPTURE(committed);
+      retained = committed;
+      control.at(key) = committed;
+      map.commit();
+      control.commit();
+      REQUIRE(std::as_const(map).at(key) == committed);
+      REQUIRE(std::as_const(control).at(key) == committed);
+
+      const int pending = -committed;
+      retained = pending;
+      control.at(key) = pending;
+      REQUIRE(std::as_const(map).at(key) == pending);
+      REQUIRE(std::as_const(control).at(key) == pending);
+      map.revert();
+      control.revert();
+
+      CHECK(std::as_const(control).at(key) == committed);
+      CHECK(std::as_const(map).at(key) == committed);
+    }
+  }
 }
 
