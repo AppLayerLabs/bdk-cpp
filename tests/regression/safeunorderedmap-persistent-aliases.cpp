@@ -227,7 +227,8 @@ struct Harness {
     {
       ContractHost host(vm.get(),chain.storage(),Hash{},context);
       Gas gas(1'000'000);
-      EncodedCallMessage message(sender,relay,gas,uint256_t(0),Bytes{});
+      const Bytes emptyInput;
+      EncodedCallMessage message(sender,relay,gas,uint256_t(0),emptyInput);
       try {(void)host.execute(message);} catch(const std::exception&) {threw=true;}
     }
     REQUIRE(probe->entered);
