@@ -13,6 +13,7 @@
 #include <map>
 #include <memory>
 #include <new>
+#include <stdexcept>
 #include <utility>
 #include <vector>
 
@@ -61,9 +62,13 @@ struct NestedValue {
 struct CopyTracked {
   uint64_t value = 0;
   static inline size_t copies = 0;
+  static inline bool throwNextCopy = false;
   CopyTracked() = default;
   explicit CopyTracked(uint64_t initial) : value(initial) {}
-  CopyTracked(const CopyTracked& other) : value(other.value) { ++copies; }
+  CopyTracked(const CopyTracked& other) : value(other.value) {
+    if (std::exchange(throwNextCopy, false)) throw std::runtime_error("Injected map value copy failure");
+    ++copies;
+  }
   CopyTracked(CopyTracked&&) = default;
   CopyTracked& operator=(const CopyTracked&) = default;
   CopyTracked& operator=(CopyTracked&&) = default;
@@ -198,6 +203,12 @@ public:
       // Assignment replaces the entire map and invalidates its old aliases.
       SafeUnorderedMap<uint64_t, CopyTracked> replacement(makeTrackedRaw());
       ordinaryOnly = replacement;
+      return;
+    }
+    if (operation == 37) {
+      // The existing-key journal must copy its value before an alias escapes.
+      CopyTracked::throwNextCopy = true;
+      (void)ordinaryOnly[uint64_t(0)];
       return;
     }
     if (operation == 10) {
@@ -627,6 +638,21 @@ TEST_CASE("Ordinary-only owned map use does not copy dormant state in later unre
   CopyTracked::copies = 0;
   REQUIRE_FALSE(assigned.invokeUnrelatedEvm());
   INFO("dormant map copies after assignment: " << CopyTracked::copies);
+  CHECK(CopyTracked::copies == 0);
+}
+
+TEST_CASE("A throwing map alias accessor does not persist without a returned alias",
+          "[regression][native-map-root-undo]") {
+  using namespace PersistentAliases;
+  Harness fixture;
+  REQUIRE(fixture.probe->ordinaryOnly.size() == 256);
+  REQUIRE(fixture.invoke(37));
+  REQUIRE_FALSE(CopyTracked::throwNextCopy);
+  CHECK_FALSE(SafeAliasRegistry::contains(fixture.probe->ordinaryOnly));
+  fixture.installNoopRelay();
+  CopyTracked::copies = 0;
+  REQUIRE_FALSE(fixture.invokeUnrelatedEvm());
+  INFO("dormant copies after throwing accessor: " << CopyTracked::copies);
   CHECK(CopyTracked::copies == 0);
 }
 
