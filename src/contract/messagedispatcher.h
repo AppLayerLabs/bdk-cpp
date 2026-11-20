@@ -17,10 +17,10 @@ public:
   /**
    * Pairs the ContractStack reference mark of one message frame with that
    * frame's ExecutionContext checkpoint. It is declared after the checkpoint so
-   * that, on failure, its destructor finalizes and removes the frame's newly
-   * enrolled SafeBase references while their owning contracts are still alive;
-   * only afterwards does the checkpoint destructor revert the context and
-   * physically destroy those owners.
+   * that, on failure, its destructor restores newly enrolled variables while
+   * their owners are still alive. It retains a map's root undo by registry
+   * identity; the later root finalizer skips maps whose provisional owners
+   * were destroyed by the checkpoint.
    */
   class ContractStackFrame {
   public:
@@ -40,7 +40,7 @@ public:
     ~ContractStackFrame() noexcept {
       if (depth_ != nullptr) --*depth_;
       if (!this->committed_) {
-        stack_.revertFrom(mark_);
+        stack_.rollbackFrameFrom(mark_);
         stack_.restorePersistentAliases(snapshots_);
       }
     }

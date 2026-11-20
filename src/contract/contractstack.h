@@ -9,6 +9,7 @@ See the LICENSE.txt file in the project root for more information.
 #define STACKTRACE_H
 
 #include <algorithm>
+#include <cstdint>
 
 // leave it in to avoid "AddressSanitizer unknown-crash" runtime errors
 #include "contract.h"
@@ -22,18 +23,26 @@ See the LICENSE.txt file in the project root for more information.
  */
 class ContractStack {
   public:
-    using Size = std::vector<std::reference_wrapper<SafeBase>>::size_type;
+    struct UsedVariable {
+      SafeBase* variable;
+      uint64_t retainedToken = 0;
+      SafeBase& get() const noexcept { return *variable; }
+      bool live() const noexcept {
+        return retainedToken == 0 || SafeAliasRegistry::matches(variable, retainedToken);
+      }
+    };
+    using Size = std::vector<UsedVariable>::size_type;
 
   private:
-    std::vector<std::reference_wrapper<SafeBase>> usedVars_;
+    std::vector<UsedVariable> usedVars_;
     bool rollbackFailed_ = false;
 
   public:
     inline void registerVariableUse(SafeBase& var) {
-      this->usedVars_.emplace_back(var);
+      this->usedVars_.push_back(UsedVariable{&var});
     }
 
-    inline const std::vector<std::reference_wrapper<SafeBase>>& getUsedVars() const { return this->usedVars_; }
+    inline const std::vector<UsedVariable>& getUsedVars() const { return this->usedVars_; }
 
     /// Snapshot of the transaction-global reference list at the start of a frame.
     inline Size checkpoint() const noexcept { return this->usedVars_.size(); }
@@ -44,7 +53,7 @@ class ContractStack {
       usedVars_.reserve(usedVars_.size() + snapshots.size());
       for (auto& snapshot : snapshots) {
         const auto registered = std::ranges::find_if(usedVars_, [&](const auto& used) {
-          return &used.get() == snapshot.variable;
+          return used.live() && used.variable == snapshot.variable;
         });
         if (registered != usedVars_.end()) continue;
         snapshot.apply();
@@ -63,19 +72,19 @@ class ContractStack {
     }
 
     /**
-     * Finalize and remove every reference enrolled at or after @p mark. This
-     * must run while the referenced SafeBase members and their owning contracts
-     * are still alive, i.e. before the paired ExecutionContext checkpoint
-     * reverts and physically destroys contracts created by the failing frame.
+     * Finalize and remove every reference enrolled at or after @p mark. Root
+     * completion checks retained registry identities before dereferencing a
+     * map whose provisional owner may have been destroyed by a child frame.
      * Entries are removed before revert() is invoked so a throwing finalizer
      * can never leave a dangling reference behind for host completion.
      */
     void revertFrom(Size mark) noexcept {
       while (usedVars_.size() > mark) {
-        SafeBase& var = usedVars_.back().get();
+        const UsedVariable used = usedVars_.back();
         usedVars_.pop_back();
+        if (!used.live()) continue;
         try {
-          var.revert();
+          used.get().revert();
         } catch (...) {
           // The owner may be destroyed immediately after this frame exits.
           // Drop every reference while it is valid, then refuse publication.
@@ -84,14 +93,33 @@ class ContractStack {
       }
     }
 
+    // Retain only maps whose registry identity can be checked after the
+    // paired context checkpoint destroys provisional owners. Other variables
+    // follow the original immediate cleanup path.
+    void rollbackFrameFrom(Size mark) noexcept {
+      for (Size i = usedVars_.size(); i > mark; --i) {
+        auto& used = usedVars_[i - 1];
+        const uint64_t token = SafeAliasRegistry::token(used.variable);
+        if (token != 0) used.retainedToken = token;
+        try {
+          if (token != 0) used.get().revertFramePreservingUndo();
+          else used.get().revert();
+        } catch (...) {
+          rollbackFailed_ = true;
+        }
+      }
+      usedVars_.erase(std::remove_if(usedVars_.begin() + mark, usedVars_.end(),
+        [](const UsedVariable& used) { return used.retainedToken == 0; }), usedVars_.end());
+    }
+
     bool rollbackFailed() const noexcept { return rollbackFailed_; }
 
     void prepareCommit() {
-      for (SafeBase& var : usedVars_) var.prepareCommit();
+      for (const auto& used : usedVars_) if (used.live()) used.get().prepareCommit();
     }
 
     void applyCommit() noexcept {
-      for (SafeBase& var : usedVars_) var.applyCommit();
+      for (const auto& used : usedVars_) if (used.live()) used.get().applyCommit();
       usedVars_.clear();
     }
 

@@ -49,6 +49,18 @@ bool SafeAliasRegistry::contains(const SafeBase& variable) {
   return registry->entries.contains(&variable);
 }
 
+uint64_t SafeAliasRegistry::token(const SafeBase* variable) noexcept {
+  const auto registry = aliases.load(std::memory_order_acquire);
+  if (registry == nullptr) return 0;
+  std::lock_guard lock(registry->mutex);
+  const auto it = registry->entries.find(variable);
+  return it == registry->entries.end() ? 0 : it->second.sequence + 1;
+}
+
+bool SafeAliasRegistry::matches(const SafeBase* variable, uint64_t token) noexcept {
+  return token != 0 && SafeAliasRegistry::token(variable) == token;
+}
+
 void SafeAliasRegistry::remember(SafeBase& variable, DynamicContract* owner, Capture capture) {
   const auto address = owner == nullptr ? Address{} : owner->getContractAddress();
   auto& registry = aliasRegistry();

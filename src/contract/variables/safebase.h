@@ -27,6 +27,9 @@ class SafeBase {
   private:
     virtual void prepareCommit() { requireMutableAccess(); }
     virtual void applyCommit() noexcept = 0;
+    // A failed child restores its local value while a surviving raw alias
+    // still needs the transaction-start undo at root completion.
+    virtual void revertFramePreservingUndo() { revert(); }
 
   private:
     /**

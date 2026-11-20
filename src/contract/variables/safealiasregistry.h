@@ -2,6 +2,7 @@
 #define BDK_SAFE_ALIAS_REGISTRY_H
 
 #include <functional>
+#include <cstdint>
 #include <vector>
 
 class DynamicContract;
@@ -22,6 +23,10 @@ class SafeAliasRegistry {
     };
 
     static bool contains(const SafeBase& variable);
+    // A retained stack slot may outlive a provisional owner. Compare identity
+    // without dereferencing the slot, including after allocator address reuse.
+    static uint64_t token(const SafeBase* variable) noexcept;
+    static bool matches(const SafeBase* variable, uint64_t token) noexcept;
     static void remember(SafeBase& variable, DynamicContract* owner, Capture capture);
     static void forget(const SafeBase& variable) noexcept;
     static std::vector<Snapshot> snapshot(const ExecutionContext& context, Boundary boundary);

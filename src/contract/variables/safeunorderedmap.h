@@ -688,6 +688,17 @@ template <typename Key, typename T> class SafeUnorderedMap : public SafeBase {
     ///@}
 
   protected:
+    void revertFramePreservingUndo() override {
+      requireMutableAccess();
+      for (const auto& [key, value] : copy_) {
+        if (!value) value_.erase(key);
+        else restoreSavedValue(key, *value);
+      }
+      // Keep copy_ and enrollment: a still-live alias can write without
+      // another map API call before the poisoned transaction reaches root.
+      registered_ = true;
+    }
+
     void prepareCommit() override {
       requireMutableAccess();
       if (hasStandaloneBaseline()) {
