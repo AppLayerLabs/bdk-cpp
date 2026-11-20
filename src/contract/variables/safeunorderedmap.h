@@ -166,7 +166,10 @@ template <typename Key, typename T> class SafeUnorderedMap : public SafeBase {
       }
       value_.swap(values);
       copy_.swap(undo);
-      SafeAliasRegistry::forget(*this);
+      // The destination object survives assignment and remains enrolled in
+      // its owning transaction. Keep its identity available to child frames;
+      // standalone assignment still retires the old explicit alias baseline.
+      if (!owned) SafeAliasRegistry::forget(*this);
       return *this;
     }
 
