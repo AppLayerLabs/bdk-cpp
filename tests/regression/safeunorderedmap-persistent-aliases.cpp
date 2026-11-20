@@ -479,16 +479,17 @@ TEST_CASE("A pre-enrolled map restores its first alias after child failure",
   CHECK(fixture.probe->dumpedScalar() == 7);
 }
 
-TEST_CASE("A caught EVM revert restores a pre-enrolled map before root success",
+TEST_CASE("A caught EVM revert restores a pre-enrolled map before root abort",
           "[regression][native-map-root-undo]") {
   using namespace PersistentAliases;
   Harness fixture;
   fixture.installRevertingRelay();
-  REQUIRE_FALSE(fixture.invoke(28));
+  const bool rootAborted = fixture.invoke(28);
   REQUIRE(fixture.probe->caughtEvmRevert);
   CHECK(fixture.probe->afterFailedChild == 8);
-  CHECK(fixture.probe->current() == 8);
-  CHECK(fixture.probe->dumpedScalar() == 8);
+  CHECK(rootAborted);
+  CHECK(fixture.probe->current() == 7);
+  CHECK(fixture.probe->dumpedScalar() == 7);
 }
 
 TEST_CASE("A failed frame retires a provisional map owner before root finalization",
