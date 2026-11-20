@@ -71,6 +71,7 @@ public:
   SafeUnorderedMap<uint64_t, NestedValue> nested{this, {{1, NestedValue{}}}};
   uint64_t* cached=nullptr; // Deliberately transient test cache; never serialized.
   bool entered=false;
+  uint64_t afterFailedChild=0;
   AliasProbe(const Address& self,const Address& creator,uint64_t chain,uint64_t initial=7)
     : DynamicContract("PersistentAliasProbe",self,creator,chain),values(this,Raw{{1,initial}}) { initialize(); }
   AliasProbe(const Address& self,const DB& db)
@@ -117,6 +118,21 @@ public:
       cached = &values.at(1);
       *cached = 13;
       return;
+    }
+    if (operation == 26) {
+      // Enroll by ordinary mutation before the child first exposes an alias.
+      values.insert_or_assign(uint64_t(1), uint64_t(7));
+      try {
+        callContractFunction(getContractAddress(), &AliasProbe::act, uint64_t(27));
+      } catch (const std::exception&) {
+        // The failing child is allowed to return to this callback body.
+      }
+      afterFailedChild = current();
+      return;
+    }
+    if (operation == 27) {
+      values.at(1) = 9;
+      throw DynamicException("Alias diagnostic pre-enrolled child failure");
     }
     if (operation == 10) {
       (void)nested.at(1);
@@ -415,6 +431,16 @@ TEST_CASE("Caught native failure under an EVM root restores map and EVM state",
   CHECK(committed.probe->current() == 13);
   CHECK(committed.probe->dumpedScalar() == 13);
   CHECK(committed.slots.size() == 1);
+}
+
+TEST_CASE("A pre-enrolled map restores its first alias after child failure",
+          "[regression][native-map-root-undo]") {
+  using namespace PersistentAliases;
+  Harness fixture;
+  REQUIRE(fixture.invoke(26));
+  CHECK(fixture.probe->afterFailedChild == 7);
+  CHECK(fixture.probe->current() == 7);
+  CHECK(fixture.probe->dumpedScalar() == 7);
 }
 
 TEST_CASE("A failed frame retires a provisional map owner before root finalization",
