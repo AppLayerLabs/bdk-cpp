@@ -30,6 +30,11 @@ endif()
 # ===========================================================================
 
 # Project data and params
+# CMake 3.19 rejects the C++23 cache value even in its compiler ABI probe.
+if(CMAKE_VERSION VERSION_LESS "3.20")
+  unset(CMAKE_CXX_STANDARD)
+  unset(CMAKE_CXX_STANDARD CACHE)
+endif()
 project(bdk VERSION 0.2.0 DESCRIPTION "AppLayer Blockchain Development Kit")
 
 set(DEBUG ON CACHE BOOL "Debug mode")
@@ -72,9 +77,13 @@ message(STATUS "Native creation registry: ${bdk_native_registry}")
 # CMake compiler params and flags
 # TODO: -Wno-c++26-extensions is included because zpp_libs uses name-independent declarations (vars named "_").
 # This should be resolved at a later date, but was turned off for now because it doesn't affect us
-set(CMAKE_CXX_STANDARD 23)
-set(CMAKE_CXX_STANDARD_REQUIRED TRUE)
-set(CMAKE_CXX_EXTENSIONS OFF)
+if(CMAKE_VERSION VERSION_LESS "3.20")
+  add_compile_options("$<$<COMPILE_LANGUAGE:CXX>:-std=c++23>")
+else()
+  set(CMAKE_CXX_STANDARD 23)
+  set(CMAKE_CXX_STANDARD_REQUIRED TRUE)
+  set(CMAKE_CXX_EXTENSIONS OFF)
+endif()
 if(DEBUG)
   # Extra -f params provide faster compile time
   add_compile_options(
@@ -137,9 +146,13 @@ if(BUILD_BENCHMARK_TESTS)
 endif()
 
 # Print the resulting config values
-message(STATUS "C++ standard: ${CMAKE_CXX_STANDARD}")
-message(STATUS "C++ standard is required: ${CMAKE_CXX_STANDARD_REQUIRED}")
-message(STATUS "C++ extensions: ${CMAKE_CXX_EXTENSIONS}")
+if(CMAKE_VERSION VERSION_LESS "3.20")
+  message(STATUS "C++ standard: 23 (explicit compiler option for CMake 3.19)")
+else()
+  message(STATUS "C++ standard: ${CMAKE_CXX_STANDARD}")
+  message(STATUS "C++ standard is required: ${CMAKE_CXX_STANDARD_REQUIRED}")
+  message(STATUS "C++ extensions: ${CMAKE_CXX_EXTENSIONS}")
+endif()
 message(STATUS "C++ flags: ${CMAKE_CXX_FLAGS}")
 message(STATUS "C++ clang-tidy flags: ${CMAKE_CXX_CLANG_TIDY}")
 
