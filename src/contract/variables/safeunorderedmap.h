@@ -85,6 +85,14 @@ template <typename Key, typename T> class SafeUnorderedMap : public SafeBase {
       return [&map, saved = map.value_] { map.restoreFrame(saved); };
     }
 
+    void markAsUsed() {
+      SafeBase::markAsUsed();
+      // A parent can enroll the map by an ordinary mutation before a child
+      // exposes its first alias. Register it now so that child's frame-start
+      // snapshot can restore the parent's value on child rollback.
+      if (getOwner() != nullptr) SafeAliasRegistry::remember(*this, getOwner(), captureAlias);
+    }
+
     void rememberMutableAlias() {
       if (getOwner() == nullptr && !SafeAliasRegistry::contains(*this)) {
         // Preserve any earlier first-state entries from ordinary mutations.
