@@ -576,7 +576,7 @@ TEST_CASE("An enclosing rollback does not finalize a replacement map at the same
   stack.rollbackFrameFrom(0);
   CHECK(originalToken != 0);
   CHECK(stack.getUsedVars().size() == 1);
-  original->~Map();
+  std::destroy_at(original);
 
   auto* replacement = ::new (static_cast<void*>(storage)) Map(Raw{{1, 17}});
   replacement->at(1) = 23;
@@ -586,7 +586,7 @@ TEST_CASE("An enclosing rollback does not finalize a replacement map at the same
   stack.rollbackFrameFrom(0);
   CHECK(value(*replacement) == 23);
   CHECK(stack.getUsedVars().empty());
-  replacement->~Map();
+  std::destroy_at(replacement);
 }
 
 TEST_CASE("Real host reacquisition restores failures and simulations",
