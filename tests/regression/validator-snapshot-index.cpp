@@ -147,7 +147,7 @@ namespace {
     // Simulated initcode returns COINBASE as a full EVM word.
     const Bytes initcode{0x41, 0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3};
     const Address sender{};
-    Gas gas(100'000);
+    Gas gas(200'000);
     const EncodedCreateMessage create(sender, gas, uint256_t(0), initcode);
     return state.ethCall(EncodedMessageVariant{create}, height);
   }
