@@ -29,16 +29,17 @@ uint64_t& acquire(Map& map,int mode) {
 }
 
 class CountedMap final : public Map {
+  using Base = PromotionRootUndo::Map;
 public:
-  using Map::Map;
+  using Base::Base;
   size_t commits=0,reverts=0;
-  void revert() override {++reverts;Map::revert();}
+  void revert() override {++reverts;Base::revert();}
   void resetCounts() {commits=0;reverts=0;}
 
 private:
   void applyCommit() noexcept override {
     ++commits;
-    Map::applyCommit();
+    Base::applyCommit();
   }
 };
 
