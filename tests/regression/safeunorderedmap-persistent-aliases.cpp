@@ -57,6 +57,23 @@ struct NestedValue {
   }
   bool operator==(const NestedValue&) const = default;
 };
+
+struct CopyTracked {
+  uint64_t value = 0;
+  static inline size_t copies = 0;
+  CopyTracked() = default;
+  explicit CopyTracked(uint64_t initial) : value(initial) {}
+  CopyTracked(const CopyTracked& other) : value(other.value) { ++copies; }
+  CopyTracked(CopyTracked&&) = default;
+  CopyTracked& operator=(const CopyTracked&) = default;
+  CopyTracked& operator=(CopyTracked&&) = default;
+};
+using TrackedRaw = boost::unordered_flat_map<uint64_t, CopyTracked, SafeHash>;
+TrackedRaw makeTrackedRaw() {
+  TrackedRaw values;
+  for (uint64_t key = 0; key < 256; ++key) values.try_emplace(key, key);
+  return values;
+}
 } // namespace PersistentAliases
 
 // The tracked fixture's equality covers its entire stored vector. Its static
@@ -69,6 +86,7 @@ class AliasProbe final : public DynamicContract {
 public:
   CountedMap values;
   SafeUnorderedMap<uint64_t, NestedValue> nested{this, {{1, NestedValue{}}}};
+  SafeUnorderedMap<uint64_t, CopyTracked> ordinaryOnly{this, makeTrackedRaw()};
   uint64_t* cached=nullptr; // Deliberately transient test cache; never serialized.
   bool entered=false;
   uint64_t afterFailedChild=0;
@@ -170,6 +188,11 @@ public:
       if (operation == 31) throw DynamicException("Alias diagnostic assigned-map child failure");
       return;
     }
+    if (operation == 34) {
+      // This registers an owned map without exposing a mutable alias.
+      ordinaryOnly.erase(uint64_t(999999));
+      return;
+    }
     if (operation == 10) {
       (void)nested.at(1);
       return;
@@ -206,6 +229,7 @@ private:
   void initialize() {
     values.commit();values.enableRegister();values.resetCounts();registerContractFunctions();
     nested.enableRegister();
+    ordinaryOnly.enableRegister();
   }
   void registerContractFunctions() override {
     registerMemberFunctions(std::make_tuple("act",&AliasProbe::act,FunctionTypes::NonPayable,this));
@@ -253,6 +277,33 @@ struct Harness {
     account->code=shared;
     accounts.emplace(relay,std::move(account));
     evmContracts.emplace(Utils::sha3(*shared),std::move(shared));
+  }
+  void installNoopRelay() {
+    auto shared=std::make_shared<Bytes>(Bytes{0x00}); // STOP, with no native callback.
+    auto account=NonNullUniquePtr<Account>(uint256_t(0),uint64_t(1));
+    account->contractType=ContractType::EVM;
+    account->codeHash=Utils::sha3(*shared);
+    account->code=shared;
+    accounts.emplace(relay,std::move(account));
+    evmContracts.emplace(Utils::sha3(*shared),std::move(shared));
+  }
+  bool invokeUnrelatedEvm() {
+    probe->entered=false;
+    auto context=ExecutionContext::Builder().storage(slots).accounts(accounts).contracts(contracts)
+      .evmContracts(evmContracts).blockGasLimit(30'000'000).blockNumber(1).blockTimestamp(1)
+      .txIndex(0).blockCoinbase(Address{}).txOrigin(sender).blockHash(Hash{}).txHash(Hash{})
+      .chainId(uint256_t(options.getChainID())).txGasPrice(uint256_t(0)).build();
+    bool threw=false;
+    {
+      ContractHost host(vm.get(),chain.storage(),Hash{},context);
+      Gas gas(1'000'000);
+      const Bytes emptyInput;
+      EncodedCallMessage message(sender,relay,gas,uint256_t(0),emptyInput);
+      try {(void)host.execute(message);} catch(const std::exception&) {threw=true;}
+    }
+    REQUIRE_FALSE(probe->entered);
+    REQUIRE(probe->getHost()==nullptr);
+    return threw;
   }
   bool invoke(uint64_t operation,bool simulation=false) {
     probe->entered=false;
@@ -525,6 +576,33 @@ TEST_CASE("An assigned parent map restores a failed first alias and commits a su
   REQUIRE_FALSE(committed.invoke(32));
   CHECK(committed.probe->current() == 9);
   CHECK(committed.probe->dumpedScalar() == 9);
+}
+
+TEST_CASE("Ordinary-only owned map use does not copy dormant state in later unrelated calls",
+          "[regression][native-map-root-undo]") {
+  using namespace PersistentAliases;
+  Harness fixture;
+  REQUIRE(fixture.probe->ordinaryOnly.size() == 256);
+  REQUIRE_FALSE(fixture.invoke(34));
+  CHECK_FALSE(SafeAliasRegistry::contains(fixture.probe->ordinaryOnly));
+
+  auto context = ExecutionContext::Builder().storage(fixture.slots).accounts(fixture.accounts)
+    .contracts(fixture.contracts).evmContracts(fixture.evmContracts)
+    .blockGasLimit(30'000'000).blockNumber(1).blockTimestamp(1).txIndex(0)
+    .blockCoinbase(Address{}).txOrigin(fixture.sender).blockHash(Hash{}).txHash(Hash{})
+    .chainId(uint256_t(fixture.options.getChainID())).txGasPrice(uint256_t(0)).build();
+  CopyTracked::copies = 0;
+  for (size_t depth = 0; depth < 4; ++depth) {
+    const auto snapshots = SafeAliasRegistry::snapshot(context, SafeAliasRegistry::Boundary::Frame);
+    INFO("dormant map copies after frame depth " << depth + 1 << ": " << CopyTracked::copies);
+    CHECK(CopyTracked::copies == 0);
+  }
+
+  fixture.installNoopRelay();
+  CopyTracked::copies = 0;
+  REQUIRE_FALSE(fixture.invokeUnrelatedEvm());
+  INFO("dormant map copies in unrelated EVM root: " << CopyTracked::copies);
+  CHECK(CopyTracked::copies == 0);
 }
 
 TEST_CASE("A failed frame retires a provisional map owner before root finalization",
