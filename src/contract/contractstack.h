@@ -99,6 +99,9 @@ class ContractStack {
     void rollbackFrameFrom(Size mark) noexcept {
       for (Size i = usedVars_.size(); i > mark; --i) {
         auto& used = usedVars_[i - 1];
+        // A deeper checkpoint can destroy a provisional map owner before
+        // this enclosing frame unwinds. Its retained slot is only an identity.
+        if (used.retainedToken != 0 && !used.live()) continue;
         const uint64_t token = SafeAliasRegistry::token(used.variable);
         if (token != 0) used.retainedToken = token;
         try {
@@ -109,7 +112,7 @@ class ContractStack {
         }
       }
       usedVars_.erase(std::remove_if(usedVars_.begin() + mark, usedVars_.end(),
-        [](const UsedVariable& used) { return used.retainedToken == 0; }), usedVars_.end());
+        [](const UsedVariable& used) { return used.retainedToken == 0 || !used.live(); }), usedVars_.end());
     }
 
     bool rollbackFailed() const noexcept { return rollbackFailed_; }
