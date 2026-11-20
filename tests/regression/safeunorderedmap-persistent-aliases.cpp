@@ -439,7 +439,7 @@ TEST_CASE("A failed frame retires a provisional map owner before root finalizati
       SafeAliasRegistry::remember(*map, identity,
         [](SafeBase&, SafeAliasRegistry::Boundary) -> SafeAliasRegistry::Action { return [] {}; });
       stack.registerVariableUse(*map);
-      REQUIRE(SafeAliasRegistry::token(map) != 0);
+      REQUIRE(SafeAliasRegistry::contains(*map));
     }
     // The stack frame has restored its map while the owner is still alive.
     REQUIRE(stack.getUsedVars().size() == 1);
