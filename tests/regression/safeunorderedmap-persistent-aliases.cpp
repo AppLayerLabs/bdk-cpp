@@ -91,6 +91,32 @@ public:
   void act(const uint64_t& operation) {
     entered=true;
     if(operation==0) {cached=&values.at(1);return;}
+    if (operation == 20) {
+      try {
+        callContractFunction(getContractAddress(), &AliasProbe::act, uint64_t(21));
+      } catch (const std::exception&) {
+        // Native failure poisons the root, but the callback body can still
+        // touch a valid alias before the host rejects the root outcome.
+      }
+      if (cached == nullptr || cached != currentAddress() || current() != 7)
+        throw DynamicException("Alias diagnostic child did not restore its value");
+      *cached = 11;
+      return;
+    }
+    if (operation == 21) {
+      cached = &values.at(1);
+      *cached = 9;
+      throw DynamicException("Alias diagnostic controlled child failure");
+    }
+    if (operation == 22) {
+      callContractFunction(getContractAddress(), &AliasProbe::act, uint64_t(23));
+      return;
+    }
+    if (operation == 23) {
+      cached = &values.at(1);
+      *cached = 13;
+      return;
+    }
     if (operation == 10) {
       (void)nested.at(1);
       return;
@@ -319,6 +345,22 @@ TEST_CASE("Rollback then alias-only later simulation discards its write",
   REQUIRE_FALSE(fixture.invoke(2,true));fixture.requireValidCache();
   INFO("Post-rollback simulation finalizer count="<<fixture.probe->values.reverts);
   CHECK(fixture.probe->current()==7);CHECK(fixture.probe->dumpedScalar()==7);
+}
+
+TEST_CASE("A first alias in a failed nested frame remains undoable at root abort",
+          "[regression][native-map-root-undo]") {
+  using namespace PersistentAliases;
+  Harness fixture;
+  REQUIRE(fixture.probe->current() == 7);
+  REQUIRE(fixture.invoke(20));
+  REQUIRE(fixture.probe->cached == fixture.probe->currentAddress());
+  CHECK(fixture.probe->current() == 7);
+  CHECK(fixture.probe->dumpedScalar() == 7);
+
+  Harness committed;
+  REQUIRE_FALSE(committed.invoke(22));
+  CHECK(committed.probe->current() == 13);
+  CHECK(committed.probe->dumpedScalar() == 13);
 }
 
 TEST_CASE("Real host reacquisition restores failures and simulations",
