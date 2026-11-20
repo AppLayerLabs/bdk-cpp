@@ -12,6 +12,7 @@
 #include <atomic>
 #include <map>
 #include <memory>
+#include <new>
 #include <utility>
 #include <vector>
 
@@ -486,6 +487,32 @@ TEST_CASE("An enclosing frame rollback skips a destroyed provisional map owner",
   CHECK_FALSE(stack.rollbackFailed());
   CHECK(stack.getUsedVars().empty());
   stack.finalize(true);
+}
+
+TEST_CASE("An enclosing rollback does not finalize a replacement map at the same address",
+          "[regression][native-map-root-undo]") {
+  using namespace PersistentAliases;
+  alignas(Map) unsigned char storage[sizeof(Map)];
+  ContractStack stack;
+  auto* original = ::new (static_cast<void*>(storage)) Map(Raw{{1, 7}});
+  SafeAliasRegistry::remember(*original, nullptr,
+    [](SafeBase&, SafeAliasRegistry::Boundary) -> SafeAliasRegistry::Action { return [] {}; });
+  const uint64_t originalToken = SafeAliasRegistry::token(original);
+  stack.registerVariableUse(*original);
+  stack.rollbackFrameFrom(0);
+  CHECK(originalToken != 0);
+  CHECK(stack.getUsedVars().size() == 1);
+  original->~Map();
+
+  auto* replacement = ::new (static_cast<void*>(storage)) Map(Raw{{1, 17}});
+  replacement->at(1) = 23;
+  const uint64_t replacementToken = SafeAliasRegistry::token(replacement);
+  CHECK(replacementToken != 0);
+  CHECK(replacementToken != originalToken);
+  stack.rollbackFrameFrom(0);
+  CHECK(value(*replacement) == 23);
+  CHECK(stack.getUsedVars().empty());
+  replacement->~Map();
 }
 
 TEST_CASE("Real host reacquisition restores failures and simulations",
