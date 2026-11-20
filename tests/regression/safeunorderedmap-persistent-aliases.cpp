@@ -167,6 +167,7 @@ struct Harness {
   std::unique_ptr<evmc_vm,decltype(&evmc_destroy)> vm{evmc_create_evmone(),evmc_destroy};
   const Address sender{bytes::hex("0x1000000000000000000000000000000000000001")};
   const Address target{bytes::hex("0x2000000000000000000000000000000000000002")};
+  const Address relay{bytes::hex("0x3000000000000000000000000000000000000004")};
   ExecutionContext::Storage slots;
   ExecutionContext::Accounts accounts;
   ExecutionContext::Contracts contracts;
@@ -194,6 +195,41 @@ struct Harness {
       try {if(simulation) (void)host.simulate(message);else (void)host.execute(message);}
       catch(const std::exception&) {threw=true;}
     } // Actual host destruction/finalization before any observation below.
+    REQUIRE(probe->entered);
+    REQUIRE(probe->getHost()==nullptr);
+    return threw;
+  }
+  bool invokeThroughEvm(uint64_t operation) {
+    Bytes calldata=Utils::makeBytes(Utils::sha3(StrConv::stringToBytes("act(uint64)")));
+    calldata.resize(4);
+    Utils::appendBytes(calldata,ABI::Encoder::encodeData(operation));
+    REQUIRE(calldata.size()<256);
+    Bytes code{0x60,uint8_t(calldata.size()),0x60,0,0x5f,0x39,
+      0x5f,0x5f,0x60,uint8_t(calldata.size()),0x5f,0x5f,0x73};
+    Utils::appendBytes(code,target);
+    Utils::appendBytes(code,Bytes{0x5a,0xf1,0x50,0x60,0x2a,0x60,0x01,0x55,0x5f,0x5f,0xf3});
+    REQUIRE(code.size()<256);
+    code[3]=uint8_t(code.size());
+    Utils::appendBytes(code,calldata);
+    auto shared=std::make_shared<Bytes>(code);
+    auto account=NonNullUniquePtr<Account>(uint256_t(0),uint64_t(1));
+    account->contractType=ContractType::EVM;
+    account->codeHash=Utils::sha3(*shared);
+    account->code=shared;
+    accounts.emplace(relay,std::move(account));
+    evmContracts.emplace(Utils::sha3(*shared),std::move(shared));
+
+    auto context=ExecutionContext::Builder().storage(slots).accounts(accounts).contracts(contracts)
+      .evmContracts(evmContracts).blockGasLimit(30'000'000).blockNumber(1).blockTimestamp(1)
+      .txIndex(0).blockCoinbase(Address{}).txOrigin(sender).blockHash(Hash{}).txHash(Hash{})
+      .chainId(uint256_t(options.getChainID())).txGasPrice(uint256_t(0)).build();
+    bool threw=false;
+    {
+      ContractHost host(vm.get(),chain.storage(),Hash{},context);
+      Gas gas(1'000'000);
+      EncodedCallMessage message(sender,relay,gas,uint256_t(0),Bytes{});
+      try {(void)host.execute(message);} catch(const std::exception&) {threw=true;}
+    }
     REQUIRE(probe->entered);
     REQUIRE(probe->getHost()==nullptr);
     return threw;
@@ -361,6 +397,22 @@ TEST_CASE("A first alias in a failed nested frame remains undoable at root abort
   REQUIRE_FALSE(committed.invoke(22));
   CHECK(committed.probe->current() == 13);
   CHECK(committed.probe->dumpedScalar() == 13);
+}
+
+TEST_CASE("Caught native failure under an EVM root restores map and EVM state",
+          "[regression][native-map-root-undo]") {
+  using namespace PersistentAliases;
+  Harness failed;
+  REQUIRE(failed.invokeThroughEvm(20));
+  CHECK(failed.probe->current() == 7);
+  CHECK(failed.probe->dumpedScalar() == 7);
+  CHECK(failed.slots.empty());
+
+  Harness committed;
+  REQUIRE_FALSE(committed.invokeThroughEvm(22));
+  CHECK(committed.probe->current() == 13);
+  CHECK(committed.probe->dumpedScalar() == 13);
+  CHECK(committed.slots.size() == 1);
 }
 
 TEST_CASE("A failed frame retires a provisional map owner before root finalization",
