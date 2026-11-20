@@ -72,6 +72,7 @@ public:
   uint64_t* cached=nullptr; // Deliberately transient test cache; never serialized.
   bool entered=false;
   uint64_t afterFailedChild=0;
+  bool caughtEvmRevert=false;
   AliasProbe(const Address& self,const Address& creator,uint64_t chain,uint64_t initial=7)
     : DynamicContract("PersistentAliasProbe",self,creator,chain),values(this,Raw{{1,initial}}) { initialize(); }
   AliasProbe(const Address& self,const DB& db)
@@ -133,6 +134,21 @@ public:
     if (operation == 27) {
       values.at(1) = 9;
       throw DynamicException("Alias diagnostic pre-enrolled child failure");
+    }
+    if (operation == 28) {
+      values.insert_or_assign(uint64_t(1), uint64_t(7));
+      const Address relayTarget{bytes::hex("0x3000000000000000000000000000000000000004")};
+      try {
+        payTo(relayTarget, uint256_t(0));
+      } catch (const std::exception&) {
+        caughtEvmRevert = true;
+      }
+      afterFailedChild = current();
+      return;
+    }
+    if (operation == 29) {
+      values.at(1) = 9;
+      return;
     }
     if (operation == 10) {
       (void)nested.at(1);
@@ -197,6 +213,26 @@ struct Harness {
     accounts.emplace(target,std::move(account));
     auto owner=std::make_unique<AliasProbe>(target,sender,options.getChainID());probe=owner.get();
     contracts.emplace(target,std::move(owner));
+  }
+  void installRevertingRelay() {
+    Bytes calldata=Utils::makeBytes(Utils::sha3(StrConv::stringToBytes("act(uint64)")));
+    calldata.resize(4);
+    Utils::appendBytes(calldata,ABI::Encoder::encodeData(uint64_t(29)));
+    REQUIRE(calldata.size()<256);
+    Bytes code{0x60,uint8_t(calldata.size()),0x60,0,0x5f,0x39,
+      0x5f,0x5f,0x60,uint8_t(calldata.size()),0x5f,0x5f,0x73};
+    Utils::appendBytes(code,target);
+    Utils::appendBytes(code,Bytes{0x5a,0xf1,0x50,0x5f,0x5f,0xfd});
+    REQUIRE(code.size()<256);
+    code[3]=uint8_t(code.size());
+    Utils::appendBytes(code,calldata);
+    auto shared=std::make_shared<Bytes>(code);
+    auto account=NonNullUniquePtr<Account>(uint256_t(0),uint64_t(1));
+    account->contractType=ContractType::EVM;
+    account->codeHash=Utils::sha3(*shared);
+    account->code=shared;
+    accounts.emplace(relay,std::move(account));
+    evmContracts.emplace(Utils::sha3(*shared),std::move(shared));
   }
   bool invoke(uint64_t operation,bool simulation=false) {
     probe->entered=false;
@@ -438,6 +474,18 @@ TEST_CASE("A pre-enrolled map restores its first alias after child failure",
   using namespace PersistentAliases;
   Harness fixture;
   REQUIRE(fixture.invoke(26));
+  CHECK(fixture.probe->afterFailedChild == 7);
+  CHECK(fixture.probe->current() == 7);
+  CHECK(fixture.probe->dumpedScalar() == 7);
+}
+
+TEST_CASE("A caught EVM revert restores a pre-enrolled map before root success",
+          "[regression][native-map-root-undo]") {
+  using namespace PersistentAliases;
+  Harness fixture;
+  fixture.installRevertingRelay();
+  REQUIRE_FALSE(fixture.invoke(28));
+  REQUIRE(fixture.probe->caughtEvmRevert);
   CHECK(fixture.probe->afterFailedChild == 7);
   CHECK(fixture.probe->current() == 7);
   CHECK(fixture.probe->dumpedScalar() == 7);
