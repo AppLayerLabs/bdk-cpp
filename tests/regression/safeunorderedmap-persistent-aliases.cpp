@@ -92,6 +92,7 @@ public:
   CountedMap values;
   SafeUnorderedMap<uint64_t, NestedValue> nested{this, {{1, NestedValue{}}}};
   SafeUnorderedMap<uint64_t, CopyTracked> ordinaryOnly{this, makeTrackedRaw()};
+  SafeUnorderedMap<uint64_t, CopyTracked> initiallyEmpty{this};
   uint64_t* cached=nullptr; // Deliberately transient test cache; never serialized.
   bool entered=false;
   uint64_t afterFailedChild=0;
@@ -211,6 +212,29 @@ public:
       (void)ordinaryOnly[uint64_t(0)];
       return;
     }
+    if (operation == 38) {
+      // begin() yields end() here; no element or mutable alias can escape.
+      if (initiallyEmpty.begin() != initiallyEmpty.end())
+        throw DynamicException("Empty begin unexpectedly returned an element");
+      return;
+    }
+    if (operation == 39) {
+      // Populate only through ordinary insertion after the empty begin root.
+      for (uint64_t key = 0; key < 256; ++key)
+        initiallyEmpty.insert_or_assign(key, CopyTracked{key});
+      return;
+    }
+    if (operation == 40) {
+      auto it = initiallyEmpty.begin();
+      if (it == initiallyEmpty.end() || it->first != 1)
+        throw DynamicException("Nonempty begin control lost its sole element");
+      it->second.value = 9;
+      throw DynamicException("Nonempty begin control root abort");
+    }
+    if (operation == 41) {
+      initiallyEmpty.insert_or_assign(uint64_t(1), CopyTracked{7});
+      return;
+    }
     if (operation == 10) {
       (void)nested.at(1);
       return;
@@ -248,6 +272,7 @@ private:
     values.commit();values.enableRegister();values.resetCounts();registerContractFunctions();
     nested.enableRegister();
     ordinaryOnly.enableRegister();
+    initiallyEmpty.enableRegister();
   }
   void registerContractFunctions() override {
     registerMemberFunctions(std::make_tuple("act",&AliasProbe::act,FunctionTypes::NonPayable,this));
@@ -654,6 +679,28 @@ TEST_CASE("A throwing map alias accessor does not persist without a returned ali
   REQUIRE_FALSE(fixture.invokeUnrelatedEvm());
   INFO("dormant copies after throwing accessor: " << CopyTracked::copies);
   CHECK(CopyTracked::copies == 0);
+}
+
+TEST_CASE("Empty mutable begin does not retain a dormant owned map after ordinary population",
+          "[regression][empty-map-begin]") {
+  using namespace PersistentAliases;
+  Harness fixture;
+  REQUIRE(fixture.probe->initiallyEmpty.empty());
+  REQUIRE_FALSE(fixture.invoke(38));
+  CHECK_FALSE(SafeAliasRegistry::contains(fixture.probe->initiallyEmpty));
+  REQUIRE_FALSE(fixture.invoke(39));
+  REQUIRE(fixture.probe->initiallyEmpty.size() == 256);
+  CHECK_FALSE(SafeAliasRegistry::contains(fixture.probe->initiallyEmpty));
+  fixture.installNoopRelay();
+  CopyTracked::copies = 0;
+  REQUIRE_FALSE(fixture.invokeUnrelatedEvm());
+  INFO("dormant copies after empty begin and ordinary population: " << CopyTracked::copies);
+  CHECK(CopyTracked::copies == 0);
+
+  Harness control;
+  REQUIRE_FALSE(control.invoke(41));
+  REQUIRE(control.invoke(40));
+  CHECK(std::as_const(control.probe->initiallyEmpty).at(1).value == 7);
 }
 
 TEST_CASE("A failed frame retires a provisional map owner before root finalization",
