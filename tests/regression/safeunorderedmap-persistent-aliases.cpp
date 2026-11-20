@@ -363,6 +363,41 @@ TEST_CASE("A first alias in a failed nested frame remains undoable at root abort
   CHECK(committed.probe->dumpedScalar() == 13);
 }
 
+TEST_CASE("A failed frame retires a provisional map owner before root finalization",
+          "[regression][native-map-root-undo]") {
+  using namespace PersistentAliases;
+  Harness fixture;
+  auto context = ExecutionContext::Builder().storage(fixture.slots).accounts(fixture.accounts)
+    .contracts(fixture.contracts).evmContracts(fixture.evmContracts)
+    .blockGasLimit(30'000'000).blockNumber(1).blockTimestamp(1).txIndex(0)
+    .blockCoinbase(Address{}).txOrigin(fixture.sender).blockHash(Hash{}).txHash(Hash{})
+    .chainId(uint256_t(fixture.options.getChainID())).txGasPrice(uint256_t(0)).build();
+  ContractStack stack;
+  size_t depth = 0;
+  const Address provisional{bytes::hex("0x3000000000000000000000000000000000000003")};
+  {
+    auto checkpoint = context.checkpoint();
+    {
+      MessageDispatcher::ContractStackFrame frame(stack, context, depth);
+      auto owner = std::make_unique<AliasProbe>(provisional, fixture.sender, fixture.options.getChainID());
+      auto* map = &owner->values;
+      auto* identity = owner.get();
+      context.addContract(provisional, std::move(owner));
+      SafeAliasRegistry::remember(*map, identity,
+        [](SafeBase&, SafeAliasRegistry::Boundary) -> SafeAliasRegistry::Action { return [] {}; });
+      stack.registerVariableUse(*map);
+      REQUIRE(SafeAliasRegistry::token(map) != 0);
+    }
+    // The stack frame has restored its map while the owner is still alive.
+    REQUIRE(stack.getUsedVars().size() == 1);
+  }
+  REQUIRE_FALSE(fixture.contracts.contains(provisional));
+  // The saved slot is now only an identity. ASan must see no access to the
+  // destroyed map when host completion drains the stack.
+  stack.finalize(true);
+  CHECK(stack.getUsedVars().empty());
+}
+
 TEST_CASE("Real host reacquisition restores failures and simulations",
           "[regression][persistent-alias-positive]") {
   using namespace PersistentAliases;
