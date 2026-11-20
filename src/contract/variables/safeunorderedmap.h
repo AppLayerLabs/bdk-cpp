@@ -116,7 +116,9 @@ template <typename Key, typename T> class SafeUnorderedMap : public SafeBase {
       // snapshot cannot leave partial undo state outside host finalization.
       markAsUsed();
       retainValues(copy_);
-      rememberMutableAlias();
+      // An empty begin() only returns end(): no element can be reached, so
+      // keep its enrollment transient until a later call exposes an element.
+      if (!value_.empty()) rememberMutableAlias();
     }
 
     /** Undo a genuine insertion if enrollment or its new-key marker fails. */
