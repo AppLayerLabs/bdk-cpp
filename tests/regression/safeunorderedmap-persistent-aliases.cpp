@@ -150,6 +150,26 @@ public:
       values.at(1) = 9;
       return;
     }
+    if (operation == 30 || operation == 32) {
+      Map replacement(Raw{{1, 8}});
+      static_cast<Map&>(values) = replacement;
+      if (operation == 30) {
+        try {
+          callContractFunction(getContractAddress(), &AliasProbe::act, uint64_t(31));
+        } catch (const std::exception&) {
+          // Observe the failed child's restoration before root abort.
+        }
+        afterFailedChild = current();
+      } else {
+        callContractFunction(getContractAddress(), &AliasProbe::act, uint64_t(33));
+      }
+      return;
+    }
+    if (operation == 31 || operation == 33) {
+      values.at(1) = 9;
+      if (operation == 31) throw DynamicException("Alias diagnostic assigned-map child failure");
+      return;
+    }
     if (operation == 10) {
       (void)nested.at(1);
       return;
@@ -490,6 +510,21 @@ TEST_CASE("A caught EVM revert restores a pre-enrolled map before root abort",
   CHECK(rootAborted);
   CHECK(fixture.probe->current() == 7);
   CHECK(fixture.probe->dumpedScalar() == 7);
+}
+
+TEST_CASE("An assigned parent map restores a failed first alias and commits a successful child",
+          "[regression][native-map-root-undo]") {
+  using namespace PersistentAliases;
+  Harness failed;
+  REQUIRE(failed.invoke(30));
+  CHECK(failed.probe->afterFailedChild == 8);
+  CHECK(failed.probe->current() == 7);
+  CHECK(failed.probe->dumpedScalar() == 7);
+
+  Harness committed;
+  REQUIRE_FALSE(committed.invoke(32));
+  CHECK(committed.probe->current() == 9);
+  CHECK(committed.probe->dumpedScalar() == 9);
 }
 
 TEST_CASE("A failed frame retires a provisional map owner before root finalization",
