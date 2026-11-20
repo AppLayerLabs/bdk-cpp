@@ -136,7 +136,7 @@ public:
       throw DynamicException("Alias diagnostic pre-enrolled child failure");
     }
     if (operation == 28) {
-      values.insert_or_assign(uint64_t(1), uint64_t(7));
+      values.insert_or_assign(uint64_t(1), uint64_t(8));
       const Address relayTarget{bytes::hex("0x3000000000000000000000000000000000000004")};
       try {
         payTo(relayTarget, uint256_t(0));
@@ -486,9 +486,9 @@ TEST_CASE("A caught EVM revert restores a pre-enrolled map before root success",
   fixture.installRevertingRelay();
   REQUIRE_FALSE(fixture.invoke(28));
   REQUIRE(fixture.probe->caughtEvmRevert);
-  CHECK(fixture.probe->afterFailedChild == 7);
-  CHECK(fixture.probe->current() == 7);
-  CHECK(fixture.probe->dumpedScalar() == 7);
+  CHECK(fixture.probe->afterFailedChild == 8);
+  CHECK(fixture.probe->current() == 8);
+  CHECK(fixture.probe->dumpedScalar() == 8);
 }
 
 TEST_CASE("A failed frame retires a provisional map owner before root finalization",
