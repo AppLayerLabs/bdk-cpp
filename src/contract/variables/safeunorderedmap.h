@@ -90,7 +90,7 @@ template <typename Key, typename T> class SafeUnorderedMap : public SafeBase {
       // A parent can enroll the map by an ordinary mutation before a child
       // exposes its first alias. Register it now so that child's frame-start
       // snapshot can restore the parent's value on child rollback.
-      if (getOwner() != nullptr) SafeAliasRegistry::remember(*this, getOwner(), captureAlias);
+      if (getOwner() != nullptr) SafeAliasRegistry::remember(*this, getOwner(), captureAlias, false);
     }
 
     void rememberMutableAlias() {
@@ -166,10 +166,10 @@ template <typename Key, typename T> class SafeUnorderedMap : public SafeBase {
       }
       value_.swap(values);
       copy_.swap(undo);
-      // The destination object survives assignment and remains enrolled in
-      // its owning transaction. Keep its identity available to child frames;
-      // standalone assignment still retires the old explicit alias baseline.
-      if (!owned) SafeAliasRegistry::forget(*this);
+      // Replacement invalidates old aliases. Its owned destination remains
+      // visible to child frames for this transaction, then can be retired.
+      if (owned) SafeAliasRegistry::demote(*this);
+      else SafeAliasRegistry::forget(*this);
       return *this;
     }
 

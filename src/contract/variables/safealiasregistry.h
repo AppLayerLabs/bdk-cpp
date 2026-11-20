@@ -27,7 +27,12 @@ class SafeAliasRegistry {
     // without dereferencing the slot, including after allocator address reuse.
     static uint64_t token(const SafeBase* variable) noexcept;
     static bool matches(const SafeBase* variable, uint64_t token) noexcept;
-    static void remember(SafeBase& variable, DynamicContract* owner, Capture capture);
+    // Ordinary enrollment is needed only until its host completes. An
+    // exposed mutable alias can outlive that host and remains persistent.
+    static void remember(SafeBase& variable, DynamicContract* owner, Capture capture,
+                         bool persistent = true);
+    static void demote(const SafeBase& variable) noexcept;
+    static void forgetTransient(const SafeBase& variable) noexcept;
     static void forget(const SafeBase& variable) noexcept;
     static std::vector<Snapshot> snapshot(const ExecutionContext& context, Boundary boundary);
 };

@@ -24,6 +24,7 @@ struct AliasEntry {
   Address address;
   SafeAliasRegistry::Capture capture;
   uint64_t sequence;
+  bool persistent;
 };
 
 struct AliasRegistry {
@@ -61,13 +62,31 @@ bool SafeAliasRegistry::matches(const SafeBase* variable, uint64_t token) noexce
   return token != 0 && SafeAliasRegistry::token(variable) == token;
 }
 
-void SafeAliasRegistry::remember(SafeBase& variable, DynamicContract* owner, Capture capture) {
+void SafeAliasRegistry::remember(SafeBase& variable, DynamicContract* owner, Capture capture,
+                                 bool persistent) {
   const auto address = owner == nullptr ? Address{} : owner->getContractAddress();
   auto& registry = aliasRegistry();
   std::lock_guard lock(registry.mutex);
   const auto result = registry.entries.try_emplace(
-    &variable, AliasEntry{&variable, owner, address, capture, registry.nextSequence});
+    &variable, AliasEntry{&variable, owner, address, capture, registry.nextSequence, persistent});
   if (result.second) ++registry.nextSequence;
+  else if (persistent) result.first->second.persistent = true;
+}
+
+void SafeAliasRegistry::demote(const SafeBase& variable) noexcept {
+  const auto registry = aliases.load(std::memory_order_acquire);
+  if (registry == nullptr) return;
+  std::lock_guard lock(registry->mutex);
+  const auto it = registry->entries.find(&variable);
+  if (it != registry->entries.end()) it->second.persistent = false;
+}
+
+void SafeAliasRegistry::forgetTransient(const SafeBase& variable) noexcept {
+  const auto registry = aliases.load(std::memory_order_acquire);
+  if (registry == nullptr) return;
+  std::lock_guard lock(registry->mutex);
+  const auto it = registry->entries.find(&variable);
+  if (it != registry->entries.end() && !it->second.persistent) registry->entries.erase(it);
 }
 
 void SafeAliasRegistry::forget(const SafeBase& variable) noexcept {
@@ -86,6 +105,7 @@ std::vector<SafeAliasRegistry::Snapshot> SafeAliasRegistry::snapshot(
   {
     std::lock_guard lock(registry->mutex);
     for (const auto& [_, entry] : registry->entries) {
+      if (boundary == Boundary::Root && !entry.persistent) continue;
       if (entry.owner == nullptr) continue;
       const auto owner = context.contracts_.find(entry.address);
       if (owner != context.contracts_.end() && owner->second.get() == entry.owner) {

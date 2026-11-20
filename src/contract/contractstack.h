@@ -90,6 +90,7 @@ class ContractStack {
           // Drop every reference while it is valid, then refuse publication.
           rollbackFailed_ = true;
         }
+        SafeAliasRegistry::forgetTransient(*used.variable);
       }
     }
 
@@ -122,7 +123,11 @@ class ContractStack {
     }
 
     void applyCommit() noexcept {
-      for (const auto& used : usedVars_) if (used.live()) used.get().applyCommit();
+      for (const auto& used : usedVars_) {
+        if (!used.live()) continue;
+        used.get().applyCommit();
+        SafeAliasRegistry::forgetTransient(*used.variable);
+      }
       usedVars_.clear();
     }
 
