@@ -194,6 +194,12 @@ public:
       if (operation == 35) throw DynamicException("Ordinary-only map root abort");
       return;
     }
+    if (operation == 36) {
+      // Assignment replaces the entire map and invalidates its old aliases.
+      SafeUnorderedMap<uint64_t, CopyTracked> replacement(makeTrackedRaw());
+      ordinaryOnly = replacement;
+      return;
+    }
     if (operation == 10) {
       (void)nested.at(1);
       return;
@@ -612,6 +618,15 @@ TEST_CASE("Ordinary-only owned map use does not copy dormant state in later unre
   CopyTracked::copies = 0;
   REQUIRE_FALSE(aborted.invokeUnrelatedEvm());
   INFO("dormant map copies after an aborted root: " << CopyTracked::copies);
+  CHECK(CopyTracked::copies == 0);
+
+  Harness assigned;
+  REQUIRE_FALSE(assigned.invoke(36));
+  CHECK_FALSE(SafeAliasRegistry::contains(assigned.probe->ordinaryOnly));
+  assigned.installNoopRelay();
+  CopyTracked::copies = 0;
+  REQUIRE_FALSE(assigned.invokeUnrelatedEvm());
+  INFO("dormant map copies after assignment: " << CopyTracked::copies);
   CHECK(CopyTracked::copies == 0);
 }
 
