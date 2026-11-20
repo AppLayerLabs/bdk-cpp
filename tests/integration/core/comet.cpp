@@ -2647,18 +2647,18 @@ TEST_CASE("Comet config forced tables", "[comet-config-forced-tables]") {
   //    CometError::CONFIG (exit 0 only in that case).
   //  - pauseAtConfigured == true: the child expects to reach the CONFIGURED
   //    pause (exit 0 only in that case).
-  // Exec a fresh test process with its own working directory and log. Close the
-  // parent's descriptors so the child cannot write into the parent reporter.
+  // Exec a fresh test process so the child's C++ code and logger are independent
+  // of the full suite's threads and their locks. Close the parent's descriptors
+  // before exec so the child cannot write into the parent reporter's stream.
   int childRun = 0;
   auto runChild = [&](const std::string& rootPath, int p2pPort, int rpcPort, const json& extraConfigToml,
                       bool pauseAtConfigured, bool rpcScalarInOptionsJson = false) {
-    const auto childRoot = std::filesystem::absolute(rootPath);
-    const auto logPath = childRoot / "forced-tables-child.log";
-    const auto requestPath = childRoot / ("forced-tables-request-" + std::to_string(++childRun) + ".json");
+    const std::string logPath = rootPath + "/forced-tables-child.log";
+    const std::string requestPath = rootPath + "/forced-tables-request-" + std::to_string(++childRun) + ".json";
     {
       std::ofstream request(requestPath);
       request << json{
-        {"root", childRoot.string()}, {"p2p_port", p2pPort}, {"rpc_port", rpcPort},
+        {"root", rootPath}, {"p2p_port", p2pPort}, {"rpc_port", rpcPort},
         {"extra_config_toml", extraConfigToml}, {"pause_at_configured", pauseAtConfigured},
         {"rpc_scalar", rpcScalarInOptionsJson}
       }.dump();
@@ -2667,7 +2667,6 @@ TEST_CASE("Comet config forced tables", "[comet-config-forced-tables]") {
     }
 
     entry_test::SpawnOptions spawn;
-    REQUIRE(posix_spawn_file_actions_addchdir_np(&spawn.files, childRoot.c_str()) == 0);
     REQUIRE(posix_spawn_file_actions_addopen(&spawn.files, STDIN_FILENO, requestPath.c_str(), O_RDONLY, 0) == 0);
     REQUIRE(posix_spawn_file_actions_addopen(&spawn.files, STDOUT_FILENO, logPath.c_str(),
                                            O_WRONLY | O_CREAT | O_APPEND, 0644) == 0);
@@ -2677,7 +2676,9 @@ TEST_CASE("Comet config forced tables", "[comet-config-forced-tables]") {
     REQUIRE(posix_spawnattr_setflags(&spawn.attributes, POSIX_SPAWN_SETPGROUP) == 0);
     auto executable = std::filesystem::read_symlink("/proc/self/exe").string();
     char selection[] = "[.comet-forced-tables-worker]~[pebble]";
-    char* argv[] = {executable.data(), selection, nullptr};
+    char optionsSeparator[] = "--";
+    char logLimit[] = "--loglinelimit=0";
+    char* argv[] = {executable.data(), selection, optionsSeparator, logLimit, nullptr};
     pid_t pid = -1;
     REQUIRE(posix_spawn(&pid, executable.c_str(), &spawn.files, &spawn.attributes, argv, environ) == 0);
 
@@ -2726,7 +2727,7 @@ TEST_CASE("Comet config forced tables", "[comet-config-forced-tables]") {
            << "}";
     appendEvidence(rootPath, record.str());
     INFO("child evidence: " << record.str());
-    INFO("child log tail: " << readTail(logPath.string(), 2048));
+    INFO("child log tail: " << readTail(logPath, 2048));
     REQUIRE(waitError == 0);
     REQUIRE_FALSE(timedOut);
     REQUIRE(waited == pid);
