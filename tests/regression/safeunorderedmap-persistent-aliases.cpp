@@ -188,9 +188,10 @@ public:
       if (operation == 31) throw DynamicException("Alias diagnostic assigned-map child failure");
       return;
     }
-    if (operation == 34) {
+    if (operation == 34 || operation == 35) {
       // This registers an owned map without exposing a mutable alias.
       ordinaryOnly.erase(uint64_t(999999));
+      if (operation == 35) throw DynamicException("Ordinary-only map root abort");
       return;
     }
     if (operation == 10) {
@@ -602,6 +603,15 @@ TEST_CASE("Ordinary-only owned map use does not copy dormant state in later unre
   CopyTracked::copies = 0;
   REQUIRE_FALSE(fixture.invokeUnrelatedEvm());
   INFO("dormant map copies in unrelated EVM root: " << CopyTracked::copies);
+  CHECK(CopyTracked::copies == 0);
+
+  Harness aborted;
+  REQUIRE(aborted.invoke(35));
+  CHECK_FALSE(SafeAliasRegistry::contains(aborted.probe->ordinaryOnly));
+  aborted.installNoopRelay();
+  CopyTracked::copies = 0;
+  REQUIRE_FALSE(aborted.invokeUnrelatedEvm());
+  INFO("dormant map copies after an aborted root: " << CopyTracked::copies);
   CHECK(CopyTracked::copies == 0);
 }
 
