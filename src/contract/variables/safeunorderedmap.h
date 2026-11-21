@@ -116,9 +116,7 @@ template <typename Key, typename T> class SafeUnorderedMap : public SafeBase {
       // snapshot cannot leave partial undo state outside host finalization.
       markAsUsed();
       retainValues(copy_);
-      // An empty begin() only returns end(): no element can be reached, so
-      // keep its enrollment transient until a later call exposes an element.
-      if (!value_.empty()) rememberMutableAlias();
+      rememberMutableAlias();
     }
 
     /** Undo a genuine insertion if enrollment or its new-key marker fails. */
@@ -219,6 +217,12 @@ template <typename Key, typename T> class SafeUnorderedMap : public SafeBase {
 
     /// Get an iterator to the start of the original map value.
     inline const typename boost::unordered_flat_map<Key, T>::iterator begin() {
+      // An empty begin() only returns end(), so no element alias escapes.
+      // Preserve enrollment without making the registry entry persistent.
+      if (this->value_.empty()) {
+        markAsUsed();
+        return this->value_.begin();
+      }
       snapshotForMutableIterator();
       return this->value_.begin();
     }
