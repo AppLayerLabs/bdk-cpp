@@ -163,6 +163,25 @@ std::map<Bytes, Bytes> rows(const std::string& path) {
   return result;
 }
 
+void checkSameSnapshotRows(const std::string& replayPath, const std::string& originalPath) {
+  const auto replayRows = rows(replayPath);
+  const auto originalRows = rows(originalPath);
+  INFO("replay snapshot: " << replayPath);
+  INFO("original snapshot: " << originalPath);
+  REQUIRE(replayRows.size() == originalRows.size());
+  auto replay = replayRows.begin();
+  auto original = originalRows.begin();
+  size_t row = 0;
+  while (replay != replayRows.end()) {
+    INFO("row " << row);
+    CHECK(static_cast<bool>(replay->first == original->first));
+    CHECK(static_cast<bool>(replay->second == original->second));
+    ++replay;
+    ++original;
+    ++row;
+  }
+}
+
 uint256_t visits(const std::string& path) {
   DB db(path, DB::OpenMode::ReadOnly);
   Bytes prefix = DBPrefix::contracts;
@@ -195,7 +214,7 @@ TEST_CASE("Native depth activation preserves signed height ten replay and gross 
   Chain replay("depthReplayRestored");
   replay.state().loadSnapshot(base, false);
   CHECK(replay.apply(*legacy, {true}) == std::vector<uint64_t>{1'046'000});
-  CHECK(rows(replay.snapshot("height-ten")) == rows(heightTen));
+  checkSameSnapshotRows(replay.snapshot("height-ten"), heightTen);
 
   const auto before = original.state().getNativeBalance(sender);
   constexpr uint64_t expectedGas = 1'045'000;
@@ -210,5 +229,5 @@ TEST_CASE("Native depth activation preserves signed height ten replay and gross 
   CHECK(visits(heightEleven) == 2049);
 
   CHECK(replay.apply(*switched, {true, false}) == gas);
-  CHECK(rows(replay.snapshot("height-eleven")) == rows(heightEleven));
+  checkSameSnapshotRows(replay.snapshot("height-eleven"), heightEleven);
 }
