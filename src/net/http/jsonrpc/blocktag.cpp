@@ -56,7 +56,15 @@ BlockTag Parser<BlockTag>::operator()(const json& data) const {
 }
 
 BlockTagOrNumber Parser<BlockTagOrNumber>::operator()(const json& data) const {
-  return BlockTagOrNumber(Parser<std::variant<uint64_t, BlockTag>>{}(data));
+  // The named tags are the only valid nonnumeric alternatives. Do not retry a
+  // rejected quantity as a tag: that would replace its invalid-params error
+  // with the generic invalid-format error from Parser<BlockTag>.
+  if (data.is_string()) {
+    const auto& value = data.get_ref<const std::string&>();
+    if (value == "latest" || value == "earliest" || value == "pending")
+      return BlockTagOrNumber(std::variant<uint64_t, BlockTag>{Parser<BlockTag>{}(data)});
+  }
+  return BlockTagOrNumber(std::variant<uint64_t, BlockTag>{Parser<uint64_t>{}(data)});
 }
 
 } // namespace jsonrpc
