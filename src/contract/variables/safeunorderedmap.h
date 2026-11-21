@@ -411,9 +411,14 @@ template <typename Key, typename T> class SafeUnorderedMap : public SafeBase {
      */
     std::pair<typename boost::unordered_flat_map<Key, T, SafeHash>::iterator, bool>
     insert(typename boost::unordered_flat_map<Key, T, SafeHash>::init_type&& nh) {
-      snapshotForMutableIterator();
+      // Enroll and preserve the old values before fallible insertion. A
+      // mutable iterator becomes an alias only if insertion returns one.
+      markAsUsed();
+      retainValues(copy_);
       if (!this->value_.contains(nh.first)) this->copy_.try_emplace(nh.first, std::nullopt);
-      return this->value_.insert(std::move(nh));
+      auto result = this->value_.insert(std::move(nh));
+      rememberMutableAlias();
+      return result;
     }
 
     /**
