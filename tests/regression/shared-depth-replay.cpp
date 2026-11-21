@@ -10,8 +10,11 @@
 #include "../sdktestsuite.hpp"
 
 #include <initializer_list>
+#include <exception>
 #include <map>
 #include <mutex>
+#include <pthread.h>
+#include <stdexcept>
 #include <string_view>
 
 class DepthReplayProbe final : public DynamicContract {
@@ -107,6 +110,47 @@ struct SignedCall {
   uint64_t value;
 };
 
+struct DepthBlockRun {
+  State& state;
+  const FinalizedBlock& block;
+  std::vector<bool>& succeeded;
+  std::vector<uint64_t>& gas;
+  std::vector<CometValidatorUpdate>& updates;
+  std::exception_ptr error;
+};
+
+void* processDepthBlock(void* argument) noexcept {
+  auto& run = *static_cast<DepthBlockRun*>(argument);
+  try {
+    run.state.processBlock(run.block, run.succeeded, run.gas, run.updates);
+  } catch (...) {
+    run.error = std::current_exception();
+  }
+  return nullptr;
+}
+
+void processDepthBlockWithStack(State& state, const FinalizedBlock& block,
+                                std::vector<bool>& succeeded, std::vector<uint64_t>& gas,
+                                std::vector<CometValidatorUpdate>& updates) {
+  // ASan inflates each of the 1,025 nested native call frames. Give this
+  // fixture's block execution room while keeping the execution depth intact.
+  constexpr size_t stackBytes = 64 * 1024 * 1024;
+  pthread_attr_t attributes;
+  if (pthread_attr_init(&attributes) != 0) throw std::runtime_error("depth pthread_attr_init failed");
+  const int configured = pthread_attr_setstacksize(&attributes, stackBytes);
+  if (configured != 0) {
+    pthread_attr_destroy(&attributes);
+    throw std::runtime_error("depth pthread_attr_setstacksize failed");
+  }
+  DepthBlockRun run{state, block, succeeded, gas, updates, {}};
+  pthread_t worker;
+  const int created = pthread_create(&worker, &attributes, processDepthBlock, &run);
+  pthread_attr_destroy(&attributes);
+  if (created != 0) throw std::runtime_error("depth pthread_create failed");
+  if (pthread_join(worker, nullptr) != 0) throw std::runtime_error("depth pthread_join failed");
+  if (run.error) std::rethrow_exception(run.error);
+}
+
 struct Chain {
   const std::string root;
   const Options options;
@@ -137,7 +181,7 @@ struct Chain {
     std::vector<bool> succeeded;
     std::vector<uint64_t> gas;
     std::vector<CometValidatorUpdate> updates;
-    state().processBlock(block, succeeded, gas, updates);
+    processDepthBlockWithStack(state(), block, succeeded, gas, updates);
     REQUIRE(succeeded == expected);
     REQUIRE(gas.size() == expected.size());
     for (size_t i = 0; i < gas.size(); ++i) {
