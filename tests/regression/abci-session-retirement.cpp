@@ -142,6 +142,10 @@ bool readEcho(Peer& peer, const std::string& expected) {
   return false;
 }
 bool eof(Peer& peer) { char b; return ready(peer.fd) && ::recv(peer.fd,&b,1,0)==0; }
+bool eofNow(Peer& peer) {
+  char byte;
+  return ::recv(peer.fd, &byte, 1, MSG_DONTWAIT | MSG_PEEK) == 0;
+}
 struct Fixture {
   Handler handler;
   std::shared_ptr<ABCINetServer> server;
@@ -249,8 +253,16 @@ int scenario(const std::string& path,int number) {
   if(number==10) { // throwing application callback must release session too
     f.handler.mode=2;
     if(!sendEcho(peer,"throw")) return 40;
-    const bool retired=waitUntil([&] { return weak.expired() && f.count()==0; },500ms);
-    return retired && eof(peer) && !f.server->running()?0:41;
+    // The session can retire before the worker publishes the failure latch.
+    // Observe all three terminal effects within the original 500 ms bound.
+    const bool terminal=waitUntil([&] {
+      return weak.expired() && f.count()==0 && eofNow(peer) && !f.server->running();
+    },500ms);
+    if (!terminal) {
+      std::cerr << "throwing terminal: retired=" << (weak.expired() && f.count()==0)
+                << " eof=" << eofNow(peer) << " running=" << f.server->running() << '\n';
+    }
+    return terminal?0:41;
   }
   if(number==11) { // close() races peer EOF repeatedly on the session strand
     auto session=weak.lock(); if(!session) return 50;
