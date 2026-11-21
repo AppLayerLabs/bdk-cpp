@@ -59,6 +59,8 @@ namespace jsonrpc {
       // surface as a declared parser error instead of an internal exception.
       try {
         return uint64_t(Hex(value).getUint());
+      } catch (const std::overflow_error&) {
+        throw Error(-32602, "Parsing error: hexadecimal quantity exceeds uint64");
       } catch (const std::length_error&) {
         throw Error::invalidFormat(value);
       }
