@@ -62,7 +62,7 @@ namespace jsonrpc {
       } catch (const std::overflow_error&) {
         throw Error(-32602, "Parsing error: hexadecimal quantity exceeds uint64");
       } catch (const std::length_error&) {
-        throw Error::invalidFormat(value);
+        throw Error(-32602, "Parsing error: hexadecimal quantity exceeds uint64");
       }
     }
     // Check if the string is a valid decimal number. Compare bytes directly so
