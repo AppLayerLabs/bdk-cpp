@@ -73,7 +73,22 @@ struct CopyTracked {
   CopyTracked& operator=(const CopyTracked&) = default;
   CopyTracked& operator=(CopyTracked&&) = default;
 };
+struct MoveThrowTracked {
+  uint64_t value = 0;
+  static inline size_t copies = 0;
+  static inline bool throwNextMove = false;
+  MoveThrowTracked() = default;
+  explicit MoveThrowTracked(uint64_t initial) : value(initial) {}
+  MoveThrowTracked(const MoveThrowTracked& other) : value(other.value) { ++copies; }
+  MoveThrowTracked(MoveThrowTracked&& other) : value(other.value) {
+    if (std::exchange(throwNextMove, false))
+      throw std::runtime_error("Injected map node value move failure");
+  }
+  MoveThrowTracked& operator=(const MoveThrowTracked&) = default;
+  MoveThrowTracked& operator=(MoveThrowTracked&&) = default;
+};
 using TrackedRaw = boost::unordered_flat_map<uint64_t, CopyTracked, SafeHash>;
+using MoveThrowRaw = boost::unordered_flat_map<uint64_t, MoveThrowTracked, SafeHash>;
 TrackedRaw makeTrackedRaw() {
   TrackedRaw values;
   for (uint64_t key = 0; key < 256; ++key) values.try_emplace(key, key);
@@ -93,6 +108,8 @@ public:
   SafeUnorderedMap<uint64_t, NestedValue> nested{this, {{1, NestedValue{}}}};
   SafeUnorderedMap<uint64_t, CopyTracked> ordinaryOnly{this, makeTrackedRaw()};
   SafeUnorderedMap<uint64_t, CopyTracked> initiallyEmpty{this};
+  SafeUnorderedMap<uint64_t, MoveThrowTracked> nodeInserted{this};
+  MoveThrowTracked* nodeAlias = nullptr;
   uint64_t* cached=nullptr; // Deliberately transient test cache; never serialized.
   bool entered=false;
   uint64_t afterFailedChild=0;
@@ -235,6 +252,29 @@ public:
       initiallyEmpty.insert_or_assign(uint64_t(1), CopyTracked{7});
       return;
     }
+    if (operation == 42) {
+      MoveThrowRaw::init_type item{uint64_t(1), MoveThrowTracked{7}};
+      MoveThrowTracked::throwNextMove = true;
+      (void)nodeInserted.insert(std::move(item));
+      return;
+    }
+    if (operation == 43) {
+      for (uint64_t key = 0; key < 256; ++key)
+        nodeInserted.insert_or_assign(key, MoveThrowTracked{key});
+      return;
+    }
+    if (operation == 44) {
+      MoveThrowRaw::init_type item{uint64_t(1), MoveThrowTracked{7}};
+      auto [it, inserted] = nodeInserted.insert(std::move(item));
+      if (!inserted) throw DynamicException("Node iterator control did not insert");
+      nodeAlias = &it->second;
+      return;
+    }
+    if (operation == 45) {
+      if (nodeAlias == nullptr) throw DynamicException("Node iterator control lost its alias");
+      nodeAlias->value = 9;
+      throw DynamicException("Node iterator control root abort");
+    }
     if (operation == 10) {
       (void)nested.at(1);
       return;
@@ -273,6 +313,7 @@ private:
     nested.enableRegister();
     ordinaryOnly.enableRegister();
     initiallyEmpty.enableRegister();
+    nodeInserted.enableRegister();
   }
   void registerContractFunctions() override {
     registerMemberFunctions(std::make_tuple("act",&AliasProbe::act,FunctionTypes::NonPayable,this));
@@ -701,6 +742,31 @@ TEST_CASE("Empty mutable begin does not retain a dormant owned map after ordinar
   REQUIRE_FALSE(control.invoke(41));
   REQUIRE(control.invoke(40));
   CHECK(std::as_const(control.probe->initiallyEmpty).at(1).value == 7);
+}
+
+TEST_CASE("A throwing node insertion does not persist an unreturned mutable iterator",
+          "[regression][native-map-node-insert]") {
+  using namespace PersistentAliases;
+  Harness fixture;
+  REQUIRE(fixture.probe->nodeInserted.empty());
+  REQUIRE(fixture.invoke(42));
+  REQUIRE_FALSE(MoveThrowTracked::throwNextMove);
+  CHECK(fixture.probe->nodeInserted.empty());
+  CHECK_FALSE(SafeAliasRegistry::contains(fixture.probe->nodeInserted));
+  REQUIRE_FALSE(fixture.invoke(43));
+  REQUIRE(fixture.probe->nodeInserted.size() == 256);
+  CHECK_FALSE(SafeAliasRegistry::contains(fixture.probe->nodeInserted));
+  fixture.installNoopRelay();
+  MoveThrowTracked::copies = 0;
+  REQUIRE_FALSE(fixture.invokeUnrelatedEvm());
+  INFO("dormant node-map copies in unrelated root: " << MoveThrowTracked::copies);
+  CHECK(MoveThrowTracked::copies == 0);
+
+  Harness control;
+  REQUIRE_FALSE(control.invoke(44));
+  REQUIRE(control.probe->nodeAlias != nullptr);
+  REQUIRE(control.invoke(45));
+  CHECK(std::as_const(control.probe->nodeInserted).at(1).value == 7);
 }
 
 TEST_CASE("A failed frame retires a provisional map owner before root finalization",
