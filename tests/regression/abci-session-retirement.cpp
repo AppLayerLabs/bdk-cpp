@@ -27,6 +27,7 @@
 #include <vector>
 #include <iostream>
 #include <mutex>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <thread>
@@ -98,7 +99,16 @@ bool waitUntil(auto predicate, std::chrono::milliseconds timeout = 1500ms) {
   while (std::chrono::steady_clock::now() < deadline);
   return predicate();
 }
-bool ready(int fd) { pollfd p{fd,POLLIN,0}; return ::poll(&p,1,1500)>0; }
+using Clock = std::chrono::steady_clock;
+using Deadline = std::optional<Clock::time_point>;
+
+bool ready(int fd, Deadline deadline = {}) {
+  const auto timeout = deadline ? std::chrono::ceil<std::chrono::milliseconds>(*deadline - Clock::now()) : 1500ms;
+  if (timeout <= 0ms) return false;
+  pollfd descriptor{fd, POLLIN, 0};
+  return ::poll(&descriptor, 1, static_cast<int>(timeout.count())) > 0
+    && (!deadline || Clock::now() < *deadline);
+}
 bool writeAll(int fd, const std::string& bytes) {
   size_t offset=0;
   while (offset<bytes.size()) {
@@ -118,24 +128,24 @@ bool sendEcho(Peer& peer, const std::string& message) {
   const auto bytes=request.SerializeAsString();
   return writeAll(peer.fd,varint(bytes.size())+bytes);
 }
-bool readExact(int fd, char* data, size_t size) {
+bool readExact(int fd, char* data, size_t size, Deadline deadline) {
   while (size) {
-    if (!ready(fd)) return false;
-    const ssize_t n=::recv(fd,data,size,0);
+    if (!ready(fd, deadline)) return false;
+    const ssize_t n=::recv(fd,data,size,deadline ? MSG_DONTWAIT : 0);
     if (n<=0) return false;
     data+=n; size-=size_t(n);
   }
   return true;
 }
-bool readEcho(Peer& peer, const std::string& expected) {
+bool readEcho(Peer& peer, const std::string& expected, Deadline deadline = {}) {
   uint64_t size=0;
   for (int shift=0;shift<35;shift+=7) {
-    char byte=0; if (!readExact(peer.fd,&byte,1)) return false;
+    char byte=0; if (!readExact(peer.fd,&byte,1,deadline)) return false;
     size|=uint64_t(uint8_t(byte)&127)<<shift;
     if (!(uint8_t(byte)&128)) {
       if (!size || size>4*1024*1024) return false;
       std::string payload(size,'\0'); abci::Response response;
-      return readExact(peer.fd,payload.data(),payload.size()) && response.ParseFromString(payload) &&
+      return readExact(peer.fd,payload.data(),payload.size(),deadline) && response.ParseFromString(payload) &&
         response.has_echo() && response.echo().message()==expected;
     }
   }
@@ -229,7 +239,7 @@ int scenario(const std::string& path,int number) {
       if (!writeAll(peer.fd,std::string("\2\x78\0",3))) return 25;
       uint8_t b=0; if (!ready(peer.fd) || ::recv(peer.fd,&b,1,0)!=1 || b!=24) return 26;
       std::string payload(24,'\0'); abci::Response response;
-      if (!readExact(peer.fd,payload.data(),payload.size()) || !response.ParseFromString(payload) ||
+      if (!readExact(peer.fd,payload.data(),payload.size(),deadline) || !response.ParseFromString(payload) ||
           !response.has_exception() || response.exception().error()!="Unknown request type") return 27;
     }
     const bool closed=eof(peer);
@@ -282,9 +292,25 @@ int scenario(const std::string& path,int number) {
     if(number==13) waitUntil([&] { return !f.server->running(); });
     std::this_thread::sleep_for(10ms);
     const bool premature=weak.expired() || (number==13 && stopped);
+    // One deadline covers receipt of the response and every terminal observation.
+    const Deadline deadline = number == 12 ? Deadline(Clock::now() + 1500ms) : std::nullopt;
     { std::lock_guard lock(f.handler.mutex); f.handler.release=true; } f.handler.cv.notify_all();
-    const bool response=readEcho(peer,"released-response");
-    if(stop.joinable()) stop.join(); session.reset();
+    const bool response=readEcho(peer,"released-response",deadline);
+    if(stop.joinable()) stop.join();
+    session.reset();
+    if (deadline) {
+      if (premature || !response) return 62;
+      while (Clock::now() < *deadline) {
+        if (eofNow(peer) && weak.expired() && f.count() == 0 && f.destroyed() == 1) {
+          return Clock::now() < *deadline ? 0 : 62;
+        }
+        std::this_thread::sleep_until(std::min(*deadline, Clock::now() + 1ms));
+      }
+      std::cerr << "explicit retirement deadline: eof=" << eofNow(peer)
+                << " expired=" << weak.expired() << " sessions=" << f.count()
+                << " destroyed=" << f.destroyed() << '\n';
+      return 62;
+    }
     const bool retired=waitUntil([&] { return weak.expired() && f.count()==0; });
     return !premature && response && retired && eof(peer) && f.destroyed()==1?0:62;
   }
@@ -363,6 +389,13 @@ TEST_CASE("ABCI retires a failed response write", "[regression][abci-retirement]
 TEST_CASE("ABCI retires a throwing handler without stranding workers", "[regression][abci-retirement]") { TAbciRetirement::bounded(10); }
 TEST_CASE("ABCI retirement tolerates concurrent close and EOF", "[regression][abci-retirement]") { TAbciRetirement::bounded(11); }
 TEST_CASE("ABCI explicit retirement preserves an executing handler response", "[regression][abci-retirement]") { TAbciRetirement::bounded(12); }
+TEST_CASE("ABCI explicit retirement publishes all terminal effects across repeated runs",
+          "[.][abci-retirement]") {
+  for (int attempt = 1; attempt <= 128; ++attempt) {
+    INFO("scenario 12 attempt=" << attempt);
+    TAbciRetirement::bounded(12);
+  }
+}
 TEST_CASE("ABCI retirement and stop drain a controlled handler", "[regression][abci-retirement]") { TAbciRetirement::bounded(13); }
 TEST_CASE("ABCI mass EOF retirement races the stop walk", "[regression][abci-retirement]") { TAbciRetirement::bounded(14); }
 TEST_CASE("ABCI retirement child executes with sanitizer shutdown", "[.abci-retirement-worker]") {
