@@ -387,7 +387,6 @@ private:
   uint256_t txGasPrice_;
   std::shared_ptr<const BlockHashHistory> blockHashHistory_;
   uint256_t txFeeReservation_ = 0;
-  size_t eventIndex_ = 0;
   std::vector<Event> events_;
   TransientStorage transientStorage_;
   boost::unordered_flat_map<Address, Account*, SafeHash, SafeCompare> createdEvmAccounts_;

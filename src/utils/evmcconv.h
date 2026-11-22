@@ -15,16 +15,6 @@ See the LICENSE.txt file in the project root for more information.
 
 /// Namespace for general EVMC-related functions.
 namespace EVMCConv {
-  /**
-   * Wrapper for EVMC's `ecrecover()` function.
-   * @param hash The hash to recover an address from.
-   * @param v The recover ID.
-   * @param r The first half of the ECDSA signature.
-   * @param s The second half of the ECDSA signature.
-   * @return The recovered address.
-   */
-  evmc::address ecrecover(evmc::bytes32 hash, evmc::bytes32 v, evmc::bytes32 r, evmc::bytes32 s); // TODO: not implemented(???)
-
   ///@{
   /**
    * Convert a given EVMC type to a BDK type, or vice-versa.
