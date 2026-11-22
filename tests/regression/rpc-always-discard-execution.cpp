@@ -1,5 +1,6 @@
 #include "libs/catch2/catch_amalgamated.hpp"
 #include "bytes/hex.h"
+#include "bytes/cast.h"
 #include "contract/contractfactory.h"
 #include "contract/dynamiccontract.h"
 #include "contract/variables/safeuint.h"
@@ -208,6 +209,33 @@ Bytes bridge(const Address& target,bool isStatic=false) {
   Utils::appendBytes(code,Bytes{0x5a,uint8_t(isStatic?0xfa:0xf1),0x50,0x60,0x60,0x5f,0xf3});
   return code;
 }
+Bytes revertingBridge(const Address& target) {
+  // Forward the native selector and arguments, then revert with an independent
+  // one-byte outer payload. The native callee's diagnostic must remain visible
+  // as the message even though the RPC data belongs to this outer frame.
+  Bytes code{0x36,0x5f,0x5f,0x37,0x5f,0x5f,0x36,0x5f,0x5f,0x73};
+  const auto raw=bytes::cast<evmc_address>(target);
+  code.insert(code.end(),raw.bytes,raw.bytes+20);
+  Utils::appendBytes(code,Bytes{0x5a,0xf1,0x50,0x60,0xb2,0x5f,0x53,0x60,0x01,0x5f,0xfd});
+  return code;
+}
+}
+
+TEST_CASE("Mixed native EVM RPC failure reports outer revert bytes and root diagnostic without residue",
+          "[regression][evmc-revert-frame]") {
+  using namespace TDiscard;
+  Fixture env("revertFrame136",IndexingMode::RPC_TRACE);
+  const Address wrapper=env.deploy(revertingBridge(env.native));
+  while(env.height<11) env.apply(env.native,selector("read()"));
+  env.unchanged([&] {
+    try {
+      env.call(wrapper,nativeWrite(true));
+      FAIL("The native failure must poison the mixed body");
+    } catch(const VMExecutionError& error) {
+      CHECK(error.data()==Bytes{0xb2});
+      CHECK(std::string(error.message()).find("discard probe native failure")!=std::string::npos);
+    }
+  });
 }
 
 TEST_CASE("RPC ordinary EVM calls return temporary writes value and code identity without residue",
