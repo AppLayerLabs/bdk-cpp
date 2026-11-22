@@ -38,6 +38,8 @@ Bytes input(const std::string& signature, const Bytes& args = {}) {
 
 const Bytes stakeCall = input("stake()");
 const Bytes slotCall = input("voteSlots(string,uint64)", ABI::Encoder::encodeData(validatorHex, uint64_t(2)));
+const Bytes delegateCall = input("delegate(string,uint256)",
+  ABI::Encoder::encodeData(validatorHex, uint256_t(3 * stakeUnit)));
 
 Rows snapshot(const DB& db) {
   Rows result;
@@ -147,6 +149,37 @@ TEST_CASE("SystemContract journals new and restored state through its real host"
   CHECK(fixture.system().getNumSlots() == 1);
   CHECK(updates.empty());
   checkContinuation(root);
+}
+
+TEST_CASE("SystemContract finalizes an activated delegation outside the host and reloads its vote",
+          "[regression][system-owner]") {
+  const auto root = SDKTestSuite::createTestDumpPath("systemOwnerFinalizer");
+  Fixture fixture;
+  fixture.call(stakeCall, 7 * stakeUnit, 11, false);
+  fixture.call(delegateCall, 0, 11, false);
+
+  std::vector<std::pair<PubKey, uint64_t>> updates;
+  {
+    ContractGlobals::Scope block(Address{}, Hash{}, 11, 0);
+    REQUIRE(ContractGlobals::getBlockHeight() == 11);
+    fixture.system().finishBlock(updates);
+  }
+  REQUIRE(updates.size() == 1);
+  CHECK(updates.front().first == validator);
+  CHECK(updates.front().second == 3);
+
+  fixture.save(root + "/finalized");
+  DB finalized(root + "/finalized", DB::OpenMode::ReadOnly);
+  Bytes votePrefix = DBPrefix::contracts;
+  Utils::appendBytes(votePrefix, systemAddress.asBytes());
+  Utils::appendBytes(votePrefix, StrConv::stringToBytes("validatorVotes_"));
+  CHECK(finalized.get(UintConv::uint32ToBytes(0), votePrefix)
+    == Utils::makeBytes(UintConv::uint64ToBytes(3)));
+
+  Fixture restored(&finalized);
+  restored.save(root + "/reloaded");
+  DB reloaded(root + "/reloaded", DB::OpenMode::ReadOnly);
+  CHECK(snapshot(reloaded) == snapshot(finalized));
 }
 
 TEST_CASE("SystemContract journal survives replay in a fresh executable",
