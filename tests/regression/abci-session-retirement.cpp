@@ -128,7 +128,7 @@ bool sendEcho(Peer& peer, const std::string& message) {
   const auto bytes=request.SerializeAsString();
   return writeAll(peer.fd,varint(bytes.size())+bytes);
 }
-bool readExact(int fd, char* data, size_t size, Deadline deadline) {
+bool readExact(int fd, char* data, size_t size, Deadline deadline = {}) {
   while (size) {
     if (!ready(fd, deadline)) return false;
     const ssize_t n=::recv(fd,data,size,deadline ? MSG_DONTWAIT : 0);
@@ -239,7 +239,7 @@ int scenario(const std::string& path,int number) {
       if (!writeAll(peer.fd,std::string("\2\x78\0",3))) return 25;
       uint8_t b=0; if (!ready(peer.fd) || ::recv(peer.fd,&b,1,0)!=1 || b!=24) return 26;
       std::string payload(24,'\0'); abci::Response response;
-      if (!readExact(peer.fd,payload.data(),payload.size(),deadline) || !response.ParseFromString(payload) ||
+      if (!readExact(peer.fd,payload.data(),payload.size()) || !response.ParseFromString(payload) ||
           !response.has_exception() || response.exception().error()!="Unknown request type") return 27;
     }
     const bool closed=eof(peer);
