@@ -2227,8 +2227,8 @@ void State::processBlock(
     //       newValidatorSet for future use.
     //       This contrasts with the SystemContract's tracking of validator sets: it is only concerned about which
     //       validators are currently *elected*, as the SystemContract is a governance mechanism.
-    SafeVector<PubKey>& scValidators = systemContractPtr->getValidators();
-    SafeVector<uint64_t>& scValidatorVotes = systemContractPtr->getValidatorVotes();
+    const SafeVector<PubKey>& scValidators = systemContractPtr->getValidators();
+    const SafeVector<uint64_t>& scValidatorVotes = systemContractPtr->getValidatorVotes();
     uint64_t scNumSlots = systemContractPtr->getNumSlots();
     if (scValidators.size() != scValidatorVotes.size() || scValidators.size() < scNumSlots) {
       throw DynamicException("SystemContract has inconsistent validator set data");

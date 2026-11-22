@@ -16,6 +16,30 @@ void requireMutableVariableUse(DynamicContract& contract) {
   contract.requireMutableVariableUse();
 }
 
+bool SafeBase::usesSystemStateJournal() const noexcept {
+  return ContractGlobals::getBlockHeight() > ContractActivation::lastLegacyHeight;
+}
+
+void SafeBase::requireMutableAccess() const {
+  if (auto* owner = getOwner()) {
+    requireMutableVariableUse(*owner);
+    if (!shouldRegister_ && owner->getHost() != nullptr
+        && owner->getHost()->context().getBlockNumber() > ContractActivation::lastLegacyHeight) {
+      throw std::logic_error("SafeVariable mutation requires registration to be enabled");
+    }
+  }
+}
+
+void SafeBase::markAsUsed() {
+  requireMutableAccess();
+  auto* owner = getOwner();
+  if (owner == nullptr || registered_ || !shouldRegister_) return;
+  // Loading and the system's block finalizer operate outside a transaction.
+  if (systemBlockState_ && owner->getHost() == nullptr) return;
+  registerVariableUse(*owner, *this);
+  registered_ = true;
+}
+
 uint256_t ContractHost::getRandomValue() {
   return std::invoke(messageHandler_.handler().precompiledExecutor().randomGenerator());
 }

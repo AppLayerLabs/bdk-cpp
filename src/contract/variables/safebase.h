@@ -9,10 +9,12 @@ See the LICENSE.txt file in the project root for more information.
 #define SAFEBASE_H
 
 #include <cassert>
+#include <stdexcept>
 
 // Forward declarations.
 class ContractHost;
 class DynamicContract;
+class SystemContract;
 class SafeBase;
 void registerVariableUse(DynamicContract &contract, SafeBase &variable);
 void requireMutableVariableUse(DynamicContract &contract);
@@ -23,6 +25,7 @@ void requireMutableVariableUse(DynamicContract &contract);
  */
 class SafeBase {
   friend class ContractStack;
+  friend class SystemContract;
 
   private:
     virtual void prepareCommit() { requireMutableAccess(); }
@@ -43,12 +46,23 @@ class SafeBase {
      * to the contract, and call commit() and/or revert() properly.
      */
     DynamicContract* owner_ = nullptr;
+    // The SystemContract historically mutated state outside the host journal.
+    // Its fields keep their exact owner, with host journaling activated by height.
+    bool systemBlockState_ = false;
+
+    bool usesSystemStateJournal() const noexcept;
+    void enableSystemStateRegistration() {
+      enableRegister();
+      systemBlockState_ = true;
+    }
 
   protected:
     mutable bool registered_ = false; ///< Indicates whether the variable is already registered within the contract.
     bool shouldRegister_ = false; ///< Indicates whether the variable should be registered within the contract.
 
-    inline DynamicContract* getOwner() const { return this->owner_; } ///< Getter for `owner`.
+    DynamicContract* getOwner() const {
+      return systemBlockState_ && !usesSystemStateJournal() ? nullptr : owner_;
+    }
 
     /**
      * Get the execution host currently bound to this variable's owner.
@@ -64,18 +78,10 @@ class SafeBase {
      */
     inline bool isRegistered() const { return this->registered_; }
 
-    void requireMutableAccess() const {
-      if (owner_ != nullptr) requireMutableVariableUse(*owner_);
-    }
+    void requireMutableAccess() const;
 
     /// Register the use of the variable within the contract.
-    void  markAsUsed() {
-      requireMutableAccess();
-      if (this->owner_ != nullptr && !this->registered_ && this->shouldRegister_) {
-        registerVariableUse(*owner_, *this);
-        this->registered_ = true;
-      }
-    }
+    void markAsUsed();
 
     /**
      * Check if the variable is initialized (and initialize it if not).
@@ -101,7 +107,11 @@ class SafeBase {
      */
     SafeBase(const SafeBase&) : owner_(nullptr) {};
 
-    void enableRegister() { requireMutableAccess(); this->shouldRegister_ = true; } ///< Enable variable registration.
+    void enableRegister() {
+      if (owner_ == nullptr) throw std::logic_error("SafeVariable registration requires a contract owner");
+      requireMutableVariableUse(*owner_);
+      shouldRegister_ = true;
+    }
 
     /**
      * Commit a structure value. Should always be overridden by the child class.

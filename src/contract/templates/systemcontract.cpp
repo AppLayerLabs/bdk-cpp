@@ -241,6 +241,34 @@ SystemContract::SystemContract(
   doRegister();
 }
 
+void SystemContract::doRegister() {
+  SystemContract::registerContractFunctions();
+  forEachStateVariable([](SafeBase& variable) {
+    SafeAliasRegistry::forget(variable);
+    variable.enableSystemStateRegistration();
+  });
+}
+
+void SystemContract::checkpointVariables() {
+  forEachStateVariable([](SafeBase& variable) {
+    // These members never expose map aliases outside SystemContract.
+    SafeAliasRegistry::forget(variable);
+    variable.commit();
+  });
+}
+
+void SystemContract::prepareVariableJournal() {
+  const auto* host = getHost();
+  if (host == nullptr || host->context().getBlockNumber() <= ContractActivation::lastLegacyHeight) {
+    variableJournalReady_ = false;
+  } else if (!variableJournalReady_) {
+    // Undo accumulated under the pre-activation rules must not participate
+    // in the first activated transaction. Use the current block state.
+    checkpointVariables();
+    variableJournalReady_ = true;
+  }
+}
+
 void SystemContract::registerContractFunctions() {
   SystemContract::registerContract();
   this->registerMemberFunctions(
@@ -266,6 +294,7 @@ namespace {
 }
 
 void SystemContract::stake() {
+  prepareVariableJournal();
   // Tx native token value transferred is the staking amount, and tx sender is the depositor.
   uint64_t amount = encodeAmount(this->getValue());
   if (amount == 0) {
@@ -285,6 +314,7 @@ void SystemContract::stake() {
 }
 
 void SystemContract::unstake(const uint256_t& amount) {
+  prepareVariableJournal();
   // tx sender (caller) is withdrawing amount native token value
   const Address& caller = this->getCaller();
   if (std::as_const(stakes_).find(caller) == stakes_.cend()) {
@@ -323,6 +353,7 @@ void SystemContract::unstake(const uint256_t& amount) {
 }
 
 void SystemContract::delegate(const std::string& validatorPubKey, const uint256_t& amount) {
+  prepareVariableJournal();
   PubKey validator = pubKeyFromString(validatorPubKey);
   const Address& caller = this->getCaller();
   if (std::as_const(stakes_).find(caller) == stakes_.cend()) {
@@ -372,6 +403,7 @@ void SystemContract::delegate(const std::string& validatorPubKey, const uint256_
 }
 
 void SystemContract::undelegate(const std::string& validatorPubKey, const uint256_t& amount) {
+  prepareVariableJournal();
   PubKey validator = pubKeyFromString(validatorPubKey);
   const Address& caller = this->getCaller();
   const auto& delegations = std::as_const(delegations_);
@@ -432,6 +464,7 @@ void SystemContract::undelegate(const std::string& validatorPubKey, const uint25
 }
 
 void SystemContract::voteSlots(const std::string& validatorPubKey, const uint64_t& slots) {
+  prepareVariableJournal();
   // Validate numslots choice
   if (slots < 1 || slots > maxSlots_.get()) {
     throw DynamicException("Proposed slot count is invalid");
@@ -707,6 +740,9 @@ void SystemContract::finishBlock(std::vector<std::pair<PubKey, uint64_t>>& valid
         validatorDeltas.push_back({vv.validator, vv.votes});
       }
     }
+  }
+  if (ContractGlobals::getBlockHeight() > ContractActivation::lastLegacyHeight) {
+    checkpointVariables();
   }
 }
 

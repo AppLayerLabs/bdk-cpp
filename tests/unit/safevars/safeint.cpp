@@ -1111,16 +1111,15 @@ TEST_CASE("SafeInt multiplication results are owner-detached", "[unit][safevars]
   SafeInt32_t owned(&owner, int32_t(6));
   SafeInt32_t result = owned * SafeInt32_t(int32_t(7));
   REQUIRE(result == int32_t(42));
-  // A detached result is a plain local value: enabling registration must not
-  // consult the source contract's mutable-access state.
-  REQUIRE_NOTHROW(result.enableRegister());
+  // Detached results can be mutated locally, but cannot request host registration.
+  REQUIRE_THROWS_AS(result.enableRegister(), std::logic_error);
   result.commit();
   result.revert();
   REQUIRE(result == int32_t(42));
 
   SafeInt32_t intResult = owned * int32_t(7);
   REQUIRE(intResult == int32_t(42));
-  REQUIRE_NOTHROW(intResult.enableRegister());
+  REQUIRE_THROWS_AS(intResult.enableRegister(), std::logic_error);
 }
 
 namespace {
@@ -1286,7 +1285,7 @@ TEST_CASE("SafeInt native min modulo negative one is defined", "[safeint-modulo-
     self.revert();
     REQUIRE(self == int32_t(-9));
     SafeInt32_t detached = self % int32_t(2);
-    REQUIRE_NOTHROW(detached.enableRegister());
+    REQUIRE_THROWS_AS(detached.enableRegister(), std::logic_error);
   }
 
   // Division keeps its separate native overflow guard.

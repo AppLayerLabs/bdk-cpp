@@ -1266,16 +1266,15 @@ TEST_CASE("SafeUint multiplication results are owner-detached", "[unit][safevars
   SafeUint_t<32> owned(&owner, uint32_t(6));
   SafeUint_t<32> result = owned * SafeUint_t<32>(uint32_t(7));
   REQUIRE(result == uint32_t(42));
-  // A detached result is a plain local value: enabling registration must not
-  // consult the source contract's mutable-access state.
-  REQUIRE_NOTHROW(result.enableRegister());
+  // Detached results can be mutated locally, but cannot request host registration.
+  REQUIRE_THROWS_AS(result.enableRegister(), std::logic_error);
   result.commit();
   result.revert();
   REQUIRE(result == uint32_t(42));
 
   SafeUint_t<32> intResult = owned * int(7);
   REQUIRE(intResult == uint32_t(42));
-  REQUIRE_NOTHROW(intResult.enableRegister());
+  REQUIRE_THROWS_AS(intResult.enableRegister(), std::logic_error);
 }
 
 namespace {
@@ -1495,16 +1494,15 @@ TEST_CASE("SafeUint division results are owner-detached", "[unit][safevars][safe
   SafeUint_t<32> owned(&owner, uint32_t(0));
   SafeUint_t<32> quotient = owned / SafeUint_t<32>(uint32_t(7));
   REQUIRE(quotient == uint32_t(0));
-  // A detached result is a plain local value: enabling registration must not
-  // consult the source contract's mutable-access state.
-  REQUIRE_NOTHROW(quotient.enableRegister());
+  // Detached results can be mutated locally, but cannot request host registration.
+  REQUIRE_THROWS_AS(quotient.enableRegister(), std::logic_error);
   quotient.commit();
   quotient.revert();
   REQUIRE(quotient == uint32_t(0));
 
   SafeUint_t<32> remainder = owned % SafeUint_t<32>(uint32_t(7));
   REQUIRE(remainder == uint32_t(0));
-  REQUIRE_NOTHROW(remainder.enableRegister());
+  REQUIRE_THROWS_AS(remainder.enableRegister(), std::logic_error);
 
   SafeUint_t<32> compound(&owner, uint32_t(0));
   compound.commit();
