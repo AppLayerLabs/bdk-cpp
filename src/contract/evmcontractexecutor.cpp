@@ -224,11 +224,32 @@ Bytes EvmContractExecutor::executeEvmcMessage(evmc_vm* vm, const evmc_host_inter
   } else if (result.status_code == EVMC_OUT_OF_GAS) {
     throw OutOfGas();
   } else {
+    // At the Osaka activation boundary, each EVMC frame must expose its own
+    // output to its caller. The cached deepest error is only a diagnostic for
+    // the eventual RPC message; it is not the frame's return-data buffer.
+    const bool frameByteFidelity = PrecompiledContractExecutor::usesOsaka(context_.getBlockNumber());
     if (result.output_size > 0) {
+      Bytes frameData(result.output_data, result.output_data + result.output_size);
       if (this->deepestError_) {
+        if (frameByteFidelity) {
+          throw VMExecutionError(deepestError_->code(), std::string(deepestError_->message()), std::move(frameData));
+        }
         throw *this->deepestError_;
       } else {
-        auto reason = ABI::Decoder::decodeError(View<Bytes>(result.output_data, result.output_size));
+        std::string reason;
+        if (frameByteFidelity) {
+          // Invalid Error(string) encoding is still opaque EVM revert data.
+          // Diagnostic decoding must never rewrite the bytes sent to a caller.
+          try {
+            reason = ABI::Decoder::decodeError(View<Bytes>(frameData));
+          } catch (const std::bad_alloc&) {
+            throw;
+          } catch (const std::exception&) {
+            reason.clear();
+          }
+        } else {
+          reason = ABI::Decoder::decodeError(View<Bytes>(result.output_data, result.output_size));
+        }
         this->deepestError_ = std::make_unique<VMExecutionError>(
          -32000,
           "EVM Contract execution failed with "
@@ -240,10 +261,14 @@ Bytes EvmContractExecutor::executeEvmcMessage(evmc_vm* vm, const evmc_host_inter
             + " to: " + Address(msg.recipient).hex(true).get()
             + " code address: " + Address(msg.code_address).hex(true).get()
             + " and input: " + Hex::fromBytes(View<Bytes>(msg.input_data, msg.input_size), true).get(),
-            Bytes(result.output_data, result.output_data + result.output_size)
+            std::move(frameData)
         );
         throw *this->deepestError_;
       }
+    }
+
+    if (frameByteFidelity && this->deepestError_) {
+      throw VMExecutionError(deepestError_->code(), std::string(deepestError_->message()), Bytes{});
     }
 
     this->deepestError_ = std::make_unique<VMExecutionError>(
