@@ -55,7 +55,42 @@ struct Fixture {
     append(top, Bytes{0x3d, 0x5f, 0x5f, 0x3e, 0x3d, 0x5f, 0xf3});
     install(outer, top); context.commit();
   }
+  void prepareMalformed() {
+    // Error(string) selector without an ABI offset/length. The decoder takes
+    // the selector path and then fails; the raw bytes must remain returndata.
+    Bytes malformed;
+    uint8_t offset = 0;
+    for (uint8_t byte : Bytes{0x08, 0xc3, 0x79, 0xa0}) {
+      malformed.insert(malformed.end(), {0x60, byte, 0x60, offset++, 0x53});
+    }
+    append(malformed, Bytes{0x60, 0x04, 0x5f, 0xfd});
+    install(child, malformed);
+    auto top = call(child); top.push_back(0x50);
+    append(top, Bytes{0x3d, 0x5f, 0x5f, 0x3e, 0x3d, 0x5f, 0xf3});
+    install(outer, top); context.commit();
+  }
 };
+}
+
+TEST_CASE("Malformed EVM reason keeps its raw frame bytes at height 11",
+          "[regression][evmc-revert-frame]") {
+  using namespace TRevertFrame;
+  for (uint64_t height : {uint64_t(10), uint64_t(11)}) {
+    DYNAMIC_SECTION("height=" << height) {
+      Fixture env(height); env.prepareMalformed();
+      Gas gas(1'000'000); const Bytes input;
+      EncodedCallMessage msg(origin, outer, gas, uint256_t(0), input);
+      const auto output = env.executor.execute(msg);
+      const Bytes raw{0x08, 0xc3, 0x79, 0xa0};
+      if (height == 10) {
+        REQUIRE(output.size() > raw.size());
+        CHECK(Bytes(output.begin(), output.begin() + 4) == raw);
+      } else {
+        CHECK(output == raw);
+      }
+      CHECK(env.storage.empty()); CHECK(env.context.getEvents().empty());
+    }
+  }
 }
 
 TEST_CASE("Returning EVM frame supplies its own revert bytes to the enclosing EVM frame at height 11",
