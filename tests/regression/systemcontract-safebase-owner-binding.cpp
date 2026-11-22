@@ -116,7 +116,7 @@ void checkContinuation(const std::string& root) {
   Bytes stakePrefix = DBPrefix::contracts;
   Utils::appendBytes(stakePrefix, systemAddress.asBytes());
   Utils::appendBytes(stakePrefix, StrConv::stringToBytes("stakes_"));
-  CHECK(continued.get(sender.asBytes(), stakePrefix) == UintConv::uint64ToBytes(9));
+  CHECK(continued.get(sender.asBytes(), stakePrefix) == Utils::makeBytes(UintConv::uint64ToBytes(9)));
 }
 }
 
