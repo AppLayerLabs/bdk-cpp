@@ -25,7 +25,9 @@ public:
     static std::once_flag once;
     std::call_once(once, [] {
       DynamicContract::registerContractMethods<SimulationContextProbe>(std::vector<std::string>{},
-        std::make_tuple("check", &SimulationContextProbe::check, FunctionTypes::View, std::vector<std::string>{"expected"}));
+        std::make_tuple("check", &SimulationContextProbe::check, FunctionTypes::View, std::vector<std::string>{"expected"}),
+        std::make_tuple("diagnostic", &SimulationContextProbe::diagnostic, FunctionTypes::View,
+                        std::vector<std::string>{"mode"}));
     });
   }
   Bytes check(const Bytes& expected) const {
@@ -37,9 +39,21 @@ public:
     if (!expected.empty() && actual != expected) throw DynamicException("native block context mismatch");
     return actual;
   }
+  uint64_t diagnostic(const uint64_t& mode) const {
+    if (mode == 1) {
+      throw VMExecutionError(-32000, "first fixture diagnostic", ABI::Encoder::encodeError("first fixture diagnostic"));
+    }
+    if (mode == 2) {
+      throw VMExecutionError(-32000, "second fixture diagnostic", ABI::Encoder::encodeError("second fixture diagnostic"));
+    }
+    return 42;
+  }
+
 protected:
   void registerContractFunctions() override {
-    registerMemberFunctions(std::make_tuple("check", &SimulationContextProbe::check, FunctionTypes::View, this));
+    registerMemberFunctions(
+      std::make_tuple("check", &SimulationContextProbe::check, FunctionTypes::View, this),
+      std::make_tuple("diagnostic", &SimulationContextProbe::diagnostic, FunctionTypes::View, this));
   }
 };
 
@@ -525,4 +539,98 @@ TEST_CASE("Live two-node context simulation survives follower snapshot restart w
     CHECK(diagnostics[reader].empty());
   }
   CHECK(failures==0);
+}
+
+TEST_CASE("PREVRANDAO stays zero on both sides of the fork and in replay",
+          "[regression][simulation-context]") {
+  using namespace TSimulation;
+  Fixture original("a3RandaoOriginal", 2);
+  Fixture replay("a3RandaoReplay", 2);
+  for (uint64_t height = 4; height < 10; ++height) {
+    original.apply(height);
+    replay.apply(height);
+  }
+  const auto snapshot = original.root + "/before-fork";
+  original.chain.state().saveSnapshot(snapshot);
+  replay.chain.state().loadSnapshot(snapshot, false);
+
+  for (uint64_t height : {10, 11, 12}) {
+    CAPTURE(height);
+    const auto nonce = original.chain.state().getNativeNonce(signer);
+    const auto tx = original.tx(original.evm, original.evmInput(height, height - 1), nonce);
+    original.apply(height, {tx});
+    replay.apply(height, {tx});
+
+    auto inspect = [&](Fixture& fixture) {
+      auto receipt = fixture.chain.storage().getTxAdditionalData(tx.hash());
+      REQUIRE(receipt.has_value());
+      REQUIRE(receipt->succeeded);
+      Gas gas(1'000'000);
+      const auto input = original.evmInput(height, height - 1);
+      EncodedStaticCallMessage call(signer, original.evm, gas, input);
+      const auto output = fixture.chain.state().ethCall(call);
+      REQUIRE(output.size() == 192);
+      CHECK(Bytes(output.begin() + 96, output.begin() + 128) == Bytes(32, 0));
+      return receipt->gasUsed;
+    };
+    CHECK(inspect(original) == inspect(replay));
+  }
+}
+
+TEST_CASE("Signed zero-address call and absent-target creation persist distinct results",
+          "[regression][simulation-context]") {
+  using namespace TSimulation;
+  Fixture env("a3TargetPresence", 2);
+  const auto nonce = env.chain.state().getNativeNonce(signer);
+  const auto destination = generateContractAddress(nonce, signer);
+  const auto zeroBefore = env.chain.state().getNativeBalance(Address{});
+
+  // The new contract's runtime returns 42. The other transaction transfers
+  // through the ordinary no-code call path to the present zero address.
+  const Bytes init{0x60, 0x08, 0x60, 0x0a, 0x5f, 0x39, 0x60, 0x08, 0x5f, 0xf3,
+                   0x60, 0x2a, 0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3};
+  const auto create = env.tx(std::nullopt, init, nonce);
+  const uint256_t value = 19;
+  const TxBlock zeroCall(Address{}, signer, Bytes{}, env.options.getChainID(),
+                         nonce + 1, value, uint256_t(0), price, 1'000'000, signerKey, {});
+  env.apply(4, {create, zeroCall});
+
+  const Bytes expected(init.begin() + 10, init.end());
+  CHECK(env.chain.state().getContractCode(destination) == expected);
+  CHECK(env.chain.state().getContractCode(Address{}).empty());
+  CHECK(env.chain.state().getNativeBalance(Address{}) == zeroBefore + value);
+  CHECK(env.chain.state().getNativeNonce(signer) == nonce + 2);
+  for (const auto& tx : {create, zeroCall}) {
+    const auto receipt = env.chain.storage().getTxAdditionalData(tx.hash());
+    REQUIRE(receipt.has_value());
+    CHECK(receipt->succeeded);
+  }
+}
+
+TEST_CASE("Independent RPC calls return their own diagnostics and success",
+          "[regression][simulation-context]") {
+  using namespace TSimulation;
+  Fixture env("a3FreshDiagnostics", 2);
+  auto request = [&](uint64_t mode) {
+    auto input = selector("diagnostic(uint64)");
+    Utils::appendBytes(input, ABI::Encoder::encodeData(mode));
+    return json{{"params", json::array({
+      json{{"from", signer.hex(true).get()}, {"to", env.native.hex(true).get()},
+           {"data", Hex::fromBytes(input, true).get()}}, "latest"})}};
+  };
+
+  for (const auto& [mode, expected] : std::vector<std::pair<uint64_t, std::string>>{
+         {1, "first fixture diagnostic"}, {2, "second fixture diagnostic"}}) {
+    CAPTURE(mode);
+    try {
+      env.chain.eth_call(request(mode));
+      FAIL("Expected configured fixture diagnostic");
+    } catch (const VMExecutionError& error) {
+      CHECK(error.code() == -32000);
+      CHECK(error.message() == expected);
+      CHECK(error.data() == ABI::Encoder::encodeError(expected));
+    }
+  }
+  const auto result = env.chain.eth_call(request(0)).get<std::string>();
+  CHECK(Hex::toBytes(result) == ABI::Encoder::encodeData(uint64_t(42)));
 }
