@@ -39,10 +39,10 @@ struct NativeLifecycle {
     accounts.emplace(target, std::move(native));
   }
 
-  auto context() {
+  auto context(int64_t height = 11) {
     return ExecutionContext::Builder().storage(slots).accounts(accounts)
       .contracts(contracts).evmContracts(code).blockGasLimit(30'000'000)
-      .blockNumber(11).blockTimestamp(1).txIndex(0).blockCoinbase(Address{})
+      .blockNumber(height).blockTimestamp(1).txIndex(0).blockCoinbase(Address{})
       .txOrigin(sender).blockHash(Hash{}).txHash(Hash{})
       .chainId(uint256_t(options.getChainID())).txGasPrice(uint256_t(0)).build();
   }
@@ -173,6 +173,53 @@ TEST_CASE("RandomnessTest rolls back its staged value before and after reload", 
   const auto last = stage(restored, 4, ContractHost::Outcome::Success);
   REQUIRE(database.putBatch(restored.dump()));
   CHECK(RandomnessTest(fixture.target, database).getRandom() == last);
+}
+
+TEST_CASE("Loaded native fields retain legacy height-10 rollback behavior",
+          "[legacy-rollback-boundary]") {
+  SECTION("RandomnessTest loaded scalar") {
+    NativeLifecycle fixture("legacyRandomness");
+    RandomnessTest initial(fixture.target, fixture.sender, fixture.options.getChainID());
+    DB db(fixture.path + "/randomness");
+    REQUIRE(db.putBatch(initial.dump()));
+    fixture.contracts.emplace(fixture.target, std::make_unique<RandomnessTest>(fixture.target, db));
+    auto& loaded = dynamic_cast<RandomnessTest&>(*fixture.contracts.at(fixture.target));
+    const Hash randomSeed(uint256_t(9));
+    auto ctx = fixture.context(10);
+    ContractHost host(nullptr, fixture.chain.storage(), randomSeed, ctx);
+    Gas gas(1'000'000);
+    const auto input = lifecycleInput("setRandom()");
+    host.stage(EncodedCallMessage(fixture.sender, fixture.target, gas, uint256_t(0), input));
+    const auto staged = loaded.getRandom();
+    REQUIRE(staged != 0);
+    host.finalize(ContractHost::Outcome::Failure);
+    CHECK(loaded.getRandom() == staged);
+  }
+
+  SECTION("ERC721URIStorage loaded URI") {
+    NativeLifecycle fixture("legacyURI");
+    fixture.contracts.emplace(fixture.target, std::make_unique<LifecycleUriFixture>(
+      fixture.target, fixture.sender, fixture.options.getChainID()));
+    auto call = [&](const std::string& signature, const std::string& argument,
+                    ContractHost::Outcome outcome, int64_t height) {
+      auto ctx = fixture.context(height);
+      ContractHost host(nullptr, fixture.chain.storage(), Hash{}, ctx);
+      Gas gas(1'000'000);
+      auto input = lifecycleInput(signature);
+      if (!argument.empty()) Utils::appendBytes(input, ABI::Encoder::encodeData(argument));
+      host.stage(EncodedCallMessage(fixture.sender, fixture.target, gas, uint256_t(0), input));
+      host.finalize(outcome);
+    };
+    call("createFixtureToken()", "", ContractHost::Outcome::Success, 10);
+    call("setFixtureURI(string)", "uri:committed", ContractHost::Outcome::Success, 10);
+    DB db(fixture.path + "/uris");
+    REQUIRE(db.putBatch(fixture.contracts.at(fixture.target)->dump()));
+    fixture.contracts.at(fixture.target) = std::make_unique<LifecycleUriFixture>(fixture.target, db);
+    auto& loaded = dynamic_cast<LifecycleUriFixture&>(*fixture.contracts.at(fixture.target));
+    REQUIRE(loaded.tokenURI(uint256_t(7)) == "uri:committed");
+    call("setFixtureURI(string)", "uri:legacy-discard", ContractHost::Outcome::Failure, 10);
+    CHECK(loaded.tokenURI(uint256_t(7)) == "uri:legacy-discard");
+  }
 }
 
 TEST_CASE("SnailTracer retains the scene through execution and reload", "[native-lifecycle]") {
