@@ -18,7 +18,9 @@ ERC721URIStorage::ERC721URIStorage(const Address& address, const DB& db)
   for (const auto& dbEntry : db.getBatch(this->getNewPrefix("tokenURIs_"))) {
     this->_tokenURIs[Utils::fromBigEndian<uint256_t>(dbEntry.key)] = StrConv::bytesToString(dbEntry.value);
   }
+  this->_tokenURIs.commit();
   ERC721URIStorage::registerContractFunctions();
+  this->_tokenURIs.enableRegister();
 }
 
 ERC721URIStorage::ERC721URIStorage(
@@ -28,6 +30,7 @@ ERC721URIStorage::ERC721URIStorage(
     ERC721("ERC721URIStorage", erc721_name, erc721_symbol, address, creator, chainId),
     _tokenURIs(this) {
   ERC721URIStorage::registerContractFunctions();
+  this->_tokenURIs.enableRegister();
 }
 
 ERC721URIStorage::ERC721URIStorage(
@@ -38,6 +41,7 @@ ERC721URIStorage::ERC721URIStorage(
     ERC721(derivedTypeName, erc721_name, erc721_symbol, address, creator, chainId),
     _tokenURIs(this) {
   ERC721URIStorage::registerContractFunctions();
+  this->_tokenURIs.enableRegister();
 }
 
 DBBatch ERC721URIStorage::dump() const {

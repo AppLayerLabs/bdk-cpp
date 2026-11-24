@@ -15,7 +15,7 @@ ThrowTestC::ThrowTestC(
   this->num_.enableRegister();
 }
 
-ThrowTestC::ThrowTestC(const Address& address, const DB& db) : DynamicContract(address, db) {
+ThrowTestC::ThrowTestC(const Address& address, const DB& db) : DynamicContract(address, db), num_(this) {
   this->num_ = UintConv::bytesToUint8(db.get(std::string("num_"), this->getDBPrefix()));
   this->num_.commit();
   registerContractFunctions();

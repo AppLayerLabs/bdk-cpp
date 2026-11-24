@@ -12,14 +12,14 @@ See the LICENSE.txt file in the project root for more information.
 
 RandomnessTest::RandomnessTest(const Address& address,
   const Address& creator, const uint64_t& chainId
-) : DynamicContract("RandomnessTest", address, creator, chainId) {
+) : DynamicContract("RandomnessTest", address, creator, chainId), randomValue_(this) {
   this->randomValue_.commit();
   registerContractFunctions();
   this->randomValue_.enableRegister();
 }
 
 RandomnessTest::RandomnessTest(const Address& address, const DB& db)
-  : DynamicContract(address, db) {
+  : DynamicContract(address, db), randomValue_(this) {
   this->randomValue_ = UintConv::bytesToUint256(db.get(std::string("randomValue_"), this->getDBPrefix()));
   this->randomValue_.commit();
   registerContractFunctions();
