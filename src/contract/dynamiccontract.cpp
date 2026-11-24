@@ -17,6 +17,11 @@ void registerVariableUse(DynamicContract& contract, SafeBase& variable) {
   contract.registerVariableUse(variable);
 }
 
+bool variableRegistrationActive(DynamicContract& contract, int64_t firstHeight) {
+  const auto* host = contract.getHost();
+  return host == nullptr || host->context().getBlockNumber() >= firstHeight;
+}
+
 namespace {
 struct AliasEntry {
   SafeBase* variable;
