@@ -20,7 +20,7 @@ ThrowTestA::ThrowTestA(const Address& address, const DB& db) : DynamicContract(a
   this->num_ = UintConv::bytesToUint8(db.get(std::string("num_"), this->getDBPrefix()));
   this->num_.commit();
   registerContractFunctions();
-  this->num_.enableRegisterFromHeight(ContractActivation::lastLegacyHeight + 1);
+  this->num_.enableRegisterFromHeight(ContractActivation::lastLegacyHeight + 1, true);
 }
 
 ThrowTestA::~ThrowTestA() { return; }

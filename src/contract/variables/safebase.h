@@ -46,6 +46,7 @@ class SafeBase {
      */
     DynamicContract* owner_ = nullptr;
     int64_t registrationFirstHeight_ = 0;
+    bool mutableGuardFromActivation_ = false;
 
   protected:
     mutable bool registered_ = false; ///< Indicates whether the variable is already registered within the contract.
@@ -72,7 +73,8 @@ class SafeBase {
     inline bool isRegistered() const { return this->registered_; }
 
     void requireMutableAccess() const {
-      if (registrationActive()) requireMutableVariableUse(*owner_);
+      if (owner_ != nullptr && (!mutableGuardFromActivation_ || registrationActive()))
+        requireMutableVariableUse(*owner_);
     }
 
     /// Register the use of the variable within the contract.
@@ -109,9 +111,10 @@ class SafeBase {
     SafeBase(const SafeBase&) : owner_(nullptr) {};
 
     void enableRegister() { requireMutableAccess(); this->shouldRegister_ = true; } ///< Enable variable registration.
-    void enableRegisterFromHeight(int64_t firstHeight) {
+    void enableRegisterFromHeight(int64_t firstHeight, bool mutableGuardFromActivation = false) {
       requireMutableAccess();
       this->registrationFirstHeight_ = firstHeight;
+      this->mutableGuardFromActivation_ = mutableGuardFromActivation;
       this->shouldRegister_ = true;
     }
 

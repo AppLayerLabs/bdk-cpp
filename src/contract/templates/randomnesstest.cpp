@@ -16,7 +16,7 @@ RandomnessTest::RandomnessTest(const Address& address,
 ) : DynamicContract("RandomnessTest", address, creator, chainId), randomValue_(this) {
   this->randomValue_.commit();
   registerContractFunctions();
-  this->randomValue_.enableRegisterFromHeight(ContractActivation::lastLegacyHeight + 1);
+  this->randomValue_.enableRegisterFromHeight(ContractActivation::lastLegacyHeight + 1, true);
 }
 
 RandomnessTest::RandomnessTest(const Address& address, const DB& db)
@@ -24,7 +24,7 @@ RandomnessTest::RandomnessTest(const Address& address, const DB& db)
   this->randomValue_ = UintConv::bytesToUint256(db.get(std::string("randomValue_"), this->getDBPrefix()));
   this->randomValue_.commit();
   registerContractFunctions();
-  this->randomValue_.enableRegisterFromHeight(ContractActivation::lastLegacyHeight + 1);
+  this->randomValue_.enableRegisterFromHeight(ContractActivation::lastLegacyHeight + 1, true);
 }
 
 RandomnessTest::~RandomnessTest() {}
