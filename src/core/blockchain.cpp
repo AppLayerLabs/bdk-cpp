@@ -2096,12 +2096,19 @@ json Blockchain::debug_traceBlockByNumber(const json& request) {
 json Blockchain::debug_traceTransaction(const json& request) {
   requiresDebugIndexing(storage_, "debug_traceTransaction");
 
+  if (!request.contains("params") || !request["params"].is_array() || request["params"].size() != 2)
+    throw Error(-32602, "debug_traceTransaction expects exactly two parameters");
+
   json res;
   auto [txHash, traceJson] = parseAllParams<Hash, json>(request);
 
+  if (!traceJson.is_object())
+    throw Error(-32602, "trace options must be an object");
   if (!traceJson.contains("tracer"))
     throw Error(-32000, "trace mode missing");
 
+  if (!traceJson["tracer"].is_string())
+    throw Error(-32602, "tracer must be a string");
   if (traceJson["tracer"] != "callTracer")
     throw Error(-32000, std::string("trace mode \"") + traceJson["tracer"].get<std::string>() + "\" not supported");
 
