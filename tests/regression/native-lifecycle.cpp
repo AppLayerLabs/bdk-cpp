@@ -329,3 +329,107 @@ TEST_CASE("Discarded URI on one loaded token cannot taint another token commit",
   CHECK(persisted.tokenURI(uint256_t(7)) == "uri:first");
   CHECK(persisted.tokenURI(uint256_t(8)) == "uri:committed");
 }
+
+TEST_CASE("Loaded scalar rollback cannot poison another contract's commit",
+          "[scalar-cross-contract-edge]") {
+  NativeLifecycle fixture("scalarCrossContract");
+  const Address other{Hex::toBytes("0x0000000000000000000000000000000000000a03")};
+  auto native = NonNullUniquePtr<Account>(uint256_t(0), uint64_t(1));
+  native->contractType = ContractType::CPP;
+  fixture.accounts.emplace(other, std::move(native));
+  fixture.contracts.emplace(fixture.target, std::make_unique<RandomnessTest>(
+    fixture.target, fixture.sender, fixture.options.getChainID()));
+  fixture.contracts.emplace(other, std::make_unique<ThrowTestC>(
+    other, fixture.sender, fixture.options.getChainID()));
+
+  auto callRandom = [&](uint256_t seed, ContractHost::Outcome outcome) {
+    const Hash randomSeed(seed);
+    auto ctx = fixture.context(11);
+    ContractHost host(nullptr, fixture.chain.storage(), randomSeed, ctx);
+    Gas gas(1'000'000);
+    const auto input = lifecycleInput("setRandom()");
+    host.stage(EncodedCallMessage(fixture.sender, fixture.target, gas, uint256_t(0), input));
+    const auto staged = RandomGen(randomSeed)();
+    REQUIRE(static_cast<RandomnessTest&>(*fixture.contracts.at(fixture.target)).getRandom() == staged);
+    host.finalize(outcome);
+    return staged;
+  };
+  auto callThrowC = [&](uint8_t value, ContractHost::Outcome outcome) {
+    auto ctx = fixture.context(11);
+    ContractHost host(nullptr, fixture.chain.storage(), Hash{}, ctx);
+    Gas gas(1'000'000);
+    auto input = lifecycleInput("setNumC(uint8)");
+    Utils::appendBytes(input, ABI::Encoder::encodeData(value));
+    host.stage(EncodedCallMessage(fixture.sender, other, gas, uint256_t(0), input));
+    REQUIRE(static_cast<ThrowTestC&>(*fixture.contracts.at(other)).getNumC() == value);
+    host.finalize(outcome);
+  };
+
+  const auto committedRandom = callRandom(1, ContractHost::Outcome::Success);
+  callThrowC(5, ContractHost::Outcome::Success);
+  DB db(fixture.path + "/scalars");
+  REQUIRE(db.putBatch(fixture.contracts.at(fixture.target)->dump()));
+  REQUIRE(db.putBatch(fixture.contracts.at(other)->dump()));
+  fixture.contracts.at(fixture.target) = std::make_unique<RandomnessTest>(fixture.target, db);
+  fixture.contracts.at(other) = std::make_unique<ThrowTestC>(other, db);
+  auto& random = static_cast<RandomnessTest&>(*fixture.contracts.at(fixture.target));
+  auto& throwC = static_cast<ThrowTestC&>(*fixture.contracts.at(other));
+  REQUIRE(random.getRandom() == committedRandom);
+  REQUIRE(throwC.getNumC() == 5);
+
+  const auto discardedRandom = callRandom(2, ContractHost::Outcome::Failure);
+  REQUIRE(discardedRandom != committedRandom);
+  REQUIRE(random.getRandom() == committedRandom);
+  callThrowC(9, ContractHost::Outcome::Success);
+  CHECK(random.getRandom() == committedRandom);
+  CHECK(throwC.getNumC() == 9);
+
+  callThrowC(12, ContractHost::Outcome::Failure);
+  REQUIRE(throwC.getNumC() == 9);
+  const auto nextRandom = callRandom(3, ContractHost::Outcome::Success);
+  REQUIRE(nextRandom != committedRandom);
+  CHECK(random.getRandom() == nextRandom);
+  CHECK(throwC.getNumC() == 9);
+
+  REQUIRE(db.putBatch(random.dump()));
+  REQUIRE(db.putBatch(throwC.dump()));
+  CHECK(RandomnessTest(fixture.target, db).getRandom() == nextRandom);
+  CHECK(ThrowTestC(other, db).getNumC() == 9);
+}
+
+TEST_CASE("Historical loaded scalar snapshot crosses into height-11 rollback",
+          "[scalar-boundary-edge]") {
+  NativeLifecycle fixture("scalarBoundary");
+  fixture.contracts.emplace(fixture.target, std::make_unique<ThrowTestC>(
+    fixture.target, fixture.sender, fixture.options.getChainID()));
+  auto call = [&](uint8_t value, int64_t height, ContractHost::Outcome outcome) {
+    auto ctx = fixture.context(height);
+    ContractHost host(nullptr, fixture.chain.storage(), Hash{}, ctx);
+    Gas gas(1'000'000);
+    auto input = lifecycleInput("setNumC(uint8)");
+    Utils::appendBytes(input, ABI::Encoder::encodeData(value));
+    host.stage(EncodedCallMessage(fixture.sender, fixture.target, gas, uint256_t(0), input));
+    REQUIRE(static_cast<ThrowTestC&>(*fixture.contracts.at(fixture.target)).getNumC() == value);
+    host.finalize(outcome);
+  };
+  call(3, 10, ContractHost::Outcome::Success);
+  DB db(fixture.path + "/scalar");
+  REQUIRE(db.putBatch(fixture.contracts.at(fixture.target)->dump()));
+  fixture.contracts.at(fixture.target) = std::make_unique<ThrowTestC>(fixture.target, db);
+  auto& legacy = static_cast<ThrowTestC&>(*fixture.contracts.at(fixture.target));
+  REQUIRE(legacy.getNumC() == 3);
+
+  call(7, 10, ContractHost::Outcome::Failure);
+  REQUIRE(legacy.getNumC() == 7);
+  REQUIRE(db.putBatch(legacy.dump()));
+  fixture.contracts.at(fixture.target) = std::make_unique<ThrowTestC>(fixture.target, db);
+  auto& activated = static_cast<ThrowTestC&>(*fixture.contracts.at(fixture.target));
+  REQUIRE(activated.getNumC() == 7);
+
+  call(8, 11, ContractHost::Outcome::Failure);
+  REQUIRE(activated.getNumC() == 7);
+  call(9, 11, ContractHost::Outcome::Success);
+  CHECK(activated.getNumC() == 9);
+  REQUIRE(db.putBatch(activated.dump()));
+  CHECK(ThrowTestC(fixture.target, db).getNumC() == 9);
+}
