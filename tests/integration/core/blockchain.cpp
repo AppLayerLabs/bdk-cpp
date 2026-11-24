@@ -17,15 +17,26 @@ See the LICENSE.txt file in the project root for more information.
 
 #include "../../sdktestsuite.hpp"
 
+#include <algorithm>
 #include <array>
+#include <cerrno>
+#include <chrono>
 #include <concepts>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <limits>
 #include <map>
 #include <optional>
 #include <sstream>
+#include <string_view>
+#include <thread>
 #include <tuple>
+
+#include <signal.h>
+#include <spawn.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 #include "net/http/jsonrpc/error.h"
 
@@ -3228,6 +3239,104 @@ TEST_CASE("Snapshot crash cutpoints never certify a partial generation [snapshot
     }
     REQUIRE_THROWS_AS(state.loadSnapshot(cut, false), DynamicException);
   }
+}
+
+namespace {
+  constexpr const char* snapshotExitRoot = "BDK_TEST_A3_SNAPSHOT_EXIT_ROOT";
+  constexpr int snapshotPreflightExit = 71;
+
+  bool exitDuringSnapshotPreflight(const Bytes& key, const Bytes& value) {
+    if (bdkSnapshotTerminalFault(key, value)) ::_exit(snapshotPreflightExit);
+    return false;
+  }
+}
+
+TEST_CASE("Snapshot publication crash worker", "[.snapshot-publication-crash-worker]") {
+  const char* path = std::getenv(snapshotExitRoot);
+  REQUIRE(path != nullptr);
+  const Options options = SDKTestSuite::getOptionsForTest(path);
+  Blockchain chain(options, path);
+  chain.state().loadSnapshot(std::string(path) + "/snapshots/71", false);
+  stmProcessEmptyBlock(chain.state(), 72, 720);
+  State::setSnapshotWriteFaultPredicateForTest(&exitDuringSnapshotPreflight);
+  chain.saveSnapshot();
+  FAIL("The snapshot preflight was not reached");
+}
+
+TEST_CASE("Snapshot publication retries after abrupt staging exit",
+          "[integration][core][snapshot-publication-crash-retry]") {
+  using namespace std::chrono_literals;
+  const std::string path = std::filesystem::absolute(
+    SDKTestSuite::createTestDumpPath("snapshotPublicationAbruptExit")).string();
+  const Options options = SDKTestSuite::getOptionsForTest(path);
+  const std::string previous = path + "/snapshots/71";
+  const std::string next = path + "/snapshots/72";
+  const auto digest = [](const std::string& generation) {
+    const DB db(generation, DB::OpenMode::ReadOnly);
+    return db.get(std::string("digest_"), DBPrefix::snapshotMetadata);
+  };
+  {
+    Blockchain chain(options, path);
+    stmInitChain(chain, options, 71, 710);
+    REQUIRE(chain.saveSnapshot() == 71);
+  }
+  const Bytes previousDigest = digest(previous);
+  REQUIRE_FALSE(previousDigest.empty());
+
+  std::string executable = "/proc/self/exe";
+  std::string filter = "[.snapshot-publication-crash-worker]";
+  char* args[] = {executable.data(), filter.data(), nullptr};
+  const std::string envPrefix = std::string(snapshotExitRoot) + "=";
+  std::string rootEntry = envPrefix + path;
+  std::vector<char*> childEnv;
+  for (char** variable = ::environ; *variable; ++variable) {
+    if (!std::string_view(*variable).starts_with(envPrefix)) childEnv.push_back(*variable);
+  }
+  childEnv.push_back(rootEntry.data());
+  childEnv.push_back(nullptr);
+
+  pid_t child = 0;
+  REQUIRE(::posix_spawn(&child, executable.c_str(), nullptr, nullptr, args, childEnv.data()) == 0);
+  int status = 0;
+  pid_t observed = 0;
+  const auto deadline = std::chrono::steady_clock::now() + 20s;
+  while (std::chrono::steady_clock::now() < deadline) {
+    observed = ::waitpid(child, &status, WNOHANG);
+    if (observed == child || (observed < 0 && errno != EINTR)) break;
+    std::this_thread::sleep_for(10ms);
+  }
+  if (observed != child) {
+    if (observed >= 0 || errno != ECHILD) ::kill(child, SIGKILL);
+    while (::waitpid(child, &status, 0) < 0 && errno == EINTR) {}
+    FAIL("Snapshot crash worker did not reach the preflight exit within the deadline");
+  }
+  REQUIRE(WIFEXITED(status));
+  REQUIRE(WEXITSTATUS(status) == snapshotPreflightExit);
+  REQUIRE_FALSE(std::filesystem::exists(next));
+  CHECK(digest(previous) == previousDigest);
+
+  const auto staging = std::filesystem::path(path) / "snapshots";
+  const auto orphanExists = std::ranges::any_of(
+    std::filesystem::directory_iterator(staging), [](const auto& entry) {
+      return entry.is_directory() && entry.path().filename().string().starts_with(".72.staging.");
+    });
+  REQUIRE(orphanExists);
+
+  Blockchain retry(options, path);
+  retry.state().loadSnapshot(previous, false);
+  REQUIRE(retry.state().getHeight() == 71);
+  stmProcessEmptyBlock(retry.state(), 72, 720);
+  REQUIRE(retry.saveSnapshot() == 72);
+  retry.state().loadSnapshot(next, false);
+  CHECK(retry.state().getHeight() == 72);
+  CHECK(digest(previous) == previousDigest);
+
+  const auto cleanPath = SDKTestSuite::createTestDumpPath("snapshotPublicationAbruptExitControl");
+  Blockchain clean(SDKTestSuite::getOptionsForTest(cleanPath), cleanPath);
+  clean.state().loadSnapshot(previous, false);
+  stmProcessEmptyBlock(clean.state(), 72, 720);
+  REQUIRE(clean.saveSnapshot() == 72);
+  CHECK(digest(next) == digest(cleanPath + "/snapshots/72"));
 }
 
 TEST_CASE("Checked publication certifies the complete ERC721 operator row set [snapshot-publication-operator-set]",
