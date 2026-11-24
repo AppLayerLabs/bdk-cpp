@@ -4309,6 +4309,45 @@ TEST_CASE("Zero, partial and exact undelegation keep signed claims and votes con
   CHECK(env.state.getNativeBalance(env.caller.address) == startBalance - env.callerBurnedFees);
 }
 
+TEST_CASE("Discarded SystemContract delegation cannot poison later signed blocks",
+          "[integration][core][system-discard-edge]") {
+  const Address system = ProtocolContractAddresses.at("SystemContract");
+  const uint256_t unit(sccbScale);
+  const auto validator = sccbPubKeyString(sccbValidatorA);
+  SccbEnv env("discardedDelegationRun", sccbCallerKey);
+  sccbInitChain(env.state);
+  env.state.setBalance(env.caller.address, uint256_t(1'000) * unit + 10 * sccbMaxFee);
+  sccbRegisterSelfDelegation(env, sccbValidatorAKey, validator, 2);
+
+  REQUIRE(env.run(sccbStakeData(), 150 * unit, 4));
+  REQUIRE(env.run(sccbDelegateData(validator, 100 * unit), 0, 5));
+  REQUIRE(sccbValidatorVotes(env.state, sccbValidatorA) == 101);
+  REQUIRE(env.state.getNativeBalance(system) == 151 * unit);
+
+  // A simulation would debit 20 liquid units, grow the claim, and queue a
+  // validator vote delta if it were committed. None may survive ethCall.
+  Gas gas(sccbGasLimit);
+  EncodedCallMessage simulation(env.caller.address, system, gas, uint256_t(0),
+                                sccbDelegateData(validator, 20 * unit));
+  REQUIRE_NOTHROW(env.state.ethCall(EncodedMessageVariant{simulation}, std::nullopt));
+  CHECK(sccbValidatorVotes(env.state, sccbValidatorA) == 101);
+  CHECK(env.state.getNativeBalance(system) == 151 * unit);
+
+  // The next included block applies pending deltas. Its success and the full
+  // 51-unit withdrawal also prove the simulated liquid debit was discarded.
+  REQUIRE(env.run(sccbStakeData(), unit, 6));
+  CHECK(sccbValidatorVotes(env.state, sccbValidatorA) == 101);
+  REQUIRE(env.run(sccbUnstakeData(51 * unit), 0, 7));
+  CHECK(env.state.getNativeBalance(system) == 101 * unit);
+  REQUIRE_FALSE(env.run(sccbUndelegateData(validator, 0), 0, 8));
+  CHECK(sccbValidatorVotes(env.state, sccbValidatorA) == 101);
+  REQUIRE(env.run(sccbUndelegateData(validator, 10 * unit), 0, 9));
+  CHECK(sccbValidatorVotes(env.state, sccbValidatorA) == 91);
+  CHECK(env.state.getNativeBalance(system) == 101 * unit);
+  REQUIRE(env.run(sccbUnstakeData(10 * unit), 0, 10));
+  CHECK(env.state.getNativeBalance(system) == 91 * unit);
+}
+
 TEST_CASE("Cumulative SystemContract claims stay within uint64 bounds [system-cumulative-claim-bounds]",
           "[integration][core][system-cumulative-claim-bounds]") {
   const Address systemContract = ProtocolContractAddresses.at("SystemContract");

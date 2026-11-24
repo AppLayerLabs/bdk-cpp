@@ -1177,6 +1177,29 @@ TEST_CASE("Trace transaction validates tracer type and parameter count",
   if (tooMany.contains("error")) CHECK(tooMany["error"]["code"] == -32602);
 }
 
+TEST_CASE("Trace transaction rejects malformed envelopes before lookup",
+          "[integration][net][trace-malformed-edge]") {
+  const auto path = SDKTestSuite::createTestDumpPath("traceMalformed");
+  const auto options = withIndexingMode(SDKTestSuite::getOptionsForTest(path), IndexingMode::RPC_TRACE);
+  TxRlpAdmissionBlockchain chain(options, path);
+  const auto hash = Hash(uint256_t(1)).hex(true).get();
+  const auto request = [&](const json& params) {
+    return json::parse(parseJsonRpcRequest(
+      makeRpcRequest(9, "debug_traceTransaction", params).dump(), chain));
+  };
+  for (const auto& params : {
+         json::object({{"0", hash}, {"1", json::object({{"tracer", "callTracer"}})}}),
+         json::array({hash, json::array({"callTracer"})}),
+         json::array({hash, json::object({{"tracer", json::array({"callTracer"})}})})
+       }) {
+    INFO("malformed params: " << params.dump());
+    const auto response = request(params);
+    CHECK_FALSE(response.contains("result"));
+    REQUIRE(response.contains("error"));
+    CHECK(response["error"]["code"] == -32602);
+  }
+}
+
 TEST_CASE("Debug trace transaction HTTP route checks trace storage and exact errors",
           "[integration][net][debug-trace-route]") {
   const auto dumpPath = SDKTestSuite::createTestDumpPath("testDebugTraceRoute");

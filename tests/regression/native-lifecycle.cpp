@@ -112,13 +112,20 @@ public:
     (void)ERC721::update_(getCaller(), uint256_t(7), Address{});
   }
 
+  void createSecondFixtureToken() {
+    (void)ERC721::update_(getCaller(), uint256_t(8), Address{});
+  }
+
   void setFixtureURI(const std::string& uri) { setTokenURI_(uint256_t(7), uri); }
+  void setSecondFixtureURI(const std::string& uri) { setTokenURI_(uint256_t(8), uri); }
 
 private:
   void registerSetter() {
     registerMemberFunctions(
       std::make_tuple("setFixtureURI", &LifecycleUriFixture::setFixtureURI, FunctionTypes::NonPayable, this),
-      std::make_tuple("createFixtureToken", &LifecycleUriFixture::createFixtureToken, FunctionTypes::NonPayable, this));
+      std::make_tuple("createFixtureToken", &LifecycleUriFixture::createFixtureToken, FunctionTypes::NonPayable, this),
+      std::make_tuple("createSecondFixtureToken", &LifecycleUriFixture::createSecondFixtureToken, FunctionTypes::NonPayable, this),
+      std::make_tuple("setSecondFixtureURI", &LifecycleUriFixture::setSecondFixtureURI, FunctionTypes::NonPayable, this));
   }
 };
 
@@ -215,4 +222,42 @@ TEST_CASE("Inherited token URI commits and rolls back before and after reload",
   update(loaded, "fixture:committed-loaded", ContractHost::Outcome::Success);
   REQUIRE(db.putBatch(loaded.dump()));
   CHECK(LifecycleUriFixture(fixture.target, db).tokenURI(id) == "fixture:committed-loaded");
+}
+
+TEST_CASE("Discarded URI on one loaded token cannot taint another token commit",
+          "[uri-cross-key-edge]") {
+  NativeLifecycle fixture("uriCrossKey");
+  fixture.contracts.emplace(fixture.target, std::make_unique<LifecycleUriFixture>(
+    fixture.target, fixture.sender, fixture.options.getChainID()));
+  DB db(fixture.path + "/uris");
+  auto call = [&](const std::string& signature, const std::string& argument,
+                  ContractHost::Outcome outcome) {
+    auto ctx = fixture.context();
+    ContractHost host(nullptr, fixture.chain.storage(), Hash{}, ctx);
+    Gas gas(1'000'000);
+    auto input = lifecycleInput(signature);
+    if (!argument.empty()) Utils::appendBytes(input, ABI::Encoder::encodeData(argument));
+    host.stage(EncodedCallMessage(fixture.sender, fixture.target, gas, uint256_t(0), input));
+    host.finalize(outcome);
+  };
+
+  call("createFixtureToken()", "", ContractHost::Outcome::Success);
+  call("createSecondFixtureToken()", "", ContractHost::Outcome::Success);
+  call("setFixtureURI(string)", "uri:first", ContractHost::Outcome::Success);
+  call("setSecondFixtureURI(string)", "uri:second", ContractHost::Outcome::Success);
+  REQUIRE(db.putBatch(fixture.contracts.at(fixture.target)->dump()));
+  fixture.contracts.at(fixture.target) = std::make_unique<LifecycleUriFixture>(fixture.target, db);
+  auto& loaded = dynamic_cast<LifecycleUriFixture&>(*fixture.contracts.at(fixture.target));
+  REQUIRE(loaded.tokenURI(uint256_t(7)) == "uri:first");
+  REQUIRE(loaded.tokenURI(uint256_t(8)) == "uri:second");
+
+  call("setFixtureURI(string)", "uri:discard", ContractHost::Outcome::Failure);
+  CHECK(loaded.tokenURI(uint256_t(7)) == "uri:first");
+  call("setSecondFixtureURI(string)", "uri:committed", ContractHost::Outcome::Success);
+  CHECK(loaded.tokenURI(uint256_t(7)) == "uri:first");
+  CHECK(loaded.tokenURI(uint256_t(8)) == "uri:committed");
+  REQUIRE(db.putBatch(loaded.dump()));
+  LifecycleUriFixture persisted(fixture.target, db);
+  CHECK(persisted.tokenURI(uint256_t(7)) == "uri:first");
+  CHECK(persisted.tokenURI(uint256_t(8)) == "uri:committed");
 }
