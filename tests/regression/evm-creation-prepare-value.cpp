@@ -1232,12 +1232,17 @@ TEST_CASE("Child constructor callback transfers into its in-progress parent",
 TEST_CASE("Signed nested CREATE replays identically from a saved State snapshot",
           "[evm-creation-prepare-value]") {
   using namespace TEvmCreationPrepareValue;
-  SignedFixture fixture("evmCreateDeterministicReplay");
+  const bool salted = GENERATE(false, true);
+  CAPTURE(salted);
+  SignedFixture fixture(salted ? "evmCreate2DeterministicReplay" : "evmCreateDeterministicReplay");
   const Address parent = generateContractAddress(uint64_t(0), fixture.signer);
-  const Address child = generateContractAddress(uint64_t(1), parent);
+  const Address child = salted
+    ? generateContractAddress(parent, Hash(uint256_t(7)), signedChildInitcode())
+    : generateContractAddress(uint64_t(1), parent);
   REQUIRE(parent == bytes::hex("0x060cc26038e69d73552679103271eca6e37d4ce6"));
-  REQUIRE(child == bytes::hex("0x2d879b405b7a86b674ff5256e84ad905b95b4e72"));
-  const Bytes runtime = nestedRuntime(false, false);
+  REQUIRE(child == bytes::hex(salted ? "0xe2edbf9e7011b15258fc5b6f27dc5369b8203068"
+                                     : "0x2d879b405b7a86b674ff5256e84ad905b95b4e72"));
+  const Bytes runtime = nestedRuntime(salted, false);
   const auto deployment = fixture.apply(std::nullopt, initcodeForRuntime(runtime),
                                         0, 10, uint256_t(0));
   REQUIRE(deployment.succeeded);
@@ -1250,6 +1255,26 @@ TEST_CASE("Signed nested CREATE replays identically from a saved State snapshot"
   const uint256_t senderBefore = fixture.chain.state().getNativeBalance(fixture.signer);
   const std::string beforePath = fixture.root + "/before-nested-create";
   REQUIRE_NOTHROW(fixture.chain.state().saveSnapshot(beforePath));
+
+  // A successful writable simulation returns the expected child identity and
+  // throws away the endowment, nonce, code and account changes.
+  Gas simulationGas(1'000'000);
+  const Bytes input;
+  EncodedCallMessage message(fixture.signer, parent, simulationGas, uint256_t(20), input);
+  Bytes expectedAddress(12, 0);
+  expectedAddress.insert(expectedAddress.end(), child.begin(), child.end());
+  REQUIRE(fixture.chain.state().ethCall(EncodedMessageVariant{message}, std::nullopt)
+          == expectedAddress);
+  const auto afterSimulation = fixture.root + "/after-simulation";
+  fixture.chain.state().saveSnapshot(afterSimulation);
+  {
+    const DB original(beforePath);
+    const DB discarded(afterSimulation);
+    for (const Bytes& prefix : {DBPrefix::nativeAccounts, DBPrefix::contracts,
+                                DBPrefix::vmStorage, DBPrefix::evmContracts}) {
+      CHECK(sameSnapshotPrefix(original, discarded, prefix));
+    }
+  }
 
   // Apply one deterministic signed height-11 body and retain its observable
   // state and consensus snapshot before restoring the height-10 snapshot.

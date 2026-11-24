@@ -273,6 +273,40 @@ TEST_CASE("Pinned engine produces refunds while nested EVM host settlement remai
   }
 }
 
+TEST_CASE("Pinned engine reports clean clear and original-value restore refunds",
+          "[regression][evm-gross-only]") {
+  using namespace TGrossGas;
+  const auto revision = GENERATE(EVMC_PRAGUE, EVMC_OSAKA);
+  const auto restore = GENERATE(false, true);
+  CAPTURE(revision, restore);
+
+  // SSTORE(slot 0, 0), followed optionally by SSTORE(slot 0, original).
+  Bytes runtime{0x5f, 0x5f, 0x55};
+  if (restore) runtime.insert(runtime.end(), {0x60, 0x07, 0x5f, 0x55});
+  runtime.push_back(0x00);
+  Host host;
+  host.install(first, runtime);
+  const Hash original(uint256_t(7));
+  host.context.store(first, Hash{}, original);
+  host.context.commit();
+
+  evmc_message message{};
+  message.kind = EVMC_CALL;
+  message.gas = 1'000'000;
+  message.sender = bytes::cast<evmc_address>(origin);
+  message.recipient = message.code_address = bytes::cast<evmc_address>(first);
+  const evmc::Result result(::evmc_execute(host.vm, &host.executor.get_interface(),
+    host.executor.to_context(), revision, &message, runtime.data(), runtime.size()));
+  REQUIRE(result.status_code == EVMC_SUCCESS);
+  // Warm clean clear costs 2900 and earns 4800. Restoring the original removes
+  // the clear credit and earns 2900 - 100. The stack pushes cost 4 or 9.
+  CHECK(result.gas_left == message.gas - (restore ? 3009 : 2904));
+  CHECK(result.gas_refund == (restore ? 2800 : 4800));
+  CHECK(host.context.retrieve(first, Hash{}) == (restore ? original : Hash{}));
+  host.context.revert();
+  CHECK(host.context.retrieve(first, Hash{}) == original);
+}
+
 TEST_CASE("Signed refundable SSTORE settlement receipts burned fees and replay remain gross",
           "[regression][evm-gross-only]") {
   using namespace TGrossGas;

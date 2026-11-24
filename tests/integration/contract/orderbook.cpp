@@ -340,6 +340,55 @@ namespace TORDERBOOK {
     }
   }
 
+  TEST_CASE("OrderBook cancelling one of two same-price asks preserves the other",
+            "[contract][orderbook][single-order-erase]") {
+    const auto seller = TestAccount::newRandomAccount();
+    const auto otherSeller = TestAccount::newRandomAccount();
+    auto sdk = SDKTestSuite::createNewEnvironment(
+      testDumpPath + "/testOrderBookCancelOneAsk", {seller, otherSeller});
+    const uint256_t supply("10000000000000000000000");
+    const auto tokenA = sdk.deployContract<ERC20>(
+      std::string("A_Token"), std::string("TKN_A"), uint8_t(18), supply);
+    const auto tokenB = sdk.deployContract<ERC20>(
+      std::string("B_Token"), std::string("TKN_B"), uint8_t(18), supply);
+    const auto book = sdk.deployContract<OrderBook>(
+      tokenA, std::string("A_Token"), uint8_t(18), tokenB, std::string("B_Token"), uint8_t(18));
+    const uint256_t lots = 100;
+    const uint256_t price = 20;
+    const uint256_t escrow = lots * sdk.callViewFunction(book, &OrderBook::getLotSize);
+    REQUIRE(escrow > 0);
+
+    for (const auto& account : {seller, otherSeller}) {
+      sdk.callFunction(tokenA, &ERC20::transfer, account.address, escrow);
+      sdk.callFunction(tokenA, account, &ERC20::approve, book, escrow);
+      sdk.callFunction(book, account, &OrderBook::addAskLimitOrder, lots, price);
+    }
+
+    const auto before = sdk.callViewFunction(book, &OrderBook::getAsks);
+    REQUIRE(before.size() == 2);
+    const auto own = std::find_if(before.begin(), before.end(), [&](const auto& order) {
+      return std::get<2>(order) == seller.address;
+    });
+    REQUIRE(own != before.end());
+    const auto& survivor = own == before.begin() ? before.back() : before.front();
+    REQUIRE(std::get<2>(survivor) == otherSeller.address);
+    const auto balance = [&](const Address& address) {
+      return sdk.callViewFunction(tokenA, &ERC20::balanceOf, address);
+    };
+    REQUIRE(balance(book) == 2 * escrow);
+    REQUIRE(balance(seller.address) == 0);
+    REQUIRE(balance(otherSeller.address) == 0);
+
+    sdk.callFunction(book, 0, seller, &OrderBook::delAskLimitOrder, std::get<0>(*own));
+
+    const auto after = sdk.callViewFunction(book, &OrderBook::getAsks);
+    REQUIRE(after.size() == 1);
+    CHECK(after.front() == survivor);
+    CHECK(balance(book) == escrow);
+    CHECK(balance(seller.address) == escrow);
+    CHECK(balance(otherSeller.address) == 0);
+  }
+
   TEST_CASE("OrderBook single order erase", "[contract][orderbook][single-order-erase]") {
     const std::string dumpPath = testDumpPath + "/testOrderBookSingleOrderErase";
     TestAccount askOwner1 = TestAccount::newRandomAccount();

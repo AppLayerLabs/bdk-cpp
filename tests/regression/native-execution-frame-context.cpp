@@ -65,6 +65,14 @@ class FrameContextProbe final : public DynamicContract {
     return first * uint256_t(100) + second;
   }
 
+  std::tuple<Address, Address, uint256_t> viewContext() const {
+    return {getOrigin(), getCaller(), getBalance(getContractAddress())};
+  }
+
+  std::tuple<Address, Address, uint256_t> peerContext() const {
+    return this->callContractViewFunction(peer_, &FrameContextProbe::viewContext);
+  }
+
   // Throws while the dispatch frame is active, so the parent frame must be
   // restored on an exceptional exit as well.
   uint256_t boom() {
@@ -82,6 +90,8 @@ class FrameContextProbe final : public DynamicContract {
       std::make_tuple("ping", &FrameContextProbe::ping, FunctionTypes::View, this),
       std::make_tuple("outer", &FrameContextProbe::outer, FunctionTypes::NonPayable, this),
       std::make_tuple("peerTwice", &FrameContextProbe::peerTwice, FunctionTypes::View, this),
+      std::make_tuple("viewContext", &FrameContextProbe::viewContext, FunctionTypes::View, this),
+      std::make_tuple("peerContext", &FrameContextProbe::peerContext, FunctionTypes::View, this),
       std::make_tuple("boom", &FrameContextProbe::boom, FunctionTypes::NonPayable, this));
   }
 
@@ -270,7 +280,7 @@ TEST_CASE(
   accounts.emplace(owner, NonNullUniquePtr<Account>(uint256_t(1'000'000), uint64_t(0)));
   accounts.emplace(sender, NonNullUniquePtr<Account>(uint256_t(1'000'000), uint64_t(0)));
   for (const Address& addr : {inactiveAddr, peerAddr}) {
-    auto account = NonNullUniquePtr<Account>(uint256_t(0), uint64_t(1));
+    auto account = NonNullUniquePtr<Account>(uint256_t(addr == peerAddr ? 37 : 0), uint64_t(1));
     account->contractType = ContractType::CPP;
     accounts.emplace(addr, std::move(account));
   }
@@ -307,6 +317,15 @@ TEST_CASE(
     PackedStaticCallMessage<decltype(&FrameContextProbe::peerTwice)> msg(
       sender, inactiveAddr, gas, *inactive, &FrameContextProbe::peerTwice);
     CHECK(host.execute(msg) == uint256_t(707));
+  }
+  {
+    Gas gas(3'000'000);
+    PackedStaticCallMessage<decltype(&FrameContextProbe::peerContext)> msg(
+      sender, inactiveAddr, gas, *inactive, &FrameContextProbe::peerContext);
+    const auto [origin, caller, balance] = host.execute(msg);
+    CHECK(origin == sender);
+    CHECK(caller == inactiveAddr);
+    CHECK(balance == uint256_t(37));
   }
 
   // The inactive frame is restored exactly, and the live peer frame survives.

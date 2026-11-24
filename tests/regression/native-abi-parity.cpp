@@ -242,6 +242,42 @@ auto create(std::index_sequence<Index...>) {
   return std::make_unique<Contract>(argument<std::remove_cvref_t<std::tuple_element_t<Index, Args>>, Index>()...,
                                     address(0xa4), address(0xa1), uint64_t(8080));
 }
+
+template<class Contract>
+void qualifyInheritedPointers(const Contract& contract, const Surface& surface) {
+  const auto check = [&](auto method, const char* name, const char* signature, bool view) {
+    CAPTURE(name);
+    CHECK(ContractReflectionInterface::getFunctionName(method) == name);
+    REQUIRE(surface.at(Utils::makeFunctor(signature).value) == (view ? "view" : "nonpayable"));
+    REQUIRE_NOTHROW(contract.requirePackedCallAdmission(method, uint256_t(0), view));
+    CHECK_THROWS_AS(contract.requirePackedCallAdmission(method, uint256_t(1), false),
+                    DynamicException);
+    if (!view) {
+      CHECK_THROWS_AS(contract.requirePackedCallAdmission(method, uint256_t(0), true),
+                      DynamicException);
+    }
+  };
+  check(&ERC20::name, "name", "name()", true);
+  check(&ERC20::symbol, "symbol", "symbol()", true);
+  check(&ERC20::decimals, "decimals", "decimals()", true);
+  check(&ERC20::totalSupply, "totalSupply", "totalSupply()", true);
+  check(&ERC20::balanceOf, "balanceOf", "balanceOf(address)", true);
+  check(&ERC20::allowance, "allowance", "allowance(address,address)", true);
+  check(&ERC20::approve, "approve", "approve(address,uint256)", false);
+  check(&ERC20::transfer, "transfer", "transfer(address,uint256)", false);
+  check(&ERC20::transferFrom, "transferFrom", "transferFrom(address,address,uint256)", false);
+#ifndef BUILD_TESTNET
+  check(&ERC20::generate, "generate", "generate(address[])", false);
+  check(&ERC20::addall, "addall", "addall()", false);
+#endif
+  if constexpr (std::is_same_v<Contract, ERC20Mintable>) {
+    check(&Ownable::owner, "owner", "owner()", true);
+    check(&Ownable::onlyOwner, "onlyOwner", "onlyOwner()", false);
+    check(&Ownable::renounceOwnership, "renounceOwnership", "renounceOwnership()", false);
+    check(&Ownable::transferOwnership, "transferOwnership", "transferOwnership(address)", false);
+  }
+}
+
 template<class Contract> void qualify() {
   const auto name = Utils::getRealTypeName<Contract>();
   CAPTURE(name);
@@ -254,6 +290,9 @@ template<class Contract> void qualify() {
   CHECK(schemas(entries) == expectedSchema<Contract>());
   REQUIRE_FALSE(surface.empty());
   CHECK(surface == runtime(*fresh));
+  if constexpr (std::is_same_v<Contract, NativeWrapper> || std::is_same_v<Contract, ERC20Mintable>) {
+    qualifyInheritedPointers(*fresh, surface);
+  }
   CHECK(surface.at(0x01ffc9a7) == "view"); // supportsInterface(bytes4)
   const auto path = Utils::getTestDumpPath() + "/ABIParity/" + name;
   std::filesystem::remove_all(path);
@@ -261,6 +300,9 @@ template<class Contract> void qualify() {
     DB db(path); REQUIRE(db.putBatch(static_cast<const BaseContract&>(*fresh).dump())); fresh.reset();
     Contract loaded(address(0xa4), db);
     CHECK(surface == runtime(loaded));
+    if constexpr (std::is_same_v<Contract, NativeWrapper> || std::is_same_v<Contract, ERC20Mintable>) {
+      qualifyInheritedPointers(loaded, surface);
+    }
     json reloaded = json::array(); JsonAbi::registerContractAndGetData<Contract>(reloaded);
     CHECK(reloaded == entries);
   }

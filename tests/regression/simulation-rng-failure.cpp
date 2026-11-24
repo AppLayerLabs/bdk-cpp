@@ -28,6 +28,7 @@ See the LICENSE.txt file in the project root for more information.
 #include "core/blockchain.h"
 #include "core/state.h"
 #include "net/http/jsonrpc/error.h"
+#include "utils/db.h"
 #include "utils/ecdsa.h"
 #include "utils/utils.h"
 #include "../sdktestsuite.hpp"
@@ -38,6 +39,7 @@ See the LICENSE.txt file in the project root for more information.
 #include <cstdint>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -219,4 +221,50 @@ TEST_CASE("Simulation RNG: fresh seed keeps simulation discard semantics",
   CHECK_NOTHROW(bytes::random(sized.size()).to(sized.data()));
   std::array<std::uint8_t, 32> spanned{};
   CHECK_NOTHROW(bytes::random().to(bytes::Span(spanned.data(), spanned.size())));
+}
+
+TEST_CASE("Fresh and failed simulation seeds leave durable indexes unchanged",
+          "[regression-simulation-rng-failure][rng-fresh-seed]") {
+  const auto path = SDKTestSuite::createTestDumpPath("rngSeedIndexes");
+  const auto options = SDKTestSuite::getOptionsForTest(path);
+  Blockchain blockchain(options, path);
+  auto& state = blockchain.state();
+  initializeSimulationContext(state);
+  REQUIRE(blockchain.storage().getIndexingMode() == IndexingMode::RPC_TRACE);
+
+  const Address sender = bytes::hex("0x4200000000000000000000000000000000000041");
+  const Address recipient = bytes::hex("0x4200000000000000000000000000000000000042");
+  state.setBalance(sender, uint256_t(1'000));
+  const auto indexRows = [&] {
+    const DB store(path + "/blocksDb/", DB::OpenMode::ReadOnly);
+    std::vector<std::pair<Bytes, Bytes>> rows;
+    for (const auto& row : store.getBatch(Bytes{})) rows.emplace_back(row.key, row.value);
+    return rows;
+  };
+  const auto before = indexRows();
+  for (bool estimate : {false, true}) {
+    CAPTURE(estimate);
+    const auto simulate = [&] {
+      Gas gas(1'000'000);
+      const Bytes input;
+      EncodedCallMessage message(sender, recipient, gas, uint256_t(5), input);
+      if (estimate) return state.estimateGas(EncodedMessageVariant{message}) > 0;
+      return state.ethCall(EncodedMessageVariant{message}, std::nullopt).empty();
+    };
+    auto requests = g_randRequests;
+    REQUIRE(simulate());
+    CHECK(g_randRequests == requests + 1);
+    CHECK(indexRows() == before);
+
+    {
+      BoundedRandFailure failure;
+      requests = g_randRequests;
+      REQUIRE_THROWS_AS(simulate(), VMExecutionError);
+      CHECK(g_randRequests == requests + 1);
+    }
+    CHECK(indexRows() == before);
+    CHECK(state.getNativeBalance(sender) == uint256_t(1'000));
+    CHECK(state.getNativeBalance(recipient) == 0);
+    CHECK(state.getNativeNonce(sender) == 0);
+  }
 }

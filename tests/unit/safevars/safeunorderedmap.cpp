@@ -32,6 +32,31 @@ namespace TSafeUnorderedMap {
     CHECK_FALSE(std::signbit(std::as_const(map).at(1)));
   }
 
+  TEST_CASE("SafeUnorderedMap range erase restores exact keys and values",
+            "[unit][safevars][safeunorderedmap]") {
+    SafeUnorderedMap<std::string, uint64_t> map({{"red", 14}, {"green", 29}, {"blue", 37}});
+    map.commit();
+
+    const auto first = map.cbegin();
+    auto last = first;
+    std::advance(last, 2);
+    map.erase(first, last);
+    REQUIRE(map.size() == 1);
+    map.revert();
+
+    const auto& restored = map;
+    REQUIRE(restored.size() == 3);
+    CHECK(restored.at("red") == 14);
+    CHECK(restored.at("green") == 29);
+    CHECK(restored.at("blue") == 37);
+
+    map["green"] = 50;
+    map.commit();
+    map["green"] = 63;
+    map.revert();
+    CHECK(restored.at("green") == 50);
+  }
+
   TEST_CASE("SafeUnorderedMap Class", "[unit][safevars][safeunorderedmap]") {
     SECTION("Constructor") {
       Address add1(Utils::randBytes(20));

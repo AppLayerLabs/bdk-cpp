@@ -260,6 +260,7 @@ TEST_CASE("Literal native event layouts survive indexed capture, rollback, simul
     const auto root = SDKTestSuite::createTestDumpPath("nativeEventLayout" + std::string(mode.toString()));
     const auto options = indexedOptions(root, mode);
     const auto committed = root + "/committed";
+    const auto before = root + "/before";
     std::shared_ptr<const FinalizedBlock> block;
     {
       LayoutChain chain(options, root);
@@ -271,7 +272,6 @@ TEST_CASE("Literal native event layouts survive indexed capture, rollback, simul
       REQUIRE_FALSE(chain.state().getContractCode(probe).empty());
       REQUIRE_FALSE(chain.state().getContractCode(relay).empty());
 
-      const auto before = root + "/before";
       const auto after = root + "/after";
       chain.state().saveSnapshot(before);
       const auto indexes = rows(root + "/blocksDb/");
@@ -307,6 +307,21 @@ TEST_CASE("Literal native event layouts survive indexed capture, rollback, simul
       compareIndexed(chain, *block);
       chain.state().saveSnapshot(committed);
     }
+
+    const auto replayRoot = root + "/replay";
+    LayoutChain replay(indexedOptions(replayRoot, mode), replayRoot);
+    replay.state().loadSnapshot(before, false);
+    REQUIRE(replay.storage().events().getEvents({}, 100).empty());
+    std::vector<bool> succeeded;
+    std::vector<uint64_t> gas;
+    std::vector<CometValidatorUpdate> updates;
+    replay.state().processBlock(*block, succeeded, gas, updates);
+    std::vector<bool> expected(12, true);
+    expected.insert(expected.end(), {false, false});
+    REQUIRE(succeeded == expected);
+    REQUIRE(gas.size() == expected.size());
+    replay.cache(block);
+    compareIndexed(replay, *block);
 
     LayoutChain reopened(options, root);
     reopened.cache(block);
