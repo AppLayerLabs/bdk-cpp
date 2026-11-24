@@ -55,6 +55,21 @@ namespace TThrowTest {
       REQUIRE(sdk.callViewFunction(throwA, &ThrowTestA::getNumA) == 0);
       REQUIRE(sdk.callViewFunction(throwB, &ThrowTestB::getNumB) == 0);
       REQUIRE(sdk.callViewFunction(throwC, &ThrowTestC::getNumC) == 6);
+
+      REQUIRE_THROWS(sdk.callFunction(throwA, &ThrowTestA::setNumA,
+                                      uint8_t(7), throwB, uint8_t(8), throwC, uint8_t(9)));
+      CHECK(sdk.callViewFunction(throwA, &ThrowTestA::getNumA) == 0);
+      CHECK(sdk.callViewFunction(throwB, &ThrowTestB::getNumB) == 0);
+      CHECK(sdk.callViewFunction(throwC, &ThrowTestC::getNumC) == 6);
+
+      REQUIRE_THROWS(sdk.callFunction(throwB, &ThrowTestB::setNumB, uint8_t(10), throwC, uint8_t(11)));
+      CHECK(sdk.callViewFunction(throwB, &ThrowTestB::getNumB) == 0);
+      CHECK(sdk.callViewFunction(throwC, &ThrowTestC::getNumC) == 6);
+
+      sdk.callFunction(throwC, &ThrowTestC::setNumC, uint8_t(12));
+      CHECK(sdk.callViewFunction(throwA, &ThrowTestA::getNumA) == 0);
+      CHECK(sdk.callViewFunction(throwB, &ThrowTestB::getNumB) == 0);
+      CHECK(sdk.callViewFunction(throwC, &ThrowTestC::getNumC) == 12);
     }
   }
 }

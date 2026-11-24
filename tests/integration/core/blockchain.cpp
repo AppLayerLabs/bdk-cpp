@@ -4264,6 +4264,51 @@ namespace {
   }
 }
 
+TEST_CASE("Zero, partial and exact undelegation keep signed claims and votes consistent",
+          "[integration][core][system-cumulative-claim-bounds]") {
+  const Address system = ProtocolContractAddresses.at("SystemContract");
+  const uint256_t unit(sccbScale);
+  const uint256_t startBalance = uint256_t(1'000) * unit + 10 * sccbMaxFee;
+  const auto validator = sccbPubKeyString(sccbValidatorA);
+  SccbEnv env("sccbUndelegateOrdinaryAmounts", sccbCallerKey);
+  sccbInitChain(env.state);
+  env.state.setBalance(env.caller.address, startBalance);
+  sccbRegisterSelfDelegation(env, sccbValidatorAKey, validator, 2);
+
+  REQUIRE(env.run(sccbStakeData(), 100 * unit, 4));
+  REQUIRE(env.run(sccbDelegateData(validator, 100 * unit), 0, 5));
+  REQUIRE(sccbValidatorVotes(env.state, sccbValidatorA) == 101);
+  REQUIRE(env.state.getNativeBalance(system) == 101 * unit);
+
+  REQUIRE_FALSE(env.run(sccbUndelegateData(validator, 0), 0, 6));
+  CHECK(sccbValidatorVotes(env.state, sccbValidatorA) == 101);
+  CHECK(env.state.getNativeBalance(system) == 101 * unit);
+  CHECK(env.state.getNativeBalance(env.caller.address)
+        == startBalance - 100 * unit - env.callerBurnedFees);
+
+  const auto partial = sccbUndelegateData(validator, 35 * unit);
+  Gas gas(sccbGasLimit);
+  EncodedCallMessage message(env.caller.address, system, gas, uint256_t(0), partial);
+  REQUIRE_NOTHROW(env.state.ethCall(EncodedMessageVariant{message}, std::nullopt));
+  CHECK(sccbValidatorVotes(env.state, sccbValidatorA) == 101);
+  CHECK(env.state.getNativeBalance(system) == 101 * unit);
+
+  REQUIRE(env.run(partial, 0, 7));
+  CHECK(sccbValidatorVotes(env.state, sccbValidatorA) == 66);
+  REQUIRE_FALSE(env.run(sccbUnstakeData(36 * unit), 0, 8));
+  REQUIRE(env.run(sccbUnstakeData(35 * unit), 0, 9));
+  CHECK(env.state.getNativeBalance(system) == 66 * unit);
+  CHECK(env.state.getNativeBalance(env.caller.address)
+        == startBalance - 65 * unit - env.callerBurnedFees);
+
+  REQUIRE(env.run(sccbUndelegateData(validator, 65 * unit), 0, 10));
+  CHECK(sccbValidatorVotes(env.state, sccbValidatorA) == 1);
+  REQUIRE_FALSE(env.run(sccbUndelegateData(validator, unit), 0, 11));
+  REQUIRE(env.run(sccbUnstakeData(65 * unit), 0, 12));
+  CHECK(env.state.getNativeBalance(system) == unit);
+  CHECK(env.state.getNativeBalance(env.caller.address) == startBalance - env.callerBurnedFees);
+}
+
 TEST_CASE("Cumulative SystemContract claims stay within uint64 bounds [system-cumulative-claim-bounds]",
           "[integration][core][system-cumulative-claim-bounds]") {
   const Address systemContract = ProtocolContractAddresses.at("SystemContract");

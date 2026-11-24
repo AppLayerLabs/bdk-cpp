@@ -1149,6 +1149,34 @@ TEST_CASE("Debug trace transaction batch envelope routes each member independent
   REQUIRE(spy.traceBlockRequest == blockRequest);
 }
 
+TEST_CASE("Trace transaction validates tracer type and parameter count",
+          "[integration][net][debug-trace-route]") {
+  const auto path = SDKTestSuite::createTestDumpPath("testTraceTransactionParams");
+  const auto options = withIndexingMode(SDKTestSuite::getOptionsForTest(path), IndexingMode::RPC_TRACE);
+  TxRlpAdmissionBlockchain chain(options, path);
+  const auto hash = Hash(uint256_t(1)).hex(true).get();
+  const auto tracer = json::object({{"tracer", "callTracer"}});
+  const auto request = [&](const json& params) {
+    return json::parse(parseJsonRpcRequest(
+      makeRpcRequest(7, "debug_traceTransaction", params).dump(), chain));
+  };
+
+  const auto valid = request(json::array({hash, tracer}));
+  REQUIRE(valid.contains("result"));
+  REQUIRE(valid["result"].is_null());
+  REQUIRE_FALSE(valid.contains("error"));
+
+  const auto wrongType = request(json::array({hash, json::object({{"tracer", 123}})}));
+  CHECK_FALSE(wrongType.contains("result"));
+  REQUIRE(wrongType.contains("error"));
+  CHECK(wrongType["error"]["code"] == -32602);
+
+  const auto tooMany = request(json::array({hash, tracer, nullptr}));
+  CHECK_FALSE(tooMany.contains("result"));
+  CHECK(tooMany.contains("error"));
+  if (tooMany.contains("error")) CHECK(tooMany["error"]["code"] == -32602);
+}
+
 TEST_CASE("Debug trace transaction HTTP route checks trace storage and exact errors",
           "[integration][net][debug-trace-route]") {
   const auto dumpPath = SDKTestSuite::createTestDumpPath("testDebugTraceRoute");
