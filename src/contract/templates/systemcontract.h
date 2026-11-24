@@ -80,12 +80,12 @@ class SystemContract : public DynamicContract {
     SafeBool targetSlotsModified_;
 
     /// Liquid deposits by users.
-    SafeUnorderedMap<Address, uint64_t> stakes_{this};
+    SafeUnorderedMap<Address, uint64_t> stakes_;
 
     /// Validator delegations (votes) by users.
     /// Maps voter address to delegations, where each delegation is a validator key
     /// and a 64-bit encoded delegation (vote) amount.
-    SafeUnorderedMap<Address, boost::unordered_flat_map<PubKey, uint64_t, SafeHash>> delegations_{this};
+    SafeUnorderedMap<Address, boost::unordered_flat_map<PubKey, uint64_t, SafeHash>> delegations_;
 
     /// Sorted list of all validator candidates; the first numSlots_ elements are the elected validators.
     SafeVector<PubKey> validators_;
@@ -104,7 +104,7 @@ class SystemContract : public DynamicContract {
     /// This is int256_t because we need the delta to be an uint64_t in magnitude in either
     /// direction (positive or negative). Could be int128_t as well, but int256_t matches
     /// the intermediary type used for calculating and validating the delta.
-    SafeUnorderedMap<PubKey, int256_t> delegationDeltas_{this};
+    SafeUnorderedMap<PubKey, int256_t> delegationDeltas_;
 
     /// Validators whose zero-valued genesis self-delegation marker was removed
     /// during the current block. A zero marker carries no votes, so removing it
@@ -116,7 +116,7 @@ class SystemContract : public DynamicContract {
     /// previously elected zero-power validator. It is block-scoped like
     /// delegationDeltas_: cleared by finishBlock() and required to be empty when
     /// a snapshot is taken.
-    SafeUnorderedMap<PubKey, uint64_t> zeroMarkerRetirements_{this};
+    SafeUnorderedMap<PubKey, uint64_t> zeroMarkerRetirements_;
 
   public:
     using ConstructorArguments = std::tuple<

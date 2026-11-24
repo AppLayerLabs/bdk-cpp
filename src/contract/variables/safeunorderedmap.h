@@ -9,7 +9,6 @@ See the LICENSE.txt file in the project root for more information.
 #define SAFEUNORDEREDMAP_H
 
 #include <memory>
-#include <stdexcept>
 #include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
@@ -37,7 +36,6 @@ template <typename T> inline constexpr bool hasExactComparison =
  */
 template <typename Key, typename T> class SafeUnorderedMap : public SafeBase {
   private:
-    friend class SystemContract;
     using Map = boost::unordered_flat_map<Key, T, SafeHash>;
     using Journal = boost::unordered_flat_map<Key, std::optional<T>, SafeHash>;
     Map value_; ///< Current value.
@@ -105,17 +103,6 @@ template <typename Key, typename T> class SafeUnorderedMap : public SafeBase {
 
     bool hasStandaloneBaseline() const {
       return getOwner() == nullptr && SafeAliasRegistry::contains(*this);
-    }
-
-    // SystemContract applies validator updates after transaction hosts have
-    // finalized. Its block-scoped accumulators are then consumed, not mutated
-    // by another transaction, so this clear must not enroll a departed host.
-    void clearForBlockFinalizer() {
-      if (getActiveHost() != nullptr || registered_)
-        throw std::logic_error("Block finalizer requires a completed native frame");
-      value_.clear();
-      copy_.clear();
-      SafeAliasRegistry::forget(*this);
     }
 
     /**
