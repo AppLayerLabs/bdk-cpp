@@ -99,10 +99,6 @@ public:
     : DynamicContract("LifecycleUriFixture", address, owner, chainId),
       ERC721("LifecycleUriFixture", "Test", "TST", address, owner, chainId),
       ERC721URIStorage("LifecycleUriFixture", "Test", "TST", address, owner, chainId) {
-    owners_.emplace(uint64_t(7), owner);
-    owners_.commit();
-    balances_.emplace(owner, uint64_t(1));
-    balances_.commit();
     registerSetter();
   }
 
@@ -111,12 +107,18 @@ public:
     registerSetter();
   }
 
+  void createFixtureToken() {
+    // The fixture owns its own token. Only the URI mutations are under test.
+    (void)ERC721::update_(getCaller(), uint256_t(7), Address{});
+  }
+
   void setFixtureURI(const std::string& uri) { setTokenURI_(uint256_t(7), uri); }
 
 private:
   void registerSetter() {
-    registerMemberFunctions(std::make_tuple("setFixtureURI", &LifecycleUriFixture::setFixtureURI,
-                                            FunctionTypes::NonPayable, this));
+    registerMemberFunctions(
+      std::make_tuple("setFixtureURI", &LifecycleUriFixture::setFixtureURI, FunctionTypes::NonPayable, this),
+      std::make_tuple("createFixtureToken", &LifecycleUriFixture::createFixtureToken, FunctionTypes::NonPayable, this));
   }
 };
 
@@ -178,6 +180,14 @@ TEST_CASE("Inherited token URI commits and rolls back before and after reload",
                                                 fixture.options.getChainID());
   fixture.contracts.emplace(fixture.target, std::move(created));
   DB db(fixture.path + "/uris");
+  {
+    auto ctx = fixture.context();
+    ContractHost host(nullptr, fixture.chain.storage(), Hash{}, ctx);
+    Gas gas(1'000'000);
+    const auto input = lifecycleInput("createFixtureToken()");
+    host.stage(EncodedCallMessage(fixture.sender, fixture.target, gas, uint256_t(0), input));
+    host.finalize(ContractHost::Outcome::Success);
+  }
 
   auto update = [&](LifecycleUriFixture& object, const std::string& uri, ContractHost::Outcome outcome) {
     const auto before = object.tokenURI(id);
