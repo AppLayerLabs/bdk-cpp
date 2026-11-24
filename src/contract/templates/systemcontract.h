@@ -68,34 +68,34 @@ class SystemContract : public DynamicContract {
 
     void recordDelegationDelta(const PubKey& validator, const uint64_t& delta, const bool& positive);
 
-    SafeUint64_t numSlots_; /// The active number of validator slots.
-    SafeUint64_t maxSlots_; /// The maximum value for numSlots_.
+    SafeUint64_t numSlots_{this}; /// The active number of validator slots.
+    SafeUint64_t maxSlots_{this}; /// The maximum value for numSlots_.
 
     /// Elected validators' votes on the future number of validator slots.
     /// If a number different to numSlots_ is agreed by >2/3 of votes in
     /// targetSlots_, then that number will be the new numSlots_.
-    SafeUnorderedMap<PubKey, uint64_t> targetSlots_;
+    SafeUnorderedMap<PubKey, uint64_t> targetSlots_{this};
 
     /// Optimization: avoid recomputing targetSlots_ if no voteSlots() called.
-    SafeBool targetSlotsModified_;
+    SafeBool targetSlotsModified_{this};
 
     /// Liquid deposits by users.
-    SafeUnorderedMap<Address, uint64_t> stakes_;
+    SafeUnorderedMap<Address, uint64_t> stakes_{this};
 
     /// Validator delegations (votes) by users.
     /// Maps voter address to delegations, where each delegation is a validator key
     /// and a 64-bit encoded delegation (vote) amount.
-    SafeUnorderedMap<Address, boost::unordered_flat_map<PubKey, uint64_t, SafeHash>> delegations_;
+    SafeUnorderedMap<Address, boost::unordered_flat_map<PubKey, uint64_t, SafeHash>> delegations_{this};
 
     /// Sorted list of all validator candidates; the first numSlots_ elements are the elected validators.
-    SafeVector<PubKey> validators_;
+    SafeVector<PubKey> validators_{this};
 
     /// Sorted list of all validator candidate vote totals.
     /// Indices in validatorVotes_ match indices in validators_.
     /// For simplicity, it is just not allowed for two validators to have the exact same amount of votes,
     /// so any inbound vote that will cause a value collision will loop decreasing the delegated amount by
     /// 1 unit until the collision is resolved (or the delegation fails with an amount of 0).
-    SafeVector<uint64_t> validatorVotes_;
+    SafeVector<uint64_t> validatorVotes_{this};
 
     /// List of queued validator delegation changes (increases/decreases in votes).
     /// Delegation (vote) deltas are accumulated during block (tx) processing and applied
@@ -104,7 +104,7 @@ class SystemContract : public DynamicContract {
     /// This is int256_t because we need the delta to be an uint64_t in magnitude in either
     /// direction (positive or negative). Could be int128_t as well, but int256_t matches
     /// the intermediary type used for calculating and validating the delta.
-    SafeUnorderedMap<PubKey, int256_t> delegationDeltas_;
+    SafeUnorderedMap<PubKey, int256_t> delegationDeltas_{this};
 
     /// Validators whose zero-valued genesis self-delegation marker was removed
     /// during the current block. A zero marker carries no votes, so removing it
@@ -116,7 +116,7 @@ class SystemContract : public DynamicContract {
     /// previously elected zero-power validator. It is block-scoped like
     /// delegationDeltas_: cleared by finishBlock() and required to be empty when
     /// a snapshot is taken.
-    SafeUnorderedMap<PubKey, uint64_t> zeroMarkerRetirements_;
+    SafeUnorderedMap<PubKey, uint64_t> zeroMarkerRetirements_{this};
 
   public:
     using ConstructorArguments = std::tuple<
