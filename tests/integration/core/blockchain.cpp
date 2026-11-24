@@ -4324,6 +4324,11 @@ TEST_CASE("Discarded SystemContract delegation cannot poison later signed blocks
   REQUIRE(sccbValidatorVotes(env.state, sccbValidatorA) == 101);
   REQUIRE(env.state.getNativeBalance(system) == 151 * unit);
 
+  // The signed, rejected zero claim establishes the same post-failure
+  // simulation route as the discarded-delta oracle. It must not alter votes.
+  REQUIRE_FALSE(env.run(sccbUndelegateData(validator, 0), 0, 6));
+  CHECK(sccbValidatorVotes(env.state, sccbValidatorA) == 101);
+
   // A simulation would credit 20 liquid units, reduce the claim, and queue a
   // validator vote delta if it were committed. None may survive ethCall.
   Gas gas(sccbGasLimit);
@@ -4336,17 +4341,17 @@ TEST_CASE("Discarded SystemContract delegation cannot poison later signed blocks
   // The next included block applies pending deltas. A 52-unit withdrawal must
   // fail; a 51-unit withdrawal must succeed after the one-unit real deposit.
   // Together they prove that the simulated liquid credit was discarded.
-  REQUIRE(env.run(sccbStakeData(), unit, 6));
+  REQUIRE(env.run(sccbStakeData(), unit, 7));
   CHECK(sccbValidatorVotes(env.state, sccbValidatorA) == 101);
-  REQUIRE_FALSE(env.run(sccbUnstakeData(52 * unit), 0, 7));
-  REQUIRE(env.run(sccbUnstakeData(51 * unit), 0, 8));
+  REQUIRE_FALSE(env.run(sccbUnstakeData(52 * unit), 0, 8));
+  REQUIRE(env.run(sccbUnstakeData(51 * unit), 0, 9));
   CHECK(env.state.getNativeBalance(system) == 101 * unit);
-  REQUIRE_FALSE(env.run(sccbUndelegateData(validator, 0), 0, 9));
+  REQUIRE_FALSE(env.run(sccbUndelegateData(validator, 0), 0, 10));
   CHECK(sccbValidatorVotes(env.state, sccbValidatorA) == 101);
-  REQUIRE(env.run(sccbUndelegateData(validator, 10 * unit), 0, 10));
+  REQUIRE(env.run(sccbUndelegateData(validator, 10 * unit), 0, 11));
   CHECK(sccbValidatorVotes(env.state, sccbValidatorA) == 91);
   CHECK(env.state.getNativeBalance(system) == 101 * unit);
-  REQUIRE(env.run(sccbUnstakeData(10 * unit), 0, 11));
+  REQUIRE(env.run(sccbUnstakeData(10 * unit), 0, 12));
   CHECK(env.state.getNativeBalance(system) == 91 * unit);
 }
 
