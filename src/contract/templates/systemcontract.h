@@ -68,16 +68,16 @@ class SystemContract : public DynamicContract {
 
     void recordDelegationDelta(const PubKey& validator, const uint64_t& delta, const bool& positive);
 
-    SafeUint64_t numSlots_{this}; /// The active number of validator slots.
-    SafeUint64_t maxSlots_{this}; /// The maximum value for numSlots_.
+    SafeUint64_t numSlots_; /// The active number of validator slots.
+    SafeUint64_t maxSlots_; /// The maximum value for numSlots_.
 
     /// Elected validators' votes on the future number of validator slots.
     /// If a number different to numSlots_ is agreed by >2/3 of votes in
     /// targetSlots_, then that number will be the new numSlots_.
-    SafeUnorderedMap<PubKey, uint64_t> targetSlots_{this};
+    SafeUnorderedMap<PubKey, uint64_t> targetSlots_;
 
     /// Optimization: avoid recomputing targetSlots_ if no voteSlots() called.
-    SafeBool targetSlotsModified_{this};
+    SafeBool targetSlotsModified_;
 
     /// Liquid deposits by users.
     SafeUnorderedMap<Address, uint64_t> stakes_{this};
@@ -88,14 +88,14 @@ class SystemContract : public DynamicContract {
     SafeUnorderedMap<Address, boost::unordered_flat_map<PubKey, uint64_t, SafeHash>> delegations_{this};
 
     /// Sorted list of all validator candidates; the first numSlots_ elements are the elected validators.
-    SafeVector<PubKey> validators_{this};
+    SafeVector<PubKey> validators_;
 
     /// Sorted list of all validator candidate vote totals.
     /// Indices in validatorVotes_ match indices in validators_.
     /// For simplicity, it is just not allowed for two validators to have the exact same amount of votes,
     /// so any inbound vote that will cause a value collision will loop decreasing the delegated amount by
     /// 1 unit until the collision is resolved (or the delegation fails with an amount of 0).
-    SafeVector<uint64_t> validatorVotes_{this};
+    SafeVector<uint64_t> validatorVotes_;
 
     /// List of queued validator delegation changes (increases/decreases in votes).
     /// Delegation (vote) deltas are accumulated during block (tx) processing and applied

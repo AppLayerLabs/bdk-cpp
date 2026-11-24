@@ -520,7 +520,7 @@ void SystemContract::finishBlock(std::vector<std::pair<PubKey, uint64_t>>& valid
   if (changedDelegations) {
 
     // done using delegation deltas, so clear them for the next block
-    delegationDeltas_.clear();
+    delegationDeltas_.clearForBlockFinalizer();
 
     const auto& pendingZeroMarkerRetirements = std::as_const(zeroMarkerRetirements_);
     auto zit = pendingZeroMarkerRetirements.cbegin();
@@ -528,7 +528,7 @@ void SystemContract::finishBlock(std::vector<std::pair<PubKey, uint64_t>>& valid
       retiredZeroMarkers.insert(zit->first);
       ++zit;
     }
-    zeroMarkerRetirements_.clear();
+    zeroMarkerRetirements_.clearForBlockFinalizer();
 
     // rebuild validators_ & validatorVotes_
     // computes an ancillary `elected` set for targetSlots_ recalculation
