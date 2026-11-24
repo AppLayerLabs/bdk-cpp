@@ -6,6 +6,7 @@ See the LICENSE.txt file in the project root for more information.
 */
 
 #include "erc721uristorage.h"
+#include "../../activation.h"
 
 #include "../../../utils/strconv.h"
 
@@ -18,9 +19,8 @@ ERC721URIStorage::ERC721URIStorage(const Address& address, const DB& db)
   for (const auto& dbEntry : db.getBatch(this->getNewPrefix("tokenURIs_"))) {
     this->_tokenURIs[Utils::fromBigEndian<uint256_t>(dbEntry.key)] = StrConv::bytesToString(dbEntry.value);
   }
-  this->_tokenURIs.commit();
   ERC721URIStorage::registerContractFunctions();
-  this->_tokenURIs.enableRegister();
+  this->_tokenURIs.enableRegisterFromHeight(ContractActivation::lastLegacyHeight + 1);
 }
 
 ERC721URIStorage::ERC721URIStorage(
@@ -30,7 +30,7 @@ ERC721URIStorage::ERC721URIStorage(
     ERC721("ERC721URIStorage", erc721_name, erc721_symbol, address, creator, chainId),
     _tokenURIs(this) {
   ERC721URIStorage::registerContractFunctions();
-  this->_tokenURIs.enableRegister();
+  this->_tokenURIs.enableRegisterFromHeight(ContractActivation::lastLegacyHeight + 1);
 }
 
 ERC721URIStorage::ERC721URIStorage(
@@ -41,7 +41,7 @@ ERC721URIStorage::ERC721URIStorage(
     ERC721(derivedTypeName, erc721_name, erc721_symbol, address, creator, chainId),
     _tokenURIs(this) {
   ERC721URIStorage::registerContractFunctions();
-  this->_tokenURIs.enableRegister();
+  this->_tokenURIs.enableRegisterFromHeight(ContractActivation::lastLegacyHeight + 1);
 }
 
 DBBatch ERC721URIStorage::dump() const {

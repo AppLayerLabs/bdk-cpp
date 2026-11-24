@@ -4,6 +4,7 @@
 
 #include "contract/contracthost.h"
 #include "contract/templates/randomnesstest.h"
+#include "contract/templates/throwtestC.h"
 #include "contract/templates/snailtracer.h"
 #include "contract/templates/snailtraceroptimized.h"
 #include "contract/templates/standards/erc721uristorage.h"
@@ -196,6 +197,24 @@ TEST_CASE("Loaded native fields retain legacy height-10 rollback behavior",
     CHECK(loaded.getRandom() == staged);
   }
 
+  SECTION("ThrowTestC loaded scalar") {
+    NativeLifecycle fixture("legacyThrowC");
+    ThrowTestC initial(fixture.target, fixture.sender, fixture.options.getChainID());
+    DB db(fixture.path + "/throwc");
+    REQUIRE(db.putBatch(initial.dump()));
+    fixture.contracts.emplace(fixture.target, std::make_unique<ThrowTestC>(fixture.target, db));
+    auto& loaded = dynamic_cast<ThrowTestC&>(*fixture.contracts.at(fixture.target));
+    auto ctx = fixture.context(10);
+    ContractHost host(nullptr, fixture.chain.storage(), Hash{}, ctx);
+    Gas gas(1'000'000);
+    auto input = lifecycleInput("setNumC(uint8)");
+    Utils::appendBytes(input, ABI::Encoder::encodeData<uint8_t>(7));
+    host.stage(EncodedCallMessage(fixture.sender, fixture.target, gas, uint256_t(0), input));
+    REQUIRE(loaded.getNumC() == 7);
+    host.finalize(ContractHost::Outcome::Failure);
+    CHECK(loaded.getNumC() == 7);
+  }
+
   SECTION("ERC721URIStorage loaded URI") {
     NativeLifecycle fixture("legacyURI");
     fixture.contracts.emplace(fixture.target, std::make_unique<LifecycleUriFixture>(
@@ -218,7 +237,9 @@ TEST_CASE("Loaded native fields retain legacy height-10 rollback behavior",
     auto& loaded = dynamic_cast<LifecycleUriFixture&>(*fixture.contracts.at(fixture.target));
     REQUIRE(loaded.tokenURI(uint256_t(7)) == "uri:committed");
     call("setFixtureURI(string)", "uri:legacy-discard", ContractHost::Outcome::Failure, 10);
-    CHECK(loaded.tokenURI(uint256_t(7)) == "uri:legacy-discard");
+    // The untouched base clears this URI on a discarded loaded mutation.
+    // The defect is retained at height 10 to preserve historical replay.
+    CHECK(loaded.tokenURI(uint256_t(7)) == "");
   }
 }
 

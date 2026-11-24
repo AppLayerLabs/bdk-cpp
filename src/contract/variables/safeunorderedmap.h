@@ -40,6 +40,7 @@ template <typename Key, typename T> class SafeUnorderedMap : public SafeBase {
     using Journal = boost::unordered_flat_map<Key, std::optional<T>, SafeHash>;
     Map value_; ///< Current value.
     Journal copy_; ///< First values for changed or exposed entries.
+    bool resetJournalAtActivation_ = false;
 
     void retainValues(Journal& journal) const {
       for (const auto& [key, value] : value_) {
@@ -85,7 +86,23 @@ template <typename Key, typename T> class SafeUnorderedMap : public SafeBase {
       return [&map, saved = map.value_] { map.restoreFrame(saved); };
     }
 
+    void resetLegacyJournalAtActivation() {
+      if (resetJournalAtActivation_ && registrationActive() && getActiveHost() != nullptr) {
+        // Preserve the old journal through height 10, then start the first
+        // post-activation mutation from the current committed map value.
+        copy_.clear();
+        SafeAliasRegistry::forget(*this);
+        resetJournalAtActivation_ = false;
+      }
+    }
+
+    void requireMutableAccess() {
+      resetLegacyJournalAtActivation();
+      SafeBase::requireMutableAccess();
+    }
+
     void markAsUsed() {
+      resetLegacyJournalAtActivation();
       SafeBase::markAsUsed();
       // A parent can enroll the map by an ordinary mutation before a child
       // exposes its first alias. Register it now so that child's frame-start
@@ -132,6 +149,11 @@ template <typename Key, typename T> class SafeUnorderedMap : public SafeBase {
     }
 
   public:
+    void enableRegisterFromHeight(int64_t firstHeight) {
+      SafeBase::enableRegisterFromHeight(firstHeight);
+      resetJournalAtActivation_ = true;
+    }
+
     /**
      * Constructor.
      * @param owner The contract that owns the variable.

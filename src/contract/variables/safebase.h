@@ -9,6 +9,7 @@ See the LICENSE.txt file in the project root for more information.
 #define SAFEBASE_H
 
 #include <cassert>
+#include <cstdint>
 
 // Forward declarations.
 class ContractHost;
@@ -16,6 +17,7 @@ class DynamicContract;
 class SafeBase;
 void registerVariableUse(DynamicContract &contract, SafeBase &variable);
 void requireMutableVariableUse(DynamicContract &contract);
+bool variableRegistrationActive(DynamicContract &contract, int64_t firstHeight);
 
 /**
  * Base class for all safe variables. Used to safely store a variable within a contract.
@@ -43,12 +45,17 @@ class SafeBase {
      * to the contract, and call commit() and/or revert() properly.
      */
     DynamicContract* owner_ = nullptr;
+    int64_t registrationFirstHeight_ = 0;
 
   protected:
     mutable bool registered_ = false; ///< Indicates whether the variable is already registered within the contract.
     bool shouldRegister_ = false; ///< Indicates whether the variable should be registered within the contract.
 
     inline DynamicContract* getOwner() const { return this->owner_; } ///< Getter for `owner`.
+    bool registrationActive() const {
+      return owner_ != nullptr &&
+        (registrationFirstHeight_ == 0 || variableRegistrationActive(*owner_, registrationFirstHeight_));
+    }
 
     /**
      * Get the execution host currently bound to this variable's owner.
@@ -65,13 +72,13 @@ class SafeBase {
     inline bool isRegistered() const { return this->registered_; }
 
     void requireMutableAccess() const {
-      if (owner_ != nullptr) requireMutableVariableUse(*owner_);
+      if (registrationActive()) requireMutableVariableUse(*owner_);
     }
 
     /// Register the use of the variable within the contract.
     void  markAsUsed() {
       requireMutableAccess();
-      if (this->owner_ != nullptr && !this->registered_ && this->shouldRegister_) {
+      if (registrationActive() && !this->registered_ && this->shouldRegister_) {
         registerVariableUse(*owner_, *this);
         this->registered_ = true;
       }
@@ -102,6 +109,11 @@ class SafeBase {
     SafeBase(const SafeBase&) : owner_(nullptr) {};
 
     void enableRegister() { requireMutableAccess(); this->shouldRegister_ = true; } ///< Enable variable registration.
+    void enableRegisterFromHeight(int64_t firstHeight) {
+      requireMutableAccess();
+      this->registrationFirstHeight_ = firstHeight;
+      this->shouldRegister_ = true;
+    }
 
     /**
      * Commit a structure value. Should always be overridden by the child class.

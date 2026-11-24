@@ -6,6 +6,7 @@ See the LICENSE.txt file in the project root for more information.
 */
 
 #include "randomnesstest.h"
+#include "../activation.h"
 
 #include "../../utils/uintconv.h"
 #include "../../utils/strconv.h"
@@ -15,7 +16,7 @@ RandomnessTest::RandomnessTest(const Address& address,
 ) : DynamicContract("RandomnessTest", address, creator, chainId), randomValue_(this) {
   this->randomValue_.commit();
   registerContractFunctions();
-  this->randomValue_.enableRegister();
+  this->randomValue_.enableRegisterFromHeight(ContractActivation::lastLegacyHeight + 1);
 }
 
 RandomnessTest::RandomnessTest(const Address& address, const DB& db)
@@ -23,7 +24,7 @@ RandomnessTest::RandomnessTest(const Address& address, const DB& db)
   this->randomValue_ = UintConv::bytesToUint256(db.get(std::string("randomValue_"), this->getDBPrefix()));
   this->randomValue_.commit();
   registerContractFunctions();
-  this->randomValue_.enableRegister();
+  this->randomValue_.enableRegisterFromHeight(ContractActivation::lastLegacyHeight + 1);
 }
 
 RandomnessTest::~RandomnessTest() {}

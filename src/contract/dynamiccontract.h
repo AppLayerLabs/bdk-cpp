@@ -818,4 +818,9 @@ inline ContractHost* SafeBase::getActiveHost() const {
   return this->owner_ == nullptr ? nullptr : this->owner_->getHost();
 }
 
+inline bool variableRegistrationActive(DynamicContract& contract, int64_t firstHeight) {
+  const auto* host = contract.getHost();
+  return host == nullptr || host->context().getBlockNumber() >= firstHeight;
+}
+
 #endif // DYNAMICCONTRACT_H
