@@ -676,6 +676,23 @@ TEST_CASE("Configured live admission rejects a foreign signed domain without mut
   CHECK(blockchain.getUnconfirmedTx(Utils::sha3(matching)) != nullptr);
   CHECK(state.getNativeBalance(sender.address) == balanceBefore);
   CHECK(state.getNativeNonce(sender.address) == nonceBefore);
+
+  CometBlock prepare;
+  prepare.height = 10;
+  prepare.timeNanos = proposed.timeNanos;
+  prepare.hash = Bytes(32, 0x33);
+  prepare.txs = {foreign, matching};
+  bool noChange = true;
+  std::vector<size_t> selectedIds;
+  std::vector<Bytes> injected;
+  blockchain.buildBlockProposal(1'000'000, prepare, noChange, selectedIds, injected);
+  REQUIRE_FALSE(noChange);
+  CHECK(std::find(selectedIds.begin(), selectedIds.end(), size_t(0)) == selectedIds.end());
+  CHECK(std::find(selectedIds.begin(), selectedIds.end(), size_t(1)) != selectedIds.end());
+  CHECK(blockchain.getUnconfirmedTx(foreignHash) == nullptr);
+  CHECK(state.getNativeBalance(sender.address) == balanceBefore);
+  CHECK(state.getNativeNonce(sender.address) == nonceBefore);
+  CHECK(state.getHeight() == heightBefore);
 }
 
 TEST_CASE("ProcessProposal rejects under-intrinsic transactions without mutation",
