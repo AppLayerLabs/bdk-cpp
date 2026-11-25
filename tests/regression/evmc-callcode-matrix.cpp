@@ -171,6 +171,45 @@ TEST_CASE("Unsupported ABI call kinds remain total under flags and nonempty inpu
   }
 }
 
+TEST_CASE("Pinned VM reads configured host environment through real bytecode",
+          "[regression][host-environment]") {
+  using namespace TCallCodeEdge;
+  // Six independent EVM opcodes write six 32-byte words. The literal expected
+  // words come from this fixture's declared context, not a host callback or
+  // the engine's returned metadata.
+  const Bytes runtime{
+    0x46,0x60,0x00,0x52, // CHAINID
+    0x43,0x60,0x20,0x52, // NUMBER
+    0x42,0x60,0x40,0x52, // TIMESTAMP
+    0x45,0x60,0x60,0x52, // GASLIMIT
+    0x32,0x60,0x80,0x52, // ORIGIN
+    0x41,0x60,0xa0,0x52, // COINBASE
+    0x60,0xc0,0x5f,0xf3
+  };
+  Bytes expected(192,0);
+  expected[30]=0x1f; expected[31]=0x90; // chain ID 8080
+  expected[63]=1; // block number
+  expected[95]=1; // timestamp
+  expected[125]=0x0f; expected[126]=0x42; expected[127]=0x40; // gas limit 1,000,000
+  expected[140]=0xb8; expected[159]=1; // tx origin
+  for (const bool readOnly : {false,true}) {
+    DYNAMIC_SECTION("static="<<readOnly) {
+      Fixture env; env.install(recipient,runtime); env.context.commit();
+      Gas gas(1'000'000);
+      if (readOnly) {
+        EncodedStaticCallMessage msg(origin,recipient,gas,Bytes{});
+        CHECK(env.executor.execute(msg)==expected);
+      } else {
+        EncodedCallMessage msg(origin,recipient,gas,uint256_t(0),Bytes{});
+        CHECK(env.executor.execute(msg)==expected);
+      }
+      CHECK(env.context.getEvents().empty());
+      CHECK(env.storage.empty());
+      CHECK_FALSE(env.context.isReadOnly());
+    }
+  }
+}
+
 TEST_CASE("Real CALLCODE fingerprint and child journal survive only successful enclosing execution",
           "[regression][callcode-edge]") {
   using namespace TCallCodeEdge;
