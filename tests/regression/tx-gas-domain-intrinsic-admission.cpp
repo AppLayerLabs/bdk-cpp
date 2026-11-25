@@ -611,6 +611,63 @@ TEST_CASE("CheckTx rejects under-intrinsic transactions without mutation",
   }
 }
 
+TEST_CASE("Configured live admission rejects a foreign signed domain without mutation",
+          "[domain]") {
+  const std::string path = SDKTestSuite::createTestDumpPath("foreignDomainAdmission");
+  const Options options = SDKTestSuite::getOptionsForTest(path);
+  AdmissionProbeBlockchain blockchain(options, path);
+  State& state = blockchain.state();
+  const TestSigner sender = accountFor(26);
+  state.setBalance(sender.address, uint256_t(1'000'000'000'000'000'000ULL));
+  const uint256_t balanceBefore = state.getNativeBalance(sender.address);
+  const uint64_t nonceBefore = state.getNativeNonce(sender.address);
+  const uint64_t heightBefore = state.getHeight();
+  const size_t pendingBefore = blockchain.pendingTransactionCount();
+  const Bytes foreign = makeRaw(sender, std::optional<Address>(recipient()), {},
+                                options.getChainID() + 1, uint256_t(21000));
+  const Hash foreignHash = Utils::sha3(foreign);
+
+  for (const bool recheck : {false, true}) {
+    int64_t gasWanted = -1;
+    bool accept = true;
+    blockchain.checkTx(foreign, recheck, gasWanted, accept);
+    REQUIRE_FALSE(accept);
+    CHECK(gasWanted == -1);
+    CHECK(blockchain.getUnconfirmedTx(foreignHash) == nullptr);
+    CHECK(blockchain.pendingTransactionCount() == pendingBefore);
+    CHECK_FALSE(blockchain.hasCachedTransaction(foreignHash));
+    CHECK(state.getNativeBalance(sender.address) == balanceBefore);
+    CHECK(state.getNativeNonce(sender.address) == nonceBefore);
+    CHECK(state.getHeight() == heightBefore);
+  }
+
+  CometBlock proposed;
+  proposed.height = 10;
+  proposed.timeNanos = 1700000000000000000ULL;
+  proposed.hash = Bytes(32, 0x11);
+  proposed.txs = {foreign, Bytes(32, 0x42)};
+  bool proposalAccepted = true;
+  blockchain.validateBlockProposal(proposed, proposalAccepted);
+  REQUIRE_FALSE(proposalAccepted);
+  CHECK(blockchain.getUnconfirmedTx(foreignHash) == nullptr);
+  CHECK(blockchain.pendingTransactionCount() == pendingBefore);
+  CHECK_FALSE(blockchain.hasCachedTransaction(foreignHash));
+  CHECK(state.getNativeBalance(sender.address) == balanceBefore);
+  CHECK(state.getNativeNonce(sender.address) == nonceBefore);
+  CHECK(state.getHeight() == heightBefore);
+
+  const Bytes matching = makeRaw(sender, std::optional<Address>(recipient()), {},
+                                 options.getChainID(), uint256_t(21000));
+  int64_t gasWanted = 0;
+  bool matchingAccepted = false;
+  blockchain.checkTx(matching, false, gasWanted, matchingAccepted);
+  REQUIRE(matchingAccepted);
+  CHECK(gasWanted == 21000);
+  CHECK(blockchain.getUnconfirmedTx(Utils::sha3(matching)) != nullptr);
+  CHECK(state.getNativeBalance(sender.address) == balanceBefore);
+  CHECK(state.getNativeNonce(sender.address) == nonceBefore);
+}
+
 TEST_CASE("ProcessProposal rejects under-intrinsic transactions without mutation",
           "[tx-gas-domain-intrinsic-admission]") {
   const std::string path = SDKTestSuite::createTestDumpPath("txGasProposal");
