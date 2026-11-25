@@ -27,15 +27,19 @@ struct Fixture {
   ExecutionContext::Accounts accounts;
   ExecutionContext::Contracts contracts;
   ExecutionContext::EVMContracts code;
-  ExecutionContext context=ExecutionContext::Builder().storage(storage).storageOccupancy(occupancy)
-    .accounts(accounts).contracts(contracts).evmContracts(code).blockGasLimit(1'000'000)
-    .blockNumber(1).blockTimestamp(1).txIndex(0).blockCoinbase(Address{}).txOrigin(origin)
-    .blockHash(Hash{}).txHash(Hash{}).chainId(uint256_t(8080)).txGasPrice(uint256_t(0)).build();
-  EvmContractExecutor executor{AnyEncodedMessageHandler::from(*this),context,vm.get(),IndexingMode::RPC_TRACE};
+  ExecutionContext context;
+  EvmContractExecutor executor;
   bool probe=false;
   unsigned calls=0;
   Observed seen;
-  Fixture() { REQUIRE(vm); }
+  explicit Fixture(uint64_t height=1, uint64_t timestampMicros=1)
+    : context(ExecutionContext::Builder().storage(storage).storageOccupancy(occupancy)
+        .accounts(accounts).contracts(contracts).evmContracts(code).blockGasLimit(1'000'000)
+        .blockNumber(height).blockTimestamp(timestampMicros).txIndex(0).blockCoinbase(Address{}).txOrigin(origin)
+        .blockHash(Hash{}).txHash(Hash{}).chainId(uint256_t(8080)).txGasPrice(uint256_t(0)).build()),
+      executor(AnyEncodedMessageHandler::from(*this),context,vm.get(),IndexingMode::RPC_TRACE) {
+    REQUIRE(vm);
+  }
   template<concepts::CallMessage M> Bytes onMessage(M& msg) {
     if (!probe) return executor.execute(msg);
     ++calls;
@@ -188,13 +192,13 @@ TEST_CASE("Pinned VM reads configured host environment through real bytecode",
   };
   Bytes expected(192,0);
   expected[30]=0x1f; expected[31]=0x90; // chain ID 8080
-  expected[63]=1; // block number
   expected[95]=1; // timestamp
   expected[125]=0x0f; expected[126]=0x42; expected[127]=0x40; // gas limit 1,000,000
   expected[140]=0xb8; expected[159]=1; // tx origin
-  for (const bool readOnly : {false,true}) {
-    DYNAMIC_SECTION("static="<<readOnly) {
-      Fixture env; env.install(recipient,runtime); env.context.commit();
+  for (const uint64_t height : {10u,11u}) for (const bool readOnly : {false,true}) {
+    DYNAMIC_SECTION("height="<<height<<" static="<<readOnly) {
+      Fixture env(height,1'000'001); env.install(recipient,runtime); env.context.commit();
+      expected[63]=static_cast<uint8_t>(height); // independently selected block number
       Gas gas(1'000'000);
       if (readOnly) {
         EncodedStaticCallMessage msg(origin,recipient,gas,Bytes{});
