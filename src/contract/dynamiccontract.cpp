@@ -28,6 +28,7 @@ struct AliasEntry {
   const BaseContract* owner;
   Address address;
   SafeAliasRegistry::Capture capture;
+  SafeAliasRegistry::HeightCapture heightCapture;
   uint64_t sequence;
   bool persistent;
 };
@@ -45,6 +46,19 @@ AliasRegistry& aliasRegistry() {
   static auto& registry = *new AliasRegistry;
   aliases.store(&registry, std::memory_order_release);
   return registry;
+}
+
+void rememberAlias(SafeBase& variable, DynamicContract* owner,
+                   SafeAliasRegistry::Capture capture,
+                   SafeAliasRegistry::HeightCapture heightCapture, bool persistent) {
+  const auto address = owner == nullptr ? Address{} : owner->getContractAddress();
+  auto& registry = aliasRegistry();
+  std::lock_guard lock(registry.mutex);
+  const auto result = registry.entries.try_emplace(
+    &variable, AliasEntry{&variable, owner, address, capture, heightCapture,
+                          registry.nextSequence, persistent});
+  if (result.second) ++registry.nextSequence;
+  else if (persistent) result.first->second.persistent = true;
 }
 }
 
@@ -69,13 +83,12 @@ bool SafeAliasRegistry::matches(const SafeBase* variable, uint64_t token) noexce
 
 void SafeAliasRegistry::remember(SafeBase& variable, DynamicContract* owner, Capture capture,
                                  bool persistent) {
-  const auto address = owner == nullptr ? Address{} : owner->getContractAddress();
-  auto& registry = aliasRegistry();
-  std::lock_guard lock(registry.mutex);
-  const auto result = registry.entries.try_emplace(
-    &variable, AliasEntry{&variable, owner, address, capture, registry.nextSequence, persistent});
-  if (result.second) ++registry.nextSequence;
-  else if (persistent) result.first->second.persistent = true;
+  rememberAlias(variable, owner, capture, nullptr, persistent);
+}
+
+void SafeAliasRegistry::rememberWithHeight(SafeBase& variable, DynamicContract* owner,
+                                           HeightCapture capture, bool persistent) {
+  rememberAlias(variable, owner, nullptr, capture, persistent);
 }
 
 void SafeAliasRegistry::demote(const SafeBase& variable) noexcept {
@@ -124,7 +137,9 @@ std::vector<SafeAliasRegistry::Snapshot> SafeAliasRegistry::snapshot(
   std::vector<Snapshot> saved;
   saved.reserve(live.size());
   for (const auto& entry : live) {
-    saved.push_back(Snapshot{entry.variable, entry.capture(*entry.variable, context.getBlockNumber(), boundary)});
+    saved.push_back(Snapshot{entry.variable,
+      entry.heightCapture ? entry.heightCapture(*entry.variable, context.getBlockNumber(), boundary)
+                          : entry.capture(*entry.variable, boundary)});
   }
   return saved;
 }

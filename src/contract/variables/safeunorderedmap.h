@@ -117,7 +117,7 @@ template <typename Key, typename T> class SafeUnorderedMap : public SafeBase {
       // A parent can enroll the map by an ordinary mutation before a child
       // exposes its first alias. Register it now so that child's frame-start
       // snapshot can restore the parent's value on child rollback.
-      if (getOwner() != nullptr) SafeAliasRegistry::remember(*this, getOwner(), captureAlias, false);
+      if (getOwner() != nullptr) SafeAliasRegistry::rememberWithHeight(*this, getOwner(), captureAlias, false);
     }
 
     void rememberMutableAlias() {
@@ -125,7 +125,7 @@ template <typename Key, typename T> class SafeUnorderedMap : public SafeBase {
         // Preserve any earlier first-state entries from ordinary mutations.
         retainValues(copy_);
       }
-      SafeAliasRegistry::remember(*this, getOwner(), captureAlias);
+      SafeAliasRegistry::rememberWithHeight(*this, getOwner(), captureAlias);
     }
 
     bool hasStandaloneBaseline() const {

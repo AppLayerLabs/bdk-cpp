@@ -15,7 +15,8 @@ class SafeAliasRegistry {
   public:
     enum class Boundary { Root, Frame };
     using Action = std::function<void()>;
-    using Capture = Action (*)(SafeBase&, int64_t height, Boundary);
+    using Capture = Action (*)(SafeBase&, Boundary);
+    using HeightCapture = Action (*)(SafeBase&, int64_t height, Boundary);
 
     struct Snapshot {
       SafeBase* variable;
@@ -31,6 +32,8 @@ class SafeAliasRegistry {
     // exposed mutable alias can outlive that host and remains persistent.
     static void remember(SafeBase& variable, DynamicContract* owner, Capture capture,
                          bool persistent = true);
+    static void rememberWithHeight(SafeBase& variable, DynamicContract* owner,
+                                   HeightCapture capture, bool persistent = true);
     static void demote(const SafeBase& variable) noexcept;
     static void forgetTransient(const SafeBase& variable) noexcept;
     static void forget(const SafeBase& variable) noexcept;
