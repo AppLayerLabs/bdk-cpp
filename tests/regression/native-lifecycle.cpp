@@ -119,14 +119,26 @@ public:
 
   void setFixtureURI(const std::string& uri) { setTokenURI_(uint256_t(7), uri); }
   void setSecondFixtureURI(const std::string& uri) { setTokenURI_(uint256_t(8), uri); }
+  void cacheFixtureURI() { cachedURI_ = &_tokenURIs.at(uint256_t(7)); }
+  void assignExistingFixtureURI(const std::string& uri) {
+    _tokenURIs.insert_or_assign(uint256_t(7), uri);
+  }
+  void writeCachedFixtureURI(const std::string& uri) {
+    if (cachedURI_ == nullptr) throw DynamicException("URI alias was not cached");
+    *cachedURI_ = uri;
+  }
 
 private:
+  std::string* cachedURI_ = nullptr;
   void registerSetter() {
     registerMemberFunctions(
       std::make_tuple("setFixtureURI", &LifecycleUriFixture::setFixtureURI, FunctionTypes::NonPayable, this),
       std::make_tuple("createFixtureToken", &LifecycleUriFixture::createFixtureToken, FunctionTypes::NonPayable, this),
       std::make_tuple("createSecondFixtureToken", &LifecycleUriFixture::createSecondFixtureToken, FunctionTypes::NonPayable, this),
-      std::make_tuple("setSecondFixtureURI", &LifecycleUriFixture::setSecondFixtureURI, FunctionTypes::NonPayable, this));
+      std::make_tuple("setSecondFixtureURI", &LifecycleUriFixture::setSecondFixtureURI, FunctionTypes::NonPayable, this),
+      std::make_tuple("cacheFixtureURI", &LifecycleUriFixture::cacheFixtureURI, FunctionTypes::NonPayable, this),
+      std::make_tuple("assignExistingFixtureURI", &LifecycleUriFixture::assignExistingFixtureURI, FunctionTypes::NonPayable, this),
+      std::make_tuple("writeCachedFixtureURI", &LifecycleUriFixture::writeCachedFixtureURI, FunctionTypes::NonPayable, this));
   }
 };
 
@@ -432,4 +444,42 @@ TEST_CASE("Historical loaded scalar snapshot crosses into height-11 rollback",
   CHECK(activated.getNumC() == 9);
   REQUIRE(db.putBatch(activated.dump()));
   CHECK(ThrowTestC(fixture.target, db).getNumC() == 9);
+}
+
+TEST_CASE("URI alias retained across activation rolls back later raw alias writes",
+          "[uri-alias-activation-edge]") {
+  NativeLifecycle fixture("uriAliasActivation");
+  fixture.contracts.emplace(fixture.target, std::make_unique<LifecycleUriFixture>(
+    fixture.target, fixture.sender, fixture.options.getChainID()));
+  auto call = [&](const std::string& signature, const std::string& argument,
+                  int64_t height, ContractHost::Outcome outcome) {
+    auto ctx = fixture.context(height);
+    ContractHost host(nullptr, fixture.chain.storage(), Hash{}, ctx);
+    Gas gas(1'000'000);
+    auto input = lifecycleInput(signature);
+    if (!argument.empty()) Utils::appendBytes(input, ABI::Encoder::encodeData(argument));
+    host.stage(EncodedCallMessage(fixture.sender, fixture.target, gas, uint256_t(0), input));
+    host.finalize(outcome);
+  };
+
+  call("createFixtureToken()", "", 10, ContractHost::Outcome::Success);
+  call("setFixtureURI(string)", "uri:legacy", 10, ContractHost::Outcome::Success);
+  DB db(fixture.path + "/alias-activation");
+  REQUIRE(db.putBatch(fixture.contracts.at(fixture.target)->dump()));
+  fixture.contracts.at(fixture.target) = std::make_unique<LifecycleUriFixture>(fixture.target, db);
+  auto& loaded = static_cast<LifecycleUriFixture&>(*fixture.contracts.at(fixture.target));
+  REQUIRE(loaded.tokenURI(uint256_t(7)) == "uri:legacy");
+
+  // at() hands out a persistent alias while the historical map is still at 10.
+  call("cacheFixtureURI()", "", 10, ContractHost::Outcome::Success);
+  // The existing-key assignment triggers registration activation without
+  // invalidating that alias or creating a fresh persistent alias.
+  call("assignExistingFixtureURI(string)", "uri:activated", 11, ContractHost::Outcome::Success);
+  REQUIRE(loaded.tokenURI(uint256_t(7)) == "uri:activated");
+  // A later host mutates only through the saved alias. It must enroll and
+  // restore the map despite no SafeUnorderedMap method being called now.
+  call("writeCachedFixtureURI(string)", "uri:discarded", 11, ContractHost::Outcome::Failure);
+  CHECK(loaded.tokenURI(uint256_t(7)) == "uri:activated");
+  REQUIRE(db.putBatch(loaded.dump()));
+  CHECK(LifecycleUriFixture(fixture.target, db).tokenURI(uint256_t(7)) == "uri:activated");
 }
