@@ -467,7 +467,7 @@ TEST_CASE("URI alias retained across activation rolls back later raw alias write
   DB db(fixture.path + "/alias-activation");
   REQUIRE(db.putBatch(fixture.contracts.at(fixture.target)->dump()));
   fixture.contracts.at(fixture.target) = std::make_unique<LifecycleUriFixture>(fixture.target, db);
-  auto& loaded = static_cast<LifecycleUriFixture&>(*fixture.contracts.at(fixture.target));
+  auto& loaded = dynamic_cast<LifecycleUriFixture&>(*fixture.contracts.at(fixture.target));
   REQUIRE(loaded.tokenURI(uint256_t(7)) == "uri:legacy");
 
   // at() hands out a persistent alias while the historical map is still at 10.
