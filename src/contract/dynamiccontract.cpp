@@ -124,7 +124,7 @@ std::vector<SafeAliasRegistry::Snapshot> SafeAliasRegistry::snapshot(
   std::vector<Snapshot> saved;
   saved.reserve(live.size());
   for (const auto& entry : live) {
-    saved.push_back(Snapshot{entry.variable, entry.capture(*entry.variable, boundary)});
+    saved.push_back(Snapshot{entry.variable, entry.capture(*entry.variable, context.getBlockNumber(), boundary)});
   }
   return saved;
 }

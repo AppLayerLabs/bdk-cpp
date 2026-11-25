@@ -53,6 +53,10 @@ class SafeBase {
     bool shouldRegister_ = false; ///< Indicates whether the variable should be registered within the contract.
 
     inline DynamicContract* getOwner() const { return this->owner_; } ///< Getter for `owner`.
+    bool registrationActiveAtHeight(int64_t height) const {
+      return owner_ != nullptr &&
+        (registrationFirstHeight_ == 0 || height >= registrationFirstHeight_);
+    }
     bool registrationActive() const {
       return owner_ != nullptr &&
         (registrationFirstHeight_ == 0 || variableRegistrationActive(*owner_, registrationFirstHeight_));

@@ -472,6 +472,10 @@ TEST_CASE("URI alias retained across activation rolls back later raw alias write
 
   // at() hands out a persistent alias while the historical map is still at 10.
   call("cacheFixtureURI()", "", 10, ContractHost::Outcome::Success);
+  // The first activated host can also write only through that alias. Its
+  // root snapshot must discard the legacy DB-load journal before capture.
+  call("writeCachedFixtureURI(string)", "uri:first-discard", 11, ContractHost::Outcome::Failure);
+  REQUIRE(loaded.tokenURI(uint256_t(7)) == "uri:legacy");
   // The existing-key assignment triggers registration activation without
   // invalidating that alias or creating a fresh persistent alias.
   call("assignExistingFixtureURI(string)", "uri:activated", 11, ContractHost::Outcome::Success);

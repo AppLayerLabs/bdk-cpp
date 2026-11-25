@@ -73,9 +73,14 @@ template <typename Key, typename T> class SafeUnorderedMap : public SafeBase {
       for (const auto& [key, value] : saved) restoreSavedValue(key, value);
     }
 
-    static SafeAliasRegistry::Action captureAlias(SafeBase& variable, SafeAliasRegistry::Boundary boundary) {
+    static SafeAliasRegistry::Action captureAlias(
+      SafeBase& variable, int64_t height, SafeAliasRegistry::Boundary boundary
+    ) {
       auto& map = static_cast<SafeUnorderedMap&>(variable);
       if (boundary == SafeAliasRegistry::Boundary::Root) {
+        // Root aliases are captured before dispatch binds a host to their
+        // owner. Start the first height-11 undo from current state here.
+        map.resetLegacyJournalAtActivation(map.registrationActiveAtHeight(height));
         Journal undo(map.copy_);
         map.retainValues(undo);
         return [&map, undo = std::move(undo)]() mutable {
@@ -86,14 +91,19 @@ template <typename Key, typename T> class SafeUnorderedMap : public SafeBase {
       return [&map, saved = map.value_] { map.restoreFrame(saved); };
     }
 
-    void resetLegacyJournalAtActivation() {
-      if (resetJournalAtActivation_ && registrationActive() && getActiveHost() != nullptr) {
+    void resetLegacyJournalAtActivation(bool active) {
+      if (resetJournalAtActivation_ && active) {
         // Preserve the old journal through height 10, then start the first
         // post-activation mutation from the current committed map value.
+        // Existing-key aliases can remain valid across this boundary; their
+        // persistent registry entries must still enroll later raw writes.
         copy_.clear();
-        SafeAliasRegistry::forget(*this);
         resetJournalAtActivation_ = false;
       }
+    }
+
+    void resetLegacyJournalAtActivation() {
+      resetLegacyJournalAtActivation(getActiveHost() != nullptr && registrationActive());
     }
 
     void requireMutableAccess() {

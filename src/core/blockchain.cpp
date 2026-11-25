@@ -2096,8 +2096,10 @@ json Blockchain::debug_traceBlockByNumber(const json& request) {
 json Blockchain::debug_traceTransaction(const json& request) {
   requiresDebugIndexing(storage_, "debug_traceTransaction");
 
-  if (!request.contains("params") || !request["params"].is_array() || request["params"].size() != 2)
-    throw Error(-32602, "debug_traceTransaction expects exactly two parameters");
+  // Preserve the shared parser's established -32601 diagnostics for missing,
+  // short and non-array envelopes while rejecting previously ignored extras.
+  if (request.contains("params") && request["params"].is_array() && request["params"].size() > 2)
+    throw Error(-32602, "debug_traceTransaction accepts at most two parameters");
 
   json res;
   auto [txHash, traceJson] = parseAllParams<Hash, json>(request);

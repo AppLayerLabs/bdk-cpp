@@ -15,7 +15,7 @@ class SafeAliasRegistry {
   public:
     enum class Boundary { Root, Frame };
     using Action = std::function<void()>;
-    using Capture = Action (*)(SafeBase&, Boundary);
+    using Capture = Action (*)(SafeBase&, int64_t height, Boundary);
 
     struct Snapshot {
       SafeBase* variable;
