@@ -656,6 +656,16 @@ TEST_CASE("Configured live admission rejects a foreign signed domain without mut
   CHECK(state.getNativeNonce(sender.address) == nonceBefore);
   CHECK(state.getHeight() == heightBefore);
 
+  const json foreignParam = Hex::fromBytes(foreign, true).get();
+  REQUIRE_THROWS_AS(blockchain.eth_sendRawTransaction(
+    json{{"params", json::array({foreignParam})}}), DynamicException);
+  CHECK(blockchain.getUnconfirmedTx(foreignHash) == nullptr);
+  CHECK(blockchain.pendingTransactionCount() == pendingBefore);
+  CHECK_FALSE(blockchain.hasCachedTransaction(foreignHash));
+  CHECK(state.getNativeBalance(sender.address) == balanceBefore);
+  CHECK(state.getNativeNonce(sender.address) == nonceBefore);
+  CHECK(state.getHeight() == heightBefore);
+
   const Bytes matching = makeRaw(sender, std::optional<Address>(recipient()), {},
                                  options.getChainID(), uint256_t(21000));
   int64_t gasWanted = 0;
