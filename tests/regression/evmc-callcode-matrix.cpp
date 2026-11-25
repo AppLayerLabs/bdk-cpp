@@ -32,10 +32,11 @@ struct Fixture {
   bool probe=false;
   unsigned calls=0;
   Observed seen;
-  explicit Fixture(uint64_t height=1, uint64_t timestampMicros=1)
+  explicit Fixture(uint64_t height=1, uint64_t timestampMicros=1,
+                   Address coinbase=Address{})
     : context(ExecutionContext::Builder().storage(storage).storageOccupancy(occupancy)
         .accounts(accounts).contracts(contracts).evmContracts(code).blockGasLimit(1'000'000)
-        .blockNumber(height).blockTimestamp(timestampMicros).txIndex(0).blockCoinbase(Address{}).txOrigin(origin)
+        .blockNumber(height).blockTimestamp(timestampMicros).txIndex(0).blockCoinbase(coinbase).txOrigin(origin)
         .blockHash(Hash{}).txHash(Hash{}).chainId(uint256_t(8080)).txGasPrice(uint256_t(0)).build()),
       executor(AnyEncodedMessageHandler::from(*this),context,vm.get(),IndexingMode::RPC_TRACE) {
     REQUIRE(vm);
@@ -195,9 +196,10 @@ TEST_CASE("Pinned VM reads configured host environment through real bytecode",
   expected[95]=1; // timestamp
   expected[125]=0x0f; expected[126]=0x42; expected[127]=0x40; // gas limit 1,000,000
   expected[140]=0xb8; expected[159]=1; // tx origin
+  expected[172]=0xb8; expected[191]=5; // nonzero coinbase
   for (const uint64_t height : {10u,11u}) for (const bool readOnly : {false,true}) {
     DYNAMIC_SECTION("height="<<height<<" static="<<readOnly) {
-      Fixture env(height,1'000'001); env.install(recipient,runtime); env.context.commit();
+      Fixture env(height,1'000'001,address(5)); env.install(recipient,runtime); env.context.commit();
       expected[63]=static_cast<uint8_t>(height); // independently selected block number
       Gas gas(1'000'000);
       if (readOnly) {

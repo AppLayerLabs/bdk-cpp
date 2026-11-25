@@ -656,6 +656,24 @@ TEST_CASE("Configured live admission rejects a foreign signed domain without mut
   CHECK(state.getNativeNonce(sender.address) == nonceBefore);
   CHECK(state.getHeight() == heightBefore);
 
+  // A separate configured node must accept the same signed body when only
+  // the signing domain changes. This distinguishes domain rejection from an
+  // unrelated proposal preflight failure in the foreign case above.
+  const std::string positivePath = SDKTestSuite::createTestDumpPath("matchingDomainProposal");
+  const Options positiveOptions = SDKTestSuite::getOptionsForTest(positivePath);
+  REQUIRE(positiveOptions.getChainID() == options.getChainID());
+  Blockchain positive(positiveOptions, positivePath);
+  positive.state().setBalance(sender.address, balanceBefore);
+  CometBlock matchingProposal = proposed;
+  matchingProposal.txs.front() = makeRaw(sender, std::optional<Address>(recipient()), {},
+                                         positiveOptions.getChainID(), uint256_t(21000));
+  bool matchingProposalAccepted = false;
+  positive.validateBlockProposal(matchingProposal, matchingProposalAccepted);
+  REQUIRE(matchingProposalAccepted);
+  CHECK(positive.state().getNativeBalance(sender.address) == balanceBefore);
+  CHECK(positive.state().getNativeNonce(sender.address) == nonceBefore);
+  CHECK(positive.state().getHeight() == heightBefore);
+
   const json foreignParam = Hex::fromBytes(foreign, true).get();
   REQUIRE_THROWS_AS(blockchain.eth_sendRawTransaction(
     json{{"params", json::array({foreignParam})}}), DynamicException);
@@ -674,6 +692,8 @@ TEST_CASE("Configured live admission rejects a foreign signed domain without mut
   REQUIRE(matchingAccepted);
   CHECK(gasWanted == 21000);
   CHECK(blockchain.getUnconfirmedTx(Utils::sha3(matching)) != nullptr);
+  const size_t pendingAfterMatch = blockchain.pendingTransactionCount();
+  REQUIRE(pendingAfterMatch == pendingBefore + 1);
   CHECK(state.getNativeBalance(sender.address) == balanceBefore);
   CHECK(state.getNativeNonce(sender.address) == nonceBefore);
 
@@ -690,6 +710,8 @@ TEST_CASE("Configured live admission rejects a foreign signed domain without mut
   CHECK(std::find(selectedIds.begin(), selectedIds.end(), size_t(0)) == selectedIds.end());
   CHECK(std::find(selectedIds.begin(), selectedIds.end(), size_t(1)) != selectedIds.end());
   CHECK(blockchain.getUnconfirmedTx(foreignHash) == nullptr);
+  CHECK(blockchain.getUnconfirmedTx(Utils::sha3(matching)) != nullptr);
+  CHECK(blockchain.pendingTransactionCount() == pendingAfterMatch);
   CHECK(state.getNativeBalance(sender.address) == balanceBefore);
   CHECK(state.getNativeNonce(sender.address) == nonceBefore);
   CHECK(state.getHeight() == heightBefore);
