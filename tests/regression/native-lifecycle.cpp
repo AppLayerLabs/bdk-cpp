@@ -94,6 +94,8 @@ void verifySceneLifecycle(const std::string& name) {
   }
 }
 
+thread_local std::string* cachedFixtureURI = nullptr;
+
 class LifecycleUriFixture : public ERC721URIStorage {
 public:
   explicit LifecycleUriFixture(const Address& address, const Address& owner, uint64_t chainId)
@@ -119,17 +121,16 @@ public:
 
   void setFixtureURI(const std::string& uri) { setTokenURI_(uint256_t(7), uri); }
   void setSecondFixtureURI(const std::string& uri) { setTokenURI_(uint256_t(8), uri); }
-  void cacheFixtureURI() { cachedURI_ = &_tokenURIs.at(uint256_t(7)); }
+  void cacheFixtureURI() { cachedFixtureURI = &_tokenURIs.at(uint256_t(7)); }
   void assignExistingFixtureURI(const std::string& uri) {
     _tokenURIs.insert_or_assign(uint256_t(7), uri);
   }
   void writeCachedFixtureURI(const std::string& uri) {
-    if (cachedURI_ == nullptr) throw DynamicException("URI alias was not cached");
-    *cachedURI_ = uri;
+    if (cachedFixtureURI == nullptr) throw DynamicException("URI alias was not cached");
+    *cachedFixtureURI = uri;
   }
 
 private:
-  std::string* cachedURI_ = nullptr;
   void registerSetter() {
     registerMemberFunctions(
       std::make_tuple("setFixtureURI", &LifecycleUriFixture::setFixtureURI, FunctionTypes::NonPayable, this),
@@ -448,6 +449,7 @@ TEST_CASE("Historical loaded scalar snapshot crosses into height-11 rollback",
 
 TEST_CASE("URI alias retained across activation rolls back later raw alias writes",
           "[uri-alias-activation-edge]") {
+  cachedFixtureURI = nullptr;
   NativeLifecycle fixture("uriAliasActivation");
   fixture.contracts.emplace(fixture.target, std::make_unique<LifecycleUriFixture>(
     fixture.target, fixture.sender, fixture.options.getChainID()));
@@ -486,4 +488,5 @@ TEST_CASE("URI alias retained across activation rolls back later raw alias write
   CHECK(loaded.tokenURI(uint256_t(7)) == "uri:activated");
   REQUIRE(db.putBatch(loaded.dump()));
   CHECK(LifecycleUriFixture(fixture.target, db).tokenURI(uint256_t(7)) == "uri:activated");
+  cachedFixtureURI = nullptr;
 }
