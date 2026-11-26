@@ -4394,6 +4394,22 @@ namespace {
     return succeeded[0];
   }
 
+  void sccbAdvanceEmptyBlocks(State& state, uint64_t first, uint64_t last) {
+    for (uint64_t height = first; height <= last; ++height) {
+      std::vector<std::shared_ptr<TxBlock>> transactions;
+      FinalizedBlock block(
+        Address(Comet::getCometAddressFromPubKey(sccbValidatorPubKey(cometTestKeys[0].priv_key))),
+        Hash(), Hash(), height, height, std::move(transactions), Hash(), Hash()
+      );
+      std::vector<bool> succeeded;
+      std::vector<uint64_t> gasUsed;
+      std::vector<CometValidatorUpdate> validatorUpdates;
+      state.processBlock(block, succeeded, gasUsed, validatorUpdates);
+      REQUIRE(succeeded.empty());
+      REQUIRE(gasUsed.empty());
+    }
+  }
+
   /// Read the committed aggregate vote total for one validator from the live
   /// SystemContract singleton. State::processBlock() calls finishBlock() before
   /// returning, so this block's delegation deltas are already applied.
@@ -4460,6 +4476,282 @@ namespace {
                       sccbDelegateData(validatorStr, uint256_t(1) * uint256_t(sccbScale)),
                       uint256_t(0), env.chainId, height + 1, height + 1));
   }
+}
+
+TEST_CASE("Height-10 replay retains the legacy discarded-delta outcome",
+          "[legacy]") {
+  const Address system = ProtocolContractAddresses.at("SystemContract");
+  const uint256_t unit(sccbScale);
+  const auto validator = sccbPubKeyString(sccbValidatorA);
+  SccbEnv env("legacyDiscardedUndelegation", sccbCallerKey);
+  sccbInitChain(env.state);
+  env.state.setBalance(env.caller.address, uint256_t(1'000) * unit + 10 * sccbMaxFee);
+  sccbRegisterSelfDelegation(env, sccbValidatorAKey, validator, 2);
+
+  REQUIRE(env.run(sccbStakeData(), 100 * unit, 4));
+  REQUIRE(env.run(sccbDelegateData(validator, 100 * unit), 0, 5));
+  REQUIRE(sccbValidatorVotes(env.state, sccbValidatorA) == 101);
+  const Bytes partial = sccbUndelegateData(validator, 35 * unit);
+  Gas gas(sccbGasLimit);
+  EncodedCallMessage simulation(env.caller.address, system, gas, uint256_t(0), partial);
+  REQUIRE_NOTHROW(env.state.ethCall(EncodedMessageVariant{simulation}, std::nullopt));
+  REQUIRE_FALSE(env.run(sccbUndelegateData(validator, 0), 0, 6));
+  REQUIRE(env.run(partial, 0, 7));
+  // The old two-delta result is consensus history. The height-11 correction
+  // must not rewrite blocks through the activation height of 10.
+  CHECK(sccbValidatorVotes(env.state, sccbValidatorA) == 31);
+  REQUIRE(env.run(sccbUnstakeData(36 * unit), 0, 8));
+}
+
+TEST_CASE("Discarded undelegation leaves signed claims and votes consistent at height 11",
+          "[discarded-undelegation]") {
+  const Address system = ProtocolContractAddresses.at("SystemContract");
+  const uint256_t unit(sccbScale);
+  const uint256_t startBalance = uint256_t(1'000) * unit + 10 * sccbMaxFee;
+  const auto validator = sccbPubKeyString(sccbValidatorA);
+  SccbEnv env("discardedUndelegation", sccbCallerKey);
+  sccbInitChain(env.state);
+  env.state.setBalance(env.caller.address, startBalance);
+  sccbRegisterSelfDelegation(env, sccbValidatorAKey, validator, 2);
+  sccbAdvanceEmptyBlocks(env.state, 4, 10);
+
+  REQUIRE(env.run(sccbStakeData(), 100 * unit, 11));
+  REQUIRE(env.run(sccbDelegateData(validator, 100 * unit), 0, 12));
+  REQUIRE(sccbValidatorVotes(env.state, sccbValidatorA) == 101);
+  REQUIRE(env.state.getNativeBalance(system) == 101 * unit);
+
+  REQUIRE_FALSE(env.run(sccbUndelegateData(validator, 0), 0, 13));
+  CHECK(sccbValidatorVotes(env.state, sccbValidatorA) == 101);
+  CHECK(env.state.getNativeBalance(system) == 101 * unit);
+  CHECK(env.state.getNativeBalance(env.caller.address)
+        == startBalance - 100 * unit - env.callerBurnedFees);
+
+  const Bytes partial = sccbUndelegateData(validator, 35 * unit);
+  Gas gas(sccbGasLimit);
+  EncodedCallMessage message(env.caller.address, system, gas, uint256_t(0), partial);
+  REQUIRE_NOTHROW(env.state.ethCall(EncodedMessageVariant{message}, std::nullopt));
+  CHECK(sccbValidatorVotes(env.state, sccbValidatorA) == 101);
+  CHECK(env.state.getNativeBalance(system) == 101 * unit);
+
+  REQUIRE(env.run(partial, 0, 14));
+  CHECK(sccbValidatorVotes(env.state, sccbValidatorA) == 66);
+  REQUIRE_FALSE(env.run(sccbUnstakeData(36 * unit), 0, 15));
+  REQUIRE(env.run(sccbUnstakeData(35 * unit), 0, 16));
+  CHECK(env.state.getNativeBalance(system) == 66 * unit);
+  CHECK(env.state.getNativeBalance(env.caller.address)
+        == startBalance - 65 * unit - env.callerBurnedFees);
+
+  REQUIRE(env.run(sccbUndelegateData(validator, 65 * unit), 0, 17));
+  CHECK(sccbValidatorVotes(env.state, sccbValidatorA) == 1);
+  REQUIRE_FALSE(env.run(sccbUndelegateData(validator, unit), 0, 18));
+  REQUIRE(env.run(sccbUnstakeData(65 * unit), 0, 19));
+  CHECK(env.state.getNativeBalance(system) == unit);
+  CHECK(env.state.getNativeBalance(env.caller.address) == startBalance - env.callerBurnedFees);
+}
+
+TEST_CASE("Simulated liquid credit and vote delta are discarded",
+          "[discarded-state-edge]") {
+  const Address system = ProtocolContractAddresses.at("SystemContract");
+  const uint256_t unit(sccbScale);
+  const auto validator = sccbPubKeyString(sccbValidatorA);
+  SccbEnv env("edgeDiscardedDelegation", sccbCallerKey);
+  sccbInitChain(env.state);
+  env.state.setBalance(env.caller.address, uint256_t(1'000) * unit + 10 * sccbMaxFee);
+  sccbRegisterSelfDelegation(env, sccbValidatorAKey, validator, 2);
+  sccbAdvanceEmptyBlocks(env.state, 4, 10);
+
+  REQUIRE(env.run(sccbStakeData(), 150 * unit, 11));
+  REQUIRE(env.run(sccbDelegateData(validator, 100 * unit), 0, 12));
+  REQUIRE(sccbValidatorVotes(env.state, sccbValidatorA) == 101);
+  REQUIRE(env.state.getNativeBalance(system) == 151 * unit);
+
+  REQUIRE_FALSE(env.run(sccbUndelegateData(validator, 0), 0, 13));
+  CHECK(sccbValidatorVotes(env.state, sccbValidatorA) == 101);
+
+  // Keep calldata alive: EncodedCallMessage views these bytes rather than owning them.
+  const Bytes simulationData = sccbUndelegateData(validator, 20 * unit);
+  Gas gas(sccbGasLimit);
+  EncodedCallMessage simulation(env.caller.address, system, gas, uint256_t(0), simulationData);
+  REQUIRE_NOTHROW(env.state.ethCall(EncodedMessageVariant{simulation}, std::nullopt));
+  CHECK(sccbValidatorVotes(env.state, sccbValidatorA) == 101);
+  CHECK(env.state.getNativeBalance(system) == 151 * unit);
+
+  REQUIRE(env.run(sccbStakeData(), unit, 14));
+  CHECK(sccbValidatorVotes(env.state, sccbValidatorA) == 101);
+  REQUIRE_FALSE(env.run(sccbUnstakeData(52 * unit), 0, 15));
+  REQUIRE(env.run(sccbUnstakeData(51 * unit), 0, 16));
+  CHECK(env.state.getNativeBalance(system) == 101 * unit);
+  REQUIRE_FALSE(env.run(sccbUndelegateData(validator, 0), 0, 17));
+  CHECK(sccbValidatorVotes(env.state, sccbValidatorA) == 101);
+  REQUIRE(env.run(sccbUndelegateData(validator, 10 * unit), 0, 18));
+  CHECK(sccbValidatorVotes(env.state, sccbValidatorA) == 91);
+  CHECK(env.state.getNativeBalance(system) == 101 * unit);
+  REQUIRE(env.run(sccbUnstakeData(10 * unit), 0, 19));
+  CHECK(env.state.getNativeBalance(system) == 91 * unit);
+}
+
+TEST_CASE("First height-11 host discards a failed mutator before a same-block commit",
+          "[first-host]") {
+  const Address system = ProtocolContractAddresses.at("SystemContract");
+  const uint256_t unit(sccbScale);
+  const uint256_t startBalance = uint256_t(1'000) * unit + 10 * sccbMaxFee;
+  const auto validator = sccbPubKeyString(sccbValidatorA);
+  SccbEnv env("firstHostAfterLegacy", sccbCallerKey);
+  sccbInitChain(env.state);
+  env.state.setBalance(env.caller.address, startBalance);
+  sccbRegisterSelfDelegation(env, sccbValidatorAKey, validator, 2);
+  REQUIRE(env.run(sccbStakeData(), 100 * unit, 4));
+  REQUIRE(env.run(sccbDelegateData(validator, 60 * unit), 0, 5));
+  sccbAdvanceEmptyBlocks(env.state, 6, 10);
+  REQUIRE(sccbValidatorVotes(env.state, sccbValidatorA) == 61);
+
+  // At the last legacy height, discard a real mutation while the accounting
+  // maps still use their ownerless journals. Calldata outlives the message.
+  const Bytes legacyData = sccbUndelegateData(validator, 25 * unit);
+  Gas simulationGas(sccbGasLimit);
+  EncodedCallMessage simulation(env.caller.address, system, simulationGas,
+                                uint256_t(0), legacyData);
+  REQUIRE_NOTHROW(env.state.ethCall(EncodedMessageVariant{simulation}, std::nullopt));
+  CHECK(sccbValidatorVotes(env.state, sccbValidatorA) == 61);
+  CHECK(env.state.getNativeBalance(system) == 101 * unit);
+
+  // Two actual included transactions share the activation block. The first
+  // binds the maps to a host and fails; the second must see the legacy claim,
+  // clamp its request to 60, and commit exactly one negative vote delta.
+  const Bytes rejectedData = sccbUndelegateData(validator, 0);
+  const Bytes committedData = sccbUndelegateData(validator, 75 * unit);
+  const uint64_t firstNonce = env.state.getNativeNonce(env.caller.address);
+  std::vector<std::shared_ptr<TxBlock>> txs;
+  for (const auto& [data, nonce] : {
+         std::pair<const Bytes*, uint64_t>{&rejectedData, firstNonce},
+         std::pair<const Bytes*, uint64_t>{&committedData, firstNonce + 1}}) {
+    txs.push_back(std::make_shared<TxBlock>(
+      system, env.caller.address, *data, env.chainId, uint256_t(nonce),
+      uint256_t(0), uint256_t(0), uint256_t(fixedPrice),
+      uint256_t(sccbGasLimit), env.caller.privKey));
+  }
+  FinalizedBlock block(
+    Address(Comet::getCometAddressFromPubKey(sccbValidatorPubKey(cometTestKeys[0].priv_key))),
+    Hash(), Hash(), 11, 11, std::move(txs), Hash(), Hash());
+  std::vector<bool> succeeded;
+  std::vector<uint64_t> gasUsed;
+  std::vector<CometValidatorUpdate> validatorUpdates;
+  env.state.processBlock(block, succeeded, gasUsed, validatorUpdates);
+  REQUIRE(succeeded.size() == 2);
+  CHECK_FALSE(succeeded[0]);
+  CHECK(succeeded[1]);
+  REQUIRE(gasUsed.size() == 2);
+  CHECK(gasUsed[0] > 0);
+  CHECK(gasUsed[1] > 0);
+  env.callerBurnedFees += uint256_t(gasUsed[0] + gasUsed[1]) * fixedPrice;
+  CHECK(env.state.getNativeNonce(env.caller.address) == firstNonce + 2);
+  CHECK(sccbValidatorVotes(env.state, sccbValidatorA) == 1);
+  CHECK(env.state.getNativeBalance(system) == 101 * unit);
+
+  REQUIRE(env.run(sccbDelegateData(validator, 40 * unit), 0, 12));
+  CHECK(sccbValidatorVotes(env.state, sccbValidatorA) == 41);
+  REQUIRE(env.run(sccbUnstakeData(60 * unit), 0, 13));
+  CHECK(env.state.getNativeBalance(system) == 41 * unit);
+  CHECK(env.state.getNativeBalance(env.caller.address)
+        == startBalance - 40 * unit - env.callerBurnedFees);
+}
+
+TEST_CASE("Height-10 snapshot replay activates accounting on first height-11 host",
+          "[replay]") {
+  const Address system = ProtocolContractAddresses.at("SystemContract");
+  const uint256_t unit(sccbScale);
+  const auto validator = sccbPubKeyString(sccbValidatorA);
+  SccbEnv live("height10AccountingSnapshotLive", sccbCallerKey);
+  sccbInitChain(live.state);
+  live.state.setBalance(live.caller.address, uint256_t(1'000) * unit + 10 * sccbMaxFee);
+  sccbRegisterSelfDelegation(live, sccbValidatorAKey, validator, 2);
+  REQUIRE(live.run(sccbStakeData(), 100 * unit, 4));
+  REQUIRE(live.run(sccbDelegateData(validator, 60 * unit), 0, 5));
+  sccbAdvanceEmptyBlocks(live.state, 6, 10);
+
+  // Persist the clean height-10 boundary, then replay a discarded legacy
+  // mutation on both the live and freshly loaded SystemContract instances.
+  REQUIRE(sccbValidatorVotes(live.state, sccbValidatorA) == 61);
+  const std::string snapshot = live.path + "/accounting-activation-10";
+  live.state.saveSnapshot(snapshot);
+
+  SccbEnv replay("height10AccountingSnapshotReplay", sccbCallerKey);
+  replay.state.loadSnapshot(snapshot, false);
+  REQUIRE(replay.state.getHeight() == 10);
+  REQUIRE(sccbValidatorVotes(replay.state, sccbValidatorA) == 61);
+  REQUIRE(replay.state.getNativeBalance(system) == live.state.getNativeBalance(system));
+  REQUIRE(replay.state.getNativeBalance(replay.caller.address)
+          == live.state.getNativeBalance(live.caller.address));
+  REQUIRE(replay.state.getNativeNonce(replay.caller.address)
+          == live.state.getNativeNonce(live.caller.address));
+
+  const Bytes legacyData = sccbUndelegateData(validator, 25 * unit);
+  Gas liveSimulationGas(sccbGasLimit);
+  EncodedCallMessage liveSimulation(live.caller.address, system, liveSimulationGas,
+                                    uint256_t(0), legacyData);
+  Gas replaySimulationGas(sccbGasLimit);
+  EncodedCallMessage replaySimulation(replay.caller.address, system, replaySimulationGas,
+                                      uint256_t(0), legacyData);
+  REQUIRE_NOTHROW(live.state.ethCall(EncodedMessageVariant{liveSimulation}, std::nullopt));
+  REQUIRE_NOTHROW(replay.state.ethCall(EncodedMessageVariant{replaySimulation}, std::nullopt));
+  CHECK(sccbValidatorVotes(live.state, sccbValidatorA) == 61);
+  CHECK(sccbValidatorVotes(replay.state, sccbValidatorA) == 61);
+  CHECK(replay.state.getNativeBalance(system) == live.state.getNativeBalance(system));
+
+  const Bytes rejected = sccbUndelegateData(validator, 0);
+  const Bytes partial = sccbUndelegateData(validator, 20 * unit);
+  REQUIRE_FALSE(live.run(rejected, 0, 11));
+  REQUIRE_FALSE(replay.run(rejected, 0, 11));
+  CHECK(sccbValidatorVotes(live.state, sccbValidatorA) == 61);
+  CHECK(sccbValidatorVotes(replay.state, sccbValidatorA) == 61);
+  REQUIRE(live.run(partial, 0, 12));
+  REQUIRE(replay.run(partial, 0, 12));
+  CHECK(sccbValidatorVotes(live.state, sccbValidatorA) == 41);
+  CHECK(sccbValidatorVotes(replay.state, sccbValidatorA) == 41);
+  CHECK(replay.state.getNativeBalance(system) == live.state.getNativeBalance(system));
+  CHECK(replay.state.getNativeBalance(replay.caller.address)
+        == live.state.getNativeBalance(live.caller.address));
+  CHECK(replay.state.getNativeNonce(replay.caller.address)
+        == live.state.getNativeNonce(live.caller.address));
+
+  REQUIRE(live.run(sccbUnstakeData(20 * unit), 0, 13));
+  REQUIRE(replay.run(sccbUnstakeData(20 * unit), 0, 13));
+  CHECK(sccbValidatorVotes(live.state, sccbValidatorA) == 41);
+  CHECK(sccbValidatorVotes(replay.state, sccbValidatorA) == 41);
+  CHECK(replay.state.getNativeBalance(system) == 81 * unit);
+  CHECK(replay.state.getNativeBalance(system) == live.state.getNativeBalance(system));
+  CHECK(replay.state.getNativeBalance(replay.caller.address)
+        == live.state.getNativeBalance(live.caller.address));
+}
+
+TEST_CASE("Empty activation block ignores a discarded legacy vote delta",
+          "[empty-boundary]") {
+  const Address system = ProtocolContractAddresses.at("SystemContract");
+  const uint256_t unit(sccbScale);
+  const auto validator = sccbPubKeyString(sccbValidatorA);
+  SccbEnv env("emptyActivationBlock", sccbCallerKey);
+  sccbInitChain(env.state);
+  env.state.setBalance(env.caller.address, uint256_t(1'000) * unit + 10 * sccbMaxFee);
+  sccbRegisterSelfDelegation(env, sccbValidatorAKey, validator, 2);
+  REQUIRE(env.run(sccbStakeData(), 100 * unit, 4));
+  REQUIRE(env.run(sccbDelegateData(validator, 60 * unit), 0, 5));
+  sccbAdvanceEmptyBlocks(env.state, 6, 10);
+  REQUIRE(sccbValidatorVotes(env.state, sccbValidatorA) == 61);
+
+  const Bytes legacyData = sccbUndelegateData(validator, 25 * unit);
+  Gas simulationGas(sccbGasLimit);
+  EncodedCallMessage simulation(env.caller.address, system, simulationGas,
+                                uint256_t(0), legacyData);
+  REQUIRE_NOTHROW(env.state.ethCall(EncodedMessageVariant{simulation}, std::nullopt));
+  REQUIRE(sccbValidatorVotes(env.state, sccbValidatorA) == 61);
+
+  // Height 11 has no SystemContract mutator. Its hostless finalizer must not
+  // treat a local height-10 simulation as a committed validator vote delta.
+  sccbAdvanceEmptyBlocks(env.state, 11, 11);
+  CHECK(sccbValidatorVotes(env.state, sccbValidatorA) == 61);
+  CHECK(env.state.getNativeBalance(system) == 101 * unit);
+  REQUIRE(env.run(sccbUndelegateData(validator, 20 * unit), 0, 12));
+  CHECK(sccbValidatorVotes(env.state, sccbValidatorA) == 41);
 }
 
 TEST_CASE("Cumulative SystemContract claims stay within uint64 bounds [system-cumulative-claim-bounds]",
