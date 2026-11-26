@@ -122,7 +122,9 @@ class SafeBase {
 
     void enableRegister() {
       if (owner_ == nullptr) throw std::logic_error("SafeVariable registration requires a contract owner");
-      requireMutableAccess();
+      // Enabling registration is itself the remedy for an intentionally
+      // disabled owned field; the mutation guard must not reject this call.
+      requireMutableVariableUse(*owner_);
       shouldRegister_ = true;
     }
     // Existing SnailTracer scenes intentionally keep ownerless local state.

@@ -79,6 +79,13 @@ template <int Size> class SafeUint_t : public SafeBase {
     /// Copy constructor. Only copies the CURRENT value.
     SafeUint_t(const SafeUint_t<Size>& other) : SafeBase(nullptr), value_(other.value_), copy_(other.value_) {}
 
+    // Detached arithmetic results historically accept this call while staying
+    // local. Preserve that public behavior; owned fields use strict admission.
+    void enableRegister() {
+      if (getOwner() == nullptr) enableLegacyOwnerlessRegistration();
+      else SafeBase::enableRegister();
+    }
+
     /// Getter for the temporary value.
     inline const uint_t& get() const { return this->value_; }
 
