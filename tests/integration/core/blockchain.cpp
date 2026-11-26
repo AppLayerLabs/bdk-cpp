@@ -29,6 +29,7 @@ See the LICENSE.txt file in the project root for more information.
 #include <map>
 #include <optional>
 #include <sstream>
+#include <stdexcept>
 #include <string_view>
 #include <thread>
 #include <tuple>
@@ -901,6 +902,32 @@ namespace TBlockchain {
     }
     // A contiguous ordinary nonce remains admissible in the canonical model.
     CHECK(blockchain.state().validateTransaction(ordinary1, true));
+  }
+
+  TEST_CASE("Stopping a locked blockchain drains pending finalization [validator-shutdown]", "[validator-shutdown]") {
+    const std::string path = SDKTestSuite::createTestDumpPath("ValidatorShutdownLocked");
+    const int p2pPort = SDKTestSuite::getTestPort();
+    const int rpcPort = SDKTestSuite::getTestPort();
+    const Options options = SDKTestSuite::getOptionsForTest(
+      path, false, "", p2pPort, rpcPort, 0, 1, {}, 0
+    );
+    Blockchain blockchain(options, path);
+    blockchain.start();
+
+    // A failing assertion in the validator section unwinds before its manual
+    // unlock. Reproduce that exit while a later FinalizeBlock callback waits.
+    blockchain.lockBlockProcessing();
+    const uint64_t lockedHeight = blockchain.state().getHeight();
+    std::this_thread::sleep_for(std::chrono::seconds(3));
+    REQUIRE(blockchain.state().getHeight() == lockedHeight);
+    bool caught = false;
+    try {
+      throw std::runtime_error("validator assertion before unlock");
+    } catch (const std::runtime_error&) {
+      caught = true;
+    }
+    REQUIRE(caught);
+    blockchain.stop();
   }
 
   TEST_CASE("Blockchain Class", "[integration][core][blockchain]") {
