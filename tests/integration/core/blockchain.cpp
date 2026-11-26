@@ -27,6 +27,7 @@ See the LICENSE.txt file in the project root for more information.
 #include <cstdlib>
 #include <filesystem>
 #include <fcntl.h>
+#include <fstream>
 #include <limits>
 #include <map>
 #include <optional>
@@ -1047,6 +1048,14 @@ namespace TBlockchain {
         std::this_thread::sleep_for(10ms);
       }
       if (observed != child) {
+        // Comet's launcher may call setsid(), placing it outside the worker's
+        // process group. It is still a direct child of this worker at this
+        // point, so terminate it explicitly before terminating the worker.
+        const std::string childrenPath = "/proc/" + std::to_string(child) +
+          "/task/" + std::to_string(child) + "/children";
+        std::ifstream children(childrenPath);
+        pid_t descendant = -1;
+        while (children >> descendant) ::kill(descendant, SIGKILL);
         ::kill(-child, SIGKILL);
         while (::waitpid(child, &status, 0) < 0 && errno == EINTR) {}
       }
