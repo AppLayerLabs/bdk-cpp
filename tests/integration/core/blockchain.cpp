@@ -1028,13 +1028,29 @@ namespace TBlockchain {
 
     int status = 0;
     pid_t observed = 0;
-    const auto deadline = std::chrono::steady_clock::now() + 25s;
-    while (std::chrono::steady_clock::now() < deadline) {
+    bool reachedStop = false;
+    const auto setupDeadline = std::chrono::steady_clock::now() + 25s;
+    while (std::chrono::steady_clock::now() < setupDeadline) {
+      char phase = 0;
+      reachedStop = ::read(markerPipe[0], &phase, 1) == 1 && phase == 'S';
+      if (reachedStop) break;
       observed = ::waitpid(child, &status, WNOHANG);
       if (observed == child || (observed < 0 && errno != EINTR)) break;
       std::this_thread::sleep_for(10ms);
     }
-    const bool completedInTime = observed == child;
+    if (!reachedStop) {
+      char phase = 0;
+      reachedStop = ::read(markerPipe[0], &phase, 1) == 1 && phase == 'S';
+    }
+    if (reachedStop && observed != child) {
+      const auto teardownDeadline = std::chrono::steady_clock::now() + 20s;
+      while (std::chrono::steady_clock::now() < teardownDeadline) {
+        observed = ::waitpid(child, &status, WNOHANG);
+        if (observed == child || (observed < 0 && errno != EINTR)) break;
+        std::this_thread::sleep_for(10ms);
+      }
+    }
+    const bool completedInTime = reachedStop && observed == child;
 
     // A timeout after 'S' means stop() could not drain the handler while the
     // pre-unlock exception left processing locked. Release it for clean teardown.
@@ -1061,8 +1077,6 @@ namespace TBlockchain {
       }
     }
     ::close(releaseEvent);
-    char phase = 0;
-    const bool reachedStop = ::read(markerPipe[0], &phase, 1) == 1 && phase == 'S';
     ::close(markerPipe[0]);
 
     if (!reachedStop) FAIL("Worker setup failed before reaching Blockchain::stop()");
