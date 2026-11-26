@@ -19,12 +19,14 @@ See the LICENSE.txt file in the project root for more information.
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <concepts>
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
+#include <fcntl.h>
 #include <limits>
 #include <map>
 #include <optional>
@@ -35,7 +37,9 @@ See the LICENSE.txt file in the project root for more information.
 #include <tuple>
 
 #include <signal.h>
+#include <poll.h>
 #include <spawn.h>
+#include <sys/eventfd.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -928,6 +932,135 @@ namespace TBlockchain {
     }
     REQUIRE(caught);
     blockchain.stop();
+  }
+
+  TEST_CASE("Locked validator teardown worker", "[.validator-teardown-worker]") {
+    // The parent starts this fresh process before any Blockchain threads exist.
+    // Descriptor 60 reports that an exception left the lock held immediately
+    // before stop(); descriptor 61 lets the parent release it after a timeout.
+    constexpr int reachedStopFd = 60;
+    constexpr int releaseFd = 61;
+    REQUIRE(::fcntl(reachedStopFd, F_GETFD) != -1);
+    REQUIRE(::fcntl(releaseFd, F_GETFD) != -1);
+
+    const std::string path = SDKTestSuite::createTestDumpPath("ValidatorTeardownEdge");
+    const Options options = SDKTestSuite::getOptionsForTest(
+      path, false, "", SDKTestSuite::getTestPort(), SDKTestSuite::getTestPort(), 0, 1, {}, 0
+    );
+    Blockchain blockchain(options, path);
+    blockchain.start();
+
+    std::atomic<bool> finished{false};
+    std::thread releaseWatch([&] {
+      while (!finished.load()) {
+        pollfd input{releaseFd, POLLIN, 0};
+        const int ready = ::poll(&input, 1, 100);
+        if (ready > 0 && (input.revents & POLLIN)) {
+          uint64_t command = 0;
+          if (::read(releaseFd, &command, sizeof(command)) == sizeof(command) && command == 1) {
+            blockchain.unlockBlockProcessing();
+          }
+          break;
+        }
+        if (ready > 0 && (input.revents & (POLLERR | POLLHUP | POLLNVAL))) break;
+        if (ready < 0 && errno != EINTR) break;
+      }
+    });
+
+    struct PreUnlockException {};
+    bool caught = false;
+    const auto validatorStep = [&] {
+      blockchain.lockBlockProcessing();
+      const uint64_t lockedHeight = blockchain.state().getHeight();
+      std::this_thread::sleep_for(std::chrono::seconds(3));
+      CHECK(blockchain.state().getHeight() == lockedHeight);
+      throw PreUnlockException{};
+      blockchain.unlockBlockProcessing();
+    };
+    try {
+      validatorStep();
+    } catch (const PreUnlockException&) {
+      caught = true;
+    }
+    CHECK(caught);
+    const char marker = 'S';
+    CHECK(::write(reachedStopFd, &marker, 1) == 1);
+    ::close(reachedStopFd);
+    blockchain.stop();
+    finished = true;
+    releaseWatch.join();
+    ::close(releaseFd);
+  }
+
+  TEST_CASE("Pre-unlock validator exception has bounded teardown",
+            "[validator-teardown-edge]") {
+    using namespace std::chrono_literals;
+    int markerPipe[2]{};
+    REQUIRE(::pipe(markerPipe) == 0);
+    const int releaseEvent = ::eventfd(0, EFD_CLOEXEC);
+    REQUIRE(releaseEvent >= 0);
+    REQUIRE(::fcntl(markerPipe[0], F_SETFL, O_NONBLOCK) == 0);
+
+    posix_spawn_file_actions_t actions;
+    posix_spawnattr_t attributes;
+    REQUIRE(::posix_spawn_file_actions_init(&actions) == 0);
+    REQUIRE(::posix_spawnattr_init(&attributes) == 0);
+    REQUIRE(::posix_spawn_file_actions_adddup2(&actions, markerPipe[1], 60) == 0);
+    REQUIRE(::posix_spawn_file_actions_adddup2(&actions, releaseEvent, 61) == 0);
+    REQUIRE(::posix_spawn_file_actions_addclose(&actions, markerPipe[0]) == 0);
+    REQUIRE(::posix_spawnattr_setpgroup(&attributes, 0) == 0);
+    REQUIRE(::posix_spawnattr_setflags(&attributes, POSIX_SPAWN_SETPGROUP) == 0);
+
+    char executable[] = "/proc/self/exe";
+    char selection[] = "[.validator-teardown-worker]";
+    char* argv[] = {executable, selection, nullptr};
+    pid_t child = -1;
+    const int spawnError = ::posix_spawn(&child, executable, &actions, &attributes, argv, environ);
+    ::posix_spawn_file_actions_destroy(&actions);
+    ::posix_spawnattr_destroy(&attributes);
+    ::close(markerPipe[1]);
+    if (spawnError != 0) {
+      ::close(markerPipe[0]);
+      ::close(releaseEvent);
+      FAIL("Could not start validator teardown worker: " << spawnError);
+    }
+
+    int status = 0;
+    pid_t observed = 0;
+    const auto deadline = std::chrono::steady_clock::now() + 25s;
+    while (std::chrono::steady_clock::now() < deadline) {
+      observed = ::waitpid(child, &status, WNOHANG);
+      if (observed == child || (observed < 0 && errno != EINTR)) break;
+      std::this_thread::sleep_for(10ms);
+    }
+    const bool completedInTime = observed == child;
+
+    // A timeout after 'S' means stop() could not drain the handler while the
+    // pre-unlock exception left processing locked. Release it for clean teardown.
+    const uint64_t release = 1;
+    if (observed != child) {
+      (void)::write(releaseEvent, &release, sizeof(release));
+      const auto cleanupDeadline = std::chrono::steady_clock::now() + 15s;
+      while (std::chrono::steady_clock::now() < cleanupDeadline) {
+        observed = ::waitpid(child, &status, WNOHANG);
+        if (observed == child || (observed < 0 && errno != EINTR)) break;
+        std::this_thread::sleep_for(10ms);
+      }
+      if (observed != child) {
+        ::kill(-child, SIGKILL);
+        while (::waitpid(child, &status, 0) < 0 && errno == EINTR) {}
+      }
+    }
+    ::close(releaseEvent);
+    char phase = 0;
+    const bool reachedStop = ::read(markerPipe[0], &phase, 1) == 1 && phase == 'S';
+    ::close(markerPipe[0]);
+
+    if (!reachedStop) FAIL("Worker setup failed before reaching Blockchain::stop()");
+    if (!completedInTime) FAIL("Blockchain::stop() did not drain after a pre-unlock exception");
+    REQUIRE(observed == child);
+    REQUIRE(WIFEXITED(status));
+    REQUIRE(WEXITSTATUS(status) == 0);
   }
 
   TEST_CASE("Blockchain Class", "[integration][core][blockchain]") {
