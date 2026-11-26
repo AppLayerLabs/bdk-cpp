@@ -48,14 +48,15 @@ class SafeBase {
      * to the contract, and call commit() and/or revert() properly.
      */
     DynamicContract* owner_ = nullptr;
-    // Keep SystemContract identity even while legacy heights use ownerless journaling.
-    bool systemBlockState_ = false;
     int64_t registrationFirstHeight_ = 0;
     bool mutableGuardFromActivation_ = false;
 
   protected:
     mutable bool registered_ = false; ///< Indicates whether the variable is already registered within the contract.
     bool shouldRegister_ = false; ///< Indicates whether the variable should be registered within the contract.
+    // Keep the preexisting member offsets and size for derived native contracts.
+    // This flag occupies trailing padding instead of shifting the 64-bit field.
+    bool systemBlockState_ = false;
 
     void bindOwnerForActivation(DynamicContract* owner) {
       if (owner_ != nullptr || owner == nullptr)
