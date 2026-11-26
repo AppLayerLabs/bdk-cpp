@@ -4754,6 +4754,87 @@ TEST_CASE("Empty activation block ignores a discarded legacy vote delta",
   CHECK(sccbValidatorVotes(env.state, sccbValidatorA) == 41);
 }
 
+TEST_CASE("Discarded slot vote cannot supply quorum after a snapshot reload",
+          "[discarded-state-edge]") {
+  const Address system = ProtocolContractAddresses.at("SystemContract");
+  const auto validatorA = sccbPubKeyString(sccbValidatorA);
+  const auto validatorB = sccbPubKeyString(sccbValidatorB);
+  const TestAccount voterA(sccbValidatorAKey);
+  const TestAccount voterB(sccbValidatorBKey);
+  const uint256_t funded = 8 * sccbMaxFee;
+  const auto voteForOneSlot = [](const std::string& pubKey) {
+    Bytes data;
+    Utils::appendBytes(data, UintConv::uint32ToBytes(
+      ABI::FunctorEncoder::encode<std::string, uint64_t>("voteSlots").value));
+    Utils::appendBytes(data, ABI::Encoder::encodeData<std::string, uint64_t>(pubKey, 1));
+    return data;
+  };
+
+  SccbEnv live("edgeDiscardedSlotQuorum", sccbValidatorAKey);
+  sccbInitChain(live.state);
+  live.state.setBalance(voterA.address, funded);
+  live.state.setBalance(voterB.address, funded);
+  sccbAdvanceEmptyBlocks(live.state, 2, 11);
+  REQUIRE(live.state.getSystemContract()->getNumSlots() == 2);
+  REQUIRE(live.state.getNativeNonce(voterA.address) == 0);
+  REQUIRE(live.state.getNativeNonce(voterB.address) == 0);
+
+  // The first height-11 vote uses a real host, but the RPC simulation discards
+  // its targetSlots_ entry and targetSlotsModified_ flag together.
+  const Bytes simulatedVote = voteForOneSlot(validatorA);
+  Gas simulationGas(sccbGasLimit);
+  EncodedCallMessage simulation(voterA.address, system, simulationGas,
+                                uint256_t(0), simulatedVote);
+  REQUIRE_NOTHROW(live.state.ethCall(EncodedMessageVariant{simulation}, std::nullopt));
+  CHECK(live.state.getSystemContract()->getNumSlots() == 2);
+  sccbAdvanceEmptyBlocks(live.state, 12, 12);
+  REQUIRE(live.state.getSystemContract()->getNumSlots() == 2);
+  CHECK(live.state.getNativeNonce(voterA.address) == 0);
+  CHECK(live.state.getNativeBalance(voterA.address) == funded);
+
+  const std::string snapshot = live.path + "/discarded-slot-vote-12";
+  live.state.saveSnapshot(snapshot);
+  SccbEnv replay("edgeSlotQuorumReplay", sccbValidatorAKey);
+  replay.state.loadSnapshot(snapshot, false);
+  REQUIRE(replay.state.getHeight() == 12);
+  REQUIRE(replay.state.getSystemContract()->getNumSlots() == 2);
+  REQUIRE(replay.state.getNativeNonce(voterA.address) == 0);
+  REQUIRE(replay.state.getNativeNonce(voterB.address) == 0);
+
+  // B alone is below the two-of-two quorum. A leaked simulated vote would
+  // incorrectly lower the slot count in this block's hostless finalizer.
+  const Bytes voteB = voteForOneSlot(validatorB);
+  uint256_t burnedB = 0;
+  REQUIRE(sccbRunTx(replay.state, voterB, voteB, uint256_t(0), replay.chainId,
+                    13, 13, &burnedB));
+  CHECK(replay.state.getSystemContract()->getNumSlots() == 2);
+  CHECK(replay.state.getNativeNonce(voterB.address) == 1);
+  CHECK(replay.state.getNativeNonce(voterA.address) == 0);
+  CHECK(replay.state.getNativeBalance(voterB.address) == funded - burnedB);
+  CHECK(burnedB > 0);
+
+  // A's later committed vote completes the quorum and must survive another
+  // hostless finalizer and snapshot reload.
+  const Bytes voteA = voteForOneSlot(validatorA);
+  uint256_t burnedA = 0;
+  REQUIRE(sccbRunTx(replay.state, voterA, voteA, uint256_t(0), replay.chainId,
+                    14, 14, &burnedA));
+  REQUIRE(replay.state.getSystemContract()->getNumSlots() == 1);
+  CHECK(replay.state.getNativeNonce(voterA.address) == 1);
+  CHECK(replay.state.getNativeBalance(voterA.address) == funded - burnedA);
+  CHECK(burnedA > 0);
+  const std::string finalSnapshot = replay.path + "/committed-slot-vote-14";
+  replay.state.saveSnapshot(finalSnapshot);
+  SccbEnv restored("edgeSlotQuorumRestored", sccbValidatorAKey);
+  restored.state.loadSnapshot(finalSnapshot, false);
+  CHECK(restored.state.getHeight() == 14);
+  CHECK(restored.state.getSystemContract()->getNumSlots() == 1);
+  CHECK(restored.state.getNativeNonce(voterA.address) == 1);
+  CHECK(restored.state.getNativeNonce(voterB.address) == 1);
+  CHECK(restored.state.getNativeBalance(voterA.address) == funded - burnedA);
+  CHECK(restored.state.getNativeBalance(voterB.address) == funded - burnedB);
+}
+
 TEST_CASE("Cumulative SystemContract claims stay within uint64 bounds [system-cumulative-claim-bounds]",
           "[integration][core][system-cumulative-claim-bounds]") {
   const Address systemContract = ProtocolContractAddresses.at("SystemContract");
