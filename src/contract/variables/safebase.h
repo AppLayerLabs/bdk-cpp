@@ -10,10 +10,12 @@ See the LICENSE.txt file in the project root for more information.
 
 #include <cassert>
 #include <cstdint>
+#include <stdexcept>
 
 // Forward declarations.
 class ContractHost;
 class DynamicContract;
+class SystemContract;
 class SafeBase;
 void registerVariableUse(DynamicContract &contract, SafeBase &variable);
 void requireMutableVariableUse(DynamicContract &contract);
@@ -25,6 +27,7 @@ bool variableRegistrationActive(DynamicContract &contract, int64_t firstHeight);
  */
 class SafeBase {
   friend class ContractStack;
+  friend class SystemContract;
 
   private:
     virtual void prepareCommit() { requireMutableAccess(); }
@@ -45,6 +48,8 @@ class SafeBase {
      * to the contract, and call commit() and/or revert() properly.
      */
     DynamicContract* owner_ = nullptr;
+    // Keep SystemContract identity even while legacy heights use ownerless journaling.
+    bool systemBlockState_ = false;
     int64_t registrationFirstHeight_ = 0;
     bool mutableGuardFromActivation_ = false;
 
@@ -52,13 +57,23 @@ class SafeBase {
     mutable bool registered_ = false; ///< Indicates whether the variable is already registered within the contract.
     bool shouldRegister_ = false; ///< Indicates whether the variable should be registered within the contract.
 
-    inline DynamicContract* getOwner() const { return this->owner_; } ///< Getter for `owner`.
+    void bindOwnerForActivation(DynamicContract* owner) {
+      if (owner_ != nullptr || owner == nullptr)
+        throw std::logic_error("Safe variable owner can be bound only once at activation");
+      owner_ = owner;
+      systemBlockState_ = true;
+    }
+
+    bool usesSystemStateJournal() const noexcept;
+    DynamicContract* getOwner() const {
+      return systemBlockState_ && !usesSystemStateJournal() ? nullptr : owner_;
+    }
     bool registrationActiveAtHeight(int64_t height) const {
-      return owner_ != nullptr &&
+      return getOwner() != nullptr &&
         (registrationFirstHeight_ == 0 || height >= registrationFirstHeight_);
     }
     bool registrationActive() const {
-      return owner_ != nullptr &&
+      return getOwner() != nullptr &&
         (registrationFirstHeight_ == 0 || variableRegistrationActive(*owner_, registrationFirstHeight_));
     }
 
@@ -76,19 +91,10 @@ class SafeBase {
      */
     inline bool isRegistered() const { return this->registered_; }
 
-    void requireMutableAccess() const {
-      if (owner_ != nullptr && (!mutableGuardFromActivation_ || registrationActive()))
-        requireMutableVariableUse(*owner_);
-    }
+    void requireMutableAccess() const;
 
     /// Register the use of the variable within the contract.
-    void  markAsUsed() {
-      requireMutableAccess();
-      if (registrationActive() && !this->registered_ && this->shouldRegister_) {
-        registerVariableUse(*owner_, *this);
-        this->registered_ = true;
-      }
-    }
+    void markAsUsed();
 
     /**
      * Check if the variable is initialized (and initialize it if not).
@@ -114,7 +120,17 @@ class SafeBase {
      */
     SafeBase(const SafeBase&) : owner_(nullptr) {};
 
-    void enableRegister() { requireMutableAccess(); this->shouldRegister_ = true; } ///< Enable variable registration.
+    void enableRegister() {
+      if (owner_ == nullptr) throw std::logic_error("SafeVariable registration requires a contract owner");
+      requireMutableAccess();
+      shouldRegister_ = true;
+    }
+    // Existing SnailTracer scenes intentionally keep ownerless local state.
+    // Their opt-in preserves the old constructor and replay behavior.
+    void enableLegacyOwnerlessRegistration() {
+      if (owner_ != nullptr) throw std::logic_error("Legacy registration requires an ownerless variable");
+      shouldRegister_ = true;
+    }
     void enableRegisterFromHeight(int64_t firstHeight, bool mutableGuardFromActivation = false) {
       requireMutableAccess();
       this->registrationFirstHeight_ = firstHeight;

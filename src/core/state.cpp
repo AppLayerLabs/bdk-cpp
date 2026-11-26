@@ -23,6 +23,7 @@ See the LICENSE.txt file in the project root for more information.
 #include "blockchain.h"
 
 #include "../contract/contracthost.h" // contractmanager.h
+#include "../contract/activation.h"
 #include "../contract/evmcontractexecutor.h"
 #include "../contract/contractfactory.h" // ContractFactory
 #include "../contract/customcontracts.h" // ContractTypes
@@ -2179,6 +2180,12 @@ void State::processBlock(
   // Any escaping exception from here can leave settled transactions or indexes.
   // Keep refusal latched unless this whole mutation/publication phase completes.
   blockApplicationFailed_ = true;
+  if (blockHeight == ContractActivation::lastLegacyHeight + 1) {
+    // A height-10 RPC simulation can leave ownerless SystemContract block
+    // accumulators behind. Clear them once at the canonical block boundary,
+    // before any height-11 transaction can snapshot or restore that residue.
+    getSystemContractInternal()->prepareAccountingActivationBlock();
+  }
   std::optional<EventsDB::BlockWriter> blockEvents;
   const auto indexingMode = blockchain_.storage().getIndexingMode();
   if (indexingMode != IndexingMode::DISABLED) {

@@ -8,12 +8,14 @@ See the LICENSE.txt file in the project root for more information.
 #ifndef SYSTEMCONTRACT_H
 #define SYSTEMCONTRACT_H
 
+#include "../activation.h"
 #include "../dynamiccontract.h"
 #include "../variables/safeaddress.h"
 #include "../variables/safeunorderedmap.h"
 #include "../variables/safevector.h"
 #include "../variables/safeint.h"
 #include "../variables/safebool.h"
+#include <optional>
 
 /**
  * Chain governor contract
@@ -30,18 +32,16 @@ See the LICENSE.txt file in the project root for more information.
 class SystemContract : public DynamicContract {
   private:
     void registerContractFunctions() override; ///< Register the contract functions.
+    void activateAccountingRollback();
 
-    void doRegister() {
-      SystemContract::registerContractFunctions();
-      this->numSlots_.enableRegister();
-      this->maxSlots_.enableRegister();
-      this->targetSlots_.enableRegister();
-      this->stakes_.enableRegister();
-      this->delegations_.enableRegister();
-      this->validators_.enableRegister();
-      this->validatorVotes_.enableRegister();
-      this->delegationDeltas_.enableRegister();
-      this->zeroMarkerRetirements_.enableRegister();
+    void doRegister();
+    void checkpointVariables();
+    void rememberLegacyAccountingBoundary();
+
+    void forEachStateVariable(auto&& visit) {
+      std::apply([&](auto&... variable) { (visit(static_cast<SafeBase&>(variable)), ...); },
+        std::tie(numSlots_, maxSlots_, targetSlots_, targetSlotsModified_, stakes_,
+          delegations_, validators_, validatorVotes_, delegationDeltas_, zeroMarkerRetirements_));
     }
 
     static constexpr uint64_t AMOUNT_ENCODING_SCALE = 1000000000ULL; // 1e9
@@ -118,6 +118,12 @@ class SystemContract : public DynamicContract {
     /// a snapshot is taken.
     SafeUnorderedMap<PubKey, uint64_t> zeroMarkerRetirements_;
 
+    // In-memory canonical height-10 claims. A legacy discarded simulation may
+    // mutate ownerless nested maps after the last block; activation restores the
+    // committed pair before clearing its discarded block accumulators.
+    std::optional<decltype(stakes_.get())> legacyStakesAtBoundary_;
+    std::optional<decltype(delegations_.get())> legacyDelegationsAtBoundary_;
+
   public:
     using ConstructorArguments = std::tuple<
       std::vector<std::string>&,
@@ -149,6 +155,10 @@ class SystemContract : public DynamicContract {
       const uint64_t& initialNumSlots, const uint64_t& maxSlots,
       const Address& address, const Address& creator, const uint64_t& chainId
     );
+
+    /// Drop only block-scoped ownerless simulation residue before height 11
+    /// transaction execution, outside any transaction's rollback journal.
+    void prepareAccountingActivationBlock();
 
     /**
      * An user deposits native tokens into the system contract.

@@ -198,6 +198,7 @@ SystemContract::SystemContract(
   zeroMarkerRetirements_.clear();
   zeroMarkerRetirements_.commit();
   doRegister();
+  rememberLegacyAccountingBoundary();
 }
 
 SystemContract::SystemContract(
@@ -239,6 +240,38 @@ SystemContract::SystemContract(
   this->validatorVotes_.commit();
 
   doRegister();
+  rememberLegacyAccountingBoundary();
+}
+
+void SystemContract::doRegister() {
+  SystemContract::registerContractFunctions();
+  constexpr int64_t firstHeight = ContractActivation::lastLegacyHeight + 1;
+  const auto bindScalar = [this](SafeBase& variable) {
+    variable.bindOwnerForActivation(this);
+    variable.enableRegisterFromHeight(ContractActivation::lastLegacyHeight + 1, true);
+  };
+  bindScalar(numSlots_);
+  bindScalar(maxSlots_);
+  bindScalar(targetSlotsModified_);
+  bindScalar(validators_);
+  bindScalar(validatorVotes_);
+  targetSlots_.bindOwnerForActivation(this, firstHeight);
+  stakes_.bindOwnerForActivation(this, firstHeight);
+  delegations_.bindOwnerForActivation(this, firstHeight);
+  delegationDeltas_.bindOwnerForActivation(this, firstHeight);
+  zeroMarkerRetirements_.bindOwnerForActivation(this, firstHeight);
+}
+
+void SystemContract::checkpointVariables() {
+  forEachStateVariable([](SafeBase& variable) {
+    SafeAliasRegistry::forget(variable);
+    variable.commit();
+  });
+}
+
+void SystemContract::rememberLegacyAccountingBoundary() {
+  legacyStakesAtBoundary_ = stakes_.get();
+  legacyDelegationsAtBoundary_ = delegations_.get();
 }
 
 void SystemContract::registerContractFunctions() {
@@ -265,7 +298,30 @@ namespace {
   }
 }
 
+void SystemContract::activateAccountingRollback() {
+  const auto* host = getHost();
+  if (host == nullptr || host->context().getBlockNumber() <= ContractActivation::lastLegacyHeight)
+    return;
+  constexpr int64_t firstHeight = ContractActivation::lastLegacyHeight + 1;
+  stakes_.bindOwnerForActivation(this, firstHeight);
+  delegations_.bindOwnerForActivation(this, firstHeight);
+  delegationDeltas_.bindOwnerForActivation(this, firstHeight);
+  zeroMarkerRetirements_.bindOwnerForActivation(this, firstHeight);
+}
+
+void SystemContract::prepareAccountingActivationBlock() {
+  if (legacyStakesAtBoundary_ && legacyDelegationsAtBoundary_) {
+    stakes_.restoreCommittedBlockValuesAtActivation(*legacyStakesAtBoundary_);
+    delegations_.restoreCommittedBlockValuesAtActivation(*legacyDelegationsAtBoundary_);
+  }
+  delegationDeltas_.clearForBlockFinalizer();
+  zeroMarkerRetirements_.clearForBlockFinalizer();
+  legacyStakesAtBoundary_.reset();
+  legacyDelegationsAtBoundary_.reset();
+}
+
 void SystemContract::stake() {
+  activateAccountingRollback();
   // Tx native token value transferred is the staking amount, and tx sender is the depositor.
   uint64_t amount = encodeAmount(this->getValue());
   if (amount == 0) {
@@ -285,6 +341,7 @@ void SystemContract::stake() {
 }
 
 void SystemContract::unstake(const uint256_t& amount) {
+  activateAccountingRollback();
   // tx sender (caller) is withdrawing amount native token value
   const Address& caller = this->getCaller();
   if (std::as_const(stakes_).find(caller) == stakes_.cend()) {
@@ -323,6 +380,7 @@ void SystemContract::unstake(const uint256_t& amount) {
 }
 
 void SystemContract::delegate(const std::string& validatorPubKey, const uint256_t& amount) {
+  activateAccountingRollback();
   PubKey validator = pubKeyFromString(validatorPubKey);
   const Address& caller = this->getCaller();
   if (std::as_const(stakes_).find(caller) == stakes_.cend()) {
@@ -372,6 +430,7 @@ void SystemContract::delegate(const std::string& validatorPubKey, const uint256_
 }
 
 void SystemContract::undelegate(const std::string& validatorPubKey, const uint256_t& amount) {
+  activateAccountingRollback();
   PubKey validator = pubKeyFromString(validatorPubKey);
   const Address& caller = this->getCaller();
   const auto& delegations = std::as_const(delegations_);
@@ -463,6 +522,8 @@ void SystemContract::finishBlock(std::vector<std::pair<PubKey, uint64_t>>& valid
   // then it is guraanteed that there's nothing to do
   bool changedDelegations = !delegationDeltas_.empty();
   if (!changedDelegations && !targetSlotsModified_) {
+    if (ContractGlobals::getBlockHeight() <= ContractActivation::lastLegacyHeight)
+      rememberLegacyAccountingBoundary();
     return;
   }
 
@@ -520,7 +581,10 @@ void SystemContract::finishBlock(std::vector<std::pair<PubKey, uint64_t>>& valid
   if (changedDelegations) {
 
     // done using delegation deltas, so clear them for the next block
-    delegationDeltas_.clear();
+    if (ContractGlobals::getBlockHeight() > ContractActivation::lastLegacyHeight)
+      delegationDeltas_.clearForBlockFinalizer();
+    else
+      delegationDeltas_.clear();
 
     const auto& pendingZeroMarkerRetirements = std::as_const(zeroMarkerRetirements_);
     auto zit = pendingZeroMarkerRetirements.cbegin();
@@ -528,7 +592,10 @@ void SystemContract::finishBlock(std::vector<std::pair<PubKey, uint64_t>>& valid
       retiredZeroMarkers.insert(zit->first);
       ++zit;
     }
-    zeroMarkerRetirements_.clear();
+    if (ContractGlobals::getBlockHeight() > ContractActivation::lastLegacyHeight)
+      zeroMarkerRetirements_.clearForBlockFinalizer();
+    else
+      zeroMarkerRetirements_.clear();
 
     // rebuild validators_ & validatorVotes_
     // computes an ancillary `elected` set for targetSlots_ recalculation
@@ -708,6 +775,10 @@ void SystemContract::finishBlock(std::vector<std::pair<PubKey, uint64_t>>& valid
       }
     }
   }
+  if (ContractGlobals::getBlockHeight() <= ContractActivation::lastLegacyHeight)
+    rememberLegacyAccountingBoundary();
+  else
+    checkpointVariables();
 }
 
 DBBatch SystemContract::dump() const {

@@ -96,13 +96,13 @@ SnailTracerOptimized::SnailTracerOptimized(
   spheres_.commit();
   triangles_.commit();
   registerContractFunctions();
-  width_.enableRegister();
-  height_.enableRegister();
-  camera_.enableRegister();
-  deltaX_.enableRegister();
-  deltaY_.enableRegister();
-  spheres_.enableRegister();
-  triangles_.enableRegister();
+  width_.enableLegacyOwnerlessRegistration();
+  height_.enableLegacyOwnerlessRegistration();
+  camera_.enableLegacyOwnerlessRegistration();
+  deltaX_.enableLegacyOwnerlessRegistration();
+  deltaY_.enableLegacyOwnerlessRegistration();
+  spheres_.enableLegacyOwnerlessRegistration();
+  triangles_.enableLegacyOwnerlessRegistration();
 }
 
 SnailTracerOptimized::SnailTracerOptimized(
@@ -129,13 +129,13 @@ SnailTracerOptimized::SnailTracerOptimized(
   spheres_.commit();
   triangles_.commit();
   registerContractFunctions();
-  width_.enableRegister();
-  height_.enableRegister();
-  camera_.enableRegister();
-  deltaX_.enableRegister();
-  deltaY_.enableRegister();
-  spheres_.enableRegister();
-  triangles_.enableRegister();
+  width_.enableLegacyOwnerlessRegistration();
+  height_.enableLegacyOwnerlessRegistration();
+  camera_.enableLegacyOwnerlessRegistration();
+  deltaX_.enableLegacyOwnerlessRegistration();
+  deltaY_.enableLegacyOwnerlessRegistration();
+  spheres_.enableLegacyOwnerlessRegistration();
+  triangles_.enableLegacyOwnerlessRegistration();
 }
 
 SnailTracerOptimized::~SnailTracerOptimized() {};

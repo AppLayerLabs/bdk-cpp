@@ -11,9 +11,33 @@ See the LICENSE.txt file in the project root for more information.
 
 #include "contracthost.h"
 #include "dynamiccontract.h"
+#include "activation.h"
 
 void requireMutableVariableUse(DynamicContract& contract) {
   contract.requireMutableVariableUse();
+}
+
+bool SafeBase::usesSystemStateJournal() const noexcept {
+  return ContractGlobals::getBlockHeight() > ContractActivation::lastLegacyHeight;
+}
+
+void SafeBase::requireMutableAccess() const {
+  auto* owner = getOwner();
+  if (owner == nullptr || (mutableGuardFromActivation_ && !registrationActive())) return;
+  requireMutableVariableUse(*owner);
+  if (!shouldRegister_ && owner->getHost() != nullptr &&
+      owner->getHost()->context().getBlockNumber() > ContractActivation::lastLegacyHeight)
+    throw std::logic_error("SafeVariable mutation requires registration to be enabled");
+}
+
+void SafeBase::markAsUsed() {
+  requireMutableAccess();
+  auto* owner = getOwner();
+  if (owner == nullptr || registered_ || !shouldRegister_ || !registrationActive()) return;
+  // The SystemContract block finalizer runs after the transaction host exits.
+  if (systemBlockState_ && owner->getHost() == nullptr) return;
+  registerVariableUse(*owner, *this);
+  registered_ = true;
 }
 
 uint256_t ContractHost::getRandomValue() {

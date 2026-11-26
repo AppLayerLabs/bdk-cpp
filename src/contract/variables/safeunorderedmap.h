@@ -9,6 +9,7 @@ See the LICENSE.txt file in the project root for more information.
 #define SAFEUNORDEREDMAP_H
 
 #include <memory>
+#include <stdexcept>
 #include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
@@ -36,6 +37,7 @@ template <typename T> inline constexpr bool hasExactComparison =
  */
 template <typename Key, typename T> class SafeUnorderedMap : public SafeBase {
   private:
+    friend class SystemContract;
     using Map = boost::unordered_flat_map<Key, T, SafeHash>;
     using Journal = boost::unordered_flat_map<Key, std::optional<T>, SafeHash>;
     Map value_; ///< Current value.
@@ -132,6 +134,34 @@ template <typename Key, typename T> class SafeUnorderedMap : public SafeBase {
       return getOwner() == nullptr && SafeAliasRegistry::contains(*this);
     }
 
+    // Called only by SystemContract after transaction hosts have completed.
+    // A block-scoped accumulator is consumed here, outside any native frame.
+    void clearForBlockFinalizer() {
+      if (getActiveHost() != nullptr || registered_)
+        throw std::logic_error("Block finalizer requires a completed native frame");
+      value_.clear();
+      copy_.clear();
+      SafeAliasRegistry::forget(*this);
+    }
+
+    // Called before the first post-legacy block begins, outside transaction
+    // rollback. A discarded legacy simulation may have left an ownerless
+    // block accumulator that must not become a validator delta.
+    void discardUnboundBlockValuesAtActivation() {
+      if (getOwner() == nullptr) clearForBlockFinalizer();
+    }
+
+    // SystemContract restores its last completed legacy block image before
+    // the first activated transaction. Keep this outside any host journal.
+    void restoreCommittedBlockValuesAtActivation(const Map& committed) {
+      if (getActiveHost() != nullptr || registered_)
+        throw std::logic_error("Activation restore requires a completed native frame");
+      Map replacement(committed);
+      value_.swap(replacement);
+      copy_.clear();
+      SafeAliasRegistry::forget(*this);
+    }
+
     /**
      * Retain the transaction-start value of every element before exposing a
      * mutable iterator. A raw unordered-map iterator may advance to any later
@@ -159,6 +189,18 @@ template <typename Key, typename T> class SafeUnorderedMap : public SafeBase {
     }
 
   public:
+    void bindOwnerForActivation(DynamicContract* owner, int64_t firstHeight) {
+      if (getOwner() == owner) return;
+      if (getOwner() != nullptr || owner == nullptr)
+        throw std::logic_error("Safe map owner mismatch at activation");
+      // Legacy ownerless aliases and undo journals must not become the first
+      // height-11 host's rollback baseline.
+      SafeAliasRegistry::forget(*this);
+      copy_.clear();
+      SafeBase::bindOwnerForActivation(owner);
+      enableRegisterFromHeight(firstHeight);
+    }
+
     void enableRegisterFromHeight(int64_t firstHeight) {
       SafeBase::enableRegisterFromHeight(firstHeight);
       resetJournalAtActivation_ = true;
