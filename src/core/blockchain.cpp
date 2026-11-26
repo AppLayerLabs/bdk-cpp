@@ -365,6 +365,11 @@ void Blockchain::stop() {
   started_ = false;
   LOGINFOP("Stopping BDK node...");
 
+  // A test or caller can leave block processing locked while an ABCI
+  // FinalizeBlock handler is waiting in incomingBlock(). Release it before
+  // Comet joins its handler pool, including after an exception in the caller.
+  unlockBlockProcessing();
+
   // Stop
   this->http_.stop();
   this->comet_.stop();

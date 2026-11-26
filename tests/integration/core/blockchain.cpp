@@ -1669,9 +1669,26 @@ namespace TBlockchain {
       // for the next test, we need to lock block finalization (incomingBlock() on the entire network, which will essentially stall
       // block proposal and thus mempool tx selection for blocks). we need this because we need all CPP calls below to go in the same block.
       GLOGDEBUG("TEST: Locking block processing across entire network");
-      for (int i = 0; i < numNodes; ++i) {
-        blockchains[i]->lockBlockProcessing();
-      }
+      struct BlockProcessingGuard {
+        std::vector<std::unique_ptr<Blockchain>>& chains;
+        size_t locked = 0;
+
+        void lockAll() {
+          for (auto& chain : chains) {
+            chain->lockBlockProcessing();
+            ++locked;
+          }
+        }
+
+        void unlock() noexcept {
+          while (locked != 0) {
+            chains[--locked]->unlockBlockProcessing();
+          }
+        }
+
+        ~BlockProcessingGuard() { unlock(); }
+      } blockProcessingGuard{blockchains};
+      blockProcessingGuard.lockAll();
 
       // set decrease numslot votes: 1, 1, 2, 3, 4 by sending 5 voteSlots txs
       GLOGDEBUG("TEST: Elected validators will vote for numslots decrease: 1,1,2,3,4 (doesn't matter which validator votes what)");
@@ -1755,9 +1772,7 @@ namespace TBlockchain {
       // from advancing to the PrepareProposal step, which includes flushing the mempool into the next block (since it's just a
       // tiny amount of tx data and blocks tolerate megabytes of data, it's 100% odds that all of them go in the next block).
       GLOGDEBUG("TEST: Unlocking block processing across entire network");
-      for (int i = 0; i < numNodes; ++i) {
-        blockchains[i]->unlockBlockProcessing();
-      }
+      blockProcessingGuard.unlock();
 
       // This time, we are going to busy loop and monitor the evolution of the next_validators_hash and validators_hash
       // in the subsequent blocks, instead of just sleeping. When we detect the validator set change, we let it proceed
