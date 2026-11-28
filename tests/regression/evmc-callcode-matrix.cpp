@@ -20,6 +20,15 @@ struct Observed {
   Bytes input;
   bool readOnly=false;
 };
+std::shared_ptr<const ExecutionContext::BlockHashHistory> historyFor(uint64_t height) {
+  if (height < 10) return {};
+  auto history = std::make_shared<ExecutionContext::BlockHashHistory>();
+  history->baseHeight = 9;
+  for (uint64_t number = 10; number <= height; ++number) {
+    history->blocks.emplace_back(number, Hash(uint256_t(0x1100 + number)));
+  }
+  return history;
+}
 struct Fixture {
   std::unique_ptr<evmc_vm,void(*)(evmc_vm*)> vm{evmc_create_evmone(),evmc_destroy};
   ExecutionContext::Storage storage;
@@ -27,17 +36,20 @@ struct Fixture {
   ExecutionContext::Accounts accounts;
   ExecutionContext::Contracts contracts;
   ExecutionContext::EVMContracts code;
+  std::shared_ptr<const ExecutionContext::BlockHashHistory> history;
   ExecutionContext context;
   EvmContractExecutor executor;
   bool probe=false;
   unsigned calls=0;
   Observed seen;
   explicit Fixture(uint64_t height=1, uint64_t timestampMicros=1,
-                   Address coinbase=Address{})
-    : context(ExecutionContext::Builder().storage(storage).storageOccupancy(occupancy)
+                   Address coinbase=Address{}, uint64_t gasPrice=0)
+    : history(historyFor(height)),
+      context(ExecutionContext::Builder().storage(storage).storageOccupancy(occupancy)
         .accounts(accounts).contracts(contracts).evmContracts(code).blockGasLimit(1'000'000)
         .blockNumber(height).blockTimestamp(timestampMicros).txIndex(0).blockCoinbase(coinbase).txOrigin(origin)
-        .blockHash(Hash{}).txHash(Hash{}).chainId(uint256_t(8080)).txGasPrice(uint256_t(0)).build()),
+        .blockHash(Hash{}).blockHashHistory(history).txHash(Hash{}).chainId(uint256_t(8080))
+        .txGasPrice(uint256_t(gasPrice)).build()),
       executor(AnyEncodedMessageHandler::from(*this),context,vm.get(),IndexingMode::RPC_TRACE) {
     REQUIRE(vm);
   }
@@ -211,6 +223,153 @@ TEST_CASE("Pinned VM reads configured host environment through real bytecode",
       }
       CHECK(env.context.getEvents().empty());
       CHECK(env.storage.empty());
+      CHECK_FALSE(env.context.isReadOnly());
+    }
+  }
+}
+
+TEST_CASE("Pinned VM executes every supported host message kind with inherited static capability",
+          "[regression][evmc-kinds]") {
+  using namespace TCallCodeEdge;
+  const Bytes input{0xde,0xad,0,0xef};
+  struct Kind { evmc_call_kind kind; bool staticFlag; Address code; uint8_t value; };
+  const std::array<Kind,4> calls{{
+    {EVMC_CALL,false,recipient,9},
+    {EVMC_CALL,true,recipient,0},
+    {EVMC_CALLCODE,false,owner,9},
+    {EVMC_DELEGATECALL,false,owner,9}
+  }};
+  for (uint64_t height : {10u,11u}) for (bool inherited : {false,true}) {
+    for (const auto& row : calls) {
+      DYNAMIC_SECTION("height="<<height<<" inherited="<<inherited
+                      <<" kind="<<int(row.kind)<<" static="<<row.staticFlag) {
+        Fixture env(height); env.install(recipient,fingerprint(false));
+        env.install(owner,fingerprint(false)); env.context.commit();
+        evmc_message message{};
+        message.kind=row.kind;
+        message.flags=row.staticFlag ? EVMC_STATIC : 0;
+        message.depth=1; message.gas=500'000;
+        message.sender=bytes::cast<evmc_address>(origin);
+        message.recipient=bytes::cast<evmc_address>(recipient);
+        message.code_address=bytes::cast<evmc_address>(row.code);
+        message.value.bytes[31]=row.value;
+        message.input_data=input.data(); message.input_size=input.size();
+        ExecutionContext::ReadOnlyFrame outer(env.context,inherited);
+        const auto result=env.executor.call(message);
+        REQUIRE(result.status_code==EVMC_SUCCESS);
+        REQUIRE(result.output_size==128);
+        Bytes expected(128,0);
+        const auto receiver=bytes::cast<evmc_address>(recipient);
+        const auto sender=bytes::cast<evmc_address>(origin);
+        std::copy(receiver.bytes,receiver.bytes+20,expected.begin()+12);
+        std::copy(sender.bytes,sender.bytes+20,expected.begin()+44);
+        expected[95]=row.value;
+        std::copy(input.begin(),input.end(),expected.begin()+96);
+        CHECK(Bytes(result.output_data,result.output_data+result.output_size)==expected);
+        CHECK(env.context.isReadOnly()==inherited);
+        CHECK(env.storage.empty()); CHECK(env.context.getEvents().empty());
+      }
+    }
+    for (const auto kind : {EVMC_CREATE,EVMC_CREATE2}) {
+      DYNAMIC_SECTION("height="<<height<<" inherited="<<inherited
+                      <<" create="<<int(kind)) {
+        Fixture env(height); env.context.createAccount(origin).setNonce(11); env.context.commit();
+        const Bytes initcode{0x60,0x00,0x60,0x00,0xf3};
+        evmc_message message{};
+        message.kind=kind; message.depth=1; message.gas=500'000;
+        message.sender=bytes::cast<evmc_address>(origin);
+        message.recipient=bytes::cast<evmc_address>(created);
+        message.input_data=initcode.data(); message.input_size=initcode.size();
+        ExecutionContext::ReadOnlyFrame outer(env.context,inherited);
+        const auto result=env.executor.call(message);
+        if (inherited) {
+          CHECK(result.status_code==EVMC_STATIC_MODE_VIOLATION);
+          CHECK_FALSE(env.context.accountExists(created));
+          CHECK(env.context.getAccount(origin).getNonce()==11);
+        } else {
+          CHECK(result.status_code==EVMC_SUCCESS);
+          CHECK(env.context.accountExists(created));
+          CHECK(env.context.getAccount(origin).getNonce()==12);
+        }
+        CHECK(env.context.isReadOnly()==inherited);
+        CHECK(env.storage.empty()); CHECK(env.context.getEvents().empty());
+      }
+    }
+  }
+}
+
+TEST_CASE("Pinned VM returns deterministic failure for unsupported host kinds at both forks",
+          "[regression][evmc-kinds]") {
+  using namespace TCallCodeEdge;
+  const Bytes input{0xff,0,0x42};
+  for (uint64_t height : {10u,11u}) for (int kind : {5,6,7}) {
+    Fixture env(height); env.install(recipient,fingerprint(true)); env.context.commit();
+    evmc_message message{};
+    message.kind=static_cast<evmc_call_kind>(kind); message.gas=77;
+    message.sender=bytes::cast<evmc_address>(origin);
+    message.recipient=bytes::cast<evmc_address>(recipient);
+    message.input_data=input.data(); message.input_size=input.size();
+    for (int repeat=0;repeat<3;++repeat) {
+      const auto result=env.executor.call(message);
+      CHECK(result.status_code==EVMC_FAILURE);
+      CHECK(result.gas_left==0); CHECK(result.output_size==0);
+      CHECK(env.storage.empty()); CHECK(env.context.getEvents().empty());
+      CHECK_FALSE(env.context.isReadOnly());
+    }
+  }
+}
+
+TEST_CASE("Pinned VM reads the complete selected host environment at heights ten and eleven",
+          "[regression][evmc-environment]") {
+  using namespace TCallCodeEdge;
+  for (uint64_t height : {10u,11u}) for (bool readOnly : {false,true}) {
+    DYNAMIC_SECTION("height="<<height<<" static="<<readOnly) {
+      Fixture env(height,1'000'001,address(5),12'345);
+      Bytes runtime;
+      auto store=[&](uint8_t opcode,uint16_t offset) {
+        runtime.push_back(opcode);
+        if (offset < 256) { runtime.push_back(0x60); runtime.push_back(uint8_t(offset)); }
+        else { runtime.push_back(0x61); runtime.push_back(uint8_t(offset>>8)); runtime.push_back(uint8_t(offset)); }
+        runtime.push_back(0x52);
+      };
+      store(0x46,0);   // CHAINID
+      store(0x43,32);  // NUMBER
+      store(0x42,64);  // TIMESTAMP in seconds
+      store(0x45,96);  // GASLIMIT
+      store(0x32,128); // ORIGIN
+      store(0x41,160); // COINBASE
+      store(0x3a,192); // GASPRICE
+      store(0x48,224); // BASEFEE
+      store(0x44,256); // PREVRANDAO
+      store(0x4a,288); // BLOBBASEFEE
+      runtime.push_back(0x5f); store(0x49,320); // BLOBHASH(0)
+      runtime.push_back(0x60); runtime.push_back(uint8_t(height-1));
+      store(0x40,352); // BLOCKHASH(previous height)
+      append(runtime,Bytes{0x61,0x01,0x80,0x5f,0xf3});
+      env.install(recipient,runtime); env.context.commit();
+
+      Bytes expected(384,0);
+      auto word64=[&](size_t index,uint64_t number) {
+        for (size_t byte=0;byte<8;++byte) expected[index*32+31-byte]=uint8_t(number>>(8*byte));
+      };
+      auto wordAddress=[&](size_t index,const Address& addressValue) {
+        const auto raw=bytes::cast<evmc_address>(addressValue);
+        std::copy(raw.bytes,raw.bytes+20,expected.begin()+index*32+12);
+      };
+      word64(0,8080); word64(1,height); word64(2,1); word64(3,1'000'000);
+      wordAddress(4,origin); wordAddress(5,address(5));
+      word64(6,12'345); word64(7,2'500'000'000);
+      if (height==11) word64(11,0x110a);
+
+      Gas gas(1'000'000);
+      if (readOnly) {
+        EncodedStaticCallMessage message(origin,recipient,gas,Bytes{});
+        CHECK(env.executor.execute(message)==expected);
+      } else {
+        EncodedCallMessage message(origin,recipient,gas,uint256_t(0),Bytes{});
+        CHECK(env.executor.execute(message)==expected);
+      }
+      CHECK(env.context.getEvents().empty()); CHECK(env.storage.empty());
       CHECK_FALSE(env.context.isReadOnly());
     }
   }
