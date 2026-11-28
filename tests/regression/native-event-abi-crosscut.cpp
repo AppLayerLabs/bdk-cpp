@@ -9,9 +9,12 @@
 #include "../sdktestsuite.hpp"
 #include <cryptopp/keccak.h>
 #include <array>
+#include <format>
 #include <map>
 #include <mutex>
 #include <optional>
+#include <utility>
+#include <vector>
 
 class EventLayoutProbe final : public DynamicContract {
 public:
@@ -330,4 +333,104 @@ TEST_CASE("Literal native event layouts survive indexed capture, rollback, simul
     reopened.state().loadSnapshot(committed, false);
     compareIndexed(reopened, *block);
   }
+}
+
+TEST_CASE("Mixed native and EVM logs retain block ordinals across failure and replay",
+          "[regression][log-index]") {
+  installFixture();
+  const auto root = SDKTestSuite::createTestDumpPath("mixedLogIndex");
+  const auto options = indexedOptions(root, IndexingMode::RPC_TRACE);
+  const auto before = root + "/before-mixed";
+  const auto committed = root + "/committed-mixed";
+  std::shared_ptr<FinalizedBlock> mixed;
+  std::vector<std::shared_ptr<TxBlock>> txs;
+  json originalLogs;
+  std::vector<json> originalReceipts;
+
+  const auto compare = [&](LayoutChain& chain) {
+    REQUIRE(mixed);
+    EventsDB::Filters storedFilter;
+    storedFilter.blockHash = Hash(mixed->getHash());
+    const auto stored = chain.storage().events().getEvents(storedFilter, 10);
+    const auto rpc = chain.eth_getLogs(json{{"params", json::array({
+      json{{"blockHash", mixed->getHash().hex(true).get()}}
+    })}});
+    const std::array<size_t, 3> txIndexes{0, 1, 3};
+    const std::array<Address, 3> emitters{probe, relay, probe};
+    REQUIRE(stored.size() == txIndexes.size());
+    REQUIRE(rpc.size() == txIndexes.size());
+    for (size_t i = 0; i < txIndexes.size(); ++i) {
+      CAPTURE(i);
+      CHECK(stored[i].getLogIndex() == i);
+      CHECK(stored[i].getTxIndex() == txIndexes[i]);
+      CHECK(stored[i].getTxHash() == txs[txIndexes[i]]->hash());
+      CHECK(stored[i].getAddress() == emitters[i]);
+      CHECK(rpc[i] == stored[i].serializeForRPC());
+      CHECK(rpc[i].at("logIndex") == std::format("0x{:x}", i));
+      CHECK(rpc[i].at("transactionIndex") == std::format("0x{:x}", txIndexes[i]));
+    }
+    std::vector<json> receipts;
+    for (size_t i = 0; i < txs.size(); ++i) {
+      const auto receipt = chain.eth_getTransactionReceipt(json{{"params", json::array({
+        txs[i]->hash().hex(true).get()
+      })}});
+      REQUIRE(receipt.is_object());
+      CHECK(receipt.at("status") == (i == 2 ? "0x0" : "0x1"));
+      CHECK(receipt.at("logs").size() == (i == 2 ? 0 : 1));
+      if (i != 2) CHECK(receipt.at("logs").at(0) == rpc.at(i == 3 ? 2 : i));
+      receipts.push_back(receipt);
+    }
+    return std::pair{rpc, receipts};
+  };
+
+  {
+    LayoutChain chain(options, root);
+    chain.state().initChain(0, 1'700'000'000ULL, {{validator, 10}});
+    chain.state().setBalance(sender, uint256_t("1000000000000000000000"));
+    chain.apply({chain.transaction(ProtocolContractAddresses.at("ContractManager"),
+                   input("createNewEventLayoutProbeContract()"), 0)}, {true});
+    const Bytes loggerRuntime{
+      0x60, 0x09, 0x5f, 0x53,       // MSTORE8(0, 9)
+      0x60, 42, 0x60, 1, 0x5f, 0xa1, // LOG1(0, 1, 42)
+      0x00,
+    };
+    Bytes loggerInit{0x60, static_cast<uint8_t>(loggerRuntime.size()),
+                     0x60, 10, 0x5f, 0x39,
+                     0x60, static_cast<uint8_t>(loggerRuntime.size()), 0x5f, 0xf3};
+    Utils::appendBytes(loggerInit, loggerRuntime);
+    chain.apply({chain.transaction(std::nullopt, loggerInit, 1)}, {true});
+    REQUIRE_FALSE(chain.state().getContractCode(relay).empty());
+    chain.state().saveSnapshot(before);
+    txs = {
+      chain.transaction(probe, record(0, 0), 2),
+      chain.transaction(relay, Bytes{}, 3),
+      chain.transaction(probe, record(1, 1, true), 4),
+      chain.transaction(probe, record(2, 3), 5),
+    };
+    mixed = chain.apply(txs, {true, true, false, true});
+    auto [logs, receipts] = compare(chain);
+    originalLogs = std::move(logs);
+    originalReceipts = std::move(receipts);
+    chain.state().saveSnapshot(committed);
+  }
+
+  const auto replayRoot = root + "/replay";
+  LayoutChain replay(indexedOptions(replayRoot, IndexingMode::RPC_TRACE), replayRoot);
+  replay.state().loadSnapshot(before, false);
+  std::vector<bool> success;
+  std::vector<uint64_t> gas;
+  std::vector<CometValidatorUpdate> updates;
+  replay.state().processBlock(*mixed, success, gas, updates);
+  REQUIRE((success == std::vector<bool>{true, true, false, true}));
+  replay.cache(mixed);
+  const auto [replayedLogs, replayedReceipts] = compare(replay);
+  CHECK(replayedLogs == originalLogs);
+  CHECK(replayedReceipts == originalReceipts);
+
+  LayoutChain reopened(options, root);
+  reopened.state().loadSnapshot(committed, false);
+  reopened.cache(mixed);
+  const auto [loadedLogs, loadedReceipts] = compare(reopened);
+  CHECK(loadedLogs == originalLogs);
+  CHECK(loadedReceipts == originalReceipts);
 }
