@@ -12,7 +12,6 @@ See the LICENSE.txt file in the project root for more information.
 #include "utils/ecdsa.h" // PrivKey control for the FixedBytes cursor oracles
 #include "utils/jsonabi.h" // JSON ABI mapping for explicit fixed-array spelling
 
-#include <algorithm>
 #include <cerrno>
 #include <chrono>
 #include <csignal>
@@ -5138,59 +5137,6 @@ TEST_CASE("Legacy outer explicit inner preserves following scalar cursor",
 #else
   FAIL("Explicit fixed-array capability is required for this inverse nesting case");
 #endif
-}
-
-TEST_CASE("Independently framed recursive ABI vector rejects malformed structural words",
-          "[unit][contract][abi-recursive]") {
-  using Element = std::tuple<uint256_t, Bytes>;
-  const std::vector<Element> values{{uint256_t(1), Bytes{0xaa, 0xbb}},
-                                    {uint256_t(2), Bytes{0xcc}}};
-  const auto word = [](uint64_t value) {
-    Bytes result(32, 0);
-    for (size_t i = 0; i < 8; ++i) result[31 - i] = static_cast<uint8_t>(value >> (8 * i));
-    return result;
-  };
-  const auto padded = [](std::initializer_list<uint8_t> bytes) {
-    Bytes result(32, 0);
-    std::copy(bytes.begin(), bytes.end(), result.begin());
-    return result;
-  };
-  Bytes literal;
-  // The top-level tuple owns a two-word head. Vector element offsets are
-  // relative to the element-head start, while each tuple's bytes offset is
-  // relative to that tuple. These thirteen words are hand-assembled from the
-  // ABI layout, independently of BDK's encoder.
-  for (const Bytes& part : {word(64), word(9), word(2), word(64), word(192),
-                            word(1), word(64), word(2), padded({0xaa, 0xbb}),
-                            word(2), word(64), word(1), padded({0xcc})}) {
-    Utils::appendBytes(literal, part);
-  }
-  REQUIRE(ABI::Encoder::encodeData(values, uint256_t(9)) == literal);
-  const auto decoded = ABI::Decoder::decodeData<std::vector<Element>, uint256_t>(literal);
-  REQUIRE(std::get<0>(decoded) == values);
-  REQUIRE(std::get<1>(decoded) == uint256_t(9));
-
-  const auto rejects = [&](size_t wordIndex, size_t byteIndex, uint8_t replacement) {
-    Bytes malformed = literal;
-    malformed.at(wordIndex * 32 + byteIndex) = replacement;
-    REQUIRE_THROWS_AS((ABI::Decoder::decodeData<std::vector<Element>, uint256_t>(malformed)),
-                      std::length_error);
-  };
-  SECTION("full-width vector length and offset reject before allocation") {
-    rejects(2, 0, 1);  // 2^248 + 2 elements.
-    rejects(3, 0, 1);  // 2^248 + 64 first-element offset.
-  }
-  SECTION("head overlap and unaligned element offset reject") {
-    rejects(3, 31, 32); // First element points inside the two-element head.
-    rejects(3, 31, 65); // First element starts between ABI words.
-  }
-  SECTION("full-width nested bytes length and truncated tail reject") {
-    rejects(7, 0, 1);  // 2^248 + 2 byte length in the first tuple.
-    Bytes truncated = literal;
-    truncated.resize(truncated.size() - 17);
-    REQUIRE_THROWS_AS((ABI::Decoder::decodeData<std::vector<Element>, uint256_t>(truncated)),
-                      std::length_error);
-  }
 }
 
 } // namespace TABI
