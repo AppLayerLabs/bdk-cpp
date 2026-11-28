@@ -3569,10 +3569,10 @@ TEST_CASE("Snapshot late publication crash worker", "[.snapshot-publication-late
   FAIL("The requested late snapshot milestone was not reached");
 }
 
-TEST_CASE("Abrupt postwrite, terminal, flush and rename cuts preserve snapshot replay [snapshot-publication-late-cuts]",
+TEST_CASE("Abrupt write, terminal, flush, close and publication cuts preserve snapshot replay [snapshot-publication-late-cuts]",
           "[integration][core][snapshot-publication-late-cuts]") {
   using namespace std::chrono_literals;
-  for (const char* cut : {"postwrite", "postterminal", "postflush", "postrename"}) {
+  for (const char* cut : {"postwrite", "postterminal", "postflush", "postclose", "postrename", "postfsync"}) {
     DYNAMIC_SECTION(cut) {
       const std::string path = std::filesystem::absolute(
         SDKTestSuite::createTestDumpPath(std::string("snapshotLateCut-") + cut)).string();
@@ -3639,7 +3639,8 @@ TEST_CASE("Abrupt postwrite, terminal, flush and rename cuts preserve snapshot r
       CHECK(metadata(previous, "digest_") == oldDigest);
       CHECK(metadata(previous, "rows_") == oldRows);
 
-      const bool published = std::string_view(cut) == "postrename";
+      const bool published = std::string_view(cut) == "postrename"
+          || std::string_view(cut) == "postfsync";
       REQUIRE(std::filesystem::exists(next) == published);
       if (!published) {
         const std::filesystem::path stagingRoot = std::filesystem::path(path) / "snapshots";

@@ -924,6 +924,9 @@ void State::writeSnapshotLocked(const std::string& where) {
       "Snapshot write failed; database close did not complete for the staged generation."
     );
   }
+  if (snapshotPublicationMilestoneHook_ != nullptr) {
+    snapshotPublicationMilestoneHook_("postclose");
+  }
 
   // Same-height retry: if the final name already exists, either it is a complete
   // generation at exactly this height (idempotent no-op) or it is incomplete and is
@@ -963,6 +966,9 @@ void State::writeSnapshotLocked(const std::string& where) {
 
   // Make the rename itself durable in the parent directory.
   snapshotFsyncDirectory(parentPath);
+  if (snapshotPublicationMilestoneHook_ != nullptr) {
+    snapshotPublicationMilestoneHook_("postfsync");
+  }
 }
 
 void State::loadOldSnapshot(const std::string& where) {
