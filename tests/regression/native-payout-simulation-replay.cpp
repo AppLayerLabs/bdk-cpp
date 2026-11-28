@@ -308,7 +308,7 @@ TEST_CASE("Payout callback outcomes survive replay and a failed snapshot publica
   CHECK(traceJson.at("to") == payer.hex(true).get());
   CHECK(traceJson.at("calls").at(0).at("from") == payer.hex(true).get());
   CHECK(traceJson.at("calls").at(0).at("to") == recipient.hex(true).get());
-  CHECK(traceJson.at("calls").at(0).at("value") == Hex::fromBytes(paymentWord(), true).forRPC().get());
+  CHECK(traceJson.at("calls").at(0).at("value") == Hex::fromBytes(paymentWord(), true).forRPC());
   CHECK(traceJson.at("calls").at(0).contains("error") == reject);
   const json receiptRpcRequest{{"params", json::array({receipt.hash.hex(true).get()})}};
   const auto receiptJson = actual.chain.eth_getTransactionReceipt(receiptRpcRequest);
