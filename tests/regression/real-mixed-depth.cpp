@@ -23,6 +23,7 @@ constexpr Address recursive = bytes::hex("0x000000000000000000000000000000000000
 constexpr Address native = bytes::hex("0x000000000000000000000000000000000000f203");
 constexpr Address leaf = bytes::hex("0x000000000000000000000000000000000000f204");
 constexpr Address sibling = bytes::hex("0x000000000000000000000000000000000000f205");
+constexpr Address joinedLeaf = bytes::hex("0x000000000000000000000000000000000000f206");
 constexpr rlim_t childStackBytes = 128 * 1024 * 1024;
 
 struct Transcript {
@@ -32,6 +33,7 @@ struct Transcript {
   bool leafAttempted = false;
   bool leafReturned = false;
   bool nativeCaught = false;
+  bool joined = false;
 };
 
 struct OfflineChain : Blockchain {
@@ -56,7 +58,7 @@ struct NativeBridge : BaseContract {
       const bool terminal = entered + 1 == trace.requestedFrames;
       if (terminal) trace.leafAttempted = true;
       try {
-        host->payTo(this, terminal ? leaf : recursive, 0);
+        host->payTo(this, terminal ? (trace.joined ? joinedLeaf : leaf) : recursive, 0);
       } catch (...) {
         trace.nativeCaught = true;
         throw;
@@ -78,6 +80,23 @@ Bytes recursiveRuntime() {
   return code;
 }
 
+Bytes joinedRuntime() {
+  // One-byte STOP initcode at zeroed memory[0]. CREATE and CREATE2 each return
+  // an address, which is stored under a distinct persistent slot. Identity
+  // precompile copies the literal deadbeef input to memory[64..67]. Its
+  // success flag, output and a LOG0 are observable after the enclosing call.
+  return Bytes{
+    0x60,0x01,0x5f,0x5f,0xf0,0x60,0x01,0x55,
+    0x60,0x77,0x60,0x01,0x5f,0x5f,0xf5,0x60,0x02,0x55,
+    0x63,0xde,0xad,0xbe,0xef,0x60,0x20,0x52,
+    0x60,0x04,0x60,0x40,0x60,0x04,0x60,0x3c,
+    0x5f,0x60,0x04,0x62,0x01,0x86,0xa0,0xf1,
+    0x60,0x03,0x55,
+    0x60,0x40,0x51,0x60,0x04,0x55,
+    0x60,0x04,0x60,0x3c,0xa0,0x00
+  };
+}
+
 void installEvm(ExecutionContext& context, const Address& at, const Bytes& runtime) {
   auto account = context.createAccount(at);
   account.setNonce(1);
@@ -96,9 +115,14 @@ struct Outcome {
   bool balanceRolledBack = false;
   bool siblingSucceeded = false;
   bool siblingCredited = false;
+  bool joinedCreated = false;
+  bool joinedPrecompileOutput = false;
+  bool joinedEvent = false;
+  bool joinedRolledBack = false;
+  uint64_t gasSpent = 0;
 };
 
-Outcome run(uint64_t height, uint32_t frames, uint64_t gasLimit) {
+Outcome run(uint64_t height, uint32_t frames, uint64_t gasLimit, bool joined = false) {
   const auto path = SDKTestSuite::createTestDumpPath("realMixedDepth");
   OfflineChain chain(SDKTestSuite::getOptionsForTest(path), path);
   ExecutionContext::Storage slots;
@@ -114,8 +138,9 @@ Outcome run(uint64_t height, uint32_t frames, uint64_t gasLimit) {
   installEvm(context, recursive, runtime);
   installEvm(context, leaf, Bytes{0x00});
   installEvm(context, sibling, Bytes{0x00});
+  installEvm(context, joinedLeaf, joinedRuntime());
   context.createAccount(origin).setBalance(2);
-  Transcript trace{.requestedFrames = frames};
+  Transcript trace{.requestedFrames = frames, .joined = joined};
   context.addContract(native, std::make_unique<NativeBridge>(trace));
   context.commit();
 
@@ -141,6 +166,28 @@ Outcome run(uint64_t height, uint32_t frames, uint64_t gasLimit) {
   result.nativeCaught = trace.nativeCaught;
   result.balanceRolledBack = context.getAccount(origin).getBalance() == 2 &&
     context.getAccount(recursive).getBalance() == 0;
+  result.gasSpent = gasLimit - static_cast<uint64_t>(rootGas);
+  if (joined) {
+    const auto firstWord = context.retrieve(joinedLeaf, Hash(uint256_t(1)));
+    const auto secondWord = context.retrieve(joinedLeaf, Hash(uint256_t(2)));
+    const Address first(Bytes(firstWord.begin()+12, firstWord.begin()+32));
+    const Address second(Bytes(secondWord.begin()+12, secondWord.begin()+32));
+    result.joinedCreated = first != Address{} && second != Address{} && first != second &&
+      context.accountExists(first) && context.accountExists(second) &&
+      context.getAccount(joinedLeaf).getNonce() == 3;
+    Bytes expectedOutput(32,0);
+    std::copy_n(Bytes{0xde,0xad,0xbe,0xef}.begin(),4,expectedOutput.begin());
+    result.joinedPrecompileOutput =
+      context.retrieve(joinedLeaf, Hash(uint256_t(3))) == Hash(uint256_t(1)) &&
+      context.retrieve(joinedLeaf, Hash(uint256_t(4))) == Hash(expectedOutput);
+    const auto& events = context.getEvents();
+    result.joinedEvent = events.size() == 1 && events.front().getAddress() == joinedLeaf &&
+      events.front().getData() == Bytes{0xde,0xad,0xbe,0xef};
+    result.joinedRolledBack = firstWord == Hash{} && secondWord == Hash{} &&
+      context.retrieve(joinedLeaf, Hash(uint256_t(3))) == Hash{} &&
+      context.retrieve(joinedLeaf, Hash(uint256_t(4))) == Hash{} &&
+      context.getAccount(joinedLeaf).getNonce() == 1 && events.empty();
+  }
 
   // A fresh body must still execute after a declined enclosing frame.
   Gas siblingGas(100'000);
@@ -156,7 +203,7 @@ Outcome run(uint64_t height, uint32_t frames, uint64_t gasLimit) {
   return result;
 }
 
-Outcome runChild(uint64_t height, uint32_t frames, uint64_t gasLimit) {
+Outcome runChild(uint64_t height, uint32_t frames, uint64_t gasLimit, bool joined = false) {
   int channel[2];
   REQUIRE(pipe(channel) == 0);
   const int log = open("real-depth-child.log", O_CREAT | O_WRONLY | O_APPEND, 0600);
@@ -166,7 +213,7 @@ Outcome runChild(uint64_t height, uint32_t frames, uint64_t gasLimit) {
   for (char** entry = environ; *entry != nullptr; ++entry) environment.emplace_back(*entry);
   std::ostringstream specification;
   specification << "BDK_REAL_DEPTH=" << channel[1] << ' ' << height << ' '
-                << frames << ' ' << gasLimit;
+                << frames << ' ' << gasLimit << ' ' << joined;
   environment.push_back(specification.str());
   std::vector<char*> env;
   for (auto& entry : environment) env.push_back(entry.data());
@@ -214,8 +261,9 @@ TEST_CASE("Isolated real pinned VM native frame fixture", "[.real-depth-child]")
   int channel;
   uint64_t height, gasLimit;
   uint32_t frames;
-  REQUIRE(static_cast<bool>(fields >> channel >> height >> frames >> gasLimit));
-  const Outcome report = run(height, frames, gasLimit);
+  bool joined;
+  REQUIRE(static_cast<bool>(fields >> channel >> height >> frames >> gasLimit >> joined));
+  const Outcome report = run(height, frames, gasLimit, joined);
   REQUIRE(write(channel, &report, sizeof(report)) == static_cast<ssize_t>(sizeof(report)));
   close(channel);
 }
@@ -257,5 +305,36 @@ TEST_CASE("Selected block gas expires before real alternating VM frames reach th
     CHECK(outcome.balanceRolledBack);
     CHECK(outcome.siblingSucceeded);
     CHECK(outcome.siblingCredited);
+  }
+}
+
+TEST_CASE("Real mixed boundary joins CREATE CREATE2 and identity precompile with selected-height repeats",
+          "[regression][evmc-joined]") {
+  using namespace RealMixedDepth;
+  for (uint64_t height : {10u,11u}) for (uint32_t frames : {1023u,1025u}) {
+    const auto first = runChild(height,frames,1'000'000'000'000,true);
+    const auto second = runChild(height,frames,1'000'000'000'000,true);
+    CAPTURE(height,frames,first.nativeVisits,first.lastNativeDepth,first.gasSpent);
+    const bool admitted = frames == 1023;
+    CHECK(first.nativeVisits == frames / 2);
+    CHECK(first.leafAttempted);
+    CHECK(first.leafReturned == admitted);
+    CHECK(first.topSucceeded == admitted);
+    CHECK(first.balanceRolledBack == !admitted);
+    CHECK(first.joinedCreated == admitted);
+    CHECK(first.joinedPrecompileOutput == admitted);
+    CHECK(first.joinedEvent == admitted);
+    CHECK(first.joinedRolledBack == !admitted);
+    CHECK(first.gasSpent > 0);
+    CHECK(first.siblingSucceeded);
+    CHECK(first.siblingCredited);
+    CHECK(first.nativeVisits == second.nativeVisits);
+    CHECK(first.lastNativeDepth == second.lastNativeDepth);
+    CHECK(first.topSucceeded == second.topSucceeded);
+    CHECK(first.joinedCreated == second.joinedCreated);
+    CHECK(first.joinedPrecompileOutput == second.joinedPrecompileOutput);
+    CHECK(first.joinedEvent == second.joinedEvent);
+    CHECK(first.joinedRolledBack == second.joinedRolledBack);
+    CHECK(first.gasSpent == second.gasSpent);
   }
 }
