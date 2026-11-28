@@ -203,6 +203,60 @@ TEST_CASE("SystemContract journal survives replay in a fresh executable",
   CHECK(WEXITSTATUS(status) == 0);
 }
 
+TEST_CASE("SystemContract slot votes restore across create and loaded finalization",
+          "[regression][system]") {
+  const auto root = SDKTestSuite::createTestDumpPath("systemSlots");
+  Fixture created;
+  created.save(root + "/initial");
+  const DB initial(root + "/initial", DB::OpenMode::ReadOnly);
+  const auto baseline = snapshot(initial);
+  REQUIRE(created.system().getNumSlots() == 1);
+
+  created.call(slotCall, 0, 11, true);
+  created.save(root + "/discarded");
+  const DB discarded(root + "/discarded", DB::OpenMode::ReadOnly);
+  CHECK(snapshot(discarded) == baseline);
+
+  created.call(slotCall, 0, 11, false);
+  std::vector<std::pair<PubKey, uint64_t>> updates;
+  {
+    ContractGlobals::Scope block(Address{}, Hash{}, 11, 0);
+    created.system().finishBlock(updates);
+  }
+  CHECK(created.system().getNumSlots() == 2);
+  created.save(root + "/committed");
+  const DB committed(root + "/committed", DB::OpenMode::ReadOnly);
+  const auto committedRows = snapshot(committed);
+  CHECK(committedRows != baseline);
+
+  Fixture loaded(&committed);
+  REQUIRE(loaded.system().getNumSlots() == 2);
+  loaded.save(root + "/loaded");
+  const DB loadedImage(root + "/loaded", DB::OpenMode::ReadOnly);
+  CHECK(snapshot(loadedImage) == committedRows);
+
+  const auto lowerVote = input("voteSlots(string,uint64)", ABI::Encoder::encodeData(validatorHex, uint64_t(1)));
+  loaded.call(lowerVote, 0, 12, true);
+  loaded.save(root + "/loaded-discarded");
+  const DB loadedDiscarded(root + "/loaded-discarded", DB::OpenMode::ReadOnly);
+  CHECK(snapshot(loadedDiscarded) == committedRows);
+
+  loaded.call(lowerVote, 0, 12, false);
+  updates.clear();
+  {
+    ContractGlobals::Scope block(Address{}, Hash{}, 12, 0);
+    loaded.system().finishBlock(updates);
+  }
+  CHECK(loaded.system().getNumSlots() == 1);
+  loaded.save(root + "/lowered");
+  const DB lowered(root + "/lowered", DB::OpenMode::ReadOnly);
+  Fixture reloaded(&lowered);
+  CHECK(reloaded.system().getNumSlots() == 1);
+  reloaded.save(root + "/reloaded");
+  const DB reloadedImage(root + "/reloaded", DB::OpenMode::ReadOnly);
+  CHECK(snapshot(reloadedImage) == snapshot(lowered));
+}
+
 TEST_CASE("Fresh SystemContract journal replay child", "[.][system-owner-child]") {
   const auto* path = std::getenv("BDK_SYSTEM_REPLAY");
   REQUIRE(path != nullptr);
