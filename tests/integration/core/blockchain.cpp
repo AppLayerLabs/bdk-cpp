@@ -3580,18 +3580,29 @@ TEST_CASE("Abrupt write, terminal, flush, close and publication cuts preserve sn
       const std::string previous = path + "/snapshots/71";
       const std::string next = path + "/snapshots/72";
       const std::string marker = path + "/late-cut-marker";
+      const Address persistedAccount = bytes::hex("0x4545454545454545454545454545454545454501");
+      const uint256_t persistedBalance(123'456'789);
       const auto metadata = [](const std::string& generation, const char* key) {
         const DB db(generation, DB::OpenMode::ReadOnly);
         return db.get(std::string(key), DBPrefix::snapshotMetadata);
       };
+      const auto logicalRows = [](const std::string& generation) {
+        const DB db(generation, DB::OpenMode::ReadOnly);
+        std::map<Bytes, Bytes> rows;
+        for (const DBEntry& row : db.getBatch(Bytes{})) rows.emplace(row.key, row.value);
+        return rows;
+      };
       {
         Blockchain chain(options, path);
         stmInitChain(chain, options, 71, 710);
+        chain.state().setBalance(persistedAccount, persistedBalance);
         REQUIRE(chain.saveSnapshot() == 71);
       }
       const Bytes oldDigest = metadata(previous, "digest_");
       const Bytes oldRows = metadata(previous, "rows_");
+      const auto oldLogicalRows = logicalRows(previous);
       REQUIRE_FALSE(oldDigest.empty());
+      REQUIRE_FALSE(oldLogicalRows.empty());
 
       std::string executable = "/proc/self/exe";
       std::string filter = "[.snapshot-publication-late-worker]";
@@ -3638,6 +3649,7 @@ TEST_CASE("Abrupt write, terminal, flush, close and publication cuts preserve sn
       }
       CHECK(metadata(previous, "digest_") == oldDigest);
       CHECK(metadata(previous, "rows_") == oldRows);
+      CHECK(logicalRows(previous) == oldLogicalRows);
 
       const bool published = std::string_view(cut) == "postrename"
           || std::string_view(cut) == "postfsync";
@@ -3672,12 +3684,15 @@ TEST_CASE("Abrupt write, terminal, flush, close and publication cuts preserve sn
       Blockchain retry(options, path);
       retry.state().loadSnapshot(previous, false);
       REQUIRE(retry.state().getHeight() == 71);
+      CHECK(retry.state().getNativeBalance(persistedAccount) == persistedBalance);
       stmProcessEmptyBlock(retry.state(), 72, 720);
       REQUIRE(retry.saveSnapshot() == 72);
       retry.state().loadSnapshot(next, false);
       CHECK(retry.state().getHeight() == 72);
       CHECK(retry.state().getTimeMicros() == 720);
+      CHECK(retry.state().getNativeBalance(persistedAccount) == persistedBalance);
       CHECK(metadata(previous, "digest_") == oldDigest);
+      CHECK(logicalRows(previous) == oldLogicalRows);
 
       const std::string cleanPath = SDKTestSuite::createTestDumpPath(
         std::string("snapshotLateCutControl-") + cut);
@@ -3685,8 +3700,12 @@ TEST_CASE("Abrupt write, terminal, flush, close and publication cuts preserve sn
       clean.state().loadSnapshot(previous, false);
       stmProcessEmptyBlock(clean.state(), 72, 720);
       REQUIRE(clean.saveSnapshot() == 72);
-      CHECK(metadata(next, "digest_") == metadata(cleanPath + "/snapshots/72", "digest_"));
-      CHECK(metadata(next, "rows_") == metadata(cleanPath + "/snapshots/72", "rows_"));
+      const std::string cleanNext = cleanPath + "/snapshots/72";
+      clean.state().loadSnapshot(cleanNext, false);
+      CHECK(clean.state().getNativeBalance(persistedAccount) == persistedBalance);
+      CHECK(metadata(next, "digest_") == metadata(cleanNext, "digest_"));
+      CHECK(metadata(next, "rows_") == metadata(cleanNext, "rows_"));
+      CHECK(logicalRows(next) == logicalRows(cleanNext));
     }
   }
 }
