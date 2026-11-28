@@ -1,32 +1,49 @@
 #include "libs/catch2/catch_amalgamated.hpp"
 #include "contract/contractfactory.h"
 #include "contract/dynamiccontract.h"
+#include "contract/variables/safeuint.h"
 #include "core/blockchain.h"
 #include "core/comet.h"
 #include "core/feeprofile.h"
 #include "utils/db.h"
 #include "utils/finalizedblock.h"
+#include "utils/uintconv.h"
 #include "../sdktestsuite.hpp"
+#include <algorithm>
 #include <filesystem>
 #include <map>
 #include <mutex>
 #include <optional>
 
 class PayoutReplayProbe final : public DynamicContract {
+  SafeUint256_t calls_;
 public:
   using ConstructorArguments = std::tuple<>;
   PayoutReplayProbe(const Address& self, const Address& creator, const uint64_t& chainId)
-    : DynamicContract("PayoutReplayProbe", self, creator, chainId) {
+    : DynamicContract("PayoutReplayProbe", self, creator, chainId), calls_(this) {
+    calls_.commit();
     registerContractFunctions();
+    calls_.enableRegister();
   }
-  PayoutReplayProbe(const Address& self, const DB& db) : DynamicContract(self, db) {
+  PayoutReplayProbe(const Address& self, const DB& db)
+    : DynamicContract(self, db), calls_(this) {
+    calls_ = UintConv::bytesToUint256(db.get(std::string("calls_"), getDBPrefix()));
+    calls_.commit();
     registerContractFunctions();
+    calls_.enableRegister();
   }
 
   uint256_t pay(const Address& recipient) {
+    calls_ = calls_.get() + uint256_t(1);
     const auto amount = getValue();
     sendTokens(recipient, amount);
     return getBalance(recipient);
+  }
+
+  DBBatch dump() const override {
+    DBBatch batch = BaseContract::dump();
+    batch.push_back(StrConv::stringToBytes("calls_"), UintConv::uint256ToBytes(calls_.get()), getDBPrefix());
+    return batch;
   }
 
   static void registerContract() {
@@ -103,6 +120,17 @@ Rows rows(const std::string& path) {
   Rows result;
   for (const auto& entry : db.getBatch(Bytes{})) result.emplace(entry.key, entry.value);
   return result;
+}
+
+uint256_t persistedCalls(const Rows& image) {
+  const Bytes suffix = StrConv::stringToBytes("calls_");
+  for (const auto& [key, value] : image) {
+    if (key.size() >= suffix.size() &&
+        std::equal(suffix.begin(), suffix.end(), key.end() - suffix.size()))
+      return UintConv::bytesToUint256(value);
+  }
+  FAIL("Native payout probe's SafeUint calls_ row is absent from snapshot");
+  return 0;
 }
 
 Bytes fullKey(Bytes prefix, const auto& suffix) {
@@ -245,7 +273,7 @@ TEST_CASE("Native payout callbacks execute in both RPC methods and leave no dura
 }
 
 TEST_CASE("Payout callback outcomes survive replay and a failed snapshot publication",
-          "[regression][native-payout-replay]") {
+          "[regression][native-payout-replay][native-application]") {
   const bool reject = GENERATE(false, true);
   CAPTURE(reject);
   const auto suffix = reject ? std::string("Reject") : std::string("Accept");
@@ -254,6 +282,7 @@ TEST_CASE("Payout callback outcomes survive replay and a failed snapshot publica
   const auto origin = actual.root + "/origin";
   actual.chain.state().saveSnapshot(origin);
   const auto priorSnapshot = rows(origin);
+  REQUIRE(persistedCalls(priorSnapshot) == uint256_t(0));
   const auto nonce = actual.chain.state().getNativeNonce(sender);
   const auto balance = actual.chain.state().getNativeBalance(sender);
   const auto db = actual.indexes();
@@ -292,6 +321,7 @@ TEST_CASE("Payout callback outcomes survive replay and a failed snapshot publica
   CHECK(txIndexes == db);
 
   const auto canonical = actual.image();
+  CHECK(persistedCalls(canonical) == uint256_t(reject ? 0 : 1));
   const auto logs = actual.events();
   if (reject) {
     CHECK(logs.empty());
@@ -328,6 +358,7 @@ TEST_CASE("Payout callback outcomes survive replay and a failed snapshot publica
   CHECK(rows(publication) == canonical);
   PayoutReplay restored("payoutRestored" + suffix, publication);
   CHECK(restored.image() == canonical);
+  CHECK(persistedCalls(restored.image()) == uint256_t(reject ? 0 : 1));
   PayoutReplay replay("payoutReplayed" + suffix, origin);
   REQUIRE(replay.indexes().empty());
   const auto replayReceipt = replay.apply(*signedBlock);
@@ -335,5 +366,6 @@ TEST_CASE("Payout callback outcomes survive replay and a failed snapshot publica
   replay.checkTrace(replayReceipt, recipient);
   CHECK(replay.indexes() == replayIndexes);
   CHECK(replay.image() == canonical);
+  CHECK(persistedCalls(replay.image()) == uint256_t(reject ? 0 : 1));
   CHECK(replay.events() == logs);
 }
