@@ -144,10 +144,15 @@ Bytes paymentWord() {
   return word;
 }
 
+struct PayoutChain : Blockchain {
+  using Blockchain::Blockchain;
+  void cache(const std::shared_ptr<const FinalizedBlock>& block) { fbCache_.insert(block); }
+};
+
 struct PayoutReplay {
   const std::string root;
   const Options options;
-  Blockchain chain;
+  PayoutChain chain;
   unsigned sequence = 0;
 
   explicit PayoutReplay(const std::string& name, const std::optional<std::string>& snapshot = std::nullopt)
@@ -273,7 +278,7 @@ TEST_CASE("Native payout callbacks execute in both RPC methods and leave no dura
 }
 
 TEST_CASE("Payout callback outcomes survive replay and a failed snapshot publication",
-          "[regression][native-payout-replay][native-application]") {
+          "[regression][native-payout-replay][native-application][trace-receipt]") {
   const bool reject = GENERATE(false, true);
   CAPTURE(reject);
   const auto suffix = reject ? std::string("Reject") : std::string("Accept");
@@ -290,8 +295,26 @@ TEST_CASE("Payout callback outcomes survive replay and a failed snapshot publica
 
   const auto signedBlock = actual.block(payer, payment(recipient), amount);
   const auto receipt = actual.apply(*signedBlock);
+  actual.chain.cache(signedBlock);
   REQUIRE(receipt.succeeded == !reject);
   actual.checkTrace(receipt, recipient);
+  const auto storedTrace = actual.chain.storage().getCallTrace(receipt.hash);
+  REQUIRE(storedTrace.has_value());
+  const json traceRpcRequest{{"params", json::array({receipt.hash.hex(true).get(), json{{"tracer", "callTracer"}}})}};
+  const auto traceJson = actual.chain.debug_traceTransaction(traceRpcRequest);
+  CHECK(traceJson == storedTrace->toJson());
+  REQUIRE(traceJson.at("calls").size() == 1);
+  CHECK(traceJson.at("from") == sender.hex(true).get());
+  CHECK(traceJson.at("to") == payer.hex(true).get());
+  CHECK(traceJson.at("calls").at(0).at("from") == payer.hex(true).get());
+  CHECK(traceJson.at("calls").at(0).at("to") == recipient.hex(true).get());
+  CHECK(traceJson.at("calls").at(0).at("value") == Hex::fromBytes(paymentWord(), true).forRPC().get());
+  CHECK(traceJson.at("calls").at(0).contains("error") == reject);
+  const json receiptRpcRequest{{"params", json::array({receipt.hash.hex(true).get()})}};
+  const auto receiptJson = actual.chain.eth_getTransactionReceipt(receiptRpcRequest);
+  REQUIRE(receiptJson.is_object());
+  CHECK(receiptJson.at("transactionHash") == receipt.hash.hex(true).get());
+  CHECK(receiptJson.at("status") == (reject ? "0x0" : "0x1"));
   CHECK(actual.chain.state().getNativeNonce(sender) == nonce + 1);
   const auto expectedBalance = balance - uint256_t(receipt.gasUsed) * FeeProfile::price
     - (reject ? uint256_t(0) : uint256_t(amount));
@@ -362,8 +385,15 @@ TEST_CASE("Payout callback outcomes survive replay and a failed snapshot publica
   PayoutReplay replay("payoutReplayed" + suffix, origin);
   REQUIRE(replay.indexes().empty());
   const auto replayReceipt = replay.apply(*signedBlock);
+  replay.chain.cache(signedBlock);
   REQUIRE(replayReceipt.succeeded == !reject);
   replay.checkTrace(replayReceipt, recipient);
+  CHECK(replay.chain.debug_traceTransaction(traceRpcRequest) == traceJson);
+  CHECK(replay.chain.eth_getTransactionReceipt(receiptRpcRequest) == receiptJson);
+  CHECK(replayReceipt.hash == receipt.hash);
+  CHECK(replayReceipt.gasUsed == receipt.gasUsed);
+  CHECK(replayReceipt.succeeded == receipt.succeeded);
+  CHECK(replayReceipt.contractAddress == receipt.contractAddress);
   CHECK(replay.indexes() == replayIndexes);
   CHECK(replay.image() == canonical);
   CHECK(persistedCalls(replay.image()) == uint256_t(reject ? 0 : 1));
