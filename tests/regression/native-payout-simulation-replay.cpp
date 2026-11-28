@@ -146,7 +146,12 @@ Bytes paymentWord() {
 
 struct PayoutChain : Blockchain {
   using Blockchain::Blockchain;
-  void cache(const std::shared_ptr<const FinalizedBlock>& block) { fbCache_.insert(block); }
+  void cache(const std::shared_ptr<const FinalizedBlock>& block) {
+    fbCache_.insert(block);
+    for (size_t i = 0; i < block->getTxs().size(); ++i) {
+      putTx(block->getTxs()[i]->hash(), TxCacheValueType{block->getNHeight(), i});
+    }
+  }
 };
 
 struct PayoutReplay {
