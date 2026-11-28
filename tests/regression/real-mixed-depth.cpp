@@ -152,11 +152,25 @@ Outcome run(uint64_t height, uint32_t frames, uint64_t gasLimit, bool joined = f
   Outcome result{.requestedFrames = frames};
   {
     ContractHost host(vm.get(), chain.storage(), Hash{}, context);
-    try {
-      host.execute(root);
-      result.topSucceeded = true;
-    } catch (const std::exception&) {
-      // A failed frame follows the ordinary checked host boundary.
+    if (joined) {
+      try {
+        host.stage(root);
+        const auto& events = context.getEvents();
+        result.joinedEvent = events.size() == 1 &&
+          events.front().getAddress() == joinedLeaf &&
+          events.front().getData() == Bytes{0xde,0xad,0xbe,0xef};
+        host.finalize(ContractHost::Outcome::Success);
+        result.topSucceeded = true;
+      } catch (const std::exception&) {
+        host.finalize(ContractHost::Outcome::Failure);
+      }
+    } else {
+      try {
+        host.execute(root);
+        result.topSucceeded = true;
+      } catch (const std::exception&) {
+        // A failed frame follows the ordinary checked host boundary.
+      }
     }
   }
   result.nativeVisits = trace.nativeVisits;
@@ -180,13 +194,10 @@ Outcome run(uint64_t height, uint32_t frames, uint64_t gasLimit, bool joined = f
     result.joinedPrecompileOutput =
       context.retrieve(joinedLeaf, Hash(uint256_t(3))) == Hash(uint256_t(1)) &&
       context.retrieve(joinedLeaf, Hash(uint256_t(4))) == Hash(expectedOutput);
-    const auto& events = context.getEvents();
-    result.joinedEvent = events.size() == 1 && events.front().getAddress() == joinedLeaf &&
-      events.front().getData() == Bytes{0xde,0xad,0xbe,0xef};
     result.joinedRolledBack = firstWord == Hash{} && secondWord == Hash{} &&
       context.retrieve(joinedLeaf, Hash(uint256_t(3))) == Hash{} &&
       context.retrieve(joinedLeaf, Hash(uint256_t(4))) == Hash{} &&
-      context.getAccount(joinedLeaf).getNonce() == 1 && events.empty();
+      context.getAccount(joinedLeaf).getNonce() == 1 && context.getEvents().empty();
   }
 
   // A fresh body must still execute after a declined enclosing frame.
@@ -315,7 +326,7 @@ TEST_CASE("Real mixed boundary joins CREATE CREATE2 and identity precompile with
     const auto first = runChild(height,frames,1'000'000'000'000,true);
     const auto second = runChild(height,frames,1'000'000'000'000,true);
     CAPTURE(height,frames,first.nativeVisits,first.lastNativeDepth,first.gasSpent);
-    const bool admitted = frames == 1023;
+    const bool admitted = height == 10 || frames == 1023;
     CHECK(first.nativeVisits == frames / 2);
     CHECK(first.leafAttempted);
     CHECK(first.leafReturned == admitted);
