@@ -3537,6 +3537,147 @@ TEST_CASE("Snapshot publication retries after abrupt staging exit",
   CHECK(digest(next) == digest(cleanPath + "/snapshots/72"));
 }
 
+namespace {
+  constexpr const char* snapshotMilestoneRoot = "BDK_TEST_F_SNAPSHOT_ROOT";
+  constexpr const char* snapshotMilestoneCut = "BDK_TEST_F_SNAPSHOT_CUT";
+  constexpr const char* snapshotMilestoneMarker = "BDK_TEST_F_SNAPSHOT_MARKER";
+  constexpr int snapshotMilestoneExit = 74;
+
+  void exitAtSnapshotMilestone(const char* milestone) {
+    const char* selected = std::getenv(snapshotMilestoneCut);
+    if (selected == nullptr || std::string_view(selected) != milestone) return;
+    const char* marker = std::getenv(snapshotMilestoneMarker);
+    if (marker == nullptr) ::_exit(75);
+    const int fd = ::open(marker, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (fd < 0) ::_exit(76);
+    const size_t length = std::char_traits<char>::length(milestone);
+    if (::write(fd, milestone, length) != static_cast<ssize_t>(length)
+        || ::fsync(fd) != 0 || ::close(fd) != 0) ::_exit(77);
+    ::_exit(snapshotMilestoneExit);
+  }
+}
+
+TEST_CASE("Snapshot late publication crash worker", "[.snapshot-publication-late-worker]") {
+  const char* root = std::getenv(snapshotMilestoneRoot);
+  REQUIRE(root != nullptr);
+  const Options options = SDKTestSuite::getOptionsForTest(root);
+  Blockchain chain(options, root);
+  chain.state().loadSnapshot(std::string(root) + "/snapshots/71", false);
+  stmProcessEmptyBlock(chain.state(), 72, 720);
+  State::setSnapshotPublicationMilestoneHookForTest(&exitAtSnapshotMilestone);
+  chain.saveSnapshot();
+  FAIL("The requested late snapshot milestone was not reached");
+}
+
+TEST_CASE("Abrupt postwrite, terminal, flush and rename cuts preserve snapshot replay [snapshot-publication-late-cuts]",
+          "[integration][core][snapshot-publication-late-cuts]") {
+  using namespace std::chrono_literals;
+  for (const char* cut : {"postwrite", "postterminal", "postflush", "postrename"}) {
+    DYNAMIC_SECTION(cut) {
+      const std::string path = std::filesystem::absolute(
+        SDKTestSuite::createTestDumpPath(std::string("snapshotLateCut-") + cut)).string();
+      const Options options = SDKTestSuite::getOptionsForTest(path);
+      const std::string previous = path + "/snapshots/71";
+      const std::string next = path + "/snapshots/72";
+      const std::string marker = path + "/late-cut-marker";
+      const auto metadata = [](const std::string& generation, const char* key) {
+        const DB db(generation, DB::OpenMode::ReadOnly);
+        return db.get(std::string(key), DBPrefix::snapshotMetadata);
+      };
+      {
+        Blockchain chain(options, path);
+        stmInitChain(chain, options, 71, 710);
+        REQUIRE(chain.saveSnapshot() == 71);
+      }
+      const Bytes oldDigest = metadata(previous, "digest_");
+      const Bytes oldRows = metadata(previous, "rows_");
+      REQUIRE_FALSE(oldDigest.empty());
+
+      std::string executable = "/proc/self/exe";
+      std::string filter = "[.snapshot-publication-late-worker]";
+      char* args[] = {executable.data(), filter.data(), nullptr};
+      std::string rootEntry = std::string(snapshotMilestoneRoot) + "=" + path;
+      std::string cutEntry = std::string(snapshotMilestoneCut) + "=" + cut;
+      std::string markerEntry = std::string(snapshotMilestoneMarker) + "=" + marker;
+      std::vector<char*> childEnv;
+      for (char** variable = ::environ; *variable; ++variable) {
+        const std::string_view entry(*variable);
+        if (entry.starts_with(std::string(snapshotMilestoneRoot) + "=")
+            || entry.starts_with(std::string(snapshotMilestoneCut) + "=")
+            || entry.starts_with(std::string(snapshotMilestoneMarker) + "=")) continue;
+        childEnv.push_back(*variable);
+      }
+      childEnv.push_back(rootEntry.data());
+      childEnv.push_back(cutEntry.data());
+      childEnv.push_back(markerEntry.data());
+      childEnv.push_back(nullptr);
+
+      pid_t child = 0;
+      REQUIRE(::posix_spawn(&child, executable.c_str(), nullptr, nullptr, args, childEnv.data()) == 0);
+      int status = 0;
+      pid_t observed = 0;
+      const auto deadline = std::chrono::steady_clock::now() + 20s;
+      while (std::chrono::steady_clock::now() < deadline) {
+        observed = ::waitpid(child, &status, WNOHANG);
+        if (observed == child || (observed < 0 && errno != EINTR)) break;
+        std::this_thread::sleep_for(10ms);
+      }
+      if (observed != child) {
+        if (observed >= 0 || errno != ECHILD) ::kill(child, SIGKILL);
+        while (::waitpid(child, &status, 0) < 0 && errno == EINTR) {}
+        FAIL("Snapshot worker did not reach the selected late cut within the deadline");
+      }
+      REQUIRE(WIFEXITED(status));
+      REQUIRE(WEXITSTATUS(status) == snapshotMilestoneExit);
+      {
+        std::ifstream reached(marker);
+        REQUIRE(reached.good());
+        std::string actual;
+        reached >> actual;
+        REQUIRE(actual == cut);
+      }
+      CHECK(metadata(previous, "digest_") == oldDigest);
+      CHECK(metadata(previous, "rows_") == oldRows);
+
+      const bool published = std::string_view(cut) == "postrename";
+      REQUIRE(std::filesystem::exists(next) == published);
+      if (!published) {
+        const std::filesystem::path stagingRoot = std::filesystem::path(path) / "snapshots";
+        bool staged = false;
+        for (const auto& entry : std::filesystem::directory_iterator(stagingRoot)) {
+          if (!entry.is_directory()
+              || !entry.path().filename().string().starts_with(".72.staging.")) continue;
+          staged = true;
+          if (std::string_view(cut) == "postwrite") {
+            const DB partial(entry.path(), DB::OpenMode::ReadOnly);
+            CHECK_FALSE(partial.has(std::string("__END__"), DBPrefix::snapshotMetadata));
+          }
+        }
+        REQUIRE(staged);
+      }
+
+      Blockchain retry(options, path);
+      retry.state().loadSnapshot(previous, false);
+      REQUIRE(retry.state().getHeight() == 71);
+      stmProcessEmptyBlock(retry.state(), 72, 720);
+      REQUIRE(retry.saveSnapshot() == 72);
+      retry.state().loadSnapshot(next, false);
+      CHECK(retry.state().getHeight() == 72);
+      CHECK(retry.state().getTimeMicros() == 720);
+      CHECK(metadata(previous, "digest_") == oldDigest);
+
+      const std::string cleanPath = SDKTestSuite::createTestDumpPath(
+        std::string("snapshotLateCutControl-") + cut);
+      Blockchain clean(SDKTestSuite::getOptionsForTest(cleanPath), cleanPath);
+      clean.state().loadSnapshot(previous, false);
+      stmProcessEmptyBlock(clean.state(), 72, 720);
+      REQUIRE(clean.saveSnapshot() == 72);
+      CHECK(metadata(next, "digest_") == metadata(cleanPath + "/snapshots/72", "digest_"));
+      CHECK(metadata(next, "rows_") == metadata(cleanPath + "/snapshots/72", "rows_"));
+    }
+  }
+}
+
 TEST_CASE("Checked publication certifies the complete ERC721 operator row set [snapshot-publication-operator-set]",
           "[integration][core][snapshot-publication-operator-set]") {
   SECTION("published counts and digest cover exactly the stored certified rows") {

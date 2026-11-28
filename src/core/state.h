@@ -357,6 +357,7 @@ class State : public Log::LogicalLocationProvider {
      * Production builds never install one, so the check is a single null test.
      */
     using SnapshotWriteFaultPredicate = bool (*)(const Bytes& fullKey, const Bytes& value);
+    using SnapshotPublicationMilestoneHook = void (*)(const char* milestone);
 
     /**
      * Write the snapshot's logical rows through the checked-publication path.
@@ -384,6 +385,10 @@ class State : public Log::LogicalLocationProvider {
     static void setSnapshotWriteFaultPredicateForTest(SnapshotWriteFaultPredicate predicate);
     /// Remove any installed write-fault predicate (test builds only).
     static void clearSnapshotWriteFaultPredicateForTest();
+    /// Observe a completed snapshot operation in test builds. Null by default;
+    /// the callback may terminate a crash-worker process at that exact boundary.
+    static void setSnapshotPublicationMilestoneHookForTest(SnapshotPublicationMilestoneHook hook);
+    static void clearSnapshotPublicationMilestoneHookForTest();
 #endif
 
     /// Installed deterministic write-fault predicate (null in production).
@@ -392,6 +397,7 @@ class State : public Log::LogicalLocationProvider {
     /// single definition in every configuration: the production archive is
     /// built without BUILD_TESTS while test objects are built with it.
     inline static SnapshotWriteFaultPredicate snapshotWriteFaultPredicate_ = nullptr;
+    inline static SnapshotPublicationMilestoneHook snapshotPublicationMilestoneHook_ = nullptr;
 
     /**
      * Write the entire consensus machine state held in RAM to persistent storage.

@@ -628,6 +628,14 @@ void State::setSnapshotWriteFaultPredicateForTest(SnapshotWriteFaultPredicate pr
 void State::clearSnapshotWriteFaultPredicateForTest() {
   snapshotWriteFaultPredicate_ = nullptr;
 }
+
+void State::setSnapshotPublicationMilestoneHookForTest(SnapshotPublicationMilestoneHook hook) {
+  snapshotPublicationMilestoneHook_ = hook;
+}
+
+void State::clearSnapshotPublicationMilestoneHookForTest() {
+  snapshotPublicationMilestoneHook_ = nullptr;
+}
 #endif
 
 void State::saveSnapshot(const std::string& where) {
@@ -889,15 +897,28 @@ void State::writeSnapshotLocked(const std::string& where) {
   // Phase two: commit data batches first and the completeness/terminal batch last.
   // putBatch reports a RocksDB failure by throwing, so a silently ignored return
   // value is not possible here.
+  bool firstDataBatchWritten = false;
   for (const auto& batch : dataBatches) {
     out.putBatch(*batch);
+    if (!firstDataBatchWritten) {
+      firstDataBatchWritten = true;
+      if (snapshotPublicationMilestoneHook_ != nullptr) {
+        snapshotPublicationMilestoneHook_("postwrite");
+      }
+    }
   }
   out.putBatch(*metaBatch);
+  if (snapshotPublicationMilestoneHook_ != nullptr) {
+    snapshotPublicationMilestoneHook_("postterminal");
+  }
 
   // Durability: force the generation (including the terminal marker) to disk and
   // close the handle before publication. A close failure leaves the staging
   // directory unpublished and therefore non-discoverable.
   out.flush(true);
+  if (snapshotPublicationMilestoneHook_ != nullptr) {
+    snapshotPublicationMilestoneHook_("postflush");
+  }
   if (!out.close()) {
     throw DynamicException(
       "Snapshot write failed; database close did not complete for the staged generation."
@@ -935,6 +956,9 @@ void State::writeSnapshotLocked(const std::string& where) {
       "Snapshot write failed; atomic publication rename did not complete: "
       + publishEc.message()
     );
+  }
+  if (snapshotPublicationMilestoneHook_ != nullptr) {
+    snapshotPublicationMilestoneHook_("postrename");
   }
 
   // Make the rename itself durable in the parent directory.
