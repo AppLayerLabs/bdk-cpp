@@ -3650,8 +3650,20 @@ TEST_CASE("Abrupt write, terminal, flush, close and publication cuts preserve sn
               || !entry.path().filename().string().starts_with(".72.staging.")) continue;
           staged = true;
           if (std::string_view(cut) == "postwrite") {
-            const DB partial(entry.path(), DB::OpenMode::ReadOnly);
-            CHECK_FALSE(partial.has(std::string("__END__"), DBPrefix::snapshotMetadata));
+            {
+              const DB partial(entry.path(), DB::OpenMode::ReadOnly);
+              CHECK_FALSE(partial.has(std::string("__END__"), DBPrefix::snapshotMetadata));
+            }
+            Blockchain probe(options, path);
+            bool rejectedMissingTerminal = false;
+            try {
+              probe.state().loadSnapshot(entry.path().string(), false);
+            } catch (const DynamicException& e) {
+              rejectedMissingTerminal = std::string_view(e.what()).find("missing __END__")
+                  != std::string_view::npos;
+            }
+            CHECK(rejectedMissingTerminal);
+            CHECK(probe.state().getHeight() == 0);
           }
         }
         REQUIRE(staged);
