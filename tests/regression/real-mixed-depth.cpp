@@ -220,17 +220,20 @@ TEST_CASE("Isolated real pinned VM native frame fixture", "[.real-depth-child]")
   close(channel);
 }
 
-TEST_CASE("Real pinned VM and native alternating frames reach the first selected decline",
+TEST_CASE("Real pinned VM and native alternating frames reach the logical limit with an isolated gas budget",
           "[regression][real-mixed-depth]") {
   using namespace RealMixedDepth;
   const auto height = GENERATE(10u, 11u);
   const auto frames = GENERATE(1023u, 1024u, 1025u);
-  const auto outcome = runChild(height, frames, 30'000'000);
+  // The selected block budget cannot forward enough gas through 512 EVM CALLs
+  // to reach the frame limit. Keep this direct-host limit probe separate from
+  // the selected-budget control below.
+  const auto outcome = runChild(height, frames, 1'000'000'000'000);
   CAPTURE(height, frames, outcome.nativeVisits, outcome.lastNativeDepth);
   const bool rejected = height == 11 && frames == 1025;
   CHECK(outcome.requestedFrames == frames);
   CHECK(outcome.nativeVisits == frames / 2);
-  CHECK(outcome.lastNativeDepth == static_cast<int32_t>(frames / 2 * 2));
+  CHECK(outcome.lastNativeDepth == (height == 10 ? 0 : static_cast<int32_t>(frames / 2 * 2)));
   CHECK(outcome.leafAttempted == (frames % 2 == 1));
   CHECK(outcome.leafReturned == ((frames % 2 == 1) && !rejected));
   CHECK(outcome.nativeCaught == rejected);
@@ -238,4 +241,21 @@ TEST_CASE("Real pinned VM and native alternating frames reach the first selected
   CHECK(outcome.balanceRolledBack == rejected);
   CHECK(outcome.siblingSucceeded);
   CHECK(outcome.siblingCredited);
+}
+
+TEST_CASE("Selected block gas expires before real alternating VM frames reach the logical limit",
+          "[regression][real-mixed-budget]") {
+  using namespace RealMixedDepth;
+  for (const auto height : {10u, 11u}) {
+    const auto outcome = runChild(height, 1025, 30'000'000);
+    CAPTURE(height, outcome.nativeVisits, outcome.lastNativeDepth);
+    CHECK(outcome.nativeVisits > 0);
+    CHECK(outcome.nativeVisits < 512);
+    CHECK_FALSE(outcome.leafAttempted);
+    CHECK(outcome.nativeCaught);
+    CHECK_FALSE(outcome.topSucceeded);
+    CHECK(outcome.balanceRolledBack);
+    CHECK(outcome.siblingSucceeded);
+    CHECK(outcome.siblingCredited);
+  }
 }
