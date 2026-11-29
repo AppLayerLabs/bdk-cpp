@@ -97,6 +97,27 @@ Bytes joinedRuntime() {
   };
 }
 
+// Build the fixed RLP and CREATE2 preimages directly. This deliberately does
+// not call the product address-generation helpers under test.
+Address expectedCreateAddress() {
+  Bytes preimage{0xd6, 0x94}; // RLP([20-byte address, nonce 1]).
+  preimage.insert(preimage.end(), joinedLeaf.begin(), joinedLeaf.end());
+  preimage.push_back(0x01);
+  const Hash digest = Utils::sha3(preimage);
+  return Address(Bytes(digest.begin() + 12, digest.end()));
+}
+
+Address expectedCreate2Address() {
+  const Hash initHash = Utils::sha3(Bytes{0x00});
+  Bytes preimage{0xff};
+  preimage.insert(preimage.end(), joinedLeaf.begin(), joinedLeaf.end());
+  preimage.insert(preimage.end(), 31, 0x00);
+  preimage.push_back(0x77);
+  preimage.insert(preimage.end(), initHash.begin(), initHash.end());
+  const Hash digest = Utils::sha3(preimage);
+  return Address(Bytes(digest.begin() + 12, digest.end()));
+}
+
 void installEvm(ExecutionContext& context, const Address& at, const Bytes& runtime) {
   auto account = context.createAccount(at);
   account.setNonce(1);
@@ -116,6 +137,7 @@ struct Outcome {
   bool siblingSucceeded = false;
   bool siblingCredited = false;
   bool joinedCreated = false;
+  bool joinedAddressBytes = false;
   bool joinedPrecompileOutput = false;
   bool joinedEvent = false;
   bool joinedRolledBack = false;
@@ -189,6 +211,8 @@ Outcome run(uint64_t height, uint32_t frames, uint64_t gasLimit, bool joined = f
     result.joinedCreated = first != Address{} && second != Address{} && first != second &&
       context.accountExists(first) && context.accountExists(second) &&
       context.getAccount(joinedLeaf).getNonce() == 3;
+    result.joinedAddressBytes =
+      first == expectedCreateAddress() && second == expectedCreate2Address();
     Bytes expectedOutput(32,0);
     std::copy_n(Bytes{0xde,0xad,0xbe,0xef}.begin(),4,expectedOutput.begin());
     result.joinedPrecompileOutput =
@@ -355,6 +379,7 @@ TEST_CASE("Real mixed boundary joins CREATE CREATE2 and identity precompile with
     CHECK(first.topSucceeded == admitted);
     CHECK(first.balanceRolledBack == !admitted);
     CHECK(first.joinedCreated == admitted);
+    CHECK(first.joinedAddressBytes == admitted);
     CHECK(first.joinedPrecompileOutput == admitted);
     CHECK(first.joinedEvent == admitted);
     CHECK(first.joinedRolledBack == !admitted);
@@ -365,9 +390,33 @@ TEST_CASE("Real mixed boundary joins CREATE CREATE2 and identity precompile with
     CHECK(first.lastNativeDepth == second.lastNativeDepth);
     CHECK(first.topSucceeded == second.topSucceeded);
     CHECK(first.joinedCreated == second.joinedCreated);
+    CHECK(first.joinedAddressBytes == second.joinedAddressBytes);
     CHECK(first.joinedPrecompileOutput == second.joinedPrecompileOutput);
     CHECK(first.joinedEvent == second.joinedEvent);
     CHECK(first.joinedRolledBack == second.joinedRolledBack);
     CHECK(first.gasSpent == second.gasSpent);
+  }
+}
+
+TEST_CASE("Selected gas real VM terminal creation and precompile retain exact address bytes and rollback",
+          "[regression][selected-mixed-terminal]") {
+  using namespace RealMixedDepth;
+  for (const auto height : {10u, 11u}) {
+    for (const auto frames : {3u, 1025u}) {
+      const auto outcome = runChild(height, frames, 30'000'000, true);
+      const bool terminalReached = frames == 3;
+      CAPTURE(height, frames, outcome.nativeVisits, outcome.gasSpent);
+      CHECK(outcome.leafAttempted == terminalReached);
+      CHECK(outcome.topSucceeded == terminalReached);
+      CHECK(outcome.joinedCreated == terminalReached);
+      CHECK(outcome.joinedAddressBytes == terminalReached);
+      CHECK(outcome.joinedPrecompileOutput == terminalReached);
+      CHECK(outcome.joinedEvent == terminalReached);
+      CHECK(outcome.joinedRolledBack == !terminalReached);
+      CHECK(outcome.gasSpent > 0);
+      CHECK(outcome.gasSpent <= 30'000'000);
+      CHECK(outcome.siblingSucceeded);
+      CHECK(outcome.siblingCredited);
+    }
   }
 }
