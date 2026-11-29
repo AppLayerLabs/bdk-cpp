@@ -223,7 +223,7 @@ class ManagerViewFixture {
 
 TEST_CASE(
   "ContractManager advertised views dispatch through encoded calls",
-  "[contractmanager-encoded-view-dispatch]"
+  "[contractmanager-encoded-view-dispatch][abi-consumer-activation]"
 ) {
   const std::string root =
     SDKTestSuite::createTestDumpPath("contractManagerEncodedViewDispatch");
@@ -403,7 +403,7 @@ TEST_CASE(
 // from the known fixture inputs, not from any manager output.
 TEST_CASE(
   "ContractManager advertised views dispatch through EVM STATICCALL",
-  "[contractmanager-encoded-view-dispatch]"
+  "[contractmanager-encoded-view-dispatch][abi-consumer-activation]"
 ) {
   const std::string root =
     SDKTestSuite::createTestDumpPath("contractManagerEncodedViewDispatchStatic");

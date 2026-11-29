@@ -92,7 +92,7 @@ namespace {
   }
 }
 
-TEST_CASE("EVMCConv::bytesToEvmcUint256 exact 32-byte width contract", "[evmcconv-u256-width]") {
+TEST_CASE("EVMCConv::bytesToEvmcUint256 exact 32-byte width contract", "[evmcconv-u256-width][abi-consumer-activation]") {
   SECTION("rejects 0, 1, 31, 33 and 64-byte views without touching buffers") {
     for (const std::size_t width : {std::size_t{0}, std::size_t{1}, std::size_t{31},
                                     std::size_t{33}, std::size_t{64}}) {

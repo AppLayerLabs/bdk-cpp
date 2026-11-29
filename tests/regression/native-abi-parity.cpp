@@ -317,12 +317,12 @@ using Supported = decltype(supported(static_cast<ContractTypes*>(nullptr)));
 }
 
 TEMPLATE_LIST_TEST_CASE("Generated ABI equals complete new and DB-loaded runtime dispatch",
-                        "[regression][native-abi-parity]", TABIParity::Supported) {
+                        "[regression][native-abi-parity][abi-consumer-activation]", TABIParity::Supported) {
   TABIParity::qualify<TestType>();
 }
 
 TEST_CASE("ABI parity accounts for deliberately failing construction without inventing a persisted instance",
-          "[regression][native-abi-parity]") {
+          "[regression][native-abi-parity][abi-consumer-activation]") {
   using namespace TABIParity;
   CHECK_THROWS_AS(create<TestThrowVars>(std::make_index_sequence<3>{}), DynamicException);
   json entries = json::array(); JsonAbi::registerContractAndGetData<TestThrowVars>(entries);
@@ -331,7 +331,7 @@ TEST_CASE("ABI parity accounts for deliberately failing construction without inv
 }
 
 TEST_CASE("Shared URI and owner ABIs retain literal selectors overloads and event topics",
-          "[regression][native-abi-parity]") {
+          "[regression][native-abi-parity][abi-consumer-activation]") {
   using namespace TABIParity;
   qualify<ERC721URIStorage>(); // shared standard is supported even outside the normal tuple
   qualify<Ownable>();
