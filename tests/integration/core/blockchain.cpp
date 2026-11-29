@@ -6552,3 +6552,72 @@ TEST_CASE("Staged snapshot writer propagates non-OK batch flush WAL and close st
   }
 }
 
+namespace {
+  thread_local std::filesystem::path renameFaultRoot;
+  thread_local bool renameFaultReached = false;
+
+  void removeStagedSnapshotBeforeRename(const char* milestone) {
+    if (std::string_view(milestone) != "postclose") return;
+    std::error_code ec;
+    for (const auto& entry : std::filesystem::directory_iterator(renameFaultRoot, ec)) {
+      if (ec) return;
+      if (!entry.is_directory()
+          || !entry.path().filename().string().starts_with(".72.staging.")) continue;
+      renameFaultReached = std::filesystem::remove_all(entry.path(), ec) > 0 && !ec;
+      return;
+    }
+  }
+}
+
+TEST_CASE("Staged snapshot publication reports an actual rename failure and preserves retry",
+          "[integration][core][snapshot-writer-status]") {
+  struct ScopedMilestoneHook {
+    ScopedMilestoneHook() {
+      State::setSnapshotPublicationMilestoneHookForTest(&removeStagedSnapshotBeforeRename);
+    }
+    ~ScopedMilestoneHook() {
+      State::clearSnapshotPublicationMilestoneHookForTest();
+    }
+  };
+  const auto image = [](const std::string& path) {
+    const DB db(path, DB::OpenMode::ReadOnly);
+    std::map<Bytes, Bytes> result;
+    for (const DBEntry& row : db.getBatch(Bytes{})) result.emplace(row.key, row.value);
+    return result;
+  };
+  const auto root = SDKTestSuite::createTestDumpPath("snapshotRenameFailure");
+  const Options options = SDKTestSuite::getOptionsForTest(root);
+  const std::string previous = root + "/snapshots/71";
+  const std::string next = root + "/snapshots/72";
+  const Address persisted = bytes::hex("0x4545454545454545454545454545454545454519");
+  std::map<Bytes, Bytes> priorRows;
+  {
+    Blockchain chain(options, root);
+    stmInitChain(chain, options, 71, 710);
+    chain.state().setBalance(persisted, uint256_t(987'654'321));
+    REQUIRE(chain.saveSnapshot() == 71);
+    priorRows = image(previous);
+    REQUIRE_FALSE(priorRows.empty());
+    stmProcessEmptyBlock(chain.state(), 72, 720);
+    renameFaultRoot = std::filesystem::path(root) / "snapshots";
+    renameFaultReached = false;
+    {
+      ScopedMilestoneHook fault;
+      CHECK_THROWS_WITH(chain.saveSnapshot(),
+        Catch::Matchers::ContainsSubstring("atomic publication rename did not complete"));
+    }
+    CHECK(renameFaultReached);
+    CHECK_FALSE(std::filesystem::exists(next));
+  }
+  CHECK(image(previous) == priorRows);
+  Blockchain retry(options, root);
+  retry.state().loadSnapshot(previous, false);
+  CHECK(retry.state().getNativeBalance(persisted) == uint256_t(987'654'321));
+  stmProcessEmptyBlock(retry.state(), 72, 720);
+  REQUIRE(retry.saveSnapshot() == 72);
+  retry.state().loadSnapshot(next, false);
+  CHECK(retry.state().getHeight() == 72);
+  CHECK(retry.state().getNativeBalance(persisted) == uint256_t(987'654'321));
+  CHECK(image(previous) == priorRows);
+}
+
