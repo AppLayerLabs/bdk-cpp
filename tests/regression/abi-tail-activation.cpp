@@ -25,9 +25,9 @@ public:
 TEST_CASE("Native ABI calldata keeps truncated nonzero tails legacy at 10 and rejects at 11",
           "[regression][abi-tail-activation]") {
   const std::vector<Element> values{{uint256_t(1), Bytes{0xaa}}};
-  const Bytes selector = UintConv::uint32ToBytes(
+  const BytesArr<4> selector = UintConv::uint32ToBytes(
     ABI::FunctorEncoder::encode<std::vector<Element>>("inspect").value);
-  Bytes valid = selector;
+  Bytes valid(selector.begin(), selector.end());
   const Bytes args = ABI::Encoder::encodeData(values);
   valid.insert(valid.end(), args.begin(), args.end());
   Bytes truncated = valid;
