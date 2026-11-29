@@ -86,7 +86,8 @@ public:
     }
 
     if constexpr (not std::same_as<traits::MessageResult<M>, void>) {
-      return std::get<0>(ABI::Decoder::decodeData<traits::MessageResult<M>>(output));
+      return std::get<0>(ABI::Decoder::decodeDataAtHeight<traits::MessageResult<M>>(
+        output, context_.getBlockNumber()));
     }
   }
 

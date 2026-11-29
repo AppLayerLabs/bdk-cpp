@@ -113,12 +113,14 @@ namespace ContractFactory {
      * @throw DynamicException if non contract creator tries to create a contract.
      * @throw DynamicException if contract already exists as either a Dynamic or Protocol contract.
      */
-    template <typename TContract> auto setupNewContractArgs(const evmc_message& callInfo) {
+    template <typename TContract> auto setupNewContractArgs(
+      const evmc_message& callInfo, int64_t height = ContractActivation::lastLegacyHeight + 1) {
       // Setup the contract
       using ConstructorArguments = typename TContract::ConstructorArguments;
       using DecayedArguments = decltype(Utils::removeQualifiers<ConstructorArguments>());
-      DecayedArguments arguments = std::apply([&callInfo](auto&&... args) {
-        return ABI::Decoder::decodeData<std::decay_t<decltype(args)>...>(EVMCConv::getFunctionArgs(callInfo));
+      DecayedArguments arguments = std::apply([&callInfo, height](auto&&... args) {
+        return ABI::Decoder::decodeDataAtHeight<std::decay_t<decltype(args)>...>(
+          EVMCConv::getFunctionArgs(callInfo), height);
       }, DecayedArguments{});
       return arguments;
     }
@@ -143,7 +145,7 @@ namespace ContractFactory {
           "ContractFactory::createNewContract(): creation destination collides with existing state");
       }
       using ConstructorArguments = typename TContract::ConstructorArguments;
-      auto decodedData = setupNewContractArgs<TContract>(callInfo);
+      auto decodedData = setupNewContractArgs<TContract>(callInfo, host->context().getBlockNumber());
       if constexpr (std::is_same_v<TContract, SnailTracerOptimized>) {
         // The legacy snapshot stores magnitudes without signs. Preserve old
         // creation replay, but admit only unambiguous dimensions from height 11.

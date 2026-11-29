@@ -258,7 +258,8 @@ class DynamicContract : public BaseContract {
       Functor functor = ABI::FunctorEncoder::encode<Args...>(funcSignature);
       auto registrationFunc = [this, instance, memFunc](const evmc_message &callInfo) -> Bytes {
         using DecayedArgsTuple = std::tuple<std::decay_t<Args>...>;
-        DecayedArgsTuple decodedData = ABI::Decoder::decodeData<std::decay_t<Args>...>(EVMCConv::getFunctionArgs(callInfo));
+        DecayedArgsTuple decodedData = ABI::Decoder::decodeDataAtHeight<std::decay_t<Args>...>(
+          EVMCConv::getFunctionArgs(callInfo), this->host_->context().getBlockNumber());
         if constexpr (std::is_same_v<R, void>) {
           std::apply([instance, memFunc](auto&&... args) {
               (instance->*memFunc)(std::forward<decltype(args)>(args)...);
@@ -291,7 +292,8 @@ class DynamicContract : public BaseContract {
       Functor functor = ABI::FunctorEncoder::encode<Args...>(funcSignature);
       auto registrationFunc =  [this, instance, memFunc](const evmc_message &callInfo) -> Bytes {
         using DecayedArgsTuple = std::tuple<std::decay_t<Args>...>;
-        DecayedArgsTuple decodedData = ABI::Decoder::decodeData<std::decay_t<Args>...>(EVMCConv::getFunctionArgs(callInfo));
+        DecayedArgsTuple decodedData = ABI::Decoder::decodeDataAtHeight<std::decay_t<Args>...>(
+          EVMCConv::getFunctionArgs(callInfo), this->host_->context().getBlockNumber());
         if constexpr (std::is_same_v<R, void>) {
           // If the function's return type is void, call the member function and return an empty Bytes object
           std::apply([instance, memFunc](Args... args) {

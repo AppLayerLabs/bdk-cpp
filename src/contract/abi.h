@@ -15,6 +15,7 @@ See the LICENSE.txt file in the project root for more information.
  */
 #define BDK_ABI_HAS_EXPLICIT_FIXED_ARRAY 1
 
+#include "activation.h"
 #include "../utils/intconv.h"
 #include "../utils/uintconv.h"
 #include "../utils/strconv.h"
@@ -1285,6 +1286,8 @@ namespace ABI {
 
   /// Namespace for ABI-decoding functions.
   namespace Decoder {
+    enum class TailValidation { Legacy, CompleteWord };
+
     // One context follows every view derived from the root ABI payload. Charges
     // use ABI bytes and words, not host object sizes or allocator capacity.
     struct DecodeContext {
@@ -1299,6 +1302,7 @@ namespace ABI {
       size_t visitLimit;
       size_t byteLimit;
       size_t workLimit;
+      TailValidation tailValidation;
       static constexpr size_t depthLimit = 128;
       std::array<size_t, depthLimit> frameEnd{};
 
@@ -1308,11 +1312,11 @@ namespace ABI {
         return input * factor + allowance;
       }
 
-      explicit DecodeContext(const View<Bytes>& root)
+      explicit DecodeContext(const View<Bytes>& root, TailValidation validation)
         : rootSize(root.size()), rootData(root.data()),
           visitLimit(scaled(root.size() / 32, 64, 4096)),
           byteLimit(scaled(root.size(), 8, 16384)),
-          workLimit(scaled(root.size() / 32, 64, 4096)) {}
+          workLimit(scaled(root.size() / 32, 64, 4096)), tailValidation(validation) {}
 
       size_t rootOffset(const View<Bytes>& bytes) const {
         return static_cast<size_t>(bytes.data() - rootData);
@@ -1546,7 +1550,9 @@ namespace ABI {
         const size_t bytesStart = readOffset(bytes, index, context);
         const size_t bytesLength = readSizeWord(bytes, bytesStart, context);
         const size_t dataStart = bytesStart + 32;
-        requireRange(bytes, dataStart, bytesLength);
+        requireRange(bytes, dataStart,
+                     context.tailValidation == TailValidation::CompleteWord && bytesLength != 0
+                       ? paddedDynamicBytes(bytesLength) : bytesLength);
         if (bytesLength == 0) requireLegacyEmptyPadding(bytes, dataStart, context);
         context.noteEnd(bytes, checkedSum(dataStart, decodedDynamicDataBytes(bytesLength, context)));
         context.chargeBytes(bytesLength);
@@ -1581,7 +1587,9 @@ namespace ABI {
         const size_t bytesStart = readOffset(bytes, index, context);
         const size_t bytesLength = readSizeWord(bytes, bytesStart, context);
         const size_t dataStart = bytesStart + 32;
-        requireRange(bytes, dataStart, bytesLength);
+        requireRange(bytes, dataStart,
+                     context.tailValidation == TailValidation::CompleteWord && bytesLength != 0
+                       ? paddedDynamicBytes(bytesLength) : bytesLength);
         if (bytesLength == 0) requireLegacyEmptyPadding(bytes, dataStart, context);
         context.noteEnd(bytes, checkedSum(dataStart, decodedDynamicDataBytes(bytesLength, context)));
         context.chargeBytes(bytesLength);
@@ -2024,9 +2032,10 @@ namespace ABI {
      * @return A tuple with the decoded data, or an empty tuple if there's no arguments to decode.
      */
     template<typename... Args>
-    inline std::tuple<Args...> decodeData(const View<Bytes>& encodedData, uint64_t index = 0) {
+    inline std::tuple<Args...> decodeData(const View<Bytes>& encodedData, uint64_t index = 0,
+                                          TailValidation validation = TailValidation::CompleteWord) {
       requireRange(encodedData, index, 0);
-      DecodeContext context(encodedData);
+      DecodeContext context(encodedData, validation);
       if constexpr (sizeof...(Args) == 0) {
         return std::tuple<>();
       } else {
@@ -2036,6 +2045,14 @@ namespace ABI {
         layout.validate(static_cast<size_t>(index));
         return ret;
       }
+    }
+
+    template<typename... Args>
+    inline std::tuple<Args...> decodeDataAtHeight(const View<Bytes>& encodedData, int64_t height,
+                                                  uint64_t index = 0) {
+      const auto validation = height > ContractActivation::lastLegacyHeight
+        ? TailValidation::CompleteWord : TailValidation::Legacy;
+      return decodeData<Args...>(encodedData, index, validation);
     }
 
     std::string decodeError(View<Bytes> data);
