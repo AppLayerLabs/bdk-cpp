@@ -415,7 +415,7 @@ Bytes EvmContractExecutor::execute(EncodedCallCodeMessage& msg) {
   // code or storage mutation. Direct executor use has no externally seeded
   // generator, so the custom randomness precompile uses a deterministic seed
   // here; dispatcher-owned execution keeps its own generator and is unaffected.
-  if (PrecompiledContractExecutor precompiles{RandomGen(Hash{})};
+  if (PrecompiledContractExecutor precompiles{RandomGen(Hash{}), context_.getBlockNumber()};
       precompiles.isPrecompiled(msg.codeAddress())) {
     return precompiles.execute(msg);
   }

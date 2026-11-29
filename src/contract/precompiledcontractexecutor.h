@@ -14,7 +14,8 @@ struct PrecompileFailure final : std::exception {
 
 class PrecompiledContractExecutor {
 public:
-  PrecompiledContractExecutor(RandomGen randomGen, int64_t height)
+  PrecompiledContractExecutor(RandomGen randomGen,
+                              int64_t height = ContractActivation::lastLegacyHeight + 1)
     : randomGen_(std::move(randomGen)), height_(height) {}
 
   Bytes execute(EncodedStaticCallMessage& msg);
