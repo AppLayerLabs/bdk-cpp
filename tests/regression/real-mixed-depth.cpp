@@ -319,6 +319,28 @@ TEST_CASE("Selected block gas expires before real alternating VM frames reach th
   }
 }
 
+TEST_CASE("Selected thirty-million gas bounds each real mixed depth target before the first decline",
+          "[regression][selected-mixed-depth]") {
+  using namespace RealMixedDepth;
+  for (const auto height : {10u, 11u}) {
+    for (const auto frames : {1023u, 1024u, 1025u}) {
+      const auto outcome = runChild(height, frames, 30'000'000);
+      CAPTURE(height, frames, outcome.nativeVisits, outcome.lastNativeDepth,
+              outcome.gasSpent);
+      CHECK(outcome.requestedFrames == frames);
+      CHECK(outcome.nativeVisits == 383);
+      CHECK(outcome.nativeVisits * 2 == 766);
+      CHECK_FALSE(outcome.leafAttempted);
+      CHECK(outcome.nativeCaught);
+      CHECK_FALSE(outcome.topSucceeded);
+      CHECK(outcome.balanceRolledBack);
+      CHECK(outcome.gasSpent <= 30'000'000);
+      CHECK(outcome.siblingSucceeded);
+      CHECK(outcome.siblingCredited);
+    }
+  }
+}
+
 TEST_CASE("Real mixed boundary joins CREATE CREATE2 and identity precompile with selected-height repeats",
           "[regression][evmc-joined]") {
   using namespace RealMixedDepth;
