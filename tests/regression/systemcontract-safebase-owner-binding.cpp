@@ -257,6 +257,65 @@ TEST_CASE("SystemContract slot votes restore across create and loaded finalizati
   CHECK(snapshot(reloadedImage) == snapshot(lowered));
 }
 
+TEST_CASE("SystemContract direct slot and stake rows survive discard commit and loaded finalization",
+          "[regression][fields]") {
+  const auto root = SDKTestSuite::createTestDumpPath("systemDirectFields");
+  Bytes contractPrefix = DBPrefix::contracts;
+  Utils::appendBytes(contractPrefix, systemAddress.asBytes());
+  Bytes stakesPrefix = contractPrefix;
+  Utils::appendBytes(stakesPrefix, StrConv::stringToBytes("stakes_"));
+  const auto fieldValue = [&](const DB& db, const std::string& field) {
+    return db.get(field, contractPrefix);
+  };
+  const auto expected = [](uint64_t value) {
+    return Utils::makeBytes(UintConv::uint64ToBytes(value));
+  };
+
+  Fixture created;
+  created.save(root + "/created");
+  const DB initial(root + "/created", DB::OpenMode::ReadOnly);
+  const Rows initialRows = snapshot(initial);
+  CHECK(fieldValue(initial, "numSlots_") == expected(1));
+  CHECK(fieldValue(initial, "maxSlots_") == expected(4));
+
+  created.call(stakeCall, 7 * stakeUnit, 11, true);
+  created.save(root + "/created-discarded");
+  const DB discarded(root + "/created-discarded", DB::OpenMode::ReadOnly);
+  CHECK(snapshot(discarded) == initialRows);
+
+  created.call(stakeCall, 7 * stakeUnit, 11, false);
+  created.save(root + "/committed");
+  const DB committed(root + "/committed", DB::OpenMode::ReadOnly);
+  CHECK(fieldValue(committed, "numSlots_") == expected(1));
+  CHECK(fieldValue(committed, "maxSlots_") == expected(4));
+  CHECK(committed.get(sender.asBytes(), stakesPrefix) == expected(7));
+
+  Fixture loaded(&committed);
+  loaded.save(root + "/loaded");
+  const DB loadedImage(root + "/loaded", DB::OpenMode::ReadOnly);
+  CHECK(snapshot(loadedImage) == snapshot(committed));
+  loaded.call(stakeCall, 3 * stakeUnit, 12, true);
+  loaded.save(root + "/loaded-discarded");
+  const DB loadedDiscarded(root + "/loaded-discarded", DB::OpenMode::ReadOnly);
+  CHECK(snapshot(loadedDiscarded) == snapshot(committed));
+
+  loaded.call(stakeCall, 2 * stakeUnit, 12, false);
+  std::vector<std::pair<PubKey, uint64_t>> updates;
+  {
+    ContractGlobals::Scope block(Address{}, Hash{}, 12, 0);
+    loaded.system().finishBlock(updates);
+  }
+  loaded.save(root + "/finalized");
+  const DB finalized(root + "/finalized", DB::OpenMode::ReadOnly);
+  CHECK(fieldValue(finalized, "numSlots_") == expected(1));
+  CHECK(fieldValue(finalized, "maxSlots_") == expected(4));
+  CHECK(finalized.get(sender.asBytes(), stakesPrefix) == expected(9));
+  Fixture reloaded(&finalized);
+  reloaded.save(root + "/reloaded");
+  const DB reloadedImage(root + "/reloaded", DB::OpenMode::ReadOnly);
+  CHECK(snapshot(reloadedImage) == snapshot(finalized));
+}
+
 TEST_CASE("Fresh SystemContract journal replay child", "[.][system-owner-child]") {
   const auto* path = std::getenv("BDK_SYSTEM_REPLAY");
   REQUIRE(path != nullptr);
