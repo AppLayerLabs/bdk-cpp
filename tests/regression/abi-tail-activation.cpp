@@ -5,6 +5,7 @@
 #include "../sdktestsuite.hpp"
 
 #include <memory>
+#include <string>
 #include <tuple>
 #include <vector>
 
@@ -32,6 +33,11 @@ TEST_CASE("Native ABI calldata keeps truncated nonzero tails legacy at 10 and re
   valid.insert(valid.end(), args.begin(), args.end());
   Bytes truncated = valid;
   truncated.resize(truncated.size() - 17); // The one data byte remains; the final word does not.
+  using StringValues = std::vector<std::tuple<uint256_t, std::string>>;
+  const StringValues stringValues{{uint256_t(2), "Z"}};
+  const Bytes validString = ABI::Encoder::encodeData(stringValues);
+  Bytes truncatedString = validString;
+  truncatedString.resize(truncatedString.size() - 17);
 
   const auto root = SDKTestSuite::createTestDumpPath("abi-tail-activation");
   Blockchain chain(SDKTestSuite::getOptionsForTest(root), root);
@@ -60,8 +66,14 @@ TEST_CASE("Native ABI calldata keeps truncated nonzero tails legacy at 10 and re
     REQUIRE(invoke(valid) == ABI::Encoder::encodeData(uint64_t(1)));
     if (height == 10) {
       REQUIRE(invoke(truncated) == ABI::Encoder::encodeData(uint64_t(1)));
+      REQUIRE(std::get<0>(ABI::Decoder::decodeDataAtHeight<StringValues>(
+        truncatedString, height)) == stringValues);
     } else {
       REQUIRE_THROWS_AS(invoke(truncated), std::length_error);
+      REQUIRE_THROWS_AS((ABI::Decoder::decodeDataAtHeight<StringValues>(
+        truncatedString, height)), std::length_error);
     }
+    REQUIRE(std::get<0>(ABI::Decoder::decodeDataAtHeight<StringValues>(
+      validString, height)) == stringValues);
   }
 }
