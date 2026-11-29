@@ -46,6 +46,11 @@ public:
     throw VMExecutionError(-32000, "forced enclosing native failure", Bytes{});
   }
 
+  void payVoid(const Address& recipient) {
+    calls_ = calls_.get() + uint256_t(1);
+    sendTokens(recipient, getValue());
+  }
+
   DBBatch dump() const override {
     DBBatch batch = BaseContract::dump();
     batch.push_back(StrConv::stringToBytes("calls_"), UintConv::uint256ToBytes(calls_.get()), getDBPrefix());
@@ -59,6 +64,8 @@ public:
         std::make_tuple("pay", &PayoutReplayProbe::pay, FunctionTypes::Payable,
                         std::vector<std::string>{"recipient"}),
         std::make_tuple("payAndRevert", &PayoutReplayProbe::payAndRevert,
+                        FunctionTypes::Payable, std::vector<std::string>{"recipient"}),
+        std::make_tuple("payVoid", &PayoutReplayProbe::payVoid,
                         FunctionTypes::Payable, std::vector<std::string>{"recipient"}));
     });
   }
@@ -68,6 +75,8 @@ private:
     registerMemberFunctions(
       std::make_tuple("pay", &PayoutReplayProbe::pay, FunctionTypes::Payable, this),
       std::make_tuple("payAndRevert", &PayoutReplayProbe::payAndRevert,
+                      FunctionTypes::Payable, this),
+      std::make_tuple("payVoid", &PayoutReplayProbe::payVoid,
                       FunctionTypes::Payable, this));
   }
 };
@@ -117,6 +126,10 @@ Bytes enclosingFailurePayment(const Address& recipient) {
   return calldata("payAndRevert(address)", ABI::Encoder::encodeData(recipient));
 }
 
+Bytes voidPayment(const Address& recipient) {
+  return calldata("payVoid(address)", ABI::Encoder::encodeData(recipient));
+}
+
 Bytes receiverInit(bool reject) {
   // Record CALLVALUE in storage and emit it as log data. The rejecting
   // receiver performs the same work before explicitly declining payment.
@@ -126,6 +139,19 @@ Bytes receiverInit(bool reject) {
   const auto size = static_cast<uint8_t>(runtime.size());
   Bytes init{0x60, size, 0x60, 0x0a, 0x5f, 0x39, 0x60, size, 0x5f, 0xf3};
   Utils::appendBytes(init, runtime);
+  return init;
+}
+
+Bytes creationReceiverInit() {
+  // CALLVALUE enters storage slot zero. CREATE executes a one-byte STOP
+  // initcode from zeroed memory, stores its returned address at slot one and
+  // emits that full word in LOG0 for independent receipt/snapshot comparison.
+  Bytes runtime{0x34,0x5f,0x55,0x60,0x01,0x5f,0x5f,0xf0,
+                0x60,0x01,0x55,0x60,0x01,0x54,0x5f,0x52,
+                0x60,0x20,0x5f,0xa0,0x00};
+  const auto size = static_cast<uint8_t>(runtime.size());
+  Bytes init{0x60,size,0x60,0x0a,0x5f,0x39,0x60,size,0x5f,0xf3};
+  Utils::appendBytes(init,runtime);
   return init;
 }
 
@@ -463,6 +489,81 @@ TEST_CASE("Native enclosing failure after a successful EVM payout discards body 
   CHECK(replayReceipt.contractAddress == receipt.contractAddress);
   CHECK(replay.image() == canonical);
   CHECK(replay.events().empty());
+  CHECK(replay.chain.debug_traceTransaction(traceRequest) == traceRpc);
+  CHECK(replay.chain.eth_getTransactionReceipt(receiptRequest) == receiptRpc);
+}
+
+TEST_CASE("Real void and nonvoid native payout traces join EVM creation and unwind with replay",
+          "[regression][trace-receipt]") {
+  const int variant = GENERATE(0, 1, 2); // void, nonvoid, enclosing failure
+  CAPTURE(variant);
+  PayoutReplay actual("traceCreation" + std::to_string(variant));
+  const auto creationDeployment = actual.apply(*actual.block(std::nullopt, creationReceiverInit()));
+  REQUIRE(creationDeployment.succeeded);
+  const Address receiver = creationDeployment.contractAddress;
+  REQUIRE(receiver != Address{});
+  const auto origin = actual.root + "/origin";
+  actual.chain.state().saveSnapshot(origin);
+  const Bytes input = variant == 0 ? voidPayment(receiver)
+    : variant == 1 ? payment(receiver) : enclosingFailurePayment(receiver);
+  const auto block = actual.block(payer, input, amount);
+  const auto receipt = actual.apply(*block);
+  actual.chain.cache(block);
+  const bool success = variant != 2;
+  REQUIRE(receipt.succeeded == success);
+  REQUIRE(receipt.gasUsed > 0);
+  const auto stored = actual.chain.storage().getCallTrace(receipt.hash);
+  REQUIRE(stored.has_value());
+  CHECK(stored->status == (success ? trace::CallStatus::SUCCEEDED
+                                   : trace::CallStatus::EXECUTION_REVERTED));
+  REQUIRE(stored->calls.size() == 1);
+  const auto& callback = stored->calls.front();
+  CHECK(callback.from == payer);
+  CHECK(callback.to == receiver);
+  CHECK(Utils::makeBytes(callback.value) == paymentWord());
+  CHECK(callback.gas > 0);
+  CHECK(callback.gasUsed > 0);
+  REQUIRE(callback.calls.size() == 1);
+  const auto& creation = callback.calls.front();
+  CHECK(creation.type == trace::CallType::CREATE);
+  CHECK(creation.from == receiver);
+  CHECK(creation.to != Address{});
+  CHECK(creation.gas > 0);
+  CHECK(creation.gasUsed > 0);
+  const json traceRequest{{"params", json::array({receipt.hash.hex(true).get(),
+    json{{"tracer", "callTracer"}}})}};
+  const json receiptRequest{{"params", json::array({receipt.hash.hex(true).get()})}};
+  const auto traceRpc = actual.chain.debug_traceTransaction(traceRequest);
+  const auto receiptRpc = actual.chain.eth_getTransactionReceipt(receiptRequest);
+  CHECK(traceRpc == stored->toJson());
+  CHECK(receiptRpc.at("status") == (success ? "0x1" : "0x0"));
+  const auto logs = actual.events();
+  CHECK(logs.size() == (success ? 1 : 0));
+  REQUIRE(receiptRpc.at("logs").is_array());
+  CHECK(receiptRpc.at("logs").size() == logs.size());
+  const auto canonical = actual.image();
+  CHECK(persistedCalls(canonical) == uint256_t(success ? 1 : 0));
+  Bytes slot = fullKey(DBPrefix::vmStorage, receiver);
+  slot = fullKey(slot, Hash(uint256_t(1)));
+  if (success) {
+    REQUIRE(canonical.contains(slot));
+    CHECK(canonical.at(slot).size() == 32);
+    CHECK(Address(Bytes(canonical.at(slot).end() - 20, canonical.at(slot).end())) == creation.to);
+    REQUIRE(logs.size() == 1);
+    CHECK(logs.front().at("address") == Address::checksum(receiver));
+    CHECK(logs.front().at("data") == Hex::fromBytes(canonical.at(slot), true).get());
+  } else {
+    CHECK_FALSE(canonical.contains(slot));
+    CHECK(logs.empty());
+  }
+  PayoutReplay replay("traceCreationReplay" + std::to_string(variant), origin);
+  const auto replayReceipt = replay.apply(*block);
+  replay.chain.cache(block);
+  CHECK(replayReceipt.succeeded == receipt.succeeded);
+  CHECK(replayReceipt.gasUsed == receipt.gasUsed);
+  CHECK(replayReceipt.hash == receipt.hash);
+  CHECK(replay.image() == canonical);
+  CHECK(replay.events() == logs);
   CHECK(replay.chain.debug_traceTransaction(traceRequest) == traceRpc);
   CHECK(replay.chain.eth_getTransactionReceipt(receiptRequest) == receiptRpc);
 }
