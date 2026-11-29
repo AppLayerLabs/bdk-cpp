@@ -40,6 +40,12 @@ public:
     return getBalance(recipient);
   }
 
+  uint256_t payAndRevert(const Address& recipient) {
+    calls_ = calls_.get() + uint256_t(1);
+    sendTokens(recipient, getValue());
+    throw VMExecutionError(-32000, "forced enclosing native failure", Bytes{});
+  }
+
   DBBatch dump() const override {
     DBBatch batch = BaseContract::dump();
     batch.push_back(StrConv::stringToBytes("calls_"), UintConv::uint256ToBytes(calls_.get()), getDBPrefix());
@@ -51,14 +57,18 @@ public:
     std::call_once(once, [] {
       DynamicContract::registerContractMethods<PayoutReplayProbe>(std::vector<std::string>{},
         std::make_tuple("pay", &PayoutReplayProbe::pay, FunctionTypes::Payable,
-                        std::vector<std::string>{"recipient"}));
+                        std::vector<std::string>{"recipient"}),
+        std::make_tuple("payAndRevert", &PayoutReplayProbe::payAndRevert,
+                        FunctionTypes::Payable, std::vector<std::string>{"recipient"}));
     });
   }
 
 private:
   void registerContractFunctions() override {
     registerMemberFunctions(
-      std::make_tuple("pay", &PayoutReplayProbe::pay, FunctionTypes::Payable, this));
+      std::make_tuple("pay", &PayoutReplayProbe::pay, FunctionTypes::Payable, this),
+      std::make_tuple("payAndRevert", &PayoutReplayProbe::payAndRevert,
+                      FunctionTypes::Payable, this));
   }
 };
 
@@ -101,6 +111,10 @@ Bytes calldata(const std::string& signature, const Bytes& args = {}) {
 
 Bytes payment(const Address& recipient) {
   return calldata("pay(address)", ABI::Encoder::encodeData(recipient));
+}
+
+Bytes enclosingFailurePayment(const Address& recipient) {
+  return calldata("payAndRevert(address)", ABI::Encoder::encodeData(recipient));
 }
 
 Bytes receiverInit(bool reject) {
@@ -403,4 +417,52 @@ TEST_CASE("Payout callback outcomes survive replay and a failed snapshot publica
   CHECK(replay.image() == canonical);
   CHECK(persistedCalls(replay.image()) == uint256_t(reject ? 0 : 1));
   CHECK(replay.events() == logs);
+}
+
+TEST_CASE("Native enclosing failure after a successful EVM payout discards body and replays",
+          "[regression][native-application]") {
+  PayoutReplay actual("nativeEnclosingFailure");
+  const auto origin = actual.root + "/origin";
+  actual.chain.state().saveSnapshot(origin);
+  const auto before = rows(origin);
+  const auto beforeNonce = actual.chain.state().getNativeNonce(sender);
+  const auto beforeBalance = actual.chain.state().getNativeBalance(sender);
+  const auto beforeMembers = actual.chain.state().getCppContracts();
+  const auto block = actual.block(payer, enclosingFailurePayment(accepting), amount);
+  const auto receipt = actual.apply(*block);
+  actual.chain.cache(block);
+  REQUIRE_FALSE(receipt.succeeded);
+  CHECK(receipt.gasUsed > 0);
+  CHECK(actual.chain.state().getNativeNonce(sender) == beforeNonce + 1);
+  CHECK(actual.chain.state().getNativeBalance(sender)
+    == beforeBalance - uint256_t(receipt.gasUsed) * FeeProfile::price);
+  CHECK(actual.chain.state().getNativeBalance(payer) == 0);
+  CHECK(actual.chain.state().getNativeBalance(accepting) == 0);
+  CHECK(actual.chain.state().getCppContracts() == beforeMembers);
+  CHECK(actual.events().empty());
+  const auto canonical = actual.image();
+  CHECK(persistedCalls(canonical) == uint256_t(0));
+  CHECK(rows(origin) == before);
+  const auto storedTrace = actual.chain.storage().getCallTrace(receipt.hash);
+  REQUIRE(storedTrace.has_value());
+  CHECK(storedTrace->status == trace::CallStatus::EXECUTION_REVERTED);
+  const json traceRequest{{"params", json::array({receipt.hash.hex(true).get(),
+    json{{"tracer", "callTracer"}}})}};
+  const json receiptRequest{{"params", json::array({receipt.hash.hex(true).get()})}};
+  const auto traceRpc = actual.chain.debug_traceTransaction(traceRequest);
+  const auto receiptRpc = actual.chain.eth_getTransactionReceipt(receiptRequest);
+  CHECK(traceRpc == storedTrace->toJson());
+  CHECK(receiptRpc.at("status") == "0x0");
+
+  PayoutReplay replay("nativeEnclosingReplay", origin);
+  const auto replayReceipt = replay.apply(*block);
+  replay.chain.cache(block);
+  REQUIRE_FALSE(replayReceipt.succeeded);
+  CHECK(replayReceipt.hash == receipt.hash);
+  CHECK(replayReceipt.gasUsed == receipt.gasUsed);
+  CHECK(replayReceipt.contractAddress == receipt.contractAddress);
+  CHECK(replay.image() == canonical);
+  CHECK(replay.events().empty());
+  CHECK(replay.chain.debug_traceTransaction(traceRequest) == traceRpc);
+  CHECK(replay.chain.eth_getTransactionReceipt(receiptRequest) == receiptRpc);
 }
