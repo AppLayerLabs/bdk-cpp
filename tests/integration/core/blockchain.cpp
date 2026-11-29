@@ -6516,24 +6516,27 @@ TEST_CASE("Staged snapshot writer propagates non-OK batch flush WAL and close st
       const Options options = SDKTestSuite::getOptionsForTest(root);
       const std::string previous = root + "/snapshots/71";
       const std::string next = root + "/snapshots/72";
-      Blockchain chain(options, root);
-      stmInitChain(chain, options, 71, 710);
-      chain.state().setBalance(persisted, uint256_t(123'456'789));
-      REQUIRE(chain.saveSnapshot() == 71);
-      const auto priorRows = image(previous);
-      REQUIRE_FALSE(priorRows.empty());
-      stmProcessEmptyBlock(chain.state(), 72, 720);
+      std::map<Bytes, Bytes> priorRows;
       {
-        ScopedWriterStatusFault fault(operation);
-        if (std::string_view(operation) == "close") {
-          CHECK_THROWS_WITH(chain.saveSnapshot(),
-            Catch::Matchers::ContainsSubstring("database close did not complete"));
-        } else {
-          CHECK_THROWS_WITH(chain.saveSnapshot(),
-            Catch::Matchers::ContainsSubstring(std::string("RocksDB ") + operation + " failed"));
+        Blockchain chain(options, root);
+        stmInitChain(chain, options, 71, 710);
+        chain.state().setBalance(persisted, uint256_t(123'456'789));
+        REQUIRE(chain.saveSnapshot() == 71);
+        priorRows = image(previous);
+        REQUIRE_FALSE(priorRows.empty());
+        stmProcessEmptyBlock(chain.state(), 72, 720);
+        {
+          ScopedWriterStatusFault fault(operation);
+          if (std::string_view(operation) == "close") {
+            CHECK_THROWS_WITH(chain.saveSnapshot(),
+              Catch::Matchers::ContainsSubstring("database close did not complete"));
+          } else {
+            CHECK_THROWS_WITH(chain.saveSnapshot(),
+              Catch::Matchers::ContainsSubstring(std::string("RocksDB ") + operation + " failed"));
+          }
         }
+        CHECK_FALSE(std::filesystem::exists(next));
       }
-      CHECK_FALSE(std::filesystem::exists(next));
       CHECK(image(previous) == priorRows);
       Blockchain retry(options, root);
       retry.state().loadSnapshot(previous, false);
