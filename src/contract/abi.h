@@ -1740,10 +1740,13 @@ namespace ABI {
       std::vector<std::pair<size_t, size_t>> inlineArrays;
       std::vector<size_t> dynamicTargets;
       std::vector<size_t> dynamicArrayTargets;
+      size_t minimumTail = 0;
 
       template<typename T> void before(const View<Bytes>& bytes, uint64_t index, DecodeContext& context) {
         if constexpr (isDynamic<T>()) {
           const size_t target = readSizeWord(bytes, index, context);
+          if (context.tailValidation == TailValidation::CompleteWord && target < minimumTail)
+            throw std::length_error("ABI dynamic tail overlaps tuple head");
           dynamicTargets.push_back(target);
           if constexpr (isDecodedArray<T>::value || isFixedArrayV<T> || FixedArrayDetail::isDynamicArray<T>::value)
             dynamicArrayTargets.push_back(target);
@@ -1790,6 +1793,8 @@ namespace ABI {
         context.checkFrame(bytes);
         T ret;
         SiblingLayout layout;
+        layout.minimumTail = tupleMinimumHeadBytes<T>(
+          std::make_index_sequence<std::tuple_size_v<T>>{});
         if constexpr (isTupleOfDynamicTypes<T>::value) {
           const size_t offset = readOffset(bytes, index, context);
           uint64_t newIndex = 0;
@@ -2042,6 +2047,9 @@ namespace ABI {
       } else {
         std::tuple<Args...> ret;
         SiblingLayout layout;
+        layout.minimumTail = checkedSum(static_cast<size_t>(index),
+          tupleMinimumHeadBytes<std::tuple<Args...>>(
+            std::make_index_sequence<sizeof...(Args)>{}));
         decodeTupleHelper<0, Args...>(encodedData, index, ret, context, layout);
         layout.validate(static_cast<size_t>(index));
         return ret;

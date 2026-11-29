@@ -49,6 +49,12 @@ TEST_CASE("Recursive ABI dynamic members reject a pointer into their own tuple h
     REQUIRE(std::get<0>(decoded) == expected);
     Bytes overlapping = valid;
     overlapping[4 * 32 + 31] = 32; // Points to the tuple's own bytes-offset word.
+    REQUIRE_NOTHROW(ABI::Decoder::decodeDataAtHeight<std::vector<Element>>(
+      overlapping, 10));
+    REQUIRE(std::get<0>(ABI::Decoder::decodeDataAtHeight<std::vector<Element>>(
+      valid, 11)) == expected);
+    REQUIRE_THROWS_AS((ABI::Decoder::decodeDataAtHeight<std::vector<Element>>(
+      overlapping, 11)), std::length_error);
     REQUIRE_THROWS_AS(ABI::Decoder::decodeData<std::vector<Element>>(overlapping),
                       std::length_error);
   }
@@ -59,6 +65,12 @@ TEST_CASE("Recursive ABI dynamic members reject a pointer into their own tuple h
     REQUIRE(std::get<0>(decoded) == expected);
     Bytes overlapping = valid;
     overlapping[4 * 32 + 31] = 32;
+    REQUIRE_NOTHROW(ABI::Decoder::decodeDataAtHeight<std::vector<Element>>(
+      overlapping, 10));
+    REQUIRE(std::get<0>(ABI::Decoder::decodeDataAtHeight<std::vector<Element>>(
+      valid, 11)) == expected);
+    REQUIRE_THROWS_AS((ABI::Decoder::decodeDataAtHeight<std::vector<Element>>(
+      overlapping, 11)), std::length_error);
     REQUIRE_THROWS_AS(ABI::Decoder::decodeData<std::vector<Element>>(overlapping),
                       std::length_error);
   }
