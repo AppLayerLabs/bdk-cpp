@@ -1312,7 +1312,8 @@ namespace ABI {
         return input * factor + allowance;
       }
 
-      explicit DecodeContext(const View<Bytes>& root, TailValidation validation)
+      explicit DecodeContext(const View<Bytes>& root,
+                             TailValidation validation = TailValidation::CompleteWord)
         : rootSize(root.size()), rootData(root.data()),
           visitLimit(scaled(root.size() / 32, 64, 4096)),
           byteLimit(scaled(root.size(), 8, 16384)),

@@ -68,5 +68,7 @@ std::string ABI::Decoder::decodeError(View<Bytes> data) {
     Utils::safePrint("decodeError functor: " + functor.hex().get() + " expected: " + Functor(147028384).hex().get());
     return "";
   }
-  return std::get<0>(ABI::Decoder::decodeData<std::string>(data.subspan(4), 0));
+  // Revert-reason presentation is not an activated calldata admission path.
+  return std::get<0>(ABI::Decoder::decodeData<std::string>(
+    data.subspan(4), 0, ABI::Decoder::TailValidation::Legacy));
 }

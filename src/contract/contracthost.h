@@ -71,7 +71,7 @@ class ContractHost {
     recoveryRequired_(recoveryRequired),
     blockScope_(context.getBlockCoinbase(), context.getBlockHash(),
                 uint64_t(context.getBlockNumber()), uint64_t(context.getBlockTimestamp())),
-    messageHandler_(MessageDispatcher(context_, stack_, CppContractExecutor(context_, *this), EvmContractExecutor(context_, vm, storage.getIndexingMode()), PrecompiledContractExecutor(RandomGen(randomnessSeed))), storage.getIndexingMode()) {
+    messageHandler_(MessageDispatcher(context_, stack_, CppContractExecutor(context_, *this), EvmContractExecutor(context_, vm, storage.getIndexingMode()), PrecompiledContractExecutor(RandomGen(randomnessSeed), context_.getBlockNumber())), storage.getIndexingMode()) {
       messageHandler_.handler().evmExecutor().setMessageHandler(AnyEncodedMessageHandler::from(messageHandler_)); // TODO: is this really required?
     }
 

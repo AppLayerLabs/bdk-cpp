@@ -14,7 +14,8 @@ struct PrecompileFailure final : std::exception {
 
 class PrecompiledContractExecutor {
 public:
-  explicit PrecompiledContractExecutor(RandomGen randomGen) : randomGen_(std::move(randomGen)) {}
+  PrecompiledContractExecutor(RandomGen randomGen, int64_t height)
+    : randomGen_(std::move(randomGen)), height_(height) {}
 
   Bytes execute(EncodedStaticCallMessage& msg);
 
@@ -35,7 +36,8 @@ public:
       if constexpr (std::same_as<Result, void>) {
         this->execute(encodedMessage);
       } else {
-        return std::get<0>(ABI::Decoder::decodeData<Result>(this->execute(encodedMessage)));
+        return std::get<0>(ABI::Decoder::decodeDataAtHeight<Result>(
+          this->execute(encodedMessage), height_));
       }
     } else {
       return this->execute(encodedMessage);
@@ -54,6 +56,7 @@ public:
 
 private:
   RandomGen randomGen_;
+  int64_t height_;
 };
 
 #endif // BDK_CONTRACT_PRECOMPILEDCONTRACTEXECUTOR_H
