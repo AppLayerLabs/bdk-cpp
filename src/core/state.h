@@ -389,6 +389,10 @@ class State : public Log::LogicalLocationProvider {
     /// the callback may terminate a crash-worker process at that exact boundary.
     static void setSnapshotPublicationMilestoneHookForTest(SnapshotPublicationMilestoneHook hook);
     static void clearSnapshotPublicationMilestoneHookForTest();
+    /// Arm one non-OK RocksDB status at this thread's staged snapshot writer.
+    /// The existing DB::StatusInjection is bound to that one writer handle.
+    static void setSnapshotWriterStatusFaultForTest(const char* operation);
+    static void clearSnapshotWriterStatusFaultForTest();
 #endif
 
     /// Installed deterministic write-fault predicate (null in production).
@@ -398,6 +402,7 @@ class State : public Log::LogicalLocationProvider {
     /// built without BUILD_TESTS while test objects are built with it.
     inline static SnapshotWriteFaultPredicate snapshotWriteFaultPredicate_ = nullptr;
     inline static SnapshotPublicationMilestoneHook snapshotPublicationMilestoneHook_ = nullptr;
+    inline static thread_local const char* snapshotWriterStatusFaultOperation_ = nullptr;
 
     /**
      * Write the entire consensus machine state held in RAM to persistent storage.

@@ -6494,3 +6494,58 @@ TEST_CASE("RPC block gasUsed is the checked accounted block execution gas [rpc-b
   CHECK(parseQuantity(blockJson["gasUsed"]) <= parseQuantity(blockJson["gasLimit"]));
 }
 
+TEST_CASE("Staged snapshot writer propagates non-OK batch flush WAL and close statuses before publication",
+          "[integration][core][snapshot-writer-status]") {
+  struct ScopedWriterStatusFault {
+    explicit ScopedWriterStatusFault(const char* operation) {
+      State::setSnapshotWriterStatusFaultForTest(operation);
+    }
+    ~ScopedWriterStatusFault() { State::clearSnapshotWriterStatusFaultForTest(); }
+  };
+  const auto image = [](const std::string& path) {
+    const DB db(path, DB::OpenMode::ReadOnly);
+    std::map<Bytes, Bytes> result;
+    for (const DBEntry& row : db.getBatch(Bytes{})) result.emplace(row.key, row.value);
+    return result;
+  };
+  const Address persisted = bytes::hex("0x4545454545454545454545454545454545454518");
+  for (const char* operation : {"batch write", "flush", "sync WAL", "close"}) {
+    DYNAMIC_SECTION(operation) {
+      const std::string root = SDKTestSuite::createTestDumpPath(
+        std::string("snapshotWriterStatus-") + operation);
+      const Options options = SDKTestSuite::getOptionsForTest(root);
+      const std::string previous = root + "/snapshots/71";
+      const std::string next = root + "/snapshots/72";
+      Blockchain chain(options, root);
+      stmInitChain(chain, options, 71, 710);
+      chain.state().setBalance(persisted, uint256_t(123'456'789));
+      REQUIRE(chain.saveSnapshot() == 71);
+      const auto priorRows = image(previous);
+      REQUIRE_FALSE(priorRows.empty());
+      stmProcessEmptyBlock(chain.state(), 72, 720);
+      {
+        ScopedWriterStatusFault fault(operation);
+        if (std::string_view(operation) == "close") {
+          CHECK_THROWS_WITH(chain.saveSnapshot(),
+            Catch::Matchers::ContainsSubstring("database close did not complete"));
+        } else {
+          CHECK_THROWS_WITH(chain.saveSnapshot(),
+            Catch::Matchers::ContainsSubstring(std::string("RocksDB ") + operation + " failed"));
+        }
+      }
+      CHECK_FALSE(std::filesystem::exists(next));
+      CHECK(image(previous) == priorRows);
+      Blockchain retry(options, root);
+      retry.state().loadSnapshot(previous, false);
+      REQUIRE(retry.state().getHeight() == 71);
+      CHECK(retry.state().getNativeBalance(persisted) == uint256_t(123'456'789));
+      stmProcessEmptyBlock(retry.state(), 72, 720);
+      REQUIRE(retry.saveSnapshot() == 72);
+      retry.state().loadSnapshot(next, false);
+      CHECK(retry.state().getHeight() == 72);
+      CHECK(retry.state().getNativeBalance(persisted) == uint256_t(123'456'789));
+      CHECK(image(previous) == priorRows);
+    }
+  }
+}
+

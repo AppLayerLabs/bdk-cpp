@@ -636,6 +636,14 @@ void State::setSnapshotPublicationMilestoneHookForTest(SnapshotPublicationMilest
 void State::clearSnapshotPublicationMilestoneHookForTest() {
   snapshotPublicationMilestoneHook_ = nullptr;
 }
+
+void State::setSnapshotWriterStatusFaultForTest(const char* operation) {
+  snapshotWriterStatusFaultOperation_ = operation;
+}
+
+void State::clearSnapshotWriterStatusFaultForTest() {
+  snapshotWriterStatusFaultOperation_ = nullptr;
+}
 #endif
 
 void State::saveSnapshot(const std::string& where) {
@@ -680,6 +688,12 @@ void State::writeSnapshotLocked(const std::string& where) {
 
   // Create DB directory for output
   DB out(stagingPath);
+  std::unique_ptr<DB::StatusInjection> writerStatusFault;
+  if (snapshotWriterStatusFaultOperation_ != nullptr) {
+    writerStatusFault = std::make_unique<DB::StatusInjection>(
+      out, snapshotWriterStatusFaultOperation_,
+      rocksdb::Status::IOError("injected staged snapshot writer status"));
+  }
 
   std::vector<std::unique_ptr<DBBatch>> dataBatches;
   // Certify the complete bounded history with the same row digest and counts
