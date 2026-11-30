@@ -1617,7 +1617,21 @@ namespace ABI {
       static T decode(const View<Bytes>& bytes, uint64_t& index, DecodeContext& context) {
         context.chargeBytes(32);
         context.chargeWork();
-        return static_cast<T>(decodeInt(bytes, index));
+        const int256_t value = decodeInt(bytes, index);
+        if (context.tailValidation == TailValidation::CompleteWord) {
+          // Native signed aliases have M-1 value bits; fixed Boost aliases
+          // have M magnitude bits. Both advertise Solidity intM, whose
+          // accepted values are [-2^(M-1), 2^(M-1)-1]. Validate before the
+          // narrowing cast so the C++ representation cannot admit or wrap an
+          // out-of-domain ABI word. Historical height-10 decoding stays as is.
+          constexpr unsigned width = std::numeric_limits<T>::digits +
+            (std::is_integral_v<T> ? 1 : 0);
+          static_assert(width >= 8 && width <= 256 && width % 8 == 0);
+          const int256_t limit = int256_t(1) << (width - 1);
+          if (value < -limit || value >= limit)
+            throw std::invalid_argument("ABI: noncanonical signed int word");
+        }
+        return static_cast<T>(value);
       }
     };
 
