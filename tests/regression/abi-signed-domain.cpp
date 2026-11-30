@@ -33,10 +33,13 @@ public:
     registerMemberFunctions(
       std::make_tuple("inspectSigned", &ScalarProbe::inspectSigned,
                       FunctionTypes::NonPayable, this),
+      std::make_tuple("inspectUnsigned", &ScalarProbe::inspectUnsigned,
+                      FunctionTypes::NonPayable, this),
       std::make_tuple("inspectScalars", &ScalarProbe::inspectScalars,
                       FunctionTypes::NonPayable, this));
   }
   uint64_t inspectSigned(const int136_t&) { ++calls; return 1; }
+  uint64_t inspectUnsigned(uint8_t) { ++calls; return 1; }
   uint64_t inspectScalars(bool, const Address&, const Bytes4&) { ++calls; return 1; }
   uint64_t calls = 0;
 };
@@ -75,6 +78,8 @@ TEST_CASE("Native ABI scalar admission uses canonical words at heights 10 and 11
     ABI::FunctorEncoder::encode<int136_t>("inspectSigned").value);
   const auto scalarSelector = UintConv::uint32ToBytes(
     ABI::FunctorEncoder::encode<bool, Address, Bytes4>("inspectScalars").value);
+  const auto unsignedSelector = UintConv::uint32ToBytes(
+    ABI::FunctorEncoder::encode<uint8_t>("inspectUnsigned").value);
   const auto signedCall = [&](const Bytes& word) {
     Bytes input(signedSelector.begin(), signedSelector.end());
     Utils::appendBytes(input, word);
@@ -83,6 +88,14 @@ TEST_CASE("Native ABI scalar admission uses canonical words at heights 10 and 11
   Bytes validScalars(scalarSelector.begin(), scalarSelector.end());
   const Bytes args = ABI::Encoder::encodeData(true, Address{}, Bytes4{});
   Utils::appendBytes(validScalars, args);
+  Bytes validUnsigned(unsignedSelector.begin(), unsignedSelector.end());
+  Bytes unsignedWord(32, 0);
+  unsignedWord.back() = 255;
+  Utils::appendBytes(validUnsigned, unsignedWord);
+  Bytes overflowingUnsigned(unsignedSelector.begin(), unsignedSelector.end());
+  unsignedWord[30] = 1;
+  unsignedWord[31] = 0;
+  Utils::appendBytes(overflowingUnsigned, unsignedWord);
 
   for (const int64_t height : {int64_t(10), int64_t(11)}) {
     INFO("height " << height);
@@ -121,6 +134,16 @@ TEST_CASE("Native ABI scalar admission uses canonical words at heights 10 and 11
       REQUIRE_THROWS_AS(invoke(signedCall(positiveLimit(true))), std::invalid_argument);
       REQUIRE_THROWS_AS(invoke(signedCall(negativeLimit(true))), std::invalid_argument);
       REQUIRE(probe.calls == 3);
+    }
+    const uint64_t beforeUnsigned = probe.calls;
+    REQUIRE(invoke(validUnsigned) == one);
+    REQUIRE(probe.calls == beforeUnsigned + 1);
+    if (height == 10) {
+      REQUIRE(invoke(overflowingUnsigned) == one);
+      REQUIRE(probe.calls == beforeUnsigned + 2);
+    } else {
+      REQUIRE_THROWS_AS(invoke(overflowingUnsigned), std::invalid_argument);
+      REQUIRE(probe.calls == beforeUnsigned + 1);
     }
   }
 }
