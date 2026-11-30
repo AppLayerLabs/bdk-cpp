@@ -6125,10 +6125,13 @@ TEST_CASE("Signed type-2 nonempty access lists survive included blocks and snaps
       ));
       REQUIRE(succeeded == std::vector<bool>{true});
       REQUIRE(gasUsed.size() == 1);
-      CHECK(gasUsed[0] == intrinsic);
+      // BDK keeps its coarse 21,000 execution charge. The larger
+      // access-list intrinsic is an admission floor, not a fee schedule.
+      CHECK(gasUsed[0] == 21'000);
       CHECK(blockchain.state().getHeight() == height);
       CHECK(blockchain.state().getNativeNonce(sender.address) == 1);
-      CHECK(blockchain.state().getNativeBalance(sender.address) < initialBalance);
+      CHECK(blockchain.state().getNativeBalance(sender.address) ==
+            initialBalance - uint256_t(gasUsed[0]) * fixedPrice);
 
       const std::string snapshotPath = SDKTestSuite::createTestDumpPath(
         "accessListInclusionSnapshot" + std::to_string(height)
