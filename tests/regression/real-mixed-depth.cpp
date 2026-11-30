@@ -63,7 +63,7 @@ struct NativeBridge : BaseContract {
   explicit NativeBridge(Transcript& transcript)
     : BaseContract("RealDepthBridge", native, origin, 1), trace(transcript) {}
 
-  void receive(const evmc_message& message) override {
+  Bytes evmEthCall(const evmc_message& message, ContractHost* host) override {
     ++trace.nativeVisits;
     trace.lastNativeDepth = message.depth;
     const uint32_t entered = trace.nativeVisits * 2;
@@ -319,7 +319,7 @@ public:
     registerContractFunctions();
   }
 
-  Bytes evmEthCall(const evmc_message& message, ContractHost* host) override {
+  void receive(const evmc_message& message) override {
     if (signedTrace == nullptr) throw DynamicException("missing signed depth transcript");
     auto& trace = *signedTrace;
     ++trace.nativeVisits;
