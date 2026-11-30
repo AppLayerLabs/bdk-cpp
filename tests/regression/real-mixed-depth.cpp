@@ -1,20 +1,32 @@
 #include "libs/catch2/catch_amalgamated.hpp"
 
 #include "contract/contracthost.h"
+#include "contract/contractfactory.h"
+#include "contract/dynamiccontract.h"
 #include "core/blockchain.h"
+#include "core/comet.h"
 #include "evmone/evmone.h"
+#include "utils/db.h"
+#include "utils/finalizedblock.h"
 #include "../sdktestsuite.hpp"
 
 #include <algorithm>
 #include <cerrno>
 #include <cstdint>
 #include <cstdlib>
+#include <exception>
 #include <fcntl.h>
 #include <memory>
+#include <map>
+#include <mutex>
+#include <optional>
+#include <pthread.h>
 #include <sstream>
 #include <sys/resource.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <utility>
+#include <vector>
 
 namespace RealMixedDepth {
 
@@ -34,6 +46,7 @@ struct Transcript {
   bool leafReturned = false;
   bool nativeCaught = false;
   bool joined = false;
+  uint32_t firstDeclineFrame = 0;
 };
 
 struct OfflineChain : Blockchain {
@@ -61,6 +74,7 @@ struct NativeBridge : BaseContract {
         host->payTo(this, terminal ? (trace.joined ? joinedLeaf : leaf) : recursive, 0);
       } catch (...) {
         trace.nativeCaught = true;
+        if (trace.firstDeclineFrame == 0) trace.firstDeclineFrame = entered + 1;
         throw;
       }
       if (terminal) trace.leafReturned = true;
@@ -69,10 +83,10 @@ struct NativeBridge : BaseContract {
   }
 };
 
-Bytes recursiveRuntime() {
+Bytes recursiveRuntime(const Address& target = native) {
   // CALL(gas(), native, 0, 0, 0, 0, 0); propagate a rejected child.
   Bytes code{0x5f, 0x5f, 0x5f, 0x5f, 0x5f, 0x73};
-  const auto address = bytes::cast<evmc_address>(native);
+  const auto address = bytes::cast<evmc_address>(target);
   code.insert(code.end(), address.bytes, address.bytes + 20);
   const Bytes tail{0x5a, 0xf1, 0x15, 0x60, 0x21, 0x57, 0x00,
                    0x5b, 0x5f, 0x5f, 0xfd};
@@ -286,6 +300,156 @@ Outcome runChild(uint64_t height, uint32_t frames, uint64_t gasLimit, bool joine
   return report;
 }
 
+// The signed fixture uses the same pinned EVM CALL/native alternation as the
+// direct-host case above, but enters through State::processBlock. Its only
+// process-global state is the test transcript and the deterministic EVM target.
+Address signedRecursive;
+Transcript* signedTrace = nullptr;
+
+class SignedDepthBridge final : public DynamicContract {
+public:
+  using ConstructorArguments = std::tuple<>;
+
+  SignedDepthBridge(const Address& self, const Address& creator, const uint64_t& chain)
+    : DynamicContract("SignedDepthBridge", self, creator, chain) {
+    registerContractFunctions();
+  }
+
+  SignedDepthBridge(const Address& self, const DB& db) : DynamicContract(self, db) {
+    registerContractFunctions();
+  }
+
+  Bytes evmEthCall(const evmc_message& message, ContractHost* host) override {
+    if (signedTrace == nullptr) throw DynamicException("missing signed depth transcript");
+    auto& trace = *signedTrace;
+    ++trace.nativeVisits;
+    trace.lastNativeDepth = message.depth;
+    const uint32_t entered = trace.nativeVisits * 2;
+    if (entered < trace.requestedFrames) {
+      try {
+        host->payTo(this, signedRecursive, 0);
+      } catch (...) {
+        trace.nativeCaught = true;
+        if (trace.firstDeclineFrame == 0) trace.firstDeclineFrame = entered + 1;
+        throw;
+      }
+    }
+    return {};
+  }
+
+  static void registerContract() {
+    static std::once_flag once;
+    std::call_once(once, [] {
+      DynamicContract::registerContractMethods<SignedDepthBridge>(std::vector<std::string>{});
+    });
+  }
+
+protected:
+  void registerContractFunctions() override { registerMemberFunctions(); }
+};
+
+void installSignedBridge() {
+  SignedDepthBridge::registerContract();
+  State::installNativeContractFixture(NativeContractFixture{
+    "SignedDepthBridge",
+    &SignedDepthBridge::registerContract,
+    [](CreateContractFuncsType& functions) {
+      ContractFactory::addAllContractFuncs<std::tuple<SignedDepthBridge>>(functions);
+    },
+    [](const Address& address, const DB& db) -> std::unique_ptr<BaseContract> {
+      return std::make_unique<SignedDepthBridge>(address, db);
+    }
+  });
+}
+
+const PrivKey signedKey(Hash(uint256_t(4)));
+const Address signedSender = Secp256k1::toAddress(Secp256k1::toUPub(signedKey));
+const Bytes signedValidator = Secp256k1::toPub(PrivKey(Hash(uint256_t(2)))).asBytes();
+
+Bytes selector(const std::string& signature) {
+  const auto digest = Utils::sha3(StrConv::stringToBytes(signature));
+  return Bytes(digest.begin(), digest.begin() + 4);
+}
+
+std::map<Bytes, Bytes> snapshotRows(const std::string& path) {
+  DB db(path, DB::OpenMode::ReadOnly);
+  std::map<Bytes, Bytes> result;
+  for (const auto& row : db.getBatch(Bytes{})) result.emplace(row.key, row.value);
+  return result;
+}
+
+struct SignedChain {
+  const std::string root;
+  const Options options;
+  Blockchain chain;
+
+  explicit SignedChain(const std::string& label)
+    : root((installSignedBridge(), SDKTestSuite::createTestDumpPath(label))),
+      options(SDKTestSuite::getOptionsForTest(root)), chain(options, root) {}
+
+  TxBlock tx(const std::optional<Address>& target, const Bytes& input, uint64_t gasLimit) {
+    const uint64_t nonce = chain.state().getNativeNonce(signedSender);
+    const TxBlock signedTx(target, signedSender, input, options.getChainID(), nonce,
+                           0, 0, 2'500'000'000ULL, gasLimit, signedKey, {});
+    return TxBlock(signedTx.rlpSerialize(), options.getChainID());
+  }
+
+  std::shared_ptr<FinalizedBlock> block(const TxBlock& tx) {
+    const uint64_t height = chain.state().getHeight() + 1;
+    std::vector<std::shared_ptr<TxBlock>> txs{std::make_shared<TxBlock>(tx)};
+    return std::make_shared<FinalizedBlock>(
+      Address(Comet::getCometAddressFromPubKey(signedValidator)),
+      Hash(uint256_t(height - 1)), Hash{}, 1'700'000'000'000'000ULL + height,
+      height, std::move(txs), Hash(uint256_t(height)), Hash{});
+  }
+
+  std::string snapshot(const std::string& label) {
+    const auto path = root + "/" + label;
+    chain.state().saveSnapshot(path);
+    return path;
+  }
+};
+
+struct SignedBlockRun {
+  State& state;
+  const FinalizedBlock& block;
+  std::vector<bool>& succeeded;
+  std::vector<uint64_t>& gas;
+  std::vector<CometValidatorUpdate>& updates;
+  std::exception_ptr error;
+};
+
+void* processSignedBlock(void* argument) noexcept {
+  auto& run = *static_cast<SignedBlockRun*>(argument);
+  try {
+    run.state.processBlock(run.block, run.succeeded, run.gas, run.updates);
+  } catch (...) {
+    run.error = std::current_exception();
+  }
+  return nullptr;
+}
+
+void applySignedBlock(SignedChain& fixture, const FinalizedBlock& block,
+                      std::vector<bool>& succeeded, std::vector<uint64_t>& gas) {
+  std::vector<CometValidatorUpdate> updates;
+  SignedBlockRun run{fixture.chain.state(), block, succeeded, gas, updates, {}};
+  pthread_attr_t attributes;
+  REQUIRE(pthread_attr_init(&attributes) == 0);
+  REQUIRE(pthread_attr_setstacksize(&attributes, 128 * 1024 * 1024) == 0);
+  pthread_t worker;
+  const int created = pthread_create(&worker, &attributes, processSignedBlock, &run);
+  pthread_attr_destroy(&attributes);
+  REQUIRE(created == 0);
+  REQUIRE(pthread_join(worker, nullptr) == 0);
+  if (run.error) std::rethrow_exception(run.error);
+  REQUIRE(succeeded.size() == 1);
+  REQUIRE(gas.size() == 1);
+  const auto receipt = fixture.chain.storage().getTxAdditionalData(block.getTxs().front()->hash());
+  REQUIRE(receipt.has_value());
+  CHECK(receipt->succeeded == succeeded.front());
+  CHECK(receipt->gasUsed == gas.front());
+}
+
 } // namespace RealMixedDepth
 
 TEST_CASE("Isolated real pinned VM native frame fixture", "[.real-depth-child]") {
@@ -418,5 +582,75 @@ TEST_CASE("Selected gas real VM terminal creation and precompile retain exact ad
       CHECK(outcome.siblingSucceeded);
       CHECK(outcome.siblingCredited);
     }
+  }
+}
+
+TEST_CASE("Signed included mixed VM native gas-first decline retains receipt and persisted replay",
+          "[regression][signed-mixed-depth]") {
+  using namespace RealMixedDepth;
+  SignedChain original("signedMixedDepthOriginal");
+  original.chain.state().initChain(7, 1'700'000'000ULL, {{signedValidator, 10}});
+  original.chain.state().setBalance(signedSender, uint256_t("1000000000000000000000"));
+
+  const Address signedNative = generateContractAddress(uint64_t(0), signedSender);
+  signedRecursive = generateContractAddress(uint64_t(1), signedSender);
+  const auto nativeCreation = original.block(original.tx(
+    ProtocolContractAddresses.at("ContractManager"),
+    selector("createNewSignedDepthBridgeContract()"), 1'000'000));
+  std::vector<bool> succeeded;
+  std::vector<uint64_t> used;
+  applySignedBlock(original, *nativeCreation, succeeded, used);
+  REQUIRE(succeeded == std::vector<bool>{true});
+  REQUIRE(original.chain.state().getContractCode(signedNative).size() > 0);
+
+  const Bytes runtime = recursiveRuntime(signedNative);
+  REQUIRE(runtime.size() < 256);
+  Bytes init{0x60, uint8_t(runtime.size()), 0x60, 0x0a, 0x5f, 0x39,
+             0x60, uint8_t(runtime.size()), 0x5f, 0xf3};
+  init.insert(init.end(), runtime.begin(), runtime.end());
+  const auto evmCreation = original.block(original.tx(std::nullopt, init, 1'000'000));
+  succeeded.clear(); used.clear();
+  applySignedBlock(original, *evmCreation, succeeded, used);
+  REQUIRE(succeeded == std::vector<bool>{true});
+  REQUIRE(original.chain.state().getContractCode(signedRecursive) == runtime);
+
+  for (const auto [height, gasLimit] : {
+         std::pair<uint64_t, uint64_t>{10, 30'000'000}, {11, 16'777'216}}) {
+    REQUIRE(original.chain.state().getHeight() + 1 == height);
+    const auto before = original.snapshot("before-" + std::to_string(height));
+    const auto call = original.block(original.tx(signedRecursive, {}, gasLimit));
+    Transcript first{.requestedFrames = 1025};
+    signedTrace = &first;
+    succeeded.clear(); used.clear();
+    applySignedBlock(original, *call, succeeded, used);
+    signedTrace = nullptr;
+    CAPTURE(height, gasLimit, first.nativeVisits, first.lastNativeDepth,
+            first.firstDeclineFrame, used.front());
+    REQUIRE(succeeded == std::vector<bool>{false});
+    CHECK(first.nativeVisits > 0);
+    CHECK(first.nativeVisits < 512);
+    CHECK(first.firstDeclineFrame == first.nativeVisits * 2 + 1);
+    CHECK_FALSE(first.leafAttempted);
+    CHECK(first.nativeCaught);
+    CHECK(used.front() > 21'000);
+    CHECK(used.front() <= gasLimit);
+    const auto committed = original.snapshot("after-" + std::to_string(height));
+    const auto committedRows = snapshotRows(committed);
+
+    SignedChain replay("signedMixedDepthReplay" + std::to_string(height));
+    replay.chain.state().loadSnapshot(before, false);
+    REQUIRE(replay.chain.state().getHeight() + 1 == height);
+    Transcript second{.requestedFrames = 1025};
+    signedTrace = &second;
+    std::vector<bool> replaySucceeded;
+    std::vector<uint64_t> replayGas;
+    applySignedBlock(replay, *call, replaySucceeded, replayGas);
+    signedTrace = nullptr;
+    CHECK(replaySucceeded == succeeded);
+    CHECK(replayGas == used);
+    CHECK(second.nativeVisits == first.nativeVisits);
+    CHECK(second.firstDeclineFrame == first.firstDeclineFrame);
+    CHECK(second.lastNativeDepth == first.lastNativeDepth);
+    CHECK(snapshotRows(replay.snapshot("after-replay")) == committedRows);
   }
 }
