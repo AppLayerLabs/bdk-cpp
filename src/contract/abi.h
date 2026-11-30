@@ -1303,6 +1303,7 @@ namespace ABI {
       size_t byteLimit;
       size_t workLimit;
       TailValidation tailValidation;
+      bool signedDomainValidation = false;
       static constexpr size_t depthLimit = 128;
       std::array<size_t, depthLimit> frameEnd{};
 
@@ -1618,7 +1619,7 @@ namespace ABI {
         context.chargeBytes(32);
         context.chargeWork();
         const int256_t value = decodeInt(bytes, index);
-        if (context.tailValidation == TailValidation::CompleteWord) {
+        if (context.signedDomainValidation) {
           // Native signed aliases have M-1 value bits; fixed Boost aliases
           // have M magnitude bits. Both advertise Solidity intM, whose
           // accepted values are [-2^(M-1), 2^(M-1)-1]. Validate before the
@@ -2046,7 +2047,10 @@ namespace ABI {
     }
 
     /**
-     * The main decode function. Use this one.
+     * The main decode function. Default decoding also reads historical native
+     * storage values, whose signed Boost aliases may use their wider C++
+     * magnitude domain. Height-aware external decoding enables the public
+     * ABI intM range check separately.
      * @tparam Args Any supported ABI type.
      * @param encodedData The full encoded data string to decode.
      * @param index The point on the encoded string to start decoding. Defaults to start of string (0).
@@ -2054,9 +2058,11 @@ namespace ABI {
      */
     template<typename... Args>
     inline std::tuple<Args...> decodeData(const View<Bytes>& encodedData, uint64_t index = 0,
-                                          TailValidation validation = TailValidation::CompleteWord) {
+                                          TailValidation validation = TailValidation::CompleteWord,
+                                          bool signedDomainValidation = false) {
       requireRange(encodedData, index, 0);
       DecodeContext context(encodedData, validation);
+      context.signedDomainValidation = signedDomainValidation;
       if constexpr (sizeof...(Args) == 0) {
         return std::tuple<>();
       } else {
@@ -2076,7 +2082,8 @@ namespace ABI {
                                                   uint64_t index = 0) {
       const auto validation = height > ContractActivation::lastLegacyHeight
         ? TailValidation::CompleteWord : TailValidation::Legacy;
-      return decodeData<Args...>(encodedData, index, validation);
+      return decodeData<Args...>(encodedData, index, validation,
+        height > ContractActivation::lastLegacyHeight);
     }
 
     std::string decodeError(View<Bytes> data);

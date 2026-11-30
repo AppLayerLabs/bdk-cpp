@@ -48,6 +48,8 @@ TEST_CASE("ABI int136 rejects values outside its signed domain at height 11",
   SECTION("positive 2^135 is outside int136") {
     REQUIRE(std::get<0>(ABI::Decoder::decodeDataAtHeight<int136_t>(positiveLimit(false), 11))
             == static_cast<int136_t>(threshold - 1));
+    REQUIRE(std::get<0>(ABI::Decoder::decodeData<int136_t>(positiveLimit(true)))
+            == static_cast<int136_t>(threshold)); // Historical persisted C++ magnitude domain.
     REQUIRE_NOTHROW(ABI::Decoder::decodeDataAtHeight<int136_t>(positiveLimit(true), 10));
     REQUIRE_THROWS_AS(ABI::Decoder::decodeDataAtHeight<int136_t>(positiveLimit(true), 11),
                       std::invalid_argument);
@@ -55,6 +57,8 @@ TEST_CASE("ABI int136 rejects values outside its signed domain at height 11",
   SECTION("negative -2^135-1 is outside int136") {
     REQUIRE(std::get<0>(ABI::Decoder::decodeDataAtHeight<int136_t>(negativeLimit(false), 11))
             == static_cast<int136_t>(-threshold));
+    REQUIRE(std::get<0>(ABI::Decoder::decodeData<int136_t>(negativeLimit(true)))
+            == static_cast<int136_t>(-threshold - 1));
     REQUIRE_NOTHROW(ABI::Decoder::decodeDataAtHeight<int136_t>(negativeLimit(true), 10));
     REQUIRE_THROWS_AS(ABI::Decoder::decodeDataAtHeight<int136_t>(negativeLimit(true), 11),
                       std::invalid_argument);
