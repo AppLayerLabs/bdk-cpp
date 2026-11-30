@@ -1654,14 +1654,6 @@ namespace ABI {
           context.chargeBytes(32);
           context.chargeWork();
           const uint256_t value = decodeUint(bytes, index);
-          if (context.tailValidation == TailValidation::CompleteWord) {
-            constexpr unsigned width = std::numeric_limits<T>::digits;
-            static_assert(width >= 8 && width <= 256 && width % 8 == 0);
-            if constexpr (width < 256) {
-              if (value >= (uint256_t(1) << width))
-                throw std::invalid_argument("ABI: noncanonical unsigned int word");
-            }
-          }
           return static_cast<T>(value);
         }
     };
