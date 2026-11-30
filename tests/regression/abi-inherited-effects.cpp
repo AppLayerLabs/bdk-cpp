@@ -101,11 +101,12 @@ WrapperEffects wrapperEffects(const std::string& root, bool loaded, bool typed) 
 
   REQUIRE(fixture.call(owner, Hex::toBytes("d0e30db0"), uint256_t(10)).empty()); // deposit()
   REQUIRE(token->balanceOf(owner) == 10);
+  const uint256_t approvalAmount(7), transferAmount(4);
   if (typed) {
     const bool approved = fixture.invoke(owner, [&](ContractHost& host) {
       Gas gas(500'000);
       PackedCallMessage<decltype(&ERC20::approve), const Address&, const uint256_t&> msg(
-        owner, at, gas, uint256_t(0), *token, &ERC20::approve, spender, uint256_t(7));
+        owner, at, gas, uint256_t(0), *token, &ERC20::approve, spender, approvalAmount);
       return host.execute(msg);
     });
     REQUIRE(approved);
@@ -131,7 +132,7 @@ WrapperEffects wrapperEffects(const std::string& root, bool loaded, bool typed) 
       Gas gas(500'000);
       PackedCallMessage<decltype(&ERC20::transferFrom), const Address&, const Address&, const uint256_t&> msg(
         spender, at, gas, uint256_t(0), *token, &ERC20::transferFrom,
-        owner, recipient, uint256_t(4));
+        owner, recipient, transferAmount);
       return host.execute(msg);
     });
     REQUIRE(transferred);
