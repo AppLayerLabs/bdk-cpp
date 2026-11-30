@@ -593,9 +593,10 @@ TEST_CASE("Signed included mixed VM native gas-first decline retains receipt and
 
   const Address signedNative = generateContractAddress(uint64_t(0), signedSender);
   signedRecursive = generateContractAddress(uint64_t(1), signedSender);
+  const auto createSignature = "createNew" + Utils::getRealTypeName<SignedDepthBridge>() + "Contract()";
   const auto nativeCreation = original.block(original.tx(
     ProtocolContractAddresses.at("ContractManager"),
-    selector("createNewSignedDepthBridgeContract()"), 1'000'000));
+    selector(createSignature), 1'000'000));
   std::vector<bool> succeeded;
   std::vector<uint64_t> used;
   applySignedBlock(original, *nativeCreation, succeeded, used);
