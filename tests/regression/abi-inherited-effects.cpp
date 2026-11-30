@@ -1,7 +1,11 @@
 #include "libs/catch2/catch_amalgamated.hpp"
 
 #include "contract/abi.h"
+#include "contract/contracthost.h"
 #include "contract/packedmessages.h"
+#include "contract/templates/mintableerc20.h"
+#include "contract/templates/nativewrapper.h"
+#include "contract/templates/ownable.h"
 #include "core/blockchain.h"
 #include "evmone/evmone.h"
 #include "utils/db.h"
@@ -63,7 +67,8 @@ struct Fixture {
   Bytes call(const Address& from, const Bytes& input, const uint256_t& value = 0) {
     return invoke(from, [&](ContractHost& host) {
       Gas gas(500'000);
-      return host.execute(EncodedCallMessage(from, addr(0xa4), gas, value, input));
+      const Address target = addr(0xa4);
+      return host.execute(EncodedCallMessage(from, target, gas, value, input));
     });
   }
 
