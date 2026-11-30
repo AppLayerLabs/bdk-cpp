@@ -120,7 +120,7 @@ TEST_CASE("Recursive ABI full-width structural words and nested heads reject",
 
 TEST_CASE("Recursive ABI legal aliases and cumulative nested copy bound",
           "[regression][abi-recursive-types]") {
-  const Pair shared{Bytes{'Q'}, std::vector<Bytes>{Bytes{'R'}}};
+  const Pair shared{Bytes{0xa5}, std::vector<Bytes>{Bytes{'R'}}};
   const auto aliases = [&](size_t count, size_t firstLength) {
     Pair value{Bytes(firstLength, 0xa5), std::vector<Bytes>{Bytes{'R'}}};
     Bytes out = word(91);
