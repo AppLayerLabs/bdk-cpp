@@ -37,6 +37,8 @@ class ContractManager : public BaseContract {
 
     /**
      * Get all deployed contracts.
+     * Results are ordered by ascending lexicographic comparison of the
+     * complete 20 raw address bytes, independent of insertion order.
      * struct Contract { string name; address addr; }
      * function getDeployedContracts() public view returns (Contract[] memory) {
      */
@@ -44,6 +46,8 @@ class ContractManager : public BaseContract {
 
     /**
      * Get all deployed contracts from a specific creator address.
+     * The filtered results use the same ascending 20-byte raw address order
+     * as getDeployedContracts().
      * function getDeployedContractsForCreator(Address creator) public view returns (Contract[] memory) {
      */
     std::vector<std::tuple<std::string, Address>> getDeployedContractsForCreator(const Address& creator) const;

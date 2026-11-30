@@ -221,6 +221,10 @@ namespace JsonAbi {
 
   /**
    * Write manager ABI to a JSON file.
+   * Both advertised listing views return tuple arrays in ascending
+   * lexicographic order of the complete 20 raw address bytes. The creator
+   * filter changes membership only; the result order is the same. ABI types
+   * and selectors do not encode this ordering rule.
    * @tparam ContractTuple The tuple of contracts to get the constructors of.
    */
   template <typename ContractTuple> void writeManagerABI() {

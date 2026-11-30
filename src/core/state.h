@@ -567,12 +567,14 @@ class State : public Log::LogicalLocationProvider {
 
     /**
      * Get a list of the C++ contract addresses and names.
+     * Ordered by ascending lexicographic comparison of all 20 raw address bytes.
      * NOTE: TESTING ONLY, as this iterates over ALL contracts_.
      */
     std::vector<std::pair<std::string, Address>> getCppContracts() const;
 
     /**
-     * Get a list of Addresss which are EVM contracts.
+     * Get a list of addresses which are EVM contracts.
+     * Ordered by ascending lexicographic comparison of all 20 raw address bytes.
      * NOTE: TESTING ONLY, as this iterates over ALL accounts_.
      */
     std::vector<Address> getEvmContracts() const;
