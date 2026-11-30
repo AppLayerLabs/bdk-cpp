@@ -63,7 +63,7 @@ struct NativeBridge : BaseContract {
   explicit NativeBridge(Transcript& transcript)
     : BaseContract("RealDepthBridge", native, origin, 1), trace(transcript) {}
 
-  Bytes evmEthCall(const evmc_message& message, ContractHost* host) override {
+  void receive(const evmc_message& message) override {
     ++trace.nativeVisits;
     trace.lastNativeDepth = message.depth;
     const uint32_t entered = trace.nativeVisits * 2;
@@ -327,14 +327,13 @@ public:
     const uint32_t entered = trace.nativeVisits * 2;
     if (entered < trace.requestedFrames) {
       try {
-        host->payTo(this, signedRecursive, 0);
+        getHost()->payTo(this, signedRecursive, 0);
       } catch (...) {
         trace.nativeCaught = true;
         if (trace.firstDeclineFrame == 0) trace.firstDeclineFrame = entered + 1;
         throw;
       }
     }
-    return {};
   }
 
   static void registerContract() {
