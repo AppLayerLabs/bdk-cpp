@@ -210,12 +210,14 @@ TEST_CASE("Signed included VM environment persists and replays at heights ten an
   };
   const auto checkEnvironment = [&](const std::string& imagePath, uint64_t height) {
     CAPTURE(height);
+    const Address validatorEth = Secp256k1::toAddress(Secp256k1::toUPub(PrivKey(bytes::hex(
+      "0x0000000000000000000000000000000000000000000000000000000000000002"))));
     CHECK(slot(imagePath, 0) == word(env.options.getChainID()));
     CHECK(slot(imagePath, 1) == word(height));
     CHECK(slot(imagePath, 2) == word(1'700'000'000));
     CHECK(slot(imagePath, 3) == word(budget));
     CHECK(slot(imagePath, 4) == addressWord(env.signer));
-    CHECK(slot(imagePath, 5) == addressWord(Address(Comet::getCometAddressFromPubKey(env.validator))));
+    CHECK(slot(imagePath, 5) == addressWord(validatorEth));
     CHECK(slot(imagePath, 6) == word(2'500'000'000ULL));
     CHECK(slot(imagePath, 7) == word(2'500'000'000ULL));
     CHECK(slot(imagePath, 8) == word(0));
