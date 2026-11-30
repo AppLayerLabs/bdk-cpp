@@ -152,3 +152,109 @@ TEST_CASE("GASLIMIT block RPC and replay agree on the current budget and actual 
       }));
   }
 }
+
+TEST_CASE("Signed included VM environment persists and replays at heights ten and eleven",
+          "[regression][vm-signed-env]") {
+  using namespace TBlockGas;
+  Fixture env;
+  Bytes runtime;
+  const auto store = [&](uint8_t opcode, uint8_t slot) {
+    runtime.push_back(opcode);
+    runtime.push_back(0x60); runtime.push_back(slot); runtime.push_back(0x55);
+  };
+  store(0x46, 0);  // CHAINID
+  store(0x43, 1);  // NUMBER
+  store(0x42, 2);  // TIMESTAMP
+  store(0x45, 3);  // GASLIMIT
+  store(0x32, 4);  // ORIGIN
+  store(0x41, 5);  // COINBASE
+  store(0x3a, 6);  // GASPRICE
+  store(0x48, 7);  // BASEFEE
+  store(0x44, 8);  // PREVRANDAO
+  store(0x4a, 9);  // BLOBBASEFEE (no blob transactions are supported)
+  runtime.push_back(0x5f); store(0x49, 10); // BLOBHASH(0)
+  runtime.push_back(0x60); runtime.push_back(1); runtime.push_back(0x43);
+  runtime.push_back(0x03); store(0x40, 11); // BLOCKHASH(NUMBER - 1)
+  runtime.push_back(0x00); // STOP
+  REQUIRE(runtime.size() < 256);
+
+  Bytes init{0x60, uint8_t(runtime.size()), 0x60, 0x0a, 0x5f, 0x39,
+             0x60, uint8_t(runtime.size()), 0x5f, 0xf3};
+  init.insert(init.end(), runtime.begin(), runtime.end());
+  const Address target = generateContractAddress(uint64_t(0), env.signer);
+  const auto creation = env.tx(std::nullopt, 0, init, 1'000'000);
+  const auto atTenCall = env.tx(target, 1, {}, 1'000'000);
+  const auto blockTen = env.body({creation, atTenCall});
+  const auto tenGas = Fixture::execute(env.chain, *blockTen);
+  REQUIRE(tenGas.size() == 2);
+  for (const auto& tx : blockTen->getTxs()) {
+    const auto receipt = env.chain.storage().getTxAdditionalData(tx->hash());
+    REQUIRE(receipt.has_value());
+    REQUIRE(receipt->succeeded);
+  }
+
+  const auto word = [](uint64_t value) {
+    return Utils::makeBytes(UintConv::uint256ToBytes(uint256_t(value)));
+  };
+  const auto addressWord = [](const Address& address) {
+    Bytes result(12, 0);
+    Utils::appendBytes(result, address.asBytes());
+    return result;
+  };
+  const auto slot = [&](const std::string& imagePath, uint64_t index) {
+    const DB image(imagePath, DB::OpenMode::ReadOnly);
+    const Bytes key = Utils::makeBytes(bytes::join(target, Hash(uint256_t(index))));
+    Bytes value = image.get(key, DBPrefix::vmStorage);
+    if (value.empty()) value.resize(32, 0);
+    return value;
+  };
+  const auto checkEnvironment = [&](const std::string& imagePath, uint64_t height) {
+    CAPTURE(height);
+    CHECK(slot(imagePath, 0) == word(env.options.getChainID()));
+    CHECK(slot(imagePath, 1) == word(height));
+    CHECK(slot(imagePath, 2) == word(1'700'000'000));
+    CHECK(slot(imagePath, 3) == word(budget));
+    CHECK(slot(imagePath, 4) == addressWord(env.signer));
+    CHECK(slot(imagePath, 5) == addressWord(Address(Comet::getCometAddressFromPubKey(env.validator))));
+    CHECK(slot(imagePath, 6) == word(2'500'000'000ULL));
+    CHECK(slot(imagePath, 7) == word(2'500'000'000ULL));
+    CHECK(slot(imagePath, 8) == word(0));
+    CHECK(slot(imagePath, 9) == word(0));
+    CHECK(slot(imagePath, 10) == word(0));
+    CHECK(slot(imagePath, 11) == (height == 10 ? word(0) : Utils::makeBytes(blockTen->getHash())));
+  };
+  const std::string atTen = env.root + "/vm-ten";
+  env.chain.state().saveSnapshot(atTen);
+  checkEnvironment(atTen, 10);
+
+  const auto atElevenCall = env.tx(target, 2, {}, 1'000'000);
+  const auto blockEleven = env.body({atElevenCall});
+  const auto elevenGas = Fixture::execute(env.chain, *blockEleven);
+  REQUIRE(elevenGas.size() == 1);
+  const auto originalReceipt = env.chain.storage().getTxAdditionalData(atElevenCall.hash());
+  REQUIRE(originalReceipt.has_value());
+  REQUIRE(originalReceipt->succeeded);
+  const std::string atEleven = env.root + "/vm-eleven";
+  env.chain.state().saveSnapshot(atEleven);
+  checkEnvironment(atEleven, 11);
+
+  const std::string replayRoot = SDKTestSuite::createTestDumpPath("VMEnvironmentReplay");
+  Chain replay(SDKTestSuite::getOptionsForTest(replayRoot), replayRoot);
+  replay.state().loadSnapshot(atTen, false);
+  REQUIRE(replay.state().getHeight() == 10);
+  CHECK(Fixture::execute(replay, *blockEleven) == elevenGas);
+  const auto replayReceipt = replay.storage().getTxAdditionalData(atElevenCall.hash());
+  REQUIRE(replayReceipt.has_value());
+  CHECK(replayReceipt->succeeded == originalReceipt->succeeded);
+  CHECK(replayReceipt->gasUsed == originalReceipt->gasUsed);
+  const std::string replayImage = replayRoot + "/vm-eleven-replayed";
+  replay.state().saveSnapshot(replayImage);
+  checkEnvironment(replayImage, 11);
+  const auto originalRows = DB(atEleven, DB::OpenMode::ReadOnly).getBatch(Bytes{});
+  const auto replayRows = DB(replayImage, DB::OpenMode::ReadOnly).getBatch(Bytes{});
+  REQUIRE(originalRows.size() == replayRows.size());
+  CHECK(std::equal(originalRows.begin(), originalRows.end(), replayRows.begin(),
+                   [](const DBEntry& a, const DBEntry& b) {
+                     return a.key == b.key && a.value == b.value;
+                   }));
+}
