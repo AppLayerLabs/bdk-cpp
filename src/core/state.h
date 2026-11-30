@@ -390,7 +390,9 @@ class State : public Log::LogicalLocationProvider {
     static void setSnapshotPublicationMilestoneHookForTest(SnapshotPublicationMilestoneHook hook);
     static void clearSnapshotPublicationMilestoneHookForTest();
     /// Arm one non-OK RocksDB status at this thread's staged snapshot writer.
-    /// The existing DB::StatusInjection is bound to that one writer handle.
+    /// "second data batch write" and "terminal metadata batch write" select
+    /// later batch boundaries; other operation names match the DB wrapper.
+    /// The DB::StatusInjection is bound to that one writer handle.
     static void setSnapshotWriterStatusFaultForTest(const char* operation);
     static void clearSnapshotWriterStatusFaultForTest();
 #endif

@@ -6620,6 +6620,79 @@ TEST_CASE("Staged snapshot writer propagates non-OK batch flush WAL and close st
   }
 }
 
+TEST_CASE("Later staged snapshot batch status faults preserve prior generation and replay",
+          "[integration][core][snapshot-late-status]") {
+  struct ScopedStatusFault {
+    explicit ScopedStatusFault(const char* operation) {
+      State::setSnapshotWriterStatusFaultForTest(operation);
+    }
+    ~ScopedStatusFault() { State::clearSnapshotWriterStatusFaultForTest(); }
+  };
+  const auto image = [](const std::string& path) {
+    const DB db(path, DB::OpenMode::ReadOnly);
+    std::map<Bytes, Bytes> result;
+    for (const DBEntry& row : db.getBatch(Bytes{})) result.emplace(row.key, row.value);
+    return result;
+  };
+  const Address persisted = bytes::hex("0x4545454545454545454545454545454545454520");
+  for (const char* operation : {"second data batch write", "terminal metadata batch write"}) {
+    DYNAMIC_SECTION(operation) {
+      const std::string root = SDKTestSuite::createTestDumpPath(
+        std::string("snapshotLateStatus-") + operation);
+      const Options options = SDKTestSuite::getOptionsForTest(root);
+      const std::string previous = root + "/snapshots/71";
+      const std::string next = root + "/snapshots/72";
+      const std::string future = root + "/snapshots/73";
+      std::map<Bytes, Bytes> priorRows;
+      {
+        Blockchain chain(options, root);
+        stmInitChain(chain, options, 71, 710);
+        chain.state().setBalance(persisted, uint256_t(123'456'789));
+        REQUIRE(chain.saveSnapshot() == 71);
+        priorRows = image(previous);
+        REQUIRE_FALSE(priorRows.empty());
+        stmProcessEmptyBlock(chain.state(), 72, 720);
+        {
+          ScopedStatusFault fault(operation);
+          CHECK_THROWS_WITH(chain.saveSnapshot(),
+            Catch::Matchers::ContainsSubstring("RocksDB batch write failed"));
+        }
+        REQUIRE_FALSE(std::filesystem::exists(next));
+      }
+      REQUIRE(image(previous) == priorRows);
+      bool foundIncompleteStaging = false;
+      for (const auto& entry : std::filesystem::directory_iterator(root + "/snapshots")) {
+        if (!entry.is_directory() ||
+            !entry.path().filename().string().starts_with(".72.staging.")) continue;
+        const DB staged(entry.path(), DB::OpenMode::ReadOnly);
+        CHECK_FALSE(staged.has(std::string("__END__"), DBPrefix::snapshotMetadata));
+        foundIncompleteStaging = true;
+      }
+      REQUIRE(foundIncompleteStaging);
+
+      // Reconstruct from the certified prior generation, replay the retained
+      // height and make the same-height retry. Then prove later progress.
+      Blockchain replay(options, root);
+      replay.state().loadSnapshot(previous, false);
+      REQUIRE(replay.state().getHeight() == 71);
+      REQUIRE(replay.state().getNativeBalance(persisted) == uint256_t(123'456'789));
+      stmProcessEmptyBlock(replay.state(), 72, 720);
+      REQUIRE(replay.saveSnapshot() == 72);
+      replay.state().loadSnapshot(next, false);
+      REQUIRE(replay.state().getHeight() == 72);
+      REQUIRE(replay.state().getNativeBalance(persisted) == uint256_t(123'456'789));
+      REQUIRE(image(previous) == priorRows);
+      stmProcessEmptyBlock(replay.state(), 73, 730);
+      REQUIRE(replay.saveSnapshot() == 73);
+      replay.state().loadSnapshot(future, false);
+      CHECK(replay.state().getHeight() == 73);
+      CHECK(replay.state().getTimeMicros() == 730);
+      CHECK(replay.state().getNativeBalance(persisted) == uint256_t(123'456'789));
+      CHECK(image(previous) == priorRows);
+    }
+  }
+}
+
 namespace {
   thread_local std::filesystem::path renameFaultRoot;
   thread_local bool renameFaultReached = false;

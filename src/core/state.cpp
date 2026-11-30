@@ -689,7 +689,16 @@ void State::writeSnapshotLocked(const std::string& where) {
   // Create DB directory for output
   DB out(stagingPath);
   std::unique_ptr<DB::StatusInjection> writerStatusFault;
-  if (snapshotWriterStatusFaultOperation_ != nullptr) {
+  const bool failSecondDataBatch = snapshotWriterStatusFaultOperation_ != nullptr
+    && std::strcmp(snapshotWriterStatusFaultOperation_, "second data batch write") == 0;
+  const bool failTerminalBatch = snapshotWriterStatusFaultOperation_ != nullptr
+    && std::strcmp(snapshotWriterStatusFaultOperation_, "terminal metadata batch write") == 0;
+  const auto armBatchWriteFault = [&] {
+    writerStatusFault = std::make_unique<DB::StatusInjection>(
+      out, "batch write", rocksdb::Status::IOError("injected staged snapshot writer status"));
+  };
+  if (snapshotWriterStatusFaultOperation_ != nullptr
+      && !failSecondDataBatch && !failTerminalBatch) {
     writerStatusFault = std::make_unique<DB::StatusInjection>(
       out, snapshotWriterStatusFaultOperation_,
       rocksdb::Status::IOError("injected staged snapshot writer status"));
@@ -912,8 +921,11 @@ void State::writeSnapshotLocked(const std::string& where) {
   // putBatch reports a RocksDB failure by throwing, so a silently ignored return
   // value is not possible here.
   bool firstDataBatchWritten = false;
-  for (const auto& batch : dataBatches) {
-    out.putBatch(*batch);
+  if (failSecondDataBatch && dataBatches.size() < 2)
+    throw DynamicException("Snapshot test fault requires a second data batch");
+  for (size_t i = 0; i < dataBatches.size(); ++i) {
+    if (failSecondDataBatch && i == 1) armBatchWriteFault();
+    out.putBatch(*dataBatches[i]);
     if (!firstDataBatchWritten) {
       firstDataBatchWritten = true;
       if (snapshotPublicationMilestoneHook_ != nullptr) {
@@ -921,6 +933,7 @@ void State::writeSnapshotLocked(const std::string& where) {
       }
     }
   }
+  if (failTerminalBatch) armBatchWriteFault();
   out.putBatch(*metaBatch);
   if (snapshotPublicationMilestoneHook_ != nullptr) {
     snapshotPublicationMilestoneHook_("postterminal");
