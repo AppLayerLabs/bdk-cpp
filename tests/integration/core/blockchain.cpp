@@ -6151,6 +6151,102 @@ TEST_CASE("Signed type-2 nonempty access lists survive included blocks and snaps
   }
 }
 
+namespace {
+  Bytes targetRaw(
+    const uint64_t chainId, const Bytes& destinationItem,
+    const Bytes& initcode, const PrivKey& key
+  ) {
+    using namespace AccessListAdmission;
+    auto fields = alBaseFields(chainId, 1'000'000, destinationItem, alAccessList({}));
+    fields[7] = alBytes(initcode);
+    const Bytes unsignedList = alList(fields);
+    Bytes preimage{0x02};
+    preimage.insert(preimage.end(), unsignedList.begin(), unsignedList.end());
+    const Signature signature = Secp256k1::sign(Utils::sha3(preimage), key);
+    const auto r = signature.view(0, 32);
+    const auto s = signature.view(32, 32);
+    fields.push_back(alScalar(signature[64]));
+    fields.push_back(alBytes(alStripLeadingZeros(Bytes(r.begin(), r.end()))));
+    fields.push_back(alBytes(alStripLeadingZeros(Bytes(s.begin(), s.end()))));
+    const Bytes signedList = alList(fields);
+    Bytes raw{0x02};
+    raw.insert(raw.end(), signedList.begin(), signedList.end());
+    return raw;
+  }
+}
+
+TEST_CASE("Signed type-2 absent and zero destinations execute distinct included paths",
+          "[integration][core][target-execution]") {
+  const TestAccount sender = brbSenderA();
+  // The same nonempty input becomes initcode for CREATE and calldata for CALL.
+  // It returns a one-byte STOP runtime when executed as initcode.
+  const Bytes initcode = Hex::toBytes("600060005360016000f3");
+  const Address created = generateContractAddress(uint64_t(0), sender.address);
+  for (const uint64_t height : {uint64_t(10), uint64_t(11)}) {
+    for (const bool presentZero : {false, true}) {
+      DYNAMIC_SECTION("height=" << height << " presentZero=" << presentZero) {
+        const std::string path = SDKTestSuite::createTestDumpPath(
+          "targetExecution" + std::to_string(height) + (presentZero ? "Call" : "Create")
+        );
+        const Options options = SDKTestSuite::getOptionsForTest(path);
+        Blockchain blockchain(options, path);
+        stmInitChain(blockchain, options, height - 1, 1'000);
+        brbFund(blockchain.state());
+        const Bytes destinationItem = AccessListAdmission::alToItem(
+          presentZero ? Bytes(20, 0) : Bytes{}
+        );
+        const Bytes raw = targetRaw(
+          options.getChainID(), destinationItem, initcode, sender.privKey
+        );
+        const TxBlock parsed(raw, options.getChainID());
+        REQUIRE(parsed.rlpSerialize() == raw);
+        REQUIRE(parsed.hash() == Utils::sha3(raw));
+        REQUIRE(parsed.getFrom() == sender.address);
+        REQUIRE(parsed.hasTo() == presentZero);
+        REQUIRE(parsed.getTo() == Address{});
+        REQUIRE(parsed.txToMessage().kind == (presentZero ? EVMC_CALL : EVMC_CREATE));
+
+        std::vector<std::shared_ptr<TxBlock>> txs{
+          std::make_shared<TxBlock>(raw, options.getChainID())
+        };
+        std::vector<bool> succeeded;
+        std::vector<uint64_t> gasUsed;
+        std::vector<CometValidatorUpdate> validatorUpdates;
+        REQUIRE_NOTHROW(blockchain.state().processBlock(
+          brbFinalized(txs, height), succeeded, gasUsed, validatorUpdates
+        ));
+        REQUIRE(succeeded == std::vector<bool>{true});
+        REQUIRE(gasUsed.size() == 1);
+        CHECK(gasUsed[0] > 0);
+        CHECK(blockchain.state().getHeight() == height);
+        CHECK(blockchain.state().getNativeNonce(sender.address) == 1);
+        CHECK(blockchain.state().getNativeNonce(created) == (presentZero ? 0 : 1));
+        CHECK(blockchain.state().getNativeNonce(Address{}) == 0);
+        const Bytes expectedCode = presentZero ? Bytes{} : Bytes{0x00};
+        CHECK(blockchain.state().getContractCode(created) == expectedCode);
+        CHECK(blockchain.state().getContractCode(Address{}) == Bytes{});
+
+        const std::string snapshotPath = SDKTestSuite::createTestDumpPath(
+          "targetExecutionSnapshot" + std::to_string(height) + (presentZero ? "Call" : "Create")
+        );
+        blockchain.state().saveSnapshot(snapshotPath);
+        const std::string replayPath = SDKTestSuite::createTestDumpPath(
+          "targetExecutionReplay" + std::to_string(height) + (presentZero ? "Call" : "Create")
+        );
+        const Options replayOptions = SDKTestSuite::getOptionsForTest(replayPath);
+        Blockchain replay(replayOptions, replayPath);
+        replay.state().loadSnapshot(snapshotPath, false);
+        CHECK(replay.state().getHeight() == height);
+        CHECK(replay.state().getNativeNonce(sender.address) == 1);
+        CHECK(replay.state().getNativeNonce(created) == (presentZero ? 0 : 1));
+        CHECK(replay.state().getNativeNonce(Address{}) == 0);
+        CHECK(replay.state().getContractCode(created) == expectedCode);
+        CHECK(replay.state().getContractCode(Address{}) == Bytes{});
+      }
+    }
+  }
+}
+
 TEST_CASE("CheckTx gas_wanted domain is checked and never zero or negative [block-resource-budget]",
           "[integration][core][block-resource-budget]") {
   const TestAccount a = brbSenderA();
