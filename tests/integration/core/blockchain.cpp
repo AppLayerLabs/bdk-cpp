@@ -6083,6 +6083,71 @@ namespace {
   }
 }
 
+TEST_CASE("Signed type-2 nonempty access lists survive included blocks and snapshot reload",
+          "[integration][core][access-list-inclusion]") {
+  using namespace AccessListAdmission;
+  const TestAccount sender = brbSenderA();
+  const Address recipient = brbRecipient();
+  const Bytes key1(32, 0x11);
+  const Bytes key2(32, 0x22);
+  const Bytes list = alAccessList({alEntry(alAddressBytes(recipient), {key1, key2})});
+  // 21000 base + 2400 address + 2 * 1900 storage keys.
+  constexpr uint64_t intrinsic = 27'200;
+  for (const uint64_t height : {uint64_t(10), uint64_t(11)}) {
+    DYNAMIC_SECTION("height=" << height) {
+      const std::string path = SDKTestSuite::createTestDumpPath(
+        "accessListInclusion" + std::to_string(height)
+      );
+      const Options options = SDKTestSuite::getOptionsForTest(path);
+      Blockchain blockchain(options, path);
+      stmInitChain(blockchain, options, height - 1, 1'000);
+      brbFund(blockchain.state());
+      const uint256_t initialBalance = blockchain.state().getNativeBalance(sender.address);
+      const Bytes raw = alSigned(options.getChainID(), intrinsic,
+        alToItem(alAddressBytes(recipient)), list, sender.privKey);
+      const TxBlock parsed(raw, options.getChainID());
+      REQUIRE(parsed.rlpSerialize() == raw);
+      REQUIRE(parsed.hash() == Utils::sha3(raw));
+      REQUIRE(parsed.getFrom() == sender.address);
+      REQUIRE(parsed.getTo() == recipient);
+      REQUIRE(parsed.getAccessList().size() == 1);
+      CHECK(parsed.getAccessList()[0].address == recipient);
+      CHECK(parsed.getAccessList()[0].storageKeys == std::vector<Bytes>{key1, key2});
+
+      std::vector<std::shared_ptr<TxBlock>> txs{
+        std::make_shared<TxBlock>(raw, options.getChainID())
+      };
+      std::vector<bool> succeeded;
+      std::vector<uint64_t> gasUsed;
+      std::vector<CometValidatorUpdate> validatorUpdates;
+      REQUIRE_NOTHROW(blockchain.state().processBlock(
+        brbFinalized(txs, height), succeeded, gasUsed, validatorUpdates
+      ));
+      REQUIRE(succeeded == std::vector<bool>{true});
+      REQUIRE(gasUsed.size() == 1);
+      CHECK(gasUsed[0] == intrinsic);
+      CHECK(blockchain.state().getHeight() == height);
+      CHECK(blockchain.state().getNativeNonce(sender.address) == 1);
+      CHECK(blockchain.state().getNativeBalance(sender.address) < initialBalance);
+
+      const std::string snapshotPath = SDKTestSuite::createTestDumpPath(
+        "accessListInclusionSnapshot" + std::to_string(height)
+      );
+      blockchain.state().saveSnapshot(snapshotPath);
+      const std::string replayPath = SDKTestSuite::createTestDumpPath(
+        "accessListInclusionReplay" + std::to_string(height)
+      );
+      const Options replayOptions = SDKTestSuite::getOptionsForTest(replayPath);
+      Blockchain replay(replayOptions, replayPath);
+      replay.state().loadSnapshot(snapshotPath, false);
+      CHECK(replay.state().getHeight() == height);
+      CHECK(replay.state().getNativeNonce(sender.address) == 1);
+      CHECK(replay.state().getNativeBalance(sender.address) ==
+            blockchain.state().getNativeBalance(sender.address));
+    }
+  }
+}
+
 TEST_CASE("CheckTx gas_wanted domain is checked and never zero or negative [block-resource-budget]",
           "[integration][core][block-resource-budget]") {
   const TestAccount a = brbSenderA();
