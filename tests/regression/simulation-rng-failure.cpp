@@ -21,6 +21,7 @@ See the LICENSE.txt file in the project root for more information.
 // without opening any socket.
 
 #include "libs/catch2/catch_amalgamated.hpp"
+#include "SQLiteCpp/SQLiteCpp.h"
 
 #include "bytes/hex.h"
 #include "bytes/random.h"
@@ -235,13 +236,32 @@ TEST_CASE("Fresh and failed simulation seeds leave durable indexes unchanged",
   const Address sender = bytes::hex("0x4200000000000000000000000000000000000041");
   const Address recipient = bytes::hex("0x4200000000000000000000000000000000000042");
   state.setBalance(sender, uint256_t(1'000));
+  // Keep a real indexed event in the durable database. An empty index would
+  // miss a simulation that overwrites or clears an existing log row.
+  const Address emitter = bytes::hex("0x4200000000000000000000000000000000000043");
+  const Event retained(0, Hash{}, 0, Hash{}, 0, emitter, Bytes{}, std::vector<Hash>{}, false);
+  blockchain.storage().events().putEvent(retained);
+  REQUIRE(blockchain.storage().events().getEvents({.fromBlock = 0, .toBlock = 0}, 10).size() == 1);
   const auto indexRows = [&] {
     const DB store(path + "/blocksDb/", DB::OpenMode::ReadOnly);
     std::vector<std::pair<Bytes, Bytes>> rows;
     for (const auto& row : store.getBatch(Bytes{})) rows.emplace_back(row.key, row.value);
     return rows;
   };
+  const auto eventRows = [&] {
+    SQLite::Database store(path + "/newEventsDb/events.db3", SQLite::OPEN_READONLY);
+    SQLite::Statement query(store,
+      "SELECT quote(address)||'|'||quote(event_index)||'|'||quote(block_number)||'|'||"
+      "quote(block_hash)||'|'||quote(tx_index)||'|'||quote(tx_hash)||'|'||"
+      "quote(data)||'|'||quote(topic_0)||'|'||quote(topic_1)||'|'||"
+      "quote(topic_2)||'|'||quote(topic_3) FROM events ORDER BY rowid");
+    std::vector<std::string> rows;
+    while (query.executeStep()) rows.push_back(query.getColumn(0).getString());
+    return rows;
+  };
   const auto before = indexRows();
+  const auto beforeEvents = eventRows();
+  REQUIRE_FALSE(beforeEvents.empty());
   for (bool estimate : {false, true}) {
     CAPTURE(estimate);
     const auto simulate = [&] {
@@ -255,6 +275,7 @@ TEST_CASE("Fresh and failed simulation seeds leave durable indexes unchanged",
     REQUIRE(simulate());
     CHECK(g_randRequests == requests + 1);
     CHECK(indexRows() == before);
+    CHECK(eventRows() == beforeEvents);
 
     {
       BoundedRandFailure failure;
@@ -263,6 +284,8 @@ TEST_CASE("Fresh and failed simulation seeds leave durable indexes unchanged",
       CHECK(g_randRequests == requests + 1);
     }
     CHECK(indexRows() == before);
+    CHECK(eventRows() == beforeEvents);
+    CHECK(blockchain.storage().events().getEvents({.fromBlock = 0, .toBlock = 0}, 10).size() == 1);
     CHECK(state.getNativeBalance(sender) == uint256_t(1'000));
     CHECK(state.getNativeBalance(recipient) == 0);
     CHECK(state.getNativeNonce(sender) == 0);
