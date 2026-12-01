@@ -31,6 +31,7 @@ See the LICENSE.txt file in the project root for more information.
 #include "net/http/jsonrpc/error.h"
 #include "utils/db.h"
 #include "utils/ecdsa.h"
+#include "utils/tx.h"
 #include "utils/utils.h"
 #include "../sdktestsuite.hpp"
 
@@ -242,6 +243,10 @@ TEST_CASE("Fresh and failed simulation seeds leave durable indexes unchanged",
   const Event retained(0, Hash{}, 0, Hash{}, 0, emitter, Bytes{}, std::vector<Hash>{}, false);
   blockchain.storage().events().putEvent(retained);
   REQUIRE(blockchain.storage().events().getEvents({.fromBlock = 0, .toBlock = 0}, 10).size() == 1);
+  const Hash retainedTx(uint256_t(0x42));
+  blockchain.storage().putTxAdditionalData(
+    TxAdditionalData{retainedTx, 21'000, true, sender});
+  REQUIRE(blockchain.storage().getTxAdditionalData(retainedTx).has_value());
   const auto indexRows = [&] {
     const DB store(path + "/blocksDb/", DB::OpenMode::ReadOnly);
     std::vector<std::pair<Bytes, Bytes>> rows;
@@ -260,6 +265,7 @@ TEST_CASE("Fresh and failed simulation seeds leave durable indexes unchanged",
     return rows;
   };
   const auto before = indexRows();
+  REQUIRE_FALSE(before.empty());
   const auto beforeEvents = eventRows();
   REQUIRE_FALSE(beforeEvents.empty());
   for (bool estimate : {false, true}) {
