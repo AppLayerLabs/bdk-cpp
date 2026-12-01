@@ -2,6 +2,7 @@
 #include "bytes/hex.h"
 #include "contract/contractfactory.h"
 #include "contract/dynamiccontract.h"
+#include "contract/gas.h"
 #include "core/blockchain.h"
 #include "core/comet.h"
 #include "utils/db.h"
@@ -13,6 +14,7 @@
 #include <barrier>
 #include <chrono>
 #include <iostream>
+#include <limits>
 #include <thread>
 
 class SimulationContextProbe : public DynamicContract {
@@ -634,3 +636,54 @@ TEST_CASE("Independent RPC calls return their own diagnostics and success",
   const auto result = env.chain.eth_call(request(0)).get<std::string>();
   CHECK(Hex::toBytes(result) == ABI::Encoder::encodeData(uint64_t(42)));
 }
+
+TEST_CASE("Independent mixed EVM native RPC requests retain their own diagnostic bytes",
+          "[regression][rpc-fresh-diagnostic]") {
+  using namespace TSimulation;
+  Fixture env("j4MixedFreshDiagnostics", 6);
+  const auto proxy = generateContractAddress(env.chain.state().getNativeNonce(signer), signer);
+  Bytes runtime{
+    0x36, 0x5f, 0x5f, 0x37, // Copy the complete request calldata.
+    0x5f, 0x5f, 0x36, 0x5f, 0x5f, 0x73 // CALL output, input, value and PUSH20.
+  };
+  Utils::appendBytes(runtime, env.native);
+  Utils::appendBytes(runtime, Bytes{
+    0x5a, 0xf1,             // GAS; CALL native diagnostic selector.
+    0x3d, 0x5f, 0x5f, 0x3e, // Copy the native result or revert bytes.
+    0x60, 0x2a, 0x57,       // Jump over REVERT on success.
+    0x3d, 0x5f, 0xfd,       // REVERT with the child's exact bytes.
+    0x5b, 0x3d, 0x5f, 0xf3 // RETURN the child's exact bytes.
+  });
+  REQUIRE(runtime.size() < 256);
+  Bytes init{0x60, uint8_t(runtime.size()), 0x60, 0x0a, 0x5f, 0x39,
+             0x60, uint8_t(runtime.size()), 0x5f, 0xf3};
+  Utils::appendBytes(init, runtime);
+  env.apply(4, {env.tx(std::nullopt, init, env.chain.state().getNativeNonce(signer))});
+  REQUIRE(env.chain.state().getContractCode(proxy) == runtime);
+  const auto nonce = env.chain.state().getNativeNonce(signer);
+
+  auto request = [&](uint64_t mode) {
+    auto data = selector("diagnostic(uint64)");
+    Utils::appendBytes(data, ABI::Encoder::encodeData(mode));
+    return json{{"params", json::array({
+      json{{"from", signer.hex(true).get()}, {"to", proxy.hex(true).get()},
+           {"data", Hex::fromBytes(data, true).get()}}, "latest"})}};
+  };
+  for (const auto& [mode, expected] : std::vector<std::pair<uint64_t, std::string>>{
+         {1, "first fixture diagnostic"}, {2, "second fixture diagnostic"}}) {
+    CAPTURE(mode);
+    try {
+      env.chain.eth_call(request(mode));
+      FAIL("Expected the native child to fail through the EVM proxy");
+    } catch (const VMExecutionError& error) {
+      CHECK(error.code() == -32000);
+      CHECK(error.message() == expected);
+      CHECK(error.data() == ABI::Encoder::encodeError(expected));
+    }
+  }
+  CHECK(Hex::toBytes(env.chain.eth_call(request(0)).get<std::string>()) ==
+        ABI::Encoder::encodeData(uint64_t(42)));
+  CHECK(env.chain.state().getNativeNonce(signer) == nonce);
+  CHECK(env.chain.state().getContractCode(proxy) == runtime);
+}
+
