@@ -11,7 +11,10 @@
 #include "utils/db.h"
 #include "bytes/hex.h"
 #include "../sdktestsuite.hpp"
+#include "pointer-consumer.h"
 
+#include <array>
+#include <cstring>
 #include <memory>
 #include <string>
 #include <utility>
@@ -219,6 +222,49 @@ OwnershipEffects ownershipEffects(const std::string& root, bool loaded, bool typ
   return result;
 }
 } // namespace
+
+TEST_CASE("Separately compiled packed member pointer dispatches on fresh and restored native contracts",
+          "[regression][pointer-consumer]") {
+  using ApprovePointer = decltype(&ERC20::approve);
+  REQUIRE(approvePointerSize() == sizeof(ApprovePointer));
+  REQUIRE(approvePointerAlign() == alignof(ApprovePointer));
+  REQUIRE(sizeof(ApprovePointer) <= 64);
+  const ApprovePointer pointer = &ERC20::approve;
+  std::array<unsigned char, 64> local{};
+  std::array<unsigned char, 64> consumer{};
+  std::memcpy(local.data(), &pointer, sizeof(pointer));
+  approvePointerBytes(consumer.data(), consumer.size());
+  REQUIRE(consumer == local);
+  for (size_t i = sizeof(pointer); i < consumer.size(); ++i) REQUIRE(consumer[i] == 0);
+
+  for (const bool restored : {false, true}) {
+    DYNAMIC_SECTION("restored=" << restored) {
+      const std::string root = SDKTestSuite::createTestDumpPath(
+        restored ? "pointerRestored" : "pointerFresh");
+      Fixture fixture(root);
+      const Address owner = addr(0xa1), spender = addr(0xa2), at = addr(0xa4);
+      DB db(root + "/contract-db");
+      fixture.contracts.emplace(at, std::make_unique<NativeWrapper>(
+        "Native", "N", uint8_t(18), at, owner, uint64_t(8080)));
+      if (restored) {
+        REQUIRE(db.putBatch(fixture.contracts.at(at)->dump()));
+        fixture.contracts.erase(at);
+        fixture.contracts.emplace(at, std::make_unique<NativeWrapper>(at, db));
+      }
+      auto* token = dynamic_cast<NativeWrapper*>(fixture.contracts.at(at).get());
+      REQUIRE(token);
+      REQUIRE(fixture.call(owner, Hex::toBytes("d0e30db0"), uint256_t(10)).empty());
+      const bool approved = fixture.invoke(owner, [&](ContractHost& host) {
+        return consumerApprove(host, *token, owner, at, spender, uint256_t(7));
+      });
+      REQUIRE(approved);
+      REQUIRE(token->allowance(owner, spender) == uint256_t(7));
+      REQUIRE(fixture.call(owner, encoded("dd62ed3e", owner, spender)) ==
+              ABI::Encoder::encodeData(uint256_t(7)));
+      REQUIRE(eventShapes(fixture.chain).size() == 2); // deposit Transfer, approve Approval
+    }
+  }
+}
 
 TEST_CASE("Inherited typed pointers and encoded selectors have equal effects on fresh and loaded contracts",
           "[regression][abi-inherited-effects]") {
