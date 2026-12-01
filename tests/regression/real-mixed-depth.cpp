@@ -3,6 +3,7 @@
 #include "contract/contracthost.h"
 #include "contract/contractfactory.h"
 #include "contract/dynamiccontract.h"
+#include "contract/outofgas.h"
 #include "core/blockchain.h"
 #include "core/comet.h"
 #include "evmone/evmone.h"
@@ -328,7 +329,7 @@ public:
     if (entered < trace.requestedFrames) {
       try {
         getHost()->payTo(this, signedRecursive, 0);
-      } catch (...) {
+      } catch (const OutOfGas&) {
         trace.nativeCaught = true;
         if (trace.firstDeclineFrame == 0) trace.firstDeclineFrame = entered + 1;
         throw;
