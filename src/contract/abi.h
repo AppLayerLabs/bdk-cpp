@@ -1455,15 +1455,33 @@ namespace ABI {
       return left + right;
     }
 
-    // Complete-word (post-legacy) decoding rejects two sibling elements of an
-    // offset-addressed explicit array whose byte frames intersect. A frame
-    // starts at the element's validated offset and ends at the furthest byte
-    // its decoder consumed, nested tails included; both are root positions.
-    // Equal frames are legal shared-tail aliases, frames may be stored in any
-    // order or with gaps, and a zero-byte frame (a zero-extent dynamic
-    // FixedArray) claims no bytes. The bookkeeping reads no payload and
-    // charges no visit, work or byte budget, and is inactive for legacy
-    // decoding, so historical acceptance and accounting are unchanged.
+    // Complete-word (post-legacy) decoding rejects two offset-addressed
+    // sibling elements whose byte frames intersect: elements of an explicit
+    // FixedArray, a std::vector or a historical std::array, and the dynamic
+    // members of a tuple or of the top-level argument list. A frame starts
+    // at the element's validated offset and ends at the furthest byte its
+    // decoder consumed, nested tails included; both are root positions, so
+    // each element owns one contiguous frame. Partial overlap, containment,
+    // interleaved tails and a nested tail shared by different heads all
+    // intersect. Equal frames are legal shared-tail aliases, frames may be
+    // stored in any order or with gaps, a zero-byte frame (a zero-extent
+    // dynamic FixedArray) claims no bytes, and head-only static members have
+    // no frame. The bookkeeping reads no payload and charges no visit, work
+    // or byte budget, and is inactive for legacy decoding, so historical
+    // acceptance and accounting are unchanged.
+    inline void rejectSiblingFrameOverlap(std::vector<std::pair<size_t, size_t>>& frames) {
+      std::sort(frames.begin(), frames.end());
+      const std::pair<size_t, size_t>* previous = nullptr;
+      for (const auto& frame : frames) {
+        if (frame.first == frame.second) continue;
+        // Sorted, nonempty, and pairwise equal-or-disjoint so far: any
+        // earlier frame ends at or before previous->second.
+        if (previous != nullptr && frame.first < previous->second && frame != *previous)
+          throw std::length_error("ABI sibling element frames overlap");
+        previous = &frame;
+      }
+    }
+
     struct SiblingElementFrames {
       bool active;
       std::vector<std::pair<size_t, size_t>> frames;
@@ -1484,17 +1502,7 @@ namespace ABI {
         frame.second = std::max(frame.first, context.frameEnd[context.depth]);
       }
       void rejectOverlap() {
-        if (!active) return;
-        std::sort(frames.begin(), frames.end());
-        const std::pair<size_t, size_t>* previous = nullptr;
-        for (const auto& frame : frames) {
-          if (frame.first == frame.second) continue;
-          // Sorted, nonempty, and pairwise equal-or-disjoint so far: any
-          // earlier frame ends at or before previous->second.
-          if (previous != nullptr && frame.first < previous->second && frame != *previous)
-            throw std::length_error("ABI sibling element frames overlap");
-          previous = &frame;
-        }
+        if (active) rejectSiblingFrameOverlap(frames);
       }
     };
 
@@ -1802,6 +1810,10 @@ namespace ABI {
       std::vector<std::pair<size_t, size_t>> inlineArrays;
       std::vector<size_t> dynamicTargets;
       std::vector<size_t> dynamicArrayTargets;
+      // Complete-word frames of the dynamic members, as for explicit array
+      // elements: [root offset of the member's tail, furthest byte consumed).
+      // Head-only static members have no frame. Empty for legacy decoding.
+      std::vector<std::pair<size_t, size_t>> dynamicFrames;
       size_t minimumTail = 0;
 
       template<typename T> void before(const View<Bytes>& bytes, uint64_t index, DecodeContext& context) {
@@ -1812,13 +1824,27 @@ namespace ABI {
           dynamicTargets.push_back(target);
           if constexpr (isDecodedArray<T>::value || isFixedArrayV<T> || FixedArrayDetail::isDynamicArray<T>::value)
             dynamicArrayTargets.push_back(target);
+          if (context.tailValidation == TailValidation::CompleteWord)
+            dynamicFrames.emplace_back(target, 0);
+        }
+      }
+      // Called right after the member returned from decodeValue. Its decoder
+      // read the same head word with readOffset and proved the target lies
+      // within this view, and its completed frame end is still held at the
+      // current depth until the next visit.
+      template<typename T> void decoded(const View<Bytes>& bytes, const DecodeContext& context) {
+        if constexpr (isDynamic<T>()) {
+          if (context.tailValidation != TailValidation::CompleteWord) return;
+          auto& frame = dynamicFrames.back();
+          frame.first = checkedSum(context.rootOffset(bytes), frame.first);
+          frame.second = std::max(frame.first, context.frameEnd[context.depth]);
         }
       }
       template<typename T> void after(size_t begin, uint64_t end) {
         if constexpr ((isDecodedArray<T>::value || isFixedArrayV<T>) && !isDynamic<T>())
           inlineArrays.emplace_back(begin, static_cast<size_t>(end));
       }
-      void validate(size_t headEnd) const {
+      void validate(size_t headEnd) {
         for (const size_t target : dynamicArrayTargets)
           if (target < headEnd)
             throw std::length_error("ABI array tail overlaps argument head");
@@ -1826,6 +1852,7 @@ namespace ABI {
           for (const size_t target : dynamicTargets)
             if (begin <= target && target < end)
               throw std::length_error("ABI dynamic sibling overlaps inline array");
+        rejectSiblingFrameOverlap(dynamicFrames);
       }
     };
 
@@ -1844,6 +1871,7 @@ namespace ABI {
         const size_t begin = static_cast<size_t>(index);
         layout.before<SelectedType>(bytes, index, context);
         std::get<I>(ret) = decodeValue<SelectedType>(bytes, index, context);
+        layout.decoded<SelectedType>(bytes, context);
         layout.after<SelectedType>(begin, index);
         decodeTuple<TupleLike, I + 1>(bytes, index, ret, context, layout);
       }
@@ -1883,6 +1911,8 @@ namespace ABI {
       uint64_t newIndex = 0;
       auto view = bytes.subspan(elementBase);
       requireRange(view, 0, checkedProduct(arrayLength, minimumHeadBytes<ElementType>()));
+      // The offset head was proven above, so at most one frame per head word.
+      SiblingElementFrames frames(context, isDynamic<ElementType>() ? arrayLength : 0);
       if constexpr (isDynamic<ElementType>()) {
         // Each dynamic element head word is an offset into this vector's element
         // frame. Reject offsets that are unaligned or that point inside the
@@ -1899,6 +1929,7 @@ namespace ABI {
             return size_t(32);
           }();
           requireRange(view, tail, minimumTail);
+          frames.recordStart(context, view, tail);
         }
       }
       // Check the lower bound on work before constructing even an empty element.
@@ -1908,8 +1939,12 @@ namespace ABI {
       std::vector<ElementType> retVector;
       if (arrayLength > retVector.max_size()) throw std::length_error("ABI vector too large");
       for (size_t i = 0; i < arrayLength; ++i) {
+        // A dynamic element's decoder reads head word i, the offset recorded
+        // for frame i above, through the running cursor.
         retVector.emplace_back(decodeValue<ElementType>(view, newIndex, context));
+        if constexpr (isDynamic<ElementType>()) frames.recordEnd(context, i);
       }
+      if constexpr (isDynamic<ElementType>()) frames.rejectOverlap();
       return retVector;
     };
 
@@ -1937,6 +1972,7 @@ namespace ABI {
       requireRange(view, 0, minimumElements);
       context.checkVisits(N);
       DecodeContext::requireCharge(context.work, N, context.workLimit);
+      SiblingElementFrames frames(context, isDynamic<ElementType>() ? N : 0);
       if constexpr (isDynamic<ElementType>()) {
         const size_t offsetHead = checkedProduct(N, 32);
         for (size_t i = 0; i < N; ++i) {
@@ -1944,6 +1980,7 @@ namespace ABI {
           if (tail % 32 != 0 || tail < offsetHead)
             throw std::length_error("ABI array element offset overlaps head or is unaligned");
           requireRange(view, tail, 32);
+          frames.recordStart(context, view, tail);
         }
       }
       context.chargeBytes(checkedProduct(N, 32));
@@ -1951,7 +1988,9 @@ namespace ABI {
       LegacyArrayDecodeScope legacyArrayScope(context);
       for (size_t i = 0; i < N; ++i) {
         retArray[i] = decodeValue<ElementType>(view, newIndex, context);
+        if constexpr (isDynamic<ElementType>()) frames.recordEnd(context, i);
       }
+      if constexpr (isDynamic<ElementType>()) frames.rejectOverlap();
       if constexpr (!isDynamic<std::array<ElementType, N>>()) {
         const size_t frameBegin = context.rootOffset(bytes);
         const size_t reached = context.currentEnd() - frameBegin;
@@ -2097,6 +2136,7 @@ namespace ABI {
       const size_t begin = static_cast<size_t>(index);
       layout.before<SelectedType>(encodedData, index, context);
       std::get<Index>(tuple) = decodeValue<SelectedType>(encodedData, index, context);
+      layout.decoded<SelectedType>(encodedData, context);
       layout.after<SelectedType>(begin, index);
       decodeTupleHelper<Index + 1, Args...>(encodedData, index, tuple, context, layout);
     }
