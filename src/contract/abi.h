@@ -20,8 +20,11 @@ See the LICENSE.txt file in the project root for more information.
 #include "../utils/uintconv.h"
 #include "../utils/strconv.h"
 #include "../utils/utils.h" // FunctionTypes, libs/json.hpp -> string
+#include <algorithm>
 #include <limits>
 #include <stdexcept>
+#include <utility>
+#include <vector>
 
 /// Namespace for Solidity ABI-related operations.
 namespace ABI {
@@ -1452,6 +1455,49 @@ namespace ABI {
       return left + right;
     }
 
+    // Complete-word (post-legacy) decoding rejects two sibling elements of an
+    // offset-addressed explicit array whose byte frames intersect. A frame
+    // starts at the element's validated offset and ends at the furthest byte
+    // its decoder consumed, nested tails included; both are root positions.
+    // Equal frames are legal shared-tail aliases, frames may be stored in any
+    // order or with gaps, and a zero-byte frame (a zero-extent dynamic
+    // FixedArray) claims no bytes. The bookkeeping reads no payload and
+    // charges no visit, work or byte budget, and is inactive for legacy
+    // decoding, so historical acceptance and accounting are unchanged.
+    struct SiblingElementFrames {
+      bool active;
+      std::vector<std::pair<size_t, size_t>> frames;
+
+      SiblingElementFrames(const DecodeContext& context, size_t count)
+        : active(context.tailValidation == TailValidation::CompleteWord) {
+        if (active) frames.reserve(count);
+      }
+      // Element i's validated offset, relative to the array element body.
+      void recordStart(const DecodeContext& context, const View<Bytes>& body, size_t offset) {
+        if (active) frames.emplace_back(checkedSum(context.rootOffset(body), offset), 0);
+      }
+      // Called right after element i returned from decodeValue: that visit's
+      // completed frame end stays at the current depth until the next visit.
+      void recordEnd(const DecodeContext& context, size_t i) {
+        if (!active) return;
+        auto& frame = frames[i];
+        frame.second = std::max(frame.first, context.frameEnd[context.depth]);
+      }
+      void rejectOverlap() {
+        if (!active) return;
+        std::sort(frames.begin(), frames.end());
+        const std::pair<size_t, size_t>* previous = nullptr;
+        for (const auto& frame : frames) {
+          if (frame.first == frame.second) continue;
+          // Sorted, nonempty, and pairwise equal-or-disjoint so far: any
+          // earlier frame ends at or before previous->second.
+          if (previous != nullptr && frame.first < previous->second && frame != *previous)
+            throw std::length_error("ABI sibling element frames overlap");
+          previous = &frame;
+        }
+      }
+    };
+
     template<typename T> constexpr size_t minimumHeadBytes();
     template<typename T, size_t... I> constexpr size_t tupleMinimumHeadBytes(std::index_sequence<I...>) {
       return (size_t(0) + ... + minimumHeadBytes<std::tuple_element_t<I, T>>());
@@ -1931,6 +1977,7 @@ namespace ABI {
       if (count != N) throw std::length_error("Array length does not match the expected size");
       auto view = bytes.subspan(checkedSum(start, 32));
       requireRange(view, 0, checkedProduct(N, minimumHeadBytes<T>()));
+      SiblingElementFrames frames(context, isDynamic<T>() ? N : 0);
       if constexpr (isDynamic<T>()) {
         const size_t head = checkedProduct(N, 32);
         for (size_t i = 0; i < N; ++i) {
@@ -1942,6 +1989,7 @@ namespace ABI {
             else return size_t(32);
           }();
           requireRange(view, tail, minimumTail);
+          frames.recordStart(context, view, tail);
         }
       }
       context.checkVisits(N);
@@ -1950,8 +1998,11 @@ namespace ABI {
       FixedArrayDetail::DynamicArray<T, N> result;
       uint64_t elementIndex = 0;
       LegacyArrayDecodeScope legacyArrayScope(context);
-      for (size_t i = 0; i < N; ++i)
+      for (size_t i = 0; i < N; ++i) {
         result.values[i] = decodeValue<T>(view, elementIndex, context);
+        if constexpr (isDynamic<T>()) frames.recordEnd(context, i);
+      }
+      if constexpr (isDynamic<T>()) frames.rejectOverlap();
       return result;
     }
 
@@ -1971,6 +2022,7 @@ namespace ABI {
         const size_t offsetHead = checkedProduct(N, 32);
         requireRange(bytes, arrayStart, offsetHead);
         auto view = bytes.subspan(arrayStart);
+        SiblingElementFrames frames(context, N);
         for (size_t i = 0; i < N; ++i) {
           const size_t tail = readSizeWord(view, checkedProduct(i, 32), context);
           if (tail % 32 != 0 || tail < offsetHead)
@@ -1983,6 +2035,7 @@ namespace ABI {
             else return size_t(32);
           }();
           requireRange(view, tail, minimumTail);
+          frames.recordStart(context, view, tail);
         }
         context.checkVisits(N);
         DecodeContext::requireCharge(context.work, N, context.workLimit);
@@ -1994,7 +2047,9 @@ namespace ABI {
         for (size_t i = 0; i < N; ++i) {
           uint64_t elementIndex = checkedProduct(i, 32);
           ret.values[i] = Element::restore(decodeValue<Canonical>(view, elementIndex, context));
+          frames.recordEnd(context, i);
         }
+        frames.rejectOverlap();
       } else {
         requireRange(bytes, index, minimumHeadBytes<FixedArray<ElementType, N>>());
         context.checkVisits(N);
