@@ -128,6 +128,15 @@ Bytes pairOverlapBody() {
   return concat({word(0x40), word(0x80), word(7), word(0x40), word(1), word(0x40),
                  word(8), word(0x40), word(1), chars("B")});
 }
+// Canonical and reordered tuple frames: heads at B+0x40 and B+0xc0, each
+// followed by its own string.
+Bytes pairCanonicalBody(uint64_t first, uint64_t second) {
+  return concat({word(first), word(second), word(7), word(0x40), word(1), chars("A"),
+                 word(8), word(0x40), word(1), chars("B")});
+}
+Bytes pairAliasBody() {
+  return concat({word(0x40), word(0x40), word(7), word(0x40), word(1), chars("A")});
+}
 
 const StrVec canonicalStrings{"A", "BC"};
 const StrVec reversedStrings{"BC", "A"};
@@ -138,6 +147,9 @@ const PairVec interleavedPairs{Pair{uint256_t(7), "A"}, Pair{uint256_t(8), "B"}}
 const PairVec sharedPairs{Pair{uint256_t(7), "A"}, Pair{uint256_t(8), "A"}};
 const PairVec overlapPairs{Pair{uint256_t(7), std::string(1, '\0')},
                       Pair{uint256_t(1), std::string(8, '\0')}};
+const PairVec canonicalPairs{Pair{uint256_t(7), "A"}, Pair{uint256_t(8), "B"}};
+const PairVec reversedPairs{Pair{uint256_t(8), "B"}, Pair{uint256_t(7), "A"}};
+const PairVec aliasedPairs{Pair{uint256_t(7), "A"}, Pair{uint256_t(7), "A"}};
 
 StrArr arr(const StrVec& values) { return StrArr{values[0], values[1]}; }
 PairArr arr(const PairVec& values) { return PairArr{values[0], values[1]}; }
@@ -145,11 +157,14 @@ StrTuple tup(const StrVec& values) { return StrTuple{values[0], values[1]}; }
 PairTuple tup(const PairVec& values) { return PairTuple{values[0], values[1]}; }
 
 // Site prefixes. vector: root offset word and length word, so B is root 64.
-// std::array: the historical inline counted body, so B is root 32.
+// std::array of strings: the historical inline counted body, so B is root
+// 32. std::array of dynamic tuples is classified dynamic by the historical
+// trait, so its counted body is offset-addressed like a vector's.
 // tuple: root offset word to the tuple body, so B is root 32.
 // argument list: B is root 0.
 Bytes vec(const Bytes& body) { return concat({word(0x20), word(2), body}); }
 Bytes cnt(const Bytes& body) { return concat({word(2), body}); }
+Bytes cntAt(const Bytes& body) { return concat({word(0x20), word(2), body}); }
 Bytes tpl(const Bytes& body) { return concat({word(0x20), body}); }
 
 } // namespace
@@ -163,6 +178,14 @@ TEST_CASE("std::vector dynamic siblings follow the strict frame rule from height
       REQUIRE(at<StrVec>(vec(canonicalBody(0x80, 0x40)), height) == reversedStrings);
       REQUIRE(at<StrVec>(vec(aliasBody()), height) == aliasedStrings);
       REQUIRE(at<StrVec>(vec(gapBody()), height) == canonicalStrings);
+    }
+  }
+  SECTION("canonical, reversed and aliased tuple frames decode at heights 10 and 11") {
+    for (const int64_t height : {int64_t(10), int64_t(11)}) {
+      INFO("height " << height);
+      REQUIRE(at<PairVec>(vec(pairCanonicalBody(0x40, 0xc0)), height) == canonicalPairs);
+      REQUIRE(at<PairVec>(vec(pairCanonicalBody(0xc0, 0x40)), height) == reversedPairs);
+      REQUIRE(at<PairVec>(vec(pairAliasBody()), height) == aliasedPairs);
     }
   }
   SECTION("zero-byte children decode at heights 10 and 11") {
@@ -220,17 +243,25 @@ TEST_CASE("Historical std::array dynamic siblings follow the strict frame rule f
     REQUIRE(at<StrArr>(cnt(partialBody()), 10) == arr(partialStrings));
     rejectsFrom11<StrArr>(cnt(partialBody()));
   }
+  SECTION("canonical, reversed and aliased offset-addressed tuple frames decode at heights 10 and 11") {
+    for (const int64_t height : {int64_t(10), int64_t(11)}) {
+      INFO("height " << height);
+      REQUIRE(at<PairArr>(cntAt(pairCanonicalBody(0x40, 0xc0)), height) == arr(canonicalPairs));
+      REQUIRE(at<PairArr>(cntAt(pairCanonicalBody(0xc0, 0x40)), height) == arr(reversedPairs));
+      REQUIRE(at<PairArr>(cntAt(pairAliasBody()), height) == arr(aliasedPairs));
+    }
+  }
   SECTION("tuples with overlapping frames inside a historical array") {
-    REQUIRE(at<PairArr>(cnt(pairOverlapBody()), 10) == arr(overlapPairs));
-    rejectsFrom11<PairArr>(cnt(pairOverlapBody()));
+    REQUIRE(at<PairArr>(cntAt(pairOverlapBody()), 10) == arr(overlapPairs));
+    rejectsFrom11<PairArr>(cntAt(pairOverlapBody()));
   }
   SECTION("interleaved tuple frames with no shared byte") {
-    REQUIRE(at<PairArr>(cnt(pairInterleaveBody()), 10) == arr(interleavedPairs));
-    rejectsFrom11<PairArr>(cnt(pairInterleaveBody()));
+    REQUIRE(at<PairArr>(cntAt(pairInterleaveBody()), 10) == arr(interleavedPairs));
+    rejectsFrom11<PairArr>(cntAt(pairInterleaveBody()));
   }
   SECTION("one nested tail shared by tuples with different heads") {
-    REQUIRE(at<PairArr>(cnt(pairSharedBody()), 10) == arr(sharedPairs));
-    rejectsFrom11<PairArr>(cnt(pairSharedBody()));
+    REQUIRE(at<PairArr>(cntAt(pairSharedBody()), 10) == arr(sharedPairs));
+    rejectsFrom11<PairArr>(cntAt(pairSharedBody()));
   }
 }
 
