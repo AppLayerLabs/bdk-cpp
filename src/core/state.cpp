@@ -16,11 +16,13 @@ See the LICENSE.txt file in the project root for more information.
 #include <cerrno>
 #include <chrono>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <set>
 
 #include "state.h"
 #include "blockchain.h"
+#include "snapshotpublication.h"
 
 #include "../contract/contracthost.h" // contractmanager.h
 #include "../contract/activation.h"
@@ -618,7 +620,156 @@ void snapshotFsyncDirectory(const std::filesystem::path& dir) {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Snapshot publication certificate. Node-local storage with no
+// activation height; the selection rule is documented in snapshotpublication.h.
+// ---------------------------------------------------------------------------
+constexpr const char* kPublicationCertificate = ".publication-certified-v1";
+constexpr const char* kPublicationAttemptPrefix = ".publication-attempt-v1-";
+
+std::string publicationText(uint64_t height) {
+  return "v1:" + std::to_string(height) + "\n";
+}
+
+std::string publicationAttemptName(uint64_t height) {
+  return std::string(kPublicationAttemptPrefix) + std::to_string(height);
+}
+
+enum class PublicationFile { Absent, Exact, Other };
+enum class PublicationState { Legacy, Certified, Uncertified };
+
+/// Read one small publication evidence file. Only ENOENT means absent; any
+/// other open or read failure is reported, so every caller fails closed.
+PublicationFile readPublicationFile(const std::filesystem::path& path, const std::string& expected) {
+  const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+  if (fd < 0) {
+    if (errno == ENOENT) return PublicationFile::Absent;
+    throw DynamicException("Snapshot publication evidence could not be opened: " + path.string()
+      + ": " + std::string(std::strerror(errno)));
+  }
+  std::string text;
+  char buffer[64];
+  for (;;) {
+    const ssize_t n = ::read(fd, buffer, sizeof(buffer));
+    if (n < 0 && errno == EINTR) continue;
+    if (n < 0) {
+      const int savedErrno = errno;
+      ::close(fd);
+      throw DynamicException("Snapshot publication evidence could not be read: " + path.string()
+        + ": " + std::string(std::strerror(savedErrno)));
+    }
+    if (n == 0) break;
+    text.append(buffer, static_cast<size_t>(n));
+    if (text.size() > expected.size()) break; // longer evidence cannot match
+  }
+  ::close(fd);
+  return text == expected ? PublicationFile::Exact : PublicationFile::Other;
+}
+
+/// Create `path` exclusively, write `text`, fsync and close it; every failure is reported.
+void writeSyncedPublicationFile(const std::filesystem::path& path, const std::string& text) {
+  const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0644);
+  if (fd < 0) {
+    throw DynamicException("Snapshot publication file create failed: " + std::string(std::strerror(errno)));
+  }
+  size_t written = 0;
+  while (written < text.size()) {
+    const ssize_t n = ::write(fd, text.data() + written, text.size() - written);
+    if (n < 0 && errno == EINTR) continue;
+    if (n <= 0) {
+      const int savedErrno = (n < 0) ? errno : EIO;
+      ::close(fd);
+      throw DynamicException("Snapshot publication file write failed: " + std::string(std::strerror(savedErrno)));
+    }
+    written += static_cast<size_t>(n);
+  }
+  if (::fsync(fd) != 0) {
+    const int savedErrno = errno;
+    ::close(fd);
+    throw DynamicException("Snapshot publication file fsync failed: " + std::string(std::strerror(savedErrno)));
+  }
+  if (::close(fd) != 0) {
+    throw DynamicException("Snapshot publication file close failed: " + std::string(std::strerror(errno)));
+  }
+}
+
+/// Install `dir/name` holding `text` and make it durable: a synced staged file
+/// is atomically renamed over any previous entry, then `dir` is fsynced. Every
+/// attempt installs and syncs a fresh entry, so a retry after an unconfirmed
+/// earlier sync never relies on that earlier entry being durable.
+void installPublicationFile(
+  const std::filesystem::path& dir, const std::string& name, const std::string& text,
+  const char* syncedMilestone, const char* renamedMilestone,
+  const std::function<void(const char*)>& milestone
+) {
+  const std::filesystem::path staged = dir / (name + ".staging." + snapshotUniqueNonce());
+  try {
+    writeSyncedPublicationFile(staged, text);
+    milestone(syncedMilestone);
+    std::error_code renameEc;
+    std::filesystem::rename(staged, dir / name, renameEc);
+    if (renameEc) {
+      throw DynamicException("Snapshot publication file rename failed: " + renameEc.message());
+    }
+  } catch (...) {
+    std::error_code ignored;
+    std::filesystem::remove(staged, ignored);
+    throw;
+  }
+  milestone(renamedMilestone);
+  snapshotFsyncDirectory(dir);
+}
+
+/// Classify numeric generation `height` under `snapshotsRoot`:
+///  - no attempt marker for this height: a pre-upgrade generation (Legacy);
+///  - an exact marker and an exact certificate inside the generation: Certified;
+///  - anything else (missing/foreign certificate, malformed marker): Uncertified.
+/// Throws when evidence cannot be read.
+PublicationState publicationStateOf(const std::filesystem::path& snapshotsRoot, uint64_t height) {
+  const std::string expected = publicationText(height);
+  switch (readPublicationFile(snapshotsRoot / publicationAttemptName(height), expected)) {
+    case PublicationFile::Absent: return PublicationState::Legacy;
+    case PublicationFile::Other: return PublicationState::Uncertified;
+    case PublicationFile::Exact: break;
+  }
+  const auto certificate = snapshotsRoot / std::to_string(height) / kPublicationCertificate;
+  return readPublicationFile(certificate, expected) == PublicationFile::Exact
+    ? PublicationState::Certified : PublicationState::Uncertified;
+}
+
+/// Best-effort removal of a failed upgraded publication from discovery. The
+/// generation is unselectable even if this fails: its attempt marker is durable
+/// and its certificate only exists after every prerequisite succeeded. The
+/// certificate goes first; the numeric name is then kept as nonnumeric evidence.
+void unpublishFailedGeneration(
+  const std::filesystem::path& target, const std::filesystem::path& root,
+  const std::function<void(const char*)>& milestone
+) noexcept {
+  try {
+    milestone("unpublish");
+    std::error_code ec;
+    std::filesystem::remove(target / kPublicationCertificate, ec);
+    if (ec) SLOGERROR("Snapshot unpublish could not remove the certificate: " + ec.message());
+    const std::filesystem::path evidence =
+      root / (target.filename().string() + ".incomplete." + snapshotUniqueNonce());
+    std::filesystem::rename(target, evidence, ec);
+    if (ec) {
+      SLOGERROR("Snapshot unpublish could not preserve the failed generation as evidence: " + ec.message());
+      return;
+    }
+    snapshotFsyncDirectory(root);
+  } catch (const std::exception& ex) {
+    SLOGERROR("Snapshot unpublish did not complete: " + std::string(ex.what()));
+  } catch (...) {
+    SLOGERROR("Snapshot unpublish did not complete");
+  }
+}
+
 } // namespace
+
+bool SnapshotPublication::isSelectable(const std::filesystem::path& snapshotsRoot, uint64_t height) {
+  return publicationStateOf(snapshotsRoot, height) != PublicationState::Uncertified;
+}
 
 #if defined(BUILD_TESTS)
 void State::setSnapshotWriteFaultPredicateForTest(SnapshotWriteFaultPredicate predicate) {
@@ -955,16 +1106,47 @@ void State::writeSnapshotLocked(const std::string& where) {
     snapshotPublicationMilestoneHook_("postclose");
   }
 
+  // Upgraded canonical generations <snapshots>/<height> carry a publication
+  // certificate (node-local storage, no activation height).
+  const bool canonicalGeneration = parentPath.filename() == "snapshots"
+    && targetPath.filename() == std::to_string(height_);
+  const std::function<void(const char*)> milestone = [](const char* name) {
+    if (snapshotPublicationMilestoneHook_ != nullptr) snapshotPublicationMilestoneHook_(name);
+  };
+
   // Same-height retry: if the final name already exists, either it is a complete
   // generation at exactly this height (idempotent no-op) or it is incomplete and is
-  // preserved as nonnumeric evidence before the new generation is published.
+  // preserved as nonnumeric evidence before the new generation is published. A
+  // canonical generation is reused only when it is trusted legacy or certified;
+  // an uncertified upgraded generation is replaced exactly like an incomplete one.
   std::error_code existsEc;
-  if (std::filesystem::exists(targetPath, existsEc) && !existsEc) {
-    if (snapshotGenerationComplete(targetPath, height_, releaseGenesis)) {
+  if (std::filesystem::exists(targetPath, existsEc) && !existsEc
+      && snapshotGenerationComplete(targetPath, height_, releaseGenesis)) {
+    const PublicationState publication = canonicalGeneration
+      ? publicationStateOf(parentPath, height_) : PublicationState::Legacy;
+    if (publication != PublicationState::Uncertified) {
+      if (publication == PublicationState::Certified) {
+        // An earlier attempt may have failed after its certificate rename but
+        // before that rename was confirmed durable: install it again.
+        installPublicationFile(targetPath, kPublicationCertificate, publicationText(height_),
+                               "postcertfile", "postcertrename", milestone);
+        milestone("postcertfsync");
+      }
       std::error_code removeEc;
       std::filesystem::remove_all(stagingPath, removeEc);
       return;
     }
+  }
+
+  // The attempt marker is durable before the numeric name can change on every
+  // attempt, so a generation exposed by this writer is never taken for legacy.
+  if (canonicalGeneration) {
+    installPublicationFile(parentPath, publicationAttemptName(height_), publicationText(height_),
+                           "postmarkerfile", "postmarkerrename", milestone);
+    milestone("postmarker");
+  }
+
+  if (std::filesystem::exists(targetPath, existsEc) && !existsEc) {
     const std::filesystem::path evidencePath =
       parentPath / (targetPath.filename().string() + ".incomplete." + snapshotUniqueNonce());
     std::error_code renameEc;
@@ -987,15 +1169,29 @@ void State::writeSnapshotLocked(const std::string& where) {
       + publishEc.message()
     );
   }
-  if (snapshotPublicationMilestoneHook_ != nullptr) {
-    snapshotPublicationMilestoneHook_("postrename");
+
+  if (!canonicalGeneration) {
+    milestone("postrename");
+    // Make the rename itself durable in the parent directory.
+    snapshotFsyncDirectory(parentPath);
+    milestone("postfsync");
+    return;
   }
 
-  // Make the rename itself durable in the parent directory.
-  snapshotFsyncDirectory(parentPath);
-  if (snapshotPublicationMilestoneHook_ != nullptr) {
-    snapshotPublicationMilestoneHook_("postfsync");
+  // Certify only after the staged DB, the numeric rename and the parent
+  // directory fsync have all succeeded. Any failure before the certificate is
+  // durable leaves the generation unselectable and unpublishes it where possible.
+  try {
+    milestone("postrename");
+    snapshotFsyncDirectory(parentPath);
+    milestone("postfsync");
+    installPublicationFile(targetPath, kPublicationCertificate, publicationText(height_),
+                           "postcertfile", "postcertrename", milestone);
+  } catch (...) {
+    unpublishFailedGeneration(targetPath, parentPath, milestone);
+    throw;
   }
+  milestone("postcertfsync");
 }
 
 void State::loadOldSnapshot(const std::string& where) {

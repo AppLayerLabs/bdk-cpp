@@ -7,6 +7,7 @@ See the LICENSE.txt file in the project root for more information.
 
 #include "blockchain.h"
 #include "feeprofile.h"
+#include "snapshotpublication.h"
 
 #include "../utils/logger.h"
 #include "../utils/evmcconv.h"
@@ -702,6 +703,15 @@ void Blockchain::initChain(
   std::string genesisSnapshot = "";
   std::filesystem::path snapshot0 = options_.getRootPath() + std::string("/snapshots/0");
   if (std::filesystem::exists(snapshot0) && std::filesystem::is_directory(snapshot0)) {
+    // A /snapshots/0 left by the upgraded writer is embedded only
+    // once certified. One without an attempt marker predates the upgrade and
+    // stays trusted. There is no older generation to fall back to here, so an
+    // uncertified one is refused instead of silently starting from another genesis.
+    if (!SnapshotPublication::isSelectable(snapshot0.parent_path(), 0)) {
+      throw DynamicException(
+        "Genesis snapshot " + snapshot0.string() + " is an uncertified upgraded publication; refusing to embed it"
+      );
+    }
     genesisSnapshot = snapshot0.string();
     LOGINFO("Found genesis snapshot: " + genesisSnapshot);
   }
@@ -1259,6 +1269,20 @@ void Blockchain::currentCometBFTHeight(const uint64_t height, const json& lastBl
           // Numeric-prefix artifacts (e.g. "123junk", "007", "+9", " 12", "9x")
           // must never be reinterpreted as the path of another generation.
           if (!parseCanonicalSnapshotHeight(dirname, snapshotHeight)) continue;
+          // A generation exposed by the upgraded writer is
+          // selectable only with its publication certificate. A numeric
+          // generation without an attempt marker predates the upgrade and stays
+          // trusted. Unreadable publication evidence fails closed.
+          try {
+            if (!SnapshotPublication::isSelectable(snapshotsRoot, snapshotHeight)) {
+              LOGERROR("Skipping uncertified snapshot generation " + dirname);
+              continue;
+            }
+          } catch (const std::exception& ex) {
+            LOGERROR("Skipping snapshot generation " + dirname + " with unreadable publication evidence: "
+              + std::string(ex.what()));
+            continue;
+          }
           // app state cannot be ahead cometbft's block store, otherwise cometbft panics.
           // ALSO, it cannot be == to height (so <, not <= below), since CometBFT may attempt
           // to replay the block that produces "height" due to how it works internally, in which
