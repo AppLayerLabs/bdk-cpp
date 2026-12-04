@@ -6858,3 +6858,611 @@ TEST_CASE("Staged snapshot publication reports an actual rename failure and pres
   CHECK(image(previous) == priorRows);
 }
 
+
+// ---------------------------------------------------------------------------
+// Certified snapshot publication.
+//
+// Incomplete publications, including injected store and crash
+// failures, are never certified; the prior complete state is preserved and a
+// clean same-height retry and replay work.
+//
+// The source below uses only interfaces that exist on the integration base:
+// the BUILD_TESTS publication milestone hook (an in-process hook may throw to
+// inject a failure at that exact step; the hidden worker may exit abruptly or
+// arm a real fsync EIO there), Blockchain::saveSnapshot(),
+// Blockchain::initChain(), Blockchain::currentCometBFTHeight() and the snapshot
+// selection identity. On the base tree the publication steps after the numeric
+// rename are not certified, so an uncertified upgraded generation is selected
+// and the new steps are never reached: the same source fails behaviorally.
+//
+// Policy: existing numeric snapshots
+// stay trusted; no activation height; new snapshots are certified; a
+// post-upgrade uncertified generation is never mistaken for legacy;
+// same-height retry works. A legacy generation is modeled exactly as the
+// pre-upgrade writer left it: a complete checked generation under its numeric
+// name with no publication evidence of any kind.
+// ---------------------------------------------------------------------------
+#include <cstddef>
+#include <linux/filter.h>
+#include <linux/seccomp.h>
+#include <sys/prctl.h>
+#include <sys/syscall.h>
+
+namespace {
+  constexpr const char* pubEnvRoot = "BDK_TEST_SNAPSHOT_ROOT";
+  constexpr const char* pubEnvCut = "BDK_TEST_SNAPSHOT_CUT";
+  constexpr const char* pubEnvMode = "BDK_TEST_SNAPSHOT_MODE";
+  constexpr const char* pubEnvExpect = "BDK_TEST_SNAPSHOT_EXPECT";
+  constexpr int pubExitCrash = 84;
+  constexpr int pubExitExpectedError = 85;
+  constexpr int pubExitOtherError = 86;
+  constexpr int pubExitNoError = 87;
+  constexpr int pubExitSeccomp = 88;
+  constexpr int pubSourceEmbedded = 1;
+  constexpr int pubSourceCanonical = 3;
+  constexpr const char* pubCertificate = ".publication-certified-v1";
+
+  Address pubAccount() { return bytes::hex("0x4e32000000000000000000000000000000000072"); }
+  uint256_t pubBalance() { return uint256_t(72'000'072); }
+
+  // Every later fsync(2) of this process returns EIO, as a failing device would.
+  void pubArmFsyncEio() {
+    sock_filter instructions[] = {
+      BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(seccomp_data, nr)),
+      BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_fsync, 0, 1),
+      BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EIO),
+      BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW)
+    };
+    sock_fprog program{static_cast<unsigned short>(std::size(instructions)), instructions};
+    if (::prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0
+        || ::prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &program) != 0) ::_exit(pubExitSeccomp);
+  }
+
+  void pubWorkerMilestone(const char* milestone) {
+    const char* cut = std::getenv(pubEnvCut);
+    if (cut == nullptr || std::string_view(cut) != std::string_view(milestone)) return;
+    const char* mode = std::getenv(pubEnvMode);
+    if (mode != nullptr && std::string_view(mode) == "eio") {
+      pubArmFsyncEio();
+      return;
+    }
+    ::_exit(pubExitCrash);
+  }
+}
+
+TEST_CASE("Snapshot publication fault worker", "[.snapshot-worker]") {
+  const char* root = std::getenv(pubEnvRoot);
+  REQUIRE(root != nullptr);
+  const Options options = SDKTestSuite::getOptionsForTest(root);
+  Blockchain chain(options, root);
+  chain.state().loadSnapshot(std::string(root) + "/snapshots/71", false);
+  stmProcessEmptyBlock(chain.state(), 72, 720);
+  State::setSnapshotPublicationMilestoneHookForTest(&pubWorkerMilestone);
+  try {
+    chain.saveSnapshot();
+  } catch (const std::exception& e) {
+    const char* expected = std::getenv(pubEnvExpect);
+    if (expected != nullptr && std::string_view(e.what()).find(expected) != std::string_view::npos) {
+      ::_exit(pubExitExpectedError);
+    }
+    ::_exit(pubExitOtherError);
+  }
+  ::_exit(pubExitNoError);
+}
+
+namespace {
+  struct PubRoot {
+    std::string path;
+    Options options;
+    std::filesystem::path snapshots;
+    std::string previous;
+    std::string next;
+  };
+
+  PubRoot pubMakeRoot(const std::string& label) {
+    const std::string path = std::filesystem::absolute(SDKTestSuite::createTestDumpPath(label)).string();
+    return PubRoot{
+      path, SDKTestSuite::getOptionsForTest(path), std::filesystem::path(path) / "snapshots",
+      path + "/snapshots/71", path + "/snapshots/72"
+    };
+  }
+
+  std::map<Bytes, Bytes> pubRows(const std::string& generation) {
+    const DB db(generation, DB::OpenMode::ReadOnly);
+    std::map<Bytes, Bytes> rows;
+    for (const DBEntry& row : db.getBatch(Bytes{})) rows.emplace(row.key, row.value);
+    return rows;
+  }
+
+  // Leave a pre-upgrade numeric generation: complete and checked, saved under
+  // a nonnumeric name by the plain writer and moved to its numeric name, with
+  // no attempt marker and no certificate.
+  void pubMakeLegacy(State& state, const PubRoot& root, uint64_t height) {
+    std::filesystem::create_directories(root.snapshots);
+    const std::string staged = root.path + "/legacy-" + std::to_string(height);
+    state.saveSnapshot(staged);
+    std::filesystem::rename(staged, root.snapshots / std::to_string(height));
+  }
+
+  // Publish height 71, either through the upgraded canonical writer or as legacy.
+  void pubPublishPrevious(const PubRoot& root, bool legacy) {
+    Blockchain chain(root.options, root.path);
+    stmInitChain(chain, root.options, 71, 710);
+    chain.state().setBalance(pubAccount(), pubBalance());
+    if (legacy) {
+      pubMakeLegacy(chain.state(), root, 71);
+    } else {
+      REQUIRE(chain.saveSnapshot() == 71);
+    }
+  }
+
+  // A fresh process image restarts from the prior generation, replays block 72
+  // and publishes it at the same height again.
+  void pubReplayAndPublishNext(const PubRoot& root) {
+    Blockchain retry(root.options, root.path);
+    retry.state().loadSnapshot(root.previous, false);
+    REQUIRE(retry.state().getHeight() == 71);
+    stmProcessEmptyBlock(retry.state(), 72, 720);
+    REQUIRE(retry.saveSnapshot() == 72);
+  }
+
+  // The same replay into an unrelated clean root, as the content oracle.
+  std::map<Bytes, Bytes> pubControlRows(const PubRoot& root, const std::string& label) {
+    const std::string cleanPath = SDKTestSuite::createTestDumpPath(label);
+    {
+      Blockchain clean(SDKTestSuite::getOptionsForTest(cleanPath), cleanPath);
+      clean.state().loadSnapshot(root.previous, false);
+      stmProcessEmptyBlock(clean.state(), 72, 720);
+      REQUIRE(clean.saveSnapshot() == 72);
+    }
+    return pubRows(cleanPath + "/snapshots/72");
+  }
+
+  struct PubSelection {
+    int source = -1;
+    uint64_t height = 0;
+    uint64_t stateHeight = 0;
+    uint256_t balance = 0;
+  };
+
+  // Startup discovery in a fresh Blockchain over the same root. The selection
+  // identity is bound before the block lookup that follows it; no CometBFT
+  // process runs here, so a nonzero selection ends at that lookup.
+  PubSelection pubSelectAtStartup(const PubRoot& root, uint64_t tip) {
+    Blockchain chain(root.options, root.path);
+    try {
+      chain.currentCometBFTHeight(tip, json::object());
+    } catch (const std::exception& e) {
+      INFO(e.what());
+      CHECK(std::string_view(e.what()).find("cometbft RPC block call failed") != std::string_view::npos);
+    }
+    PubSelection selection;
+    selection.source = stlSnapshotSelectionSource(chain);
+    selection.height = stlSnapshotSelectionHeight(chain);
+    selection.stateHeight = chain.state().getHeight();
+    selection.balance = chain.state().getNativeBalance(pubAccount());
+    return selection;
+  }
+
+  bool pubHasEvidence(const PubRoot& root, uint64_t height) {
+    const std::string prefix = std::to_string(height) + ".incomplete.";
+    for (const auto& entry : std::filesystem::directory_iterator(root.snapshots)) {
+      if (entry.path().filename().string().starts_with(prefix)) return true;
+    }
+    return false;
+  }
+
+  int pubRunWorker(const PubRoot& root, const std::string& mode, const std::string& cut, const std::string& expect) {
+    using namespace std::chrono_literals;
+    std::string executable = "/proc/self/exe";
+    std::string filter = "[.snapshot-worker]";
+    char* args[] = {executable.data(), filter.data(), nullptr};
+    std::string rootEntry = std::string(pubEnvRoot) + "=" + root.path;
+    std::string cutEntry = std::string(pubEnvCut) + "=" + cut;
+    std::string modeEntry = std::string(pubEnvMode) + "=" + mode;
+    std::string expectEntry = std::string(pubEnvExpect) + "=" + expect;
+    std::vector<char*> childEnv;
+    for (char** variable = ::environ; *variable; ++variable) {
+      if (std::string_view(*variable).starts_with("BDK_TEST_SNAPSHOT_")) continue;
+      childEnv.push_back(*variable);
+    }
+    childEnv.push_back(rootEntry.data());
+    childEnv.push_back(cutEntry.data());
+    childEnv.push_back(modeEntry.data());
+    childEnv.push_back(expectEntry.data());
+    childEnv.push_back(nullptr);
+    pid_t child = 0;
+    if (::posix_spawn(&child, executable.c_str(), nullptr, nullptr, args, childEnv.data()) != 0) return -1;
+    int status = 0;
+    pid_t observed = 0;
+    const auto deadline = std::chrono::steady_clock::now() + 60s;
+    while (std::chrono::steady_clock::now() < deadline) {
+      observed = ::waitpid(child, &status, WNOHANG);
+      if (observed == child || (observed < 0 && errno != EINTR)) break;
+      std::this_thread::sleep_for(10ms);
+    }
+    if (observed != child) {
+      if (observed >= 0 || errno != ECHILD) ::kill(child, SIGKILL);
+      while (::waitpid(child, &status, 0) < 0 && errno == EINTR) {}
+      return -2;
+    }
+    if (!WIFEXITED(status)) return -3;
+    return WEXITSTATUS(status);
+  }
+
+  // In-process injection: a hook that throws at one exact publication step,
+  // optionally also failing the unpublish step, and records every step reached.
+  thread_local std::string pubThrowAt;
+  thread_local bool pubFailUnpublish = false;
+  thread_local std::vector<std::string> pubReached;
+
+  void pubInjectingMilestone(const char* milestone) {
+    pubReached.emplace_back(milestone);
+    if (pubFailUnpublish && std::string_view(milestone) == "unpublish") {
+      throw DynamicException("injected unpublish failure");
+    }
+    if (!pubThrowAt.empty() && pubThrowAt == milestone) {
+      throw DynamicException("injected publication failure at " + pubThrowAt);
+    }
+  }
+
+  struct PubInjection {
+    PubInjection(const std::string& at, bool failUnpublish) {
+      pubThrowAt = at;
+      pubFailUnpublish = failUnpublish;
+      pubReached.clear();
+      State::setSnapshotPublicationMilestoneHookForTest(&pubInjectingMilestone);
+    }
+    ~PubInjection() {
+      State::clearSnapshotPublicationMilestoneHookForTest();
+      pubThrowAt.clear();
+      pubFailUnpublish = false;
+    }
+    PubInjection(const PubInjection&) = delete;
+    PubInjection& operator=(const PubInjection&) = delete;
+  };
+
+  long pubIndexOf(const std::string& milestone) {
+    const auto it = std::find(pubReached.begin(), pubReached.end(), milestone);
+    return it == pubReached.end() ? -1L : static_cast<long>(std::distance(pubReached.begin(), it));
+  }
+
+  // Every upgraded attempt re-establishes a durable attempt marker before the
+  // numeric name changes and certifies only after the snapshots-root fsync.
+  void pubCheckFullPublicationOrder() {
+    const long markerFile = pubIndexOf("postmarkerfile");
+    const long markerRenamed = pubIndexOf("postmarkerrename");
+    const long markerDurable = pubIndexOf("postmarker");
+    const long renamed = pubIndexOf("postrename");
+    const long rootSynced = pubIndexOf("postfsync");
+    const long certificateFile = pubIndexOf("postcertfile");
+    const long certificateRenamed = pubIndexOf("postcertrename");
+    const long certificateDurable = pubIndexOf("postcertfsync");
+    CHECK(markerFile >= 0);
+    CHECK(markerFile < markerRenamed);
+    CHECK(markerRenamed < markerDurable);
+    CHECK(markerDurable < renamed);
+    CHECK(renamed < rootSynced);
+    CHECK(rootSynced < certificateFile);
+    CHECK(certificateFile < certificateRenamed);
+    CHECK(certificateRenamed < certificateDurable);
+  }
+}
+
+TEST_CASE("Real fsync EIO at each publication step leaves no selectable generation and retries cleanly",
+          "[integration][core][snapshot-certificate]") {
+  struct Cut { const char* milestone; const char* expect; };
+  const std::vector<Cut> cuts = {
+    {"postclose", "publication file fsync failed"},                    // attempt-marker file fsync
+    {"postmarkerrename", "parent directory fsync did not complete"},   // snapshots-root fsync of the marker
+    {"postrename", "parent directory fsync did not complete"},         // snapshots-root fsync of the numeric rename
+    {"postfsync", "publication file fsync failed"},                    // certificate file fsync
+    {"postcertrename", "parent directory fsync did not complete"},     // generation-directory fsync of the certificate
+  };
+  for (const Cut& cut : cuts) {
+    DYNAMIC_SECTION("fsync EIO from " << cut.milestone) {
+      const PubRoot root = pubMakeRoot(std::string("pubEio-") + cut.milestone);
+      pubPublishPrevious(root, false);
+      const auto priorRows = pubRows(root.previous);
+      REQUIRE_FALSE(priorRows.empty());
+
+      CHECK(pubRunWorker(root, "eio", cut.milestone, cut.expect) == pubExitExpectedError);
+      CHECK(pubRows(root.previous) == priorRows);
+      CHECK_FALSE(std::filesystem::exists(root.next));
+      const PubSelection after = pubSelectAtStartup(root, 73);
+      CHECK(after.source == pubSourceCanonical);
+      CHECK(after.height == 71);
+      CHECK(after.stateHeight == 71);
+      CHECK(after.balance == pubBalance());
+
+      pubReplayAndPublishNext(root);
+      CHECK(std::filesystem::exists(root.next + "/" + pubCertificate));
+      const PubSelection retried = pubSelectAtStartup(root, 73);
+      CHECK(retried.source == pubSourceCanonical);
+      CHECK(retried.height == 72);
+      CHECK(retried.balance == pubBalance());
+      CHECK(pubRows(root.next) == pubControlRows(root, std::string("pubEioControl-") + cut.milestone));
+      CHECK(pubRows(root.previous) == priorRows);
+    }
+  }
+}
+
+TEST_CASE("Abrupt exit at each publication step never certifies a partial generation",
+          "[integration][core][snapshot-certificate]") {
+  // The prior generation is legacy here, so every section also proves that a
+  // trusted pre-upgrade generation is kept while a post-upgrade uncertified
+  // generation above it is skipped.
+  struct Cut { const char* milestone; bool numericVisible; bool certified; };
+  const std::vector<Cut> cuts = {
+    {"postclose", false, false},         // staged DB closed, nothing published yet
+    {"postmarkerfile", false, false},    // marker file synced, not yet renamed
+    {"postmarkerrename", false, false},  // marker renamed, root not yet synced
+    {"postmarker", false, false},        // marker durable, numeric name not yet exposed
+    {"postrename", true, false},         // numeric name exposed, root not yet synced
+    {"postfsync", true, false},          // root synced, no certificate yet
+    {"postcertfile", true, false},       // certificate file synced, not yet renamed
+    {"postcertrename", true, true},      // certificate visible: every prerequisite already succeeded
+    {"postcertfsync", true, true},       // publication complete
+  };
+  for (const Cut& cut : cuts) {
+    DYNAMIC_SECTION("abrupt exit at " << cut.milestone) {
+      const PubRoot root = pubMakeRoot(std::string("pubCrash-") + cut.milestone);
+      pubPublishPrevious(root, true);
+      const auto priorRows = pubRows(root.previous);
+      REQUIRE_FALSE(priorRows.empty());
+      const PubSelection legacy = pubSelectAtStartup(root, 73);
+      CHECK(legacy.source == pubSourceCanonical);
+      CHECK(legacy.height == 71);
+      CHECK(legacy.balance == pubBalance());
+
+      CHECK(pubRunWorker(root, "crash", cut.milestone, "") == pubExitCrash);
+      CHECK(pubRows(root.previous) == priorRows);
+      CHECK(std::filesystem::exists(root.next) == cut.numericVisible);
+      const PubSelection after = pubSelectAtStartup(root, 73);
+      CHECK(after.source == pubSourceCanonical);
+      CHECK(after.height == (cut.certified ? 72U : 71U));
+      CHECK(after.balance == pubBalance());
+
+      pubReplayAndPublishNext(root);
+      CHECK(std::filesystem::exists(root.next + "/" + pubCertificate));
+      if (cut.numericVisible && !cut.certified) {
+        // The uncertified generation was preserved as nonnumeric evidence.
+        CHECK(pubHasEvidence(root, 72));
+      }
+      const PubSelection retried = pubSelectAtStartup(root, 73);
+      CHECK(retried.source == pubSourceCanonical);
+      CHECK(retried.height == 72);
+      CHECK(retried.balance == pubBalance());
+      CHECK(pubRows(root.next) == pubControlRows(root, std::string("pubCrashControl-") + cut.milestone));
+      CHECK(pubRows(root.previous) == priorRows);
+    }
+  }
+}
+
+TEST_CASE("Injected failures at each publication step unpublish, keep the prior generation and retry cleanly",
+          "[integration][core][snapshot-certificate]") {
+  struct Cut { const char* milestone; bool failUnpublish; bool numericVisible; uint64_t selected; };
+  const std::vector<Cut> cuts = {
+    {"postmarkerfile", false, false, 71},    // marker rename fails
+    {"postmarkerrename", false, false, 71},  // snapshots-root fsync of the marker fails
+    {"postmarker", false, false, 71},        // failure after the marker, before the numeric rename
+    {"postrename", false, false, 71},        // snapshots-root fsync of the numeric rename fails
+    {"postfsync", false, false, 71},         // certificate write fails
+    {"postcertfile", false, false, 71},      // certificate rename fails
+    {"postcertrename", false, false, 71},    // generation-directory fsync of the certificate fails
+    {"postrename", true, true, 71},          // ... and unpublishing fails as well
+    {"postfsync", true, true, 71},
+    {"postcertfile", true, true, 71},
+    // Only the certificate's own directory entry is unconfirmed here; a visible
+    // certificate still implies a synced DB and a synced numeric rename.
+    {"postcertrename", true, true, 72},
+  };
+  for (const Cut& cut : cuts) {
+    DYNAMIC_SECTION("failure at " << cut.milestone << (cut.failUnpublish ? " with unpublish failure" : "")) {
+      const PubRoot root = pubMakeRoot(
+        std::string("pubInject-") + cut.milestone + (cut.failUnpublish ? "-stuck" : ""));
+      pubPublishPrevious(root, false);
+      const auto priorRows = pubRows(root.previous);
+      REQUIRE_FALSE(priorRows.empty());
+      {
+        Blockchain chain(root.options, root.path);
+        chain.state().loadSnapshot(root.previous, false);
+        stmProcessEmptyBlock(chain.state(), 72, 720);
+        PubInjection injection(cut.milestone, cut.failUnpublish);
+        CHECK_THROWS_WITH(chain.saveSnapshot(), Catch::Matchers::ContainsSubstring(
+          std::string("injected publication failure at ") + cut.milestone));
+        CHECK(pubIndexOf(cut.milestone) >= 0);
+      }
+      CHECK(pubRows(root.previous) == priorRows);
+      CHECK(std::filesystem::exists(root.next) == cut.numericVisible);
+      const PubSelection after = pubSelectAtStartup(root, 73);
+      CHECK(after.source == pubSourceCanonical);
+      CHECK(after.height == cut.selected);
+      CHECK(after.balance == pubBalance());
+
+      {
+        Blockchain retry(root.options, root.path);
+        retry.state().loadSnapshot(root.previous, false);
+        stmProcessEmptyBlock(retry.state(), 72, 720);
+        PubInjection observe("", false);
+        REQUIRE(retry.saveSnapshot() == 72);
+        if (cut.selected == 71) {
+          pubCheckFullPublicationOrder();
+        } else {
+          // Idempotent same-height save of a certified generation: no new
+          // numeric rename, but the certificate is made durable again.
+          CHECK(pubIndexOf("postrename") < 0);
+          CHECK(pubIndexOf("postcertrename") >= 0);
+          CHECK(pubIndexOf("postcertfsync") > pubIndexOf("postcertrename"));
+        }
+      }
+      CHECK(std::filesystem::exists(root.next + "/" + pubCertificate));
+      if (cut.numericVisible && cut.selected == 71) CHECK(pubHasEvidence(root, 72));
+      const PubSelection retried = pubSelectAtStartup(root, 73);
+      CHECK(retried.source == pubSourceCanonical);
+      CHECK(retried.height == 72);
+      CHECK(retried.balance == pubBalance());
+      CHECK(pubRows(root.next) == pubControlRows(root,
+        std::string("pubInjectControl-") + cut.milestone + (cut.failUnpublish ? "-stuck" : "")));
+      CHECK(pubRows(root.previous) == priorRows);
+    }
+  }
+}
+
+TEST_CASE("Startup selects the newest certified or legacy generation, never an uncertified upgraded one",
+          "[integration][core][snapshot-certificate]") {
+  SECTION("a legacy generation alone is loaded without action, and the upgraded writer certifies above it") {
+    const PubRoot root = pubMakeRoot("pubSelectLegacyOnly");
+    pubPublishPrevious(root, true);
+    CHECK_FALSE(std::filesystem::exists(root.previous + "/" + pubCertificate));
+    const PubSelection legacy = pubSelectAtStartup(root, 73);
+    CHECK(legacy.source == pubSourceCanonical);
+    CHECK(legacy.height == 71);
+    CHECK(legacy.balance == pubBalance());
+
+    pubReplayAndPublishNext(root);
+    CHECK(std::filesystem::exists(root.next + "/" + pubCertificate));
+    CHECK_FALSE(std::filesystem::exists(root.previous + "/" + pubCertificate));
+    const PubSelection newest = pubSelectAtStartup(root, 73);
+    CHECK(newest.height == 72);
+    CHECK(newest.balance == pubBalance());
+    const PubSelection older = pubSelectAtStartup(root, 72);
+    CHECK(older.source == pubSourceCanonical);
+    CHECK(older.height == 71);
+  }
+
+  SECTION("a newer legacy generation above a certified one stays trusted") {
+    const PubRoot root = pubMakeRoot("pubSelectLegacyAboveCertified");
+    {
+      Blockchain chain(root.options, root.path);
+      stmInitChain(chain, root.options, 70, 700);
+      chain.state().setBalance(pubAccount(), pubBalance());
+      REQUIRE(chain.saveSnapshot() == 70);
+      stmProcessEmptyBlock(chain.state(), 71, 710);
+      pubMakeLegacy(chain.state(), root, 71);
+    }
+    CHECK(std::filesystem::exists(root.path + "/snapshots/70/" + pubCertificate));
+    const PubSelection newest = pubSelectAtStartup(root, 73);
+    CHECK(newest.source == pubSourceCanonical);
+    CHECK(newest.height == 71);
+    CHECK(newest.balance == pubBalance());
+    const PubSelection certified = pubSelectAtStartup(root, 71);
+    CHECK(certified.source == pubSourceCanonical);
+    CHECK(certified.height == 70);
+  }
+
+  SECTION("an uncertified upgraded generation is skipped, also below a newer certified one") {
+    const PubRoot root = pubMakeRoot("pubSelectSkipUncertified");
+    pubPublishPrevious(root, true);
+    {
+      Blockchain chain(root.options, root.path);
+      chain.state().loadSnapshot(root.previous, false);
+      stmProcessEmptyBlock(chain.state(), 72, 720);
+      PubInjection injection("postfsync", true);
+      CHECK_THROWS(chain.saveSnapshot());
+    }
+    REQUIRE(std::filesystem::exists(root.next));
+    CHECK_FALSE(std::filesystem::exists(root.next + "/" + pubCertificate));
+    {
+      Blockchain chain(root.options, root.path);
+      chain.state().loadSnapshot(root.previous, false);
+      stmProcessEmptyBlock(chain.state(), 72, 720);
+      stmProcessEmptyBlock(chain.state(), 73, 730);
+      REQUIRE(chain.saveSnapshot() == 73);
+    }
+    CHECK(std::filesystem::exists(root.path + "/snapshots/73/" + pubCertificate));
+    const PubSelection newest = pubSelectAtStartup(root, 74);
+    CHECK(newest.source == pubSourceCanonical);
+    CHECK(newest.height == 73);
+    const PubSelection below = pubSelectAtStartup(root, 73);
+    CHECK(below.source == pubSourceCanonical);
+    CHECK(below.height == 71);
+    CHECK(below.balance == pubBalance());
+  }
+
+  SECTION("a missing or foreign certificate makes an upgraded generation unselectable") {
+    const PubRoot root = pubMakeRoot("pubSelectBadCertificate");
+    pubPublishPrevious(root, false);
+    pubReplayAndPublishNext(root);
+    const std::string certificate = root.next + "/" + pubCertificate;
+    CHECK(std::filesystem::exists(certificate));
+    {
+      std::ofstream foreign(certificate, std::ios::binary | std::ios::trunc);
+      foreign << "v1:71\n";
+    }
+    const PubSelection foreignSelection = pubSelectAtStartup(root, 73);
+    CHECK(foreignSelection.height == 71);
+    std::error_code ec;
+    std::filesystem::remove(certificate, ec);
+    CHECK_FALSE(std::filesystem::exists(certificate));
+    const PubSelection missingSelection = pubSelectAtStartup(root, 73);
+    CHECK(missingSelection.source == pubSourceCanonical);
+    CHECK(missingSelection.height == 71);
+    CHECK(missingSelection.balance == pubBalance());
+  }
+
+  SECTION("a repeated save of a certified height is idempotent and stays certified") {
+    const PubRoot root = pubMakeRoot("pubSelectIdempotent");
+    pubPublishPrevious(root, false);
+    {
+      Blockchain chain(root.options, root.path);
+      chain.state().loadSnapshot(root.previous, false);
+      stmProcessEmptyBlock(chain.state(), 72, 720);
+      REQUIRE(chain.saveSnapshot() == 72);
+      PubInjection observe("", false);
+      REQUIRE(chain.saveSnapshot() == 72);
+      CHECK(pubIndexOf("postrename") < 0);
+      CHECK(pubIndexOf("postcertrename") >= 0);
+    }
+    CHECK_FALSE(pubHasEvidence(root, 72));
+    const PubSelection selection = pubSelectAtStartup(root, 73);
+    CHECK(selection.height == 72);
+  }
+
+  SECTION("a repeated save over a complete legacy generation leaves it untouched and trusted") {
+    const PubRoot root = pubMakeRoot("pubSelectLegacyIdempotent");
+    pubPublishPrevious(root, true);
+    const auto priorRows = pubRows(root.previous);
+    {
+      Blockchain chain(root.options, root.path);
+      chain.state().loadSnapshot(root.previous, false);
+      REQUIRE(chain.saveSnapshot() == 71);
+    }
+    CHECK_FALSE(pubHasEvidence(root, 71));
+    CHECK(pubRows(root.previous) == priorRows);
+    const PubSelection selection = pubSelectAtStartup(root, 73);
+    CHECK(selection.source == pubSourceCanonical);
+    CHECK(selection.height == 71);
+    CHECK(selection.balance == pubBalance());
+  }
+
+  SECTION("an upgraded genesis /snapshots/0 is embedded only while certified") {
+    const PubRoot root = pubMakeRoot("pubSelectGenesis");
+    const std::filesystem::path zero = root.snapshots / "0";
+    {
+      Blockchain writer(root.options, root.path);
+      writer.state().initChain(0, 0, {{stmValidatorPubKey(), 10}});
+      writer.state().setBalance(pubAccount(), pubBalance());
+      std::filesystem::create_directories(root.snapshots);
+      writer.state().saveSnapshot(zero.string());
+    }
+    CHECK(std::filesystem::exists(zero / pubCertificate));
+    {
+      Blockchain certified(root.options, root.path);
+      Bytes appHash;
+      CHECK_NOTHROW(certified.initChain(
+        0, std::to_string(root.options.getChainID()), {}, 1, {{stmValidatorPubKey(), 10}}, appHash));
+      CHECK(stlSnapshotSelectionSource(certified) == pubSourceEmbedded);
+      CHECK(certified.state().getNativeBalance(pubAccount()) == pubBalance());
+    }
+    std::error_code ec;
+    std::filesystem::remove(zero / pubCertificate, ec);
+    {
+      Blockchain uncertified(root.options, root.path);
+      Bytes appHash;
+      CHECK_THROWS_WITH(uncertified.initChain(
+        0, std::to_string(root.options.getChainID()), {}, 1, {{stmValidatorPubKey(), 10}}, appHash),
+        Catch::Matchers::ContainsSubstring("uncertified"));
+    }
+  }
+}
