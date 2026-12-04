@@ -687,3 +687,271 @@ TEST_CASE("Independent mixed EVM native RPC requests retain their own diagnostic
   CHECK(env.chain.state().getContractCode(proxy) == runtime);
 }
 
+
+TEST_CASE("Estimate rejects unsigned gas before VM execution and preserves simulations",
+          "[regression][rpc-estimate-and-event-indexes]") {
+  using namespace TSimulation;
+  Fixture env("estimateSignedBoundary", 7);
+  const auto before = env.root + "/gas-before";
+  const auto after = env.root + "/gas-after";
+  env.chain.state().saveSnapshot(before);
+  const auto nonce = env.chain.state().getNativeNonce(signer);
+  const Bytes create{0x60, 0x00, 0x60, 0x00, 0xf3};
+  for (const bool isCreate : {false, true}) {
+    CAPTURE(isCreate);
+    json call{{"from", signer.hex(true).get()},
+              {"data", Hex::fromBytes(isCreate ? create : env.evmInput(3, 2), true).get()}};
+    if (!isCreate) call["to"] = env.evm.hex(true).get();
+    for (const auto& gas : {"0x8000000000000000", "0xffffffffffffffff"}) {
+      CAPTURE(gas);
+      call["gas"] = gas;
+      const json request{{"params", json::array({call, "latest"})}};
+      try {
+        env.chain.eth_estimateGas(request);
+        FAIL("Gas above INT64_MAX must be rejected before the VM");
+      } catch (const VMExecutionError& error) {
+        CHECK(error.code() == -32602);
+        CHECK(error.message() == "Gas limit exceeds signed execution domain");
+        CHECK(error.data().empty());
+      }
+      CHECK(env.chain.state().getNativeNonce(signer) == nonce);
+    }
+    call["gas"] = "0x7fffffffffffffff";
+    const json request{{"params", json::array({call, "latest"})}};
+    const auto result = env.chain.eth_estimateGas(request).get<std::string>();
+    REQUIRE(result.starts_with("0x"));
+    const auto value = std::stoull(result.substr(2), nullptr, 16);
+    CHECK(value > 0);
+    CHECK(value <= static_cast<uint64_t>(std::numeric_limits<int64_t>::max()));
+  }
+  env.chain.state().saveSnapshot(after);
+  CHECK(sameRows(before, after));
+}
+
+namespace TEstimateEvents {
+using namespace TSimulation;
+// Called with empty calldata, this runtime calls itself with one byte of
+// calldata and forwards all remaining gas (63/64 under EIP-150). The inner
+// frame jumps to INVALID and consumes its whole allowance, and the outer frame
+// then stops successfully. Used gas is therefore about 63/64 of the request.
+Bytes burnerRuntime() {
+  return Bytes{0x36,0x60,0x0e,0x57,0x5f,0x5f,0x60,0x01,0x5f,0x5f,0x30,0x5a,0xf1,0x00,0x5b,0xfe};
+}
+// Creation code that makes the same all-gas inner call to `burner`, then
+// deploys empty code.
+Bytes burnerCreation(const Address& burner) {
+  Bytes code{0x5f,0x5f,0x60,0x01,0x5f,0x5f,0x73};
+  Utils::appendBytes(code, burner);
+  code.insert(code.end(), {0x5a,0xf1,0x00});
+  return code;
+}
+// Write one marker byte to memory, emit one LOG1 per topic over it, and
+// either stop or revert.
+Bytes emitter(std::initializer_list<uint8_t> topics, bool revert) {
+  Bytes code{0x60,0xaa,0x5f,0x53};
+  for (const auto topic : topics) code.insert(code.end(), {0x60,topic,0x60,0x01,0x5f,0xa1});
+  if (revert) code.insert(code.end(), {0x5f,0x5f,0xfd}); else code.push_back(0x00);
+  return code;
+}
+Bytes deployment(const Bytes& code) {
+  REQUIRE(code.size() < 256);
+  Bytes init{0x60,uint8_t(code.size()),0x60,0x0a,0x5f,0x39,0x60,uint8_t(code.size()),0x5f,0xf3};
+  Utils::appendBytes(init, code);
+  return init;
+}
+std::vector<bool> applyMixed(Fixture& env, uint64_t height, const std::vector<TxBlock>& transactions) {
+  Bytes appHash;
+  std::vector<CometExecTxResult> results;
+  std::vector<CometValidatorUpdate> validators;
+  env.chain.incomingBlock(env.block(height, transactions), appHash, results, validators);
+  REQUIRE(results.size() == transactions.size() + 1);
+  CHECK(results.back().code == 0);
+  REQUIRE(env.chain.state().getHeight() == height);
+  std::vector<bool> succeeded;
+  for (size_t i = 0; i < transactions.size(); ++i) succeeded.push_back(results[i].code == 0);
+  return succeeded;
+}
+json logsRequest(uint64_t height) {
+  const auto tag = Hex::fromBytes(Utils::uintToBytes(height), true).forRPC();
+  return json{{"method", "eth_getLogs"}, {"params", json::array({json{{"fromBlock", tag}, {"toBlock", tag}}})}};
+}
+json receiptRequest(const TxBlock& transaction) {
+  return json{{"params", json::array({transaction.hash().hex(true).get()})}};
+}
+size_t eventCount(Blockchain& chain) {
+  return chain.storage().events().getEvents({.fromBlock = 0, .toBlock = 1'000'000}, 1'000).size();
+}
+}
+
+TEST_CASE("Estimate saturates near-limit used gas for calls and creates without state change",
+          "[regression][rpc-estimate-events]") {
+  using namespace TSimulation;
+  using namespace TEstimateEvents;
+  Fixture env("estimateNearLimit", 8);
+  const Address burner = generateContractAddress(env.chain.state().getNativeNonce(signer), signer);
+  env.apply(4, {env.tx(std::nullopt, deployment(burnerRuntime()), env.chain.state().getNativeNonce(signer))});
+  REQUIRE(env.chain.state().getContractCode(burner) == burnerRuntime());
+  const Bytes creation = burnerCreation(burner);
+  const auto before = env.root + "/estimate-before";
+  const auto after = env.root + "/estimate-after";
+  env.chain.state().saveSnapshot(before);
+  const auto nonce = env.chain.state().getNativeNonce(signer);
+  constexpr int64_t limit = std::numeric_limits<int64_t>::max();
+  for (const bool isCreate : {false, true}) {
+    CAPTURE(isCreate);
+    // Used gas is about 63/64 of INT64_MAX, so the 15% margin exceeds the
+    // signed domain and must saturate at INT64_MAX exactly.
+    json call{{"from", signer.hex(true).get()}, {"gas", "0x7fffffffffffffff"}};
+    if (isCreate) call["data"] = Hex::fromBytes(creation, true).get();
+    else call["to"] = burner.hex(true).get();
+    const json request{{"params", json::array({call, "latest"})}};
+    std::string result;
+    REQUIRE_NOTHROW(result = env.chain.eth_estimateGas(request).get<std::string>());
+    CHECK(result == "0x7fffffffffffffff");
+
+    Gas gas{uint256_t(limit)};
+    int64_t direct = 0;
+    if (isCreate) {
+      REQUIRE_NOTHROW(direct = env.chain.state().estimateGas(EncodedCreateMessage(signer, gas, uint256_t(0), creation)));
+    } else {
+      REQUIRE_NOTHROW(direct = env.chain.state().estimateGas(EncodedCallMessage(signer, burner, gas, uint256_t(0), Bytes{})));
+    }
+    CHECK(direct == limit);
+
+    // Below saturation the estimate stays finite, covers the used gas, and is
+    // still at most the signed limit.
+    const uint64_t quarter = uint64_t(1) << 62;
+    call["gas"] = Hex::fromBytes(Utils::uintToBytes(quarter), true).forRPC();
+    const json lower{{"params", json::array({call, "latest"})}};
+    REQUIRE_NOTHROW(result = env.chain.eth_estimateGas(lower).get<std::string>());
+    REQUIRE(result.starts_with("0x"));
+    const auto value = std::stoull(result.substr(2), nullptr, 16);
+    CHECK(value > quarter);
+    CHECK(value < static_cast<uint64_t>(limit));
+    CHECK(env.chain.state().getNativeNonce(signer) == nonce);
+  }
+  env.chain.state().saveSnapshot(after);
+  CHECK(sameRows(before, after));
+}
+
+TEST_CASE("Signed block event indexes match receipts, logs and replay across failed and discarded transactions",
+          "[regression][rpc-estimate-events]") {
+  using namespace TSimulation;
+  using namespace TEstimateEvents;
+  auto env = std::make_unique<Fixture>("eventsPrimary", 9);
+  const Options options = env->options;
+  const std::string root = env->root;
+  const uint64_t nonce = env->chain.state().getNativeNonce(signer);
+  const Address two = generateContractAddress(nonce, signer);
+  const Address reverting = generateContractAddress(nonce + 1, signer);
+  const Address one = generateContractAddress(nonce + 2, signer);
+  const std::vector<TxBlock> deploys{
+    env->tx(std::nullopt, deployment(emitter({1, 2}, false)), nonce),
+    env->tx(std::nullopt, deployment(emitter({3}, true)), nonce + 1),
+    env->tx(std::nullopt, deployment(emitter({4}, false)), nonce + 2)};
+  env->apply(4, deploys);
+  REQUIRE(env->chain.state().getContractCode(two) == emitter({1, 2}, false));
+  REQUIRE(env->chain.state().getContractCode(reverting) == emitter({3}, true));
+  REQUIRE(env->chain.state().getContractCode(one) == emitter({4}, false));
+  const std::string snapshot4 = root + "/height-4";
+  env->chain.state().saveSnapshot(snapshot4);
+
+  // Discarded simulations, before and after the block, never write events.
+  const auto simulateAll = [&](Fixture& node) {
+    const size_t count = eventCount(node.chain);
+    for (const auto& target : {two, one}) {
+      Gas gas(1'000'000);
+      CHECK_NOTHROW(node.chain.state().estimateGas(EncodedCallMessage(signer, target, gas, uint256_t(0), Bytes{})));
+    }
+    Gas gas(1'000'000);
+    CHECK_THROWS(node.chain.state().estimateGas(EncodedCallMessage(signer, reverting, gas, uint256_t(0), Bytes{})));
+    CHECK(eventCount(node.chain) == count);
+  };
+  simulateAll(*env);
+
+  const std::vector<TxBlock> txs{env->tx(two, Bytes{}, nonce + 3), env->tx(reverting, Bytes{}, nonce + 4),
+                                 env->tx(one, Bytes{}, nonce + 5)};
+  CHECK((applyMixed(*env, 5, txs) == std::vector<bool>{true, false, true}));
+  const auto block5 = env->chain.latest();
+  REQUIRE(block5 != nullptr);
+  REQUIRE(block5->getNHeight() == 5);
+  simulateAll(*env);
+
+  // Block-wide indexes skip the failed transaction's reverted log.
+  const auto rows = env->chain.storage().events().getEvents({.fromBlock = 5, .toBlock = 5}, 20);
+  REQUIRE(rows.size() == 3);
+  const std::vector<uint64_t> txIndexes{0, 0, 2};
+  const std::vector<uint8_t> topics{1, 2, 4};
+  const std::vector<Address> addresses{two, two, one};
+  for (size_t i = 0; i < rows.size(); ++i) {
+    CAPTURE(i);
+    CHECK(rows[i].getLogIndex() == i);
+    CHECK(rows[i].getTxIndex() == txIndexes[i]);
+    CHECK(rows[i].getTxHash() == txs[txIndexes[i]].hash());
+    CHECK(rows[i].getBlockHash() == block5->getHash());
+    CHECK(rows[i].getBlockIndex() == 5);
+    CHECK(rows[i].getAddress() == addresses[i]);
+    CHECK(rows[i].getData() == Bytes{0xaa});
+    CHECK(rows[i].getTopics() == std::vector<Hash>{Hash(uint256_t(topics[i]))});
+  }
+
+  // Normal RPC: eth_getLogs and every receipt expose exactly these rows.
+  const json logs = env->chain.eth_getLogs(logsRequest(5));
+  REQUIRE(logs.is_array());
+  REQUIRE(logs.size() == 3);
+  for (size_t i = 0; i < rows.size(); ++i) CHECK(logs.at(i) == rows[i].serializeForRPC());
+  std::vector<json> receipts;
+  for (const auto& transaction : txs) receipts.push_back(env->chain.eth_getTransactionReceipt(receiptRequest(transaction)));
+  REQUIRE(receipts[0].at("status") == "0x1");
+  REQUIRE(receipts[1].at("status") == "0x0");
+  REQUIRE(receipts[2].at("status") == "0x1");
+  CHECK(receipts[0].at("logs") == json::array({logs.at(0), logs.at(1)}));
+  CHECK(receipts[1].at("logs") == json::array());
+  CHECK(receipts[2].at("logs") == json::array({logs.at(2)}));
+  const json blockRequest{{"params", json::array({"0x5", false})}};
+  const json blockJson = env->chain.eth_getBlockByNumber(blockRequest);
+  const std::string bloom = blockJson.at("logsBloom").get<std::string>();
+  REQUIRE(bloom.starts_with("0x"));
+  CHECK(bloom.find_first_not_of('0', 2) != std::string::npos);
+
+  // An independent node replaying the same signed blocks publishes the same
+  // rows, logs, receipts and bloom.
+  {
+    Fixture replica("eventsReplica", 9);
+    replica.apply(4, deploys);
+    CHECK((applyMixed(replica, 5, txs) == std::vector<bool>{true, false, true}));
+    const auto replicaRows = replica.chain.storage().events().getEvents({.fromBlock = 5, .toBlock = 5}, 20);
+    REQUIRE(replicaRows.size() == rows.size());
+    for (size_t i = 0; i < rows.size(); ++i) CHECK(replicaRows[i].serializeForRPC() == rows[i].serializeForRPC());
+    CHECK(replica.chain.eth_getLogs(logsRequest(5)) == logs);
+    for (size_t i = 0; i < txs.size(); ++i) {
+      CAPTURE(i);
+      CHECK(replica.chain.eth_getTransactionReceipt(receiptRequest(txs[i])) == receipts[i]);
+    }
+    CHECK(replica.chain.eth_getBlockByNumber(blockRequest).at("logsBloom") == blockJson.at("logsBloom"));
+  }
+
+  // Durable replay over the persisted index: restart from the height-4
+  // snapshot and re-execute block 5 on the same root. The block writer
+  // replaces the block's rows instead of appending after them.
+  env.reset();
+  {
+    Chain replay(options, root);
+    replay.state().loadSnapshot(snapshot4, false);
+    REQUIRE(replay.state().getHeight() == 4);
+    const auto persisted = replay.storage().events().getEvents({.fromBlock = 5, .toBlock = 5}, 20);
+    REQUIRE(persisted.size() == rows.size());
+    for (size_t i = 0; i < rows.size(); ++i) CHECK(persisted[i].serializeForRPC() == rows[i].serializeForRPC());
+    std::vector<bool> succeeded;
+    std::vector<uint64_t> gasUsed;
+    std::vector<CometValidatorUpdate> validatorUpdates;
+    replay.state().processBlock(*block5, succeeded, gasUsed, validatorUpdates);
+    CHECK((succeeded == std::vector<bool>{true, false, true}));
+    REQUIRE(replay.state().getHeight() == 5);
+    const auto replayed = replay.storage().events().getEvents({.fromBlock = 5, .toBlock = 5}, 20);
+    REQUIRE(replayed.size() == rows.size());
+    for (size_t i = 0; i < rows.size(); ++i) CHECK(replayed[i].serializeForRPC() == rows[i].serializeForRPC());
+    CHECK(replay.eth_getLogs(logsRequest(5)) == logs);
+    CHECK(eventCount(replay) == 3);
+  }
+}
