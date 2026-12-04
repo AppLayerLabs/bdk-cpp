@@ -1764,6 +1764,14 @@ int64_t State::estimateGas(EncodedMessageVariant msg, const std::optional<uint64
   blockHashHistory_->validate(height_);
   const auto blockContext = requireExecutionContext(requestedBlock);
   try {
+    // EVMC uses a signed 64-bit gas field. Reject an unrepresentable request
+    // before constructing a host or dispatching either message variant.
+    std::visit([](const auto& requested) {
+      if (static_cast<uint256_t>(requested.gas()) >
+          uint256_t(std::numeric_limits<int64_t>::max())) {
+        throw VMExecutionError(-32602, "Gas limit exceeds signed execution domain", Bytes());
+      }
+    }, msg);
     std::unique_ptr<ExecutionContext> context;
     const EncodedCallMessage* callMessage = std::get_if<EncodedCallMessage>(&msg);
     const EncodedCreateMessage* createMessage = nullptr;
@@ -1826,7 +1834,19 @@ int64_t State::estimateGas(EncodedMessageVariant msg, const std::optional<uint64
       const Gas& gas = msg.gas();
       const int64_t initialGas(gas);
       host.simulate(std::forward<decltype(msg)>(msg));
-      return int64_t((initialGas - int64_t(gas)) * 1.15);
+      const uint256_t remaining = static_cast<uint256_t>(gas);
+      if (remaining > uint256_t(initialGas)) {
+        throw VMExecutionError(-32603, "Gas meter increased during estimation", Bytes());
+      }
+      // Keep the historical heuristic (used gas * 1.15, truncated) bit for bit
+      // wherever the product is representable. Converting a double at or above
+      // 2^63 to int64_t is undefined, so saturate those estimates instead.
+      const int64_t used = initialGas - static_cast<int64_t>(remaining);
+      const double scaled = static_cast<double>(used) * 1.15;
+      if (!(scaled < 9223372036854775808.0)) {
+        return std::numeric_limits<int64_t>::max();
+      }
+      return static_cast<int64_t>(scaled);
     }, std::move(msg));
     host.finalize(ContractHost::Outcome::DiscardSimulation);
     return estimate;
