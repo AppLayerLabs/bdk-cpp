@@ -1815,12 +1815,27 @@ namespace ABI {
       // Head-only static members have no frame. Empty for legacy decoding.
       std::vector<std::pair<size_t, size_t>> dynamicFrames;
       size_t minimumTail = 0;
+      // Head bytes consumed so far beyond the static minimum of each member.
+      // minimumTail counts an inline historical std::array (alone or inside a
+      // static tuple) as one word, but its counted body is longer, so the
+      // actual head ends later than minimumTail.
+      size_t headGrowth = 0;
+      // A dynamic member was read under complete-word validation; its target
+      // must then also lie at or after the actual head end (validate).
+      bool completeWordTargets = false;
 
       template<typename T> void before(const View<Bytes>& bytes, uint64_t index, DecodeContext& context) {
         if constexpr (isDynamic<T>()) {
           const size_t target = readSizeWord(bytes, index, context);
           if (context.tailValidation == TailValidation::CompleteWord && target < minimumTail)
             throw std::length_error("ABI dynamic tail overlaps tuple head");
+          // The head consumed before this member is already known: reject a
+          // target inside it before the member is decoded.
+          if (context.tailValidation == TailValidation::CompleteWord) {
+            if (target < checkedSum(minimumTail, headGrowth))
+              throw std::length_error("ABI dynamic tail overlaps tuple head");
+            completeWordTargets = true;
+          }
           dynamicTargets.push_back(target);
           if constexpr (isDecodedArray<T>::value || isFixedArrayV<T> || FixedArrayDetail::isDynamicArray<T>::value)
             dynamicArrayTargets.push_back(target);
@@ -1843,6 +1858,12 @@ namespace ABI {
       template<typename T> void after(size_t begin, uint64_t end) {
         if constexpr ((isDecodedArray<T>::value || isFixedArrayV<T>) && !isDynamic<T>())
           inlineArrays.emplace_back(begin, static_cast<size_t>(end));
+        // Bookkeeping only: no charge, no exception. Positions never decrease
+        // and are bounded by the view, so the growth is bounded by the payload.
+        if constexpr (!isDynamic<T>()) {
+          const size_t consumed = static_cast<size_t>(end) - begin;
+          if (consumed > minimumHeadBytes<T>()) headGrowth += consumed - minimumHeadBytes<T>();
+        }
       }
       void validate(size_t headEnd) {
         for (const size_t target : dynamicArrayTargets)
@@ -1853,6 +1874,13 @@ namespace ABI {
             if (begin <= target && target < end)
               throw std::length_error("ABI dynamic sibling overlaps inline array");
         rejectSiblingFrameOverlap(dynamicFrames);
+        // Complete-word decoding: no dynamic tail may begin inside the actual
+        // head, including inline array bodies and static or offset words that
+        // follow the member. Legacy (height 10) decoding is unchanged.
+        if (completeWordTargets)
+          for (const size_t target : dynamicTargets)
+            if (target < headEnd)
+              throw std::length_error("ABI dynamic tail overlaps tuple head");
       }
     };
 
