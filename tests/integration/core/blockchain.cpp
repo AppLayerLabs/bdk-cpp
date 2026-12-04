@@ -7436,33 +7436,46 @@ TEST_CASE("Startup selects the newest certified or legacy generation, never an u
     CHECK(selection.balance == pubBalance());
   }
 
-  SECTION("an upgraded genesis /snapshots/0 is embedded only while certified") {
-    const PubRoot root = pubMakeRoot("pubSelectGenesis");
-    const std::filesystem::path zero = root.snapshots / "0";
-    {
-      Blockchain writer(root.options, root.path);
-      writer.state().initChain(0, 0, {{stmValidatorPubKey(), 10}});
-      writer.state().setBalance(pubAccount(), pubBalance());
-      std::filesystem::create_directories(root.snapshots);
-      writer.state().saveSnapshot(zero.string());
-    }
-    CHECK(std::filesystem::exists(zero / pubCertificate));
-    {
-      Blockchain certified(root.options, root.path);
+  SECTION("a legacy genesis /snapshots/0 is embedded; an unfinished upgraded one is refused until certified") {
+    // A genesis snapshot must not hold SystemContract, so it is built directly,
+    // as the operator-supplied file it is. The marker and certificate below use
+    // the documented v1 publication format (exactly "v1:<height>\n").
+    const auto genesisRoot = [](const std::string& label, bool marker, bool certificate) {
+      const PubRoot root = pubMakeRoot(label);
+      const std::filesystem::path zero = root.snapshots / "0";
+      std::filesystem::create_directories(zero);
+      {
+        DB db(zero.string());
+        stlWriteMetadata(db, true, 0, 0);
+        stlWriteValidatorSet(db, stmSerializedValidatorSet(10));
+      }
+      if (marker) {
+        std::ofstream file(root.snapshots / ".publication-attempt-v1-0", std::ios::binary | std::ios::trunc);
+        file << "v1:0\n";
+      }
+      if (certificate) {
+        std::ofstream file(zero / pubCertificate, std::ios::binary | std::ios::trunc);
+        file << "v1:0\n";
+      }
+      return root;
+    };
+    const auto initGenesis = [](const PubRoot& root) {
+      Blockchain chain(root.options, root.path);
       Bytes appHash;
-      CHECK_NOTHROW(certified.initChain(
-        0, std::to_string(root.options.getChainID()), {}, 1, {{stmValidatorPubKey(), 10}}, appHash));
-      CHECK(stlSnapshotSelectionSource(certified) == pubSourceEmbedded);
-      CHECK(certified.state().getNativeBalance(pubAccount()) == pubBalance());
-    }
-    std::error_code ec;
-    std::filesystem::remove(zero / pubCertificate, ec);
-    {
-      Blockchain uncertified(root.options, root.path);
-      Bytes appHash;
-      CHECK_THROWS_WITH(uncertified.initChain(
-        0, std::to_string(root.options.getChainID()), {}, 1, {{stmValidatorPubKey(), 10}}, appHash),
-        Catch::Matchers::ContainsSubstring("uncertified"));
-    }
+      chain.initChain(0, std::to_string(root.options.getChainID()), {}, 1, {{stmValidatorPubKey(), 10}}, appHash);
+      return stlSnapshotSelectionSource(chain);
+    };
+    const PubRoot legacy = genesisRoot("pubGenesisLegacy", false, false);
+    int legacySource = -1;
+    CHECK_NOTHROW(legacySource = initGenesis(legacy));
+    CHECK(legacySource == pubSourceEmbedded);
+
+    const PubRoot unfinished = genesisRoot("pubGenesisUnfinished", true, false);
+    CHECK_THROWS_WITH(initGenesis(unfinished), Catch::Matchers::ContainsSubstring("uncertified"));
+
+    const PubRoot certified = genesisRoot("pubGenesisCertified", true, true);
+    int certifiedSource = -1;
+    CHECK_NOTHROW(certifiedSource = initGenesis(certified));
+    CHECK(certifiedSource == pubSourceEmbedded);
   }
 }
