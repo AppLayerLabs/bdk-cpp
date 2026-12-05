@@ -10,6 +10,7 @@
 #include "evmone/evmone.h"
 #include "utils/db.h"
 #include "utils/ecdsa.h"
+#include "utils/evmcconv.h"
 #include "utils/finalizedblock.h"
 #include "utils/tx.h"
 #include "../sdktestsuite.hpp"
@@ -27,24 +28,28 @@
 
 // Tests only, no source change.
 //
-// Selected EVM host environment profile
-// (EvmContractExecutor::get_tx_context and every State ExecutionContext):
+// Selected EVM host environment profile v1
+// (EvmContractExecutor::get_tx_context, executeEvmcMessage and every State
+// ExecutionContext: block, eth_call, estimate). Every evmc_tx_context field
+// and the revision are asserted per height by [evm-host-profile]; the
+// opcode-visible fields also through signed, persisted and replayed frames.
 //
-//   field          opcode        value at heights <= 10 (Prague) and >= 11 (Osaka)
-//   chain id       CHAINID       node option chain id
-//   number         NUMBER        block height
-//   timestamp      TIMESTAMP     floor(native block microseconds / 1e6)
-//   gas limit      GASLIMIT      block budget 30,000,000 (per-tx 2^24 cap at >= 11 is admission only)
-//   origin         ORIGIN        signed transaction sender
-//   coinbase       COINBASE      Ethereum address of the Comet proposer
-//   gas price      GASPRICE      FeeProfile v1 price 2.5 gwei (fixed, no priority fee)
-//   base fee       BASEFEE       FeeProfile v1 price 2.5 gwei
-//   prev randao    PREVRANDAO    0
-//   blob base fee  BLOBBASEFEE   0: no blob fee market, blob envelopes rejected
-//   blob hash      BLOBHASH(i)   0: no blob hashes on a type-2 transaction
-//   block hash     BLOCKHASH     eligible ancestor hash, else 0
-//   slot number    (none)        0: no opcode reads it in Prague or Osaka (protocol-only exclusion)
-//   revision       -             EVMC_PRAGUE at <= 10, EVMC_OSAKA at >= 11
+//   evmc_tx_context field  opcode        value (heights <= 10 and >= 11)               decision
+//   tx_gas_price           GASPRICE      FeeProfile v1 price, 2.5 gwei                  fixed burned price, no priority fee
+//   tx_origin              ORIGIN        signed transaction sender                      -
+//   block_coinbase         COINBASE      Ethereum address of the Comet proposer         -
+//   block_number           NUMBER        block height                                   -
+//   block_timestamp        TIMESTAMP     floor(native block microseconds / 1e6)         -
+//   block_gas_limit        GASLIMIT      block budget 30,000,000                        2^24 per-tx cap at >= 11 is admission only
+//   block_prev_randao      PREVRANDAO    0                                              fixed value
+//   chain_id               CHAINID       node option chain id                           -
+//   block_base_fee         BASEFEE       FeeProfile v1 price, 2.5 gwei                  fixed price
+//   blob_base_fee          BLOBBASEFEE   0                                              exclusion: no blob fee market
+//   blob_hashes/_count     BLOBHASH(i)   nullptr/0, BLOBHASH reads 0                    exclusion: type-2 only, no blobs
+//   block_slot_number      (none)        0                                              exclusion: no Prague/Osaka opcode reads it
+//   (get_block_hash)       BLOCKHASH     eligible ancestor hash, else 0                 -
+//   revision               -             EVMC_PRAGUE at <= 10, EVMC_OSAKA at >= 11      -
+//   (message state_gas)    -             nonzero rejected (no state-gas budget)         exclusion
 //
 // Unsupported EVMC call kinds. EVMC ABI 19 defines kinds 0..4 only. The
 // pinned evmone v0.24 builds host messages only in instructions_calls.cpp
@@ -296,13 +301,24 @@ struct History {
 
 // State rebuilt from a persisted snapshot image, following State's loader
 // (accounts, EVM code linked by hash, storage rows, occupancy).
-struct Reloaded {
+struct Containers {
   ExecutionContext::Storage storage;
   ExecutionContext::StorageOccupancy occupancy;
   ExecutionContext::Accounts accounts;
   ExecutionContext::Contracts contracts;
   ExecutionContext::EVMContracts code;
 
+  void install(const Address& at, const Bytes& runtime) {
+    auto account = NonNullUniquePtr<Account>(uint256_t(0), uint64_t(1));
+    account->contractType = ContractType::EVM;
+    account->code = std::make_shared<Bytes>(runtime);
+    account->codeHash = Utils::sha3(runtime);
+    code.emplace(account->codeHash, account->code);
+    accounts.emplace(at, std::move(account));
+  }
+};
+
+struct Reloaded : Containers {
   explicit Reloaded(const std::string& path) {
     const DB image(path, DB::OpenMode::ReadOnly);
     for (const auto& entry : image.getBatch(DBPrefix::evmContracts)) {
@@ -343,8 +359,8 @@ struct Reloaded {
   }
 };
 
-struct Host {
-  Reloaded& state;
+struct HostHarnessW4 {
+  Containers& state;
   std::unique_ptr<evmc_vm, void(*)(evmc_vm*)> vm{evmc_create_evmone(), evmc_destroy};
   std::shared_ptr<ExecutionContext::BlockHashHistory> history;
   ExecutionContext context;
@@ -353,12 +369,12 @@ struct Host {
 
   static std::shared_ptr<ExecutionContext::BlockHashHistory> historyFor(uint64_t height) {
     auto result = std::make_shared<ExecutionContext::BlockHashHistory>();
-    result->baseHeight = 8;
-    for (uint64_t number = 9; number < height; ++number) result->blocks.emplace_back(number, Hash(uint256_t(0x900 + number)));
+    result->baseHeight = height > 9 ? 8 : height - 1;
+    for (uint64_t number = result->baseHeight + 1; number < height; ++number) result->blocks.emplace_back(number, Hash(uint256_t(0x900 + number)));
     return result;
   }
 
-  Host(Reloaded& reloaded, uint64_t height)
+  HostHarnessW4(Containers& reloaded, uint64_t height)
     : state(reloaded), history(historyFor(height)),
       context(ExecutionContext::Builder().storage(state.storage).storageOccupancy(state.occupancy)
         .accounts(state.accounts).contracts(state.contracts).evmContracts(state.code)
@@ -371,6 +387,21 @@ struct Host {
 
   template<concepts::CallMessage M> Bytes onMessage(M& msg) { ++dispatched; return executor.execute(msg); }
   template<concepts::CreateMessage M> Address onMessage(M& msg) { ++dispatched; return executor.execute(msg); }
+};
+
+// Records the revision the host selects for each frame.
+struct RevisionVM : evmc_vm {
+  std::vector<evmc_revision> seen;
+  RevisionVM() : evmc_vm{} {
+    execute = [](evmc_vm* raw, const evmc_host_interface*, evmc_host_context*, evmc_revision revision,
+                 const evmc_message* message, const uint8_t*, size_t) noexcept {
+      static_cast<RevisionVM*>(raw)->seen.push_back(revision);
+      evmc_result result{};
+      result.status_code = EVMC_SUCCESS;
+      result.gas_left = message->gas;
+      return result;
+    };
+  }
 };
 
 evmc_message rawKindMessage(uint32_t rawKind, bool staticFlag, const Bytes& input) {
@@ -462,7 +493,7 @@ TEST_CASE("Unsupported and out-of-range EVMC kinds fail deterministically over s
         REQUIRE(reloaded.accounts.contains(driver));
         const auto accountsBefore = reloaded.accountRows();
         const auto storageBefore = reloaded.storageRows();
-        Host host(reloaded, height);
+        HostHarnessW4 host(reloaded, height);
         for (const uint32_t kind : kinds) for (const bool staticFlag : {false, true}) for (const bool inherited : {false, true}) {
           CAPTURE(kind, staticFlag, inherited);
           const auto message = rawKindMessage(kind, staticFlag, input);
@@ -516,6 +547,72 @@ TEST_CASE("Unsupported and out-of-range EVMC kinds fail deterministically over s
         CHECK(static_cast<bool>(reloaded.accountRows() == accountsBefore));
         CHECK(static_cast<bool>(reloaded.storageRows() == storageBefore));
         CHECK(host.context.getEvents().empty());
+      }
+    }
+  }
+}
+
+TEST_CASE("Every get_tx_context field and the EVM revision follow the selected profile at each height",
+          "[regression][evm-host-profile]") {
+  using namespace TEvmHostKinds;
+  const auto big = [](const uint256_t& value) { return EVMCConv::uint256ToEvmcUint256(value); };
+  const auto same = [](const auto& a, const auto& b) { return std::memcmp(&a, &b, sizeof(a)) == 0; };
+  // CLZ(1) is Osaka-only (EIP-7939): undefined under Prague.
+  const Bytes clz{0x60, 0x01, 0x1e, 0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3};
+  for (const uint64_t height : {1u, 9u, 10u, 11u, 12u}) {
+    DYNAMIC_SECTION("height=" << height) {
+      Containers state;
+      state.install(probe, clz);
+      HostHarnessW4 host(state, height);
+      const evmc_tx_context tx = host.executor.get_tx_context();
+      CHECK(same(tx.tx_gas_price, big(price)));
+      CHECK(Address(tx.tx_origin) == sender);
+      CHECK(Address(tx.block_coinbase) == validatorEth);
+      CHECK(tx.block_number == int64_t(height));
+      CHECK(tx.block_timestamp == 1'700'000'000);
+      CHECK(tx.block_gas_limit == int64_t(budget));
+      CHECK(same(tx.block_prev_randao, evmc_bytes32{}));
+      CHECK(same(tx.chain_id, big(8080)));
+      CHECK(same(tx.block_base_fee, big(price)));
+      CHECK(same(tx.blob_base_fee, evmc_uint256be{}));
+      CHECK(tx.blob_hashes == nullptr);
+      CHECK(tx.blob_hashes_count == 0);
+      CHECK(tx.block_slot_number == 0);
+      // The base fee is the profile constant, not the context's gas price.
+      {
+        Containers other;
+        auto context = ExecutionContext::Builder().storage(other.storage).storageOccupancy(other.occupancy)
+          .accounts(other.accounts).contracts(other.contracts).evmContracts(other.code)
+          .blockGasLimit(1).blockNumber(int64_t(height)).blockTimestamp(1'999'999).txIndex(0)
+          .blockCoinbase(Address{}).txOrigin(Address{}).blockHash(Hash{}).txHash(Hash{})
+          .chainId(uint256_t(1)).txGasPrice(uint256_t(7)).build();
+        EvmContractExecutor executor(context, host.vm.get(), IndexingMode::RPC_TRACE);
+        const evmc_tx_context varied = executor.get_tx_context();
+        CHECK(same(varied.tx_gas_price, big(7)));
+        CHECK(same(varied.block_base_fee, big(price)));
+        CHECK(varied.block_timestamp == 1);
+        CHECK(varied.block_gas_limit == 1);
+        CHECK(same(varied.chain_id, big(1)));
+      }
+
+      // Revision selected for the frame.
+      RevisionVM revisionVm;
+      {
+        EvmContractExecutor executor(host.context, &revisionVm, IndexingMode::RPC_TRACE);
+        Gas gas(100'000);
+        EncodedCallMessage message(sender, probe, gas, uint256_t(0), Bytes{});
+        REQUIRE_NOTHROW(executor.execute(message));
+      }
+      REQUIRE(revisionVm.seen.size() == 1);
+      CHECK(revisionVm.seen.front() == (height <= 10 ? EVMC_PRAGUE : EVMC_OSAKA));
+
+      // The same selection observed through the pinned evmone engine.
+      Gas gas(100'000);
+      EncodedCallMessage message(sender, probe, gas, uint256_t(0), Bytes{});
+      if (height <= 10) {
+        CHECK_THROWS(host.executor.execute(message));
+      } else {
+        CHECK(host.executor.execute(message) == word(255));
       }
     }
   }
