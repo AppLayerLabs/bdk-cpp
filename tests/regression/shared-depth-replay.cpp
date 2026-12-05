@@ -261,12 +261,15 @@ TEST_CASE("Native depth activation preserves signed height ten replay and gross 
   checkSameSnapshotRows(replay.snapshot("height-ten"), heightTen);
 
   const auto before = original.state().getNativeBalance(sender);
-  constexpr uint64_t expectedGas = 1'045'000;
+  // Height 11 also charges the type-2 calldata intrinsic once:
+  // walk(1024) adds 204 and walk(1025) adds 216 on top of 1'045'000.
+  constexpr uint64_t expectedGasShallow = 1'045'204;
+  constexpr uint64_t expectedGasDeep = 1'045'216;
   const auto switched = original.block({walk(1024), walk(1025)});
   const auto gas = original.apply(*switched, {true, false});
-  CHECK((gas == std::vector<uint64_t>{expectedGas, expectedGas}));
+  CHECK((gas == std::vector<uint64_t>{expectedGasShallow, expectedGasDeep}));
   CHECK(original.state().getNativeBalance(sender) ==
-        before - uint256_t(expectedGas) * 2 * price - 1);
+        before - uint256_t(expectedGasShallow + expectedGasDeep) * price - 1);
   CHECK(original.state().getNativeNonce(sender) == 4);
   CHECK(original.state().getNativeBalance(probe) == 2);
   const auto heightEleven = original.snapshot("height-eleven");

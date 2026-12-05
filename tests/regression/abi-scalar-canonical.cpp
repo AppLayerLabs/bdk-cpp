@@ -645,13 +645,20 @@ TEST_CASE("Signed noncanonical scalar calls fail identically at heights 10 and 1
   CHECK(static_cast<bool>(rows(heightTen, DBPrefix::vmStorage) == rows(heightNine, DBPrefix::vmStorage)));
 
   // Height 11, the first activated height: the same rejections, with the
-  // same gas.
+  // same execution gas plus the type-2 calldata intrinsic that is charged
+  // once from height 11: 4 per zero byte, 16 per nonzero byte.
   nonceBefore = original.state().getNativeNonce(sender);
   balanceBefore = original.state().getNativeBalance(sender);
   const auto activated = original.block(malformed);
   const auto activatedOutcome = original.apply(*activated);
   failedAndCharged(original, *activated, activatedOutcome, nonceBefore, balanceBefore);
-  CHECK(activatedOutcome.gas == legacyOutcome.gas);
+  REQUIRE(activatedOutcome.gas.size() == legacyOutcome.gas.size());
+  REQUIRE(activated->getTxs().size() == legacyOutcome.gas.size());
+  for (size_t i = 0; i < legacyOutcome.gas.size(); ++i) {
+    uint64_t calldata = 0;
+    for (const auto byte : activated->getTxs()[i]->getData()) calldata += byte == 0 ? 4 : 16;
+    CHECK(activatedOutcome.gas[i] == legacyOutcome.gas[i] + calldata);
+  }
   const auto heightEleven = original.snapshot("height-eleven");
   CHECK(static_cast<bool>(rows(heightEleven, probePrefix()) == rows(heightNine, probePrefix())));
   CHECK(static_cast<bool>(rows(heightEleven, DBPrefix::vmStorage) == rows(heightNine, DBPrefix::vmStorage)));

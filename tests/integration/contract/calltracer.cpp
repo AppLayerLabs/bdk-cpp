@@ -990,6 +990,11 @@ namespace TCallTracer {
       auto run = [](const std::string& name, bool bench) -> Snapshot {
         SDKTestSuite sdk = SDKTestSuite::createNewEnvironment(name, {}, nullptr, "", bench);
         Snapshot snap{};
+        // Each environment mines its own empty blocks, so the same workload can
+        // land on either side of the height-11 activation, where the type-2
+        // intrinsic starts being charged. Run the whole workload
+        // after activation in both environments so fees stay comparable.
+        while (sdk.getState().getHeight() < 11) sdk.advanceChain();
 
         snap.contractAddress = sdk.deployBytecode(testBytecode);
         const Address bankAddress = sdk.deployBytecode(bankBytecode);

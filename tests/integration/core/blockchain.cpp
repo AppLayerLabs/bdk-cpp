@@ -6125,9 +6125,10 @@ TEST_CASE("Signed type-2 nonempty access lists survive included blocks and snaps
       ));
       REQUIRE(succeeded == std::vector<bool>{true});
       REQUIRE(gasUsed.size() == 1);
-      // BDK keeps its coarse 21,000 execution charge. The larger
-      // access-list intrinsic is an admission floor, not a fee schedule.
-      CHECK(gasUsed[0] == 21'000);
+      // Height 10 keeps BDK's coarse 21,000 charge, where the larger
+      // access-list intrinsic is only an admission floor. From height 11
+      // the full type-2 intrinsic is charged exactly once.
+      CHECK(gasUsed[0] == (height >= 11 ? intrinsic : 21'000));
       CHECK(blockchain.state().getHeight() == height);
       CHECK(blockchain.state().getNativeNonce(sender.address) == 1);
       CHECK(blockchain.state().getNativeBalance(sender.address) ==

@@ -285,12 +285,15 @@ TEST_CASE("Selected precompile routing and no-code effects survive snapshot relo
     uint64_t value;
     std::optional<uint64_t> gas;
   };
+  // Steps run at heights 9 to 13. From height 11 the type-2 calldata
+  // intrinsic is charged once: 256 zero bytes add 1024 and one
+  // nonzero byte adds 16.
   const Step steps[] = {
     {Address{}, {0xab}, 0, 21'000},
     {bls, points, 0, 21'000},
-    {bls, points, 0, 21'375},
+    {bls, points, 0, 22'399},
     {router, {}, 0, std::nullopt},
-    {Address{}, {0xcd}, 7, 21'000},
+    {Address{}, {0xcd}, 7, 21'016},
   };
   std::vector<std::shared_ptr<FinalizedBlock>> history;
   std::vector<Fixture::Outcome> uninterrupted;

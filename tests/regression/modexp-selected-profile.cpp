@@ -405,7 +405,9 @@ TEST_CASE("MODEXP inclusion and snapshot replay agree across heights 10, 11 and 
       input[63] = 1; // A header-only 1025-byte exponent, with empty base and modulus.
     }
     const bool expectedSuccess = height != 11;
-    const uint64_t expectedGas = height == 10 ? 22'200 : height == 11 ? gasLimit : 21'500;
+    // Height 12 also pays the 99-byte calldata intrinsic once:
+    // 21'500 + 468.
+    const uint64_t expectedGas = height == 10 ? 22'200 : height == 11 ? gasLimit : 21'968;
     const uint64_t nonce = height - 10;
     const TxBlock signedTx(std::optional<Address>{modexpAddress}, signer, input, options.getChainID(),
                            nonce, value, 0, price, gasLimit, key, {});

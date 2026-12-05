@@ -313,9 +313,12 @@ TEST_CASE("Signed refundable SSTORE settlement receipts burned fees and replay r
   StateFixture env;
   // Calldata word -> SSTORE(0). Gross cost is 20007 for add and 2907 for
   // clean deletion, which produces a genuine EVMC refund counter of 4800.
+  // Both run at heights 11 and 12, so the type-2 calldata intrinsic is also
+  // charged once: 31 zero bytes and one nonzero byte add 140,
+  // 32 zero bytes add 128.
   const Address deployed = env.deploy(Bytes{0x5f,0x35,0x5f,0x55,0x00});
   const auto added = env.apply(env.chain, deployed, Utils::makeBytes(Hash(uint256_t(7))), 1, 11);
-  CHECK(added.used == 41'007);
+  CHECK(added.used == 41'147);
   const std::string image = env.root + "/before-clear";
   env.chain.state().saveSnapshot(image);
   const std::string restoreRoot = SDKTestSuite::createTestDumpPath("grossGasReplay");
@@ -323,7 +326,7 @@ TEST_CASE("Signed refundable SSTORE settlement receipts burned fees and replay r
   restored.state().loadSnapshot(image, false);
   const auto direct = env.apply(env.chain, deployed, Bytes(32, 0), 2, 12);
   const auto replayed = env.apply(restored, deployed, Bytes(32, 0), 2, 12);
-  CHECK(direct.used == 23'907);
+  CHECK(direct.used == 24'035);
   CHECK(replayed.used == direct.used);
   CHECK(replayed.hash == direct.hash);
   CHECK(restored.state().getNativeBalance(env.signer) == env.chain.state().getNativeBalance(env.signer));
