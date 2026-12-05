@@ -11,10 +11,12 @@
 #include "core/feeprofile.h"
 
 #include <algorithm>
+#include <cstring>
 #include <exception>
 #include <limits>
 #include <new>
 #include <string>
+#include <type_traits>
 #include <utility>
 
 static_assert(EVMC_ABI_VERSION == 19);
@@ -667,12 +669,20 @@ evmc::Result EvmContractExecutor::call(const evmc_message& msg) noexcept {
   ExecutionContext::ReadOnlyFrame readOnlyFrame(context_, (msg.flags & EVMC_STATIC) != 0);
   // Reject kinds without a supported message mapping before constructing a
   // message or invoking the handler. EVMC_FAILURE consumes the supplied gas.
-  switch (msg.kind) {
-    case EVMC_DELEGATECALL:
-    case EVMC_CALLCODE:
-    case EVMC_CALL:
-    case EVMC_CREATE:
-    case EVMC_CREATE2:
+  // The kind is copied into its underlying integer first: an EVMC host may be
+  // handed any 32-bit value, and loading one outside the enumeration's value
+  // range as evmc_call_kind is undefined behaviour. Every later msg.kind read
+  // in this function is reached only after this switch accepted the value.
+  using RawCallKind = std::underlying_type_t<evmc_call_kind>;
+  RawCallKind rawKind;
+  static_assert(sizeof(rawKind) == sizeof(msg.kind));
+  std::memcpy(&rawKind, &msg.kind, sizeof(rawKind));
+  switch (rawKind) {
+    case static_cast<RawCallKind>(EVMC_DELEGATECALL):
+    case static_cast<RawCallKind>(EVMC_CALLCODE):
+    case static_cast<RawCallKind>(EVMC_CALL):
+    case static_cast<RawCallKind>(EVMC_CREATE):
+    case static_cast<RawCallKind>(EVMC_CREATE2):
       break;
     default:
       return evmc::Result(EVMC_FAILURE);
