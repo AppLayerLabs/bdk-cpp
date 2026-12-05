@@ -1830,7 +1830,34 @@ int64_t State::estimateGas(EncodedMessageVariant msg, const std::optional<uint64
       &blockApplicationFailed_
     );
 
-    const int64_t estimate = std::visit([&host] (auto&& msg) {
+    // A transaction included at height 11 or later is charged its full type-2
+    // intrinsic once (see processTransaction); the simulation host charges only
+    // the 21000 base, so add the remainder before applying the heuristic margin.
+    // Estimates for legacy inclusion heights are unchanged.
+    uint64_t intrinsicRemainder = 0;
+    const uint64_t inclusionHeight = blockContext.height == std::numeric_limits<uint64_t>::max()
+      ? blockContext.height : blockContext.height + 1;
+    if (inclusionHeight > static_cast<uint64_t>(ContractActivation::lastLegacyHeight)) {
+      std::visit([&intrinsicRemainder](const auto& requested) {
+        using Message = std::remove_cvref_t<decltype(requested)>;
+        Bytes payload;
+        bool isCreate = false;
+        if constexpr (std::same_as<Message, EncodedCreateMessage>) {
+          const auto code = requested.code();
+          payload.assign(code.begin(), code.end());
+          isCreate = true;
+        } else if constexpr (std::same_as<Message, EncodedCallMessage>) {
+          const auto input = requested.input();
+          payload.assign(input.begin(), input.end());
+        }
+        const TxGas::Admission admission = TxGas::checkAdmission(
+          static_cast<uint256_t>(requested.gas()), payload, isCreate, {}, TxGas::selectedRuleset);
+        intrinsicRemainder = static_cast<uint64_t>(
+          admission.intrinsicGas - uint256_t(CONTRACT_EXECUTION_COST));
+      }, msg);
+    }
+
+    const int64_t estimate = std::visit([&host, intrinsicRemainder] (auto&& msg) {
       const Gas& gas = msg.gas();
       const int64_t initialGas(gas);
       host.simulate(std::forward<decltype(msg)>(msg));
@@ -1841,7 +1868,10 @@ int64_t State::estimateGas(EncodedMessageVariant msg, const std::optional<uint64
       // Keep the historical heuristic (used gas * 1.15, truncated) bit for bit
       // wherever the product is representable. Converting a double at or above
       // 2^63 to int64_t is undefined, so saturate those estimates instead.
-      const int64_t used = initialGas - static_cast<int64_t>(remaining);
+      const int64_t simulated = initialGas - static_cast<int64_t>(remaining);
+      const int64_t remainder = static_cast<int64_t>(intrinsicRemainder);
+      const int64_t used = simulated > std::numeric_limits<int64_t>::max() - remainder
+        ? std::numeric_limits<int64_t>::max() : simulated + remainder;
       const double scaled = static_cast<double>(used) * 1.15;
       if (!(scaled < 9223372036854775808.0)) {
         return std::numeric_limits<int64_t>::max();
@@ -2609,6 +2639,15 @@ void State::processTransaction(
   }
 
   Gas gas(uint64_t(tx.getGasLimit()));
+  // Height-11 standard-gas activation: the full type-2
+  // intrinsic (base, calldata, access list, top-level initcode words) is
+  // charged exactly once. ContractHost::stage() charges the 21000 base, so only
+  // the remainder is taken here. The preflight above guarantees gasLimit covers
+  // the whole intrinsic, so this charge cannot run out of gas. Heights <= 10
+  // keep the historical flat 21000 charge unchanged.
+  if (blockContext.height > static_cast<uint64_t>(ContractActivation::lastLegacyHeight)) {
+    gas.use(admission.intrinsicGas - uint256_t(CONTRACT_EXECUTION_COST));
+  }
   TxAdditionalData txData{.hash = tx.hash()};
   // The body can spend only the unreserved balance. The reservation lives
   // outside the body's journal, so failure restores body effects but not fees.
