@@ -101,9 +101,20 @@ namespace TSimpleContract {
     const auto first = ABI::FunctorEncoder::encode<ArrayDispatchProbe::Strings, std::string>("first");
     const auto middle = ABI::FunctorEncoder::encode<std::string, ArrayDispatchProbe::Strings, std::string>("middle");
     const auto last = ABI::FunctorEncoder::encode<std::string, ArrayDispatchProbe::Strings>("last");
-    CHECK_FALSE(dispatch(calldata(first, ABI::Encoder::encodeData(value, std::string("Z")))).first);
-    CHECK_FALSE(dispatch(calldata(middle, ABI::Encoder::encodeData(std::string("Q"), value, std::string("Z")))).first);
-    CHECK_FALSE(dispatch(calldata(last, ABI::Encoder::encodeData(std::string("Z"), value))).first);
+    // Historical encoder wire (before the offset fix): the head counted the
+    // seven-word inline array as one word, so each string offset lands inside
+    // the array body. The corrected encoder output differs only in these
+    // offset words; patch them back to keep the ambiguous calldata.
+    const auto historical = [](Bytes encoded, std::initializer_list<std::pair<size_t, uint8_t>> offsets) {
+      for (const auto& [index, offset] : offsets) {
+        std::fill(encoded.begin() + index * 32, encoded.begin() + index * 32 + 32, uint8_t{0});
+        encoded[index * 32 + 31] = offset;
+      }
+      return encoded;
+    };
+    CHECK_FALSE(dispatch(calldata(first, historical(ABI::Encoder::encodeData(value, std::string("Z")), {{7, 0x40}}))).first);
+    CHECK_FALSE(dispatch(calldata(middle, historical(ABI::Encoder::encodeData(std::string("Q"), value, std::string("Z")), {{0, 0x60}, {8, 0xa0}}))).first);
+    CHECK_FALSE(dispatch(calldata(last, historical(ABI::Encoder::encodeData(std::string("Z"), value), {{0, 0x40}}))).first);
     CHECK(probePtr->calls == 1);
   }
   TEST_CASE("Direct encoded native value admission and rollback", "[integration][contract][native-value][abi-budget]") {

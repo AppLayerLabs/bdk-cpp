@@ -152,26 +152,28 @@ TEST_CASE("Tails placed at the actual head end stay accepted at heights 10 and 1
   }
 }
 
-// The historical encoder sizes an inline std::array as one head word, so a
-// dynamic sibling's offset lands inside the array body. For the tuple-wrapped
+// The historical encoder sized an inline std::array as one head word, so a
+// dynamic sibling's offset landed inside the array body. For the tuple-wrapped
 // type it lands exactly on the wrapped element's tail, and height 10 decodes
 // the wrong value ("A" instead of "BC"). That historical result is kept at
 // height 10; from height 11 the head bound rejects it instead of returning a
 // value that was never encoded. The unwrapped type was already rejected at
 // every height by the existing (ungated) inline-array check, because its
-// target lies in the directly listed inline array body. The encoder itself is
-// not changed here.
+// target lies in the directly listed inline array body. A later fix corrected
+// the encoder: its output for both types now places the string after the
+// actual head (inlineArrayTupleInputValid) and decodes to the encoded values at heights 10 and
+// 11; the historical wire is kept below as a literal.
 TEST_CASE("Historical encoder output with an inline array before a dynamic sibling",
           "[regression][abi-head-bound]") {
-  const Bytes wrapped = ABI::Encoder::encodeData(Wrapped{One{"A"}}, std::string("BC"));
-  REQUIRE(wrapped == concat({word(1), word(0x20), word(1), chars("A"), word(0x40), word(2), chars("BC")}));
+  REQUIRE(ABI::Encoder::encodeData(Wrapped{One{"A"}}, std::string("BC")) == inlineArrayTupleInputValid());
+  REQUIRE(ABI::Encoder::encodeData(One{"A"}, std::string("BC")) == inlineArrayTupleInputValid());
+  const Bytes wrapped = concat({word(1), word(0x20), word(1), chars("A"), word(0x40), word(2), chars("BC")});
   const auto legacy = args<Wrapped, std::string>(wrapped, 10);
   REQUIRE(std::get<0>(std::get<0>(legacy)) == One{"A"});
   REQUIRE(std::get<1>(legacy) == "A");
   rejectsFrom11<Wrapped, std::string>(wrapped);
 
-  const Bytes direct = ABI::Encoder::encodeData(One{"A"}, std::string("BC"));
-  REQUIRE(direct == concat({word(1), word(0x20), word(1), chars("A"), word(0x40), word(2), chars("BC")}));
+  const Bytes direct = wrapped;
   REQUIRE_THROWS_WITH((args<One, std::string>(direct, 10)), "ABI dynamic sibling overlaps inline array");
   REQUIRE_THROWS_AS((args<One, std::string>(direct, 11)), std::length_error);
 }

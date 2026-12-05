@@ -2715,14 +2715,20 @@ TEST_CASE("ABI fixed array followed by dynamic argument", "[unit][contract][abi-
   const Bytes wire = ABI::Encoder::encodeData(value, std::string("Z"));
 
   SECTION("current mixed layout") {
-    // The encoder's static classification counts the array as one head word,
-    // while it actually emits seven inline words before the next head word.
+    // The array is classified static but emits seven inline words before the
+    // next head word. The encoder now counts all seven, so the
+    // string offset is 0x100 (historically 0x40, inside the array body).
     REQUIRE(wire.size() == 10 * 32);
     REQUIRE(Bytes(wire.begin(), wire.begin() + 7 * 32) == ABI::Encoder::encodeData(value));
-    REQUIRE(wire[7 * 32 + 31] == 0x40);
+    REQUIRE(wire[7 * 32 + 30] == 0x01);
+    REQUIRE(wire[7 * 32 + 31] == 0x00);
   }
   SECTION("overlapping dynamic sibling rejects") {
-    REQUIRE_THROWS_AS((ABI::Decoder::decodeData<Strings, std::string>(wire)), std::length_error);
+    // The historical wire differs only in that offset word (0x40).
+    Bytes historical = wire;
+    historical[7 * 32 + 30] = 0x00;
+    historical[7 * 32 + 31] = 0x40;
+    REQUIRE_THROWS_AS((ABI::Decoder::decodeData<Strings, std::string>(historical)), std::length_error);
   }
 }
 
@@ -2846,7 +2852,10 @@ TEST_CASE("ABI fixed array mixed sibling offsets reject in every position", "[un
   const Bytes last = ABI::Encoder::encodeData(std::string("Z"), array);
   const Bytes middle = ABI::Encoder::encodeData(std::string("Q"), array, std::string("Z"));
   // Each expected stream is assembled from literal words, independently of
-  // the encoder under test. The nominal pointers address words in arrayBody.
+  // the encoder under test. The expected* streams are the historical encoder
+  // wire: its head counted the seven-word inline array as
+  // one word, so the nominal pointers address words in arrayBody. The current
+  // encoder emits the corrected* streams, whose pointers follow the actual head.
   const Bytes arrayBody = Hex::toBytes(
     "0000000000000000000000000000000000000000000000000000000000000002"
     "0000000000000000000000000000000000000000000000000000000000000040"
@@ -2876,12 +2885,29 @@ TEST_CASE("ABI fixed array mixed sibling offsets reject in every position", "[un
   appendCharWord(expectedMiddle, 'Q');
   appendBudgetWord(expectedMiddle, 1);
   appendCharWord(expectedMiddle, 'Z');
-  REQUIRE(first == expectedFirst);
-  REQUIRE(last == expectedLast);
-  REQUIRE(middle == expectedMiddle);
-  REQUIRE_THROWS_AS((ABI::Decoder::decodeData<Strings, std::string>(first)), std::length_error);
-  REQUIRE_THROWS_AS((ABI::Decoder::decodeData<std::string, Strings>(last)), std::length_error);
-  REQUIRE_THROWS_AS((ABI::Decoder::decodeData<std::string, Strings, std::string>(middle)), std::length_error);
+  Bytes correctedFirst = arrayBody;
+  appendBudgetWord(correctedFirst, 256);
+  appendBudgetWord(correctedFirst, 1);
+  appendCharWord(correctedFirst, 'Z');
+  Bytes correctedLast;
+  appendBudgetWord(correctedLast, 256);
+  correctedLast.insert(correctedLast.end(), arrayBody.begin(), arrayBody.end());
+  appendBudgetWord(correctedLast, 1);
+  appendCharWord(correctedLast, 'Z');
+  Bytes correctedMiddle;
+  appendBudgetWord(correctedMiddle, 288);
+  correctedMiddle.insert(correctedMiddle.end(), arrayBody.begin(), arrayBody.end());
+  appendBudgetWord(correctedMiddle, 352);
+  appendBudgetWord(correctedMiddle, 1);
+  appendCharWord(correctedMiddle, 'Q');
+  appendBudgetWord(correctedMiddle, 1);
+  appendCharWord(correctedMiddle, 'Z');
+  REQUIRE(first == correctedFirst);
+  REQUIRE(last == correctedLast);
+  REQUIRE(middle == correctedMiddle);
+  REQUIRE_THROWS_AS((ABI::Decoder::decodeData<Strings, std::string>(expectedFirst)), std::length_error);
+  REQUIRE_THROWS_AS((ABI::Decoder::decodeData<std::string, Strings>(expectedLast)), std::length_error);
+  REQUIRE_THROWS_AS((ABI::Decoder::decodeData<std::string, Strings, std::string>(expectedMiddle)), std::length_error);
 }
 
 TEST_CASE("ABI array decoding retains inline scalar words and rejects sibling overlap", "[unit][contract][abi-array-edge]") {
@@ -2901,8 +2927,16 @@ TEST_CASE("ABI array decoding retains inline scalar words and rejects sibling ov
     REQUIRE_THROWS_AS(ABI::Decoder::decodeData<Pair>(highCount), std::length_error);
   }
 
-  // The current encoder appends a 0x40 sibling pointer after all three inline
-  // array words. That pointer addresses the array's value 9, not the Z tail.
+  // The historical encoder appended a 0x40 sibling pointer
+  // after all three inline array words. That pointer addresses the array's
+  // value 9, not the Z tail. The pointer is now 0x80, the actual head end.
+  const Bytes corrected = Hex::toBytes(
+    "0000000000000000000000000000000000000000000000000000000000000002"
+    "0000000000000000000000000000000000000000000000000000000000000007"
+    "0000000000000000000000000000000000000000000000000000000000000009"
+    "0000000000000000000000000000000000000000000000000000000000000080"
+    "0000000000000000000000000000000000000000000000000000000000000001"
+    "5a00000000000000000000000000000000000000000000000000000000000000");
   const Bytes mixed = Hex::toBytes(
     "0000000000000000000000000000000000000000000000000000000000000002"
     "0000000000000000000000000000000000000000000000000000000000000007"
@@ -2910,7 +2944,7 @@ TEST_CASE("ABI array decoding retains inline scalar words and rejects sibling ov
     "0000000000000000000000000000000000000000000000000000000000000040"
     "0000000000000000000000000000000000000000000000000000000000000001"
     "5a00000000000000000000000000000000000000000000000000000000000000");
-  REQUIRE(ABI::Encoder::encodeData(values, std::string("Z")) == mixed);
+  REQUIRE(ABI::Encoder::encodeData(values, std::string("Z")) == corrected);
   SECTION("dynamic sibling points into inline array") {
     REQUIRE_THROWS_AS((ABI::Decoder::decodeData<Pair, std::string>(mixed)), std::length_error);
   }
