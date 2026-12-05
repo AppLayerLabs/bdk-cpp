@@ -26,9 +26,9 @@
 // only from the Solidity ABI specification and the coder v2 decoder, never
 // from BDK code), with its seeded corpus (seed 20261205). The corpus data is
 // generated into abi-reference-corpus.h; see that header for the
-// corpus sha256 and the signature selection (the 58 signatures that carry
-// perturbations, minus the 2 that contain a dynamic uint8[], for which BDK
-// has no C++ type: std::vector<uint8_t> is Solidity bytes).
+// corpus sha256 and the signature selection (all 304 corpus signatures minus
+// the 3 that contain a dynamic uint8[], for which BDK has no C++ type:
+// std::vector<uint8_t> is Solidity bytes).
 //
 // For every entry, BDK decodes the bytes with the signature's C++ types at
 // height 10 (Legacy), height 11 (CompleteWord) and with the default decoder:
