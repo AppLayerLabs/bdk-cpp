@@ -359,6 +359,32 @@ namespace ABI {
   }
 
   /**
+   * Whether a head member is a historical std::array that is classified
+   * static (isArrayV never matches, so std::array<T, N> is static unless T is
+   * a dynamic tuple), directly or inside a static tuple. The historical
+   * encoder writes such an array's count word and complete body inline, so
+   * calculateOffsetForType (one word) undercounts the actual head. Only
+   * layouts for which this is true size their head from the actual inline
+   * encodings; every other layout keeps the constexpr width and its bytes.
+   * @tparam T Any supported ABI type or a reference to one.
+   */
+  template <typename T> constexpr bool hasInlineLegacyArray() {
+    using U = std::remove_cvref_t<T>;
+    if constexpr (isDynamic<U>()) {
+      return false;
+    } else if constexpr (isTuple<U>::value) {
+      return []<typename... Ts>(const std::tuple<Ts...>*) constexpr {
+        return (false || ... || hasInlineLegacyArray<Ts>());
+      }(static_cast<const U*>(nullptr));
+    } else {
+      // isDecodedArray recognizes every std::array<T, N>. Arrays inside an
+      // explicit FixedArray are canonical dynamic elements, so they never
+      // reach this branch through a static FixedArray.
+      return isDecodedArray<U>::value;
+    }
+  }
+
+  /**
    * Inline event-data head width contributed by one native event parameter.
    * The indexing flag is taken from the wrapper's actual bool non-type
    * parameter instead of being inferred from a type-only parameter pack, so an
@@ -814,12 +840,33 @@ namespace ABI {
       static Bytes encode(const FixedArray<T, N>& v);
     };
 
+    /**
+     * Actual head width of an argument list or tuple body: one offset word per
+     * dynamic item and the complete inline encoding of every static item.
+     * Used only when hasInlineLegacyArray holds for some item; for
+     * every other layout it equals calculateTotalOffset.
+     * @param items The items in head order.
+     * @return The head width in bytes.
+     */
+    template <typename... Items> uint64_t actualHeadBytes(const Items&... items) {
+      uint64_t total = 0;
+      auto add = [&total]<typename Item>(const Item& item) {
+        if constexpr (isDynamic<Item>()) total = checkedLegacyArrayOffset(total, 32);
+        else total = checkedLegacyArrayOffset(total, TypeEncoder<Item>::encode(item).size());
+      };
+      (add(items), ...);
+      return total;
+    }
+
     // Specialization for std::tuple<T>
     template <typename... Ts> struct TypeEncoder<std::tuple<Ts...>> {
       static Bytes encode(const std::tuple<Ts...>& t) {
         Bytes result;
         Bytes dynamicBytes;
         uint64_t nextOffset = calculateTotalOffset<Ts...>();
+        if constexpr ((false || ... || hasInlineLegacyArray<Ts>())) {
+          nextOffset = std::apply([](const auto&... items) { return actualHeadBytes(items...); }, t);
+        }
         std::apply([&result, &dynamicBytes, &nextOffset](const auto&... args) {
           auto encodeItem = [&]<typename ItemType>(const ItemType& item) {
             if (isDynamic<ItemType>()) {
@@ -967,6 +1014,9 @@ namespace ABI {
       // Explicit template arguments from packed messages may be const references.
       // Match encodeItem's value-type deduction when sizing the actual head.
       uint64_t nextOffset = calculateTotalOffset<std::remove_cvref_t<T>, std::remove_cvref_t<Ts>...>();
+      if constexpr (hasInlineLegacyArray<T>() || (false || ... || hasInlineLegacyArray<Ts>())) {
+        nextOffset = actualHeadBytes(first, rest...);
+      }
       Bytes dynamicBytes;
       auto encodeItem = [&]<typename ItemType>(const ItemType& item) {
         if constexpr (isDynamic<ItemType>()) {
@@ -1168,6 +1218,19 @@ namespace ABI {
       // raw Args type.
       uint64_t nextOffset =
         EventDataHeadWidth<std::tuple<EventParam<Args, Flags>...>>::value;
+      if constexpr ((false || ... || (!Flags && hasInlineLegacyArray<Args>()))) {
+        // Size the filtered head from the actual inline encodings.
+        nextOffset = 0;
+        auto addWidth = [&nextOffset]<typename EventParamType>(const EventParamType& item) {
+          if constexpr (!EventParamType::isIndexed) {
+            using ItemType = std::decay_t<decltype(item.value)>;
+            if constexpr (isDynamic<ItemType>()) nextOffset = checkedLegacyArrayOffset(nextOffset, 32);
+            else nextOffset = checkedLegacyArrayOffset(
+              nextOffset, ABI::Encoder::TypeEncoder<ItemType>::encode(item.value).size());
+          }
+        };
+        std::apply([&addWidth](const auto&... args) { (addWidth(args), ...); }, params);
+      }
       Bytes dynamicBytes;
       auto encodeItem = [&]<typename EventParamType>(const EventParamType& item) {
         if constexpr (EventParamType::isIndexed) return;
@@ -1262,6 +1325,18 @@ namespace ABI {
       } else {
         Bytes tails;
         uint64_t nextOffset = calculateTotalOffset<Ts...>();
+        if constexpr ((false || ... || hasInlineLegacyArray<Ts>())) {
+          // Size the element head from the actual inline encodings.
+          nextOffset = 0;
+          std::apply([&](const auto&... items) {
+            auto addWidth = [&]<typename Item>(const Item& item) {
+              if constexpr (isDynamic<Item>()) nextOffset = checkedLegacyArrayOffset(nextOffset, 32);
+              else nextOffset = checkedLegacyArrayOffset(
+                nextOffset, LegacyArrayElementEncoder<Event, Item>::encode(item).size());
+            };
+            (addWidth(items), ...);
+          }, value);
+        }
         std::apply([&](const auto&... items) {
           auto encodeItem = [&]<typename Item>(const Item& item) {
             Bytes packed = LegacyArrayElementEncoder<Event, Item>::encode(item);
