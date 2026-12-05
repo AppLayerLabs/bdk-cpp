@@ -668,17 +668,20 @@ Transcript pairScenario(int reloadAt) {
   r.fx.install(std::make_unique<ERC20>("TokenA", "TKA", uint8_t(18), uint256_t(startBalance), tokenA, owner, uint64_t(8080)));
   r.fx.install(std::make_unique<ERC20>("TokenB", "TKB", uint8_t(18), uint256_t(startBalance), tokenB, owner, uint64_t(8080)));
   r.fx.install(std::make_unique<DEXV2Factory>(owner, factory, owner, uint64_t(8080)));
-  const Bytes created = r.ok(owner, factory, in("c9c65396", {a(tokenA), a(tokenB)}));      // createPair
-  REQUIRE(created.size() == 32);
-  const Address pair(Bytes(created.begin() + 12, created.end()));
+  // Native creation goes through the ContractManager protocol contract, which
+  // this direct harness does not install. The pair is built exactly as the
+  // factory would build it (creator = factory) and initialized by the factory
+  // address through ordinary encoded dispatch.
+  const Address pair = addr(0xb4);
+  r.fx.install(std::make_unique<DEXV2Pair>(pair, factory, uint64_t(8080)));
   r.subject = pair;
-  REQUIRE(r.fx.contracts.contains(pair));
-  CHECK(r.view(owner, factory, in("e6a43905", {a(tokenB), a(tokenA)})) == a(pair));      // getPair
+  r.fails(owner, pair, in("485cc955", {a(tokenA), a(tokenB)}));                           // initialize: not factory
+  CHECK(r.ok(factory, pair, in("485cc955", {a(tokenA), a(tokenB)})).empty());             // initialize
   r.checkpoint();
   CHECK(r.view(owner, pair, in("c45a0155")) == a(factory));
   CHECK(r.view(owner, pair, in("0dfe1681")) == a(tokenA));
   CHECK(r.view(owner, pair, in("d21220a7")) == a(tokenB));
-  r.fails(owner, pair, in("485cc955", {a(tokenA), a(tokenB)}));                           // initialize: not factory
+  r.fails(owner, pair, in("485cc955", {a(tokenA), a(tokenB)}));                           // still not factory
   CHECK(r.ok(owner, tokenA, in("a9059cbb", {a(pair), u(10000)})) == b(true));
   CHECK(r.ok(owner, tokenB, in("a9059cbb", {a(pair), u(40000)})) == b(true));
   CHECK(r.ok(owner, pair, in("6a627842", {a(owner)})) == u(19000));                       // mint(address)
