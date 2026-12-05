@@ -210,9 +210,11 @@ template<class R, class C, class... A> struct Parameters<R(C::*)(A...) const> { 
 template<class Pointer, class... A>
 Bytes packedInput(const DynamicContract& contract, Pointer pointer, std::tuple<A...>*) {
   std::tuple<std::remove_cvref_t<A>...> values{sample<std::remove_cvref_t<A>>()...};
+  // Message address fields are views: they must refer to lvalues.
+  const Address from = addr(0xe1), to = addr(0xe2);
   return std::apply([&](auto&... value) {
     Gas gas(1'000'000);
-    PackedCallMessage<Pointer, A...> message(addr(0xe1), addr(0xe2), gas, uint256_t(0), contract, pointer,
+    PackedCallMessage<Pointer, A...> message(from, to, gas, uint256_t(0), contract, pointer,
                                              std::forward<A>(value)...);
     return messageInputEncoded(message);
   }, values);
