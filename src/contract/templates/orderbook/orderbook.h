@@ -426,10 +426,18 @@ public:
   Address getAddressAssetB() const { return this->addressAssetB_.get(); }
 
   /// Getter for `tickerAssetA_`.
-  std::string getTickerAssetA() const { return this->tickerAssetA_.get(); }
+  std::string getTickerAssetA() const {
+    // Creator-sized ticker pays per returned word from height 11.
+    this->chargeReturnedBytes(this->tickerAssetA_.size());
+    return this->tickerAssetA_.get();
+  }
 
   /// Getter for `tickerAssetB_`.
-  std::string getTickerAssetB() const { return this->tickerAssetB_.get(); }
+  std::string getTickerAssetB() const {
+    // Creator-sized ticker pays per returned word from height 11.
+    this->chargeReturnedBytes(this->tickerAssetB_.size());
+    return this->tickerAssetB_.get();
+  }
 
   /// Getter for `spread_`.
   uint256_t getSpread() const { return this->spread_.get(); }

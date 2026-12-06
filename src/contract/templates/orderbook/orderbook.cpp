@@ -6,6 +6,7 @@
 */
 
 #include "orderbook.h"
+#include "../../costs.h"
 
 #include <set>
 #include <stdexcept>
@@ -491,6 +492,12 @@ void OrderBook::evaluateMarketBidOrder(Order&& bidOrder)
   const auto& bidOwner = std::get<2>(bidOrder);
   auto& bidTokenAmount = std::get<3>(bidOrder);
   uint256_t bidTokensToBePaid = this->tokensTick(bidTokenAmount);
+  // From height 11 a round that cannot fill
+  // anything ends the market bid instead of re-inserting the same ask and
+  // spinning until out of gas, and a zero-priced resting ask ends it instead
+  // of dividing by zero. The unfilled remainder is dropped exactly like the
+  // existing end-of-book case (a market bid never rests or escrows).
+  const bool stopWithoutProgress = this->isPostLegacyNativeFrame();
   // find the ask order
   while(((matchAskOrder = findMatchAskOrder(bidOrder)) != nullptr) and \
         (bidTokensToBePaid > 0) and \
@@ -501,8 +508,12 @@ void OrderBook::evaluateMarketBidOrder(Order&& bidOrder)
     const auto askOwner = std::get<2>(*matchAskOrder);
     const auto askTokenAmount = std::get<3>(*matchAskOrder);
     const auto askTokenPrice = std::get<4>(*matchAskOrder);
+    if (stopWithoutProgress && askTokenPrice == 0) break;
     // compute the tokens amount and how much must be transfer (temporary variables)
     uint256_t tokenAmount = std::min(askTokenAmount, ((bidTokensToBePaid * 10000) / askTokenPrice));
+    // No progress: nothing fills and consumeAskOrder would re-insert the same
+    // ask unchanged. (A zero-amount ask is still erased as before.)
+    if (stopWithoutProgress && tokenAmount == 0 && askTokenAmount > 0) break;
     uint256_t tokensToBePaid = this->tokensToBePaid(tokenAmount, askTokenPrice);
     // Commit the fill against the stable identity before any external call. A
     // token callback can re-enter delAskLimitOrder for this identity; if the
@@ -727,6 +738,12 @@ void OrderBook::addAskLimitOrder(const uint256_t& tokenAmount,
                                  // the order book
                                  const uint256_t& tokenPrice)
 {
+  // From height 11 a zero-priced ask is rejected
+  // before any call or state change; it would otherwise sit at the top of the
+  // book and make every market bid divide by zero.
+  if (this->isPostLegacyNativeFrame() && tokenPrice == 0) {
+    throw std::runtime_error("OrderBook::addAskLimitOrder: ZERO_PRICE");
+  }
   uint256_t tokensTotalBalance = \
     this->callContractViewFunction(this->addressAssetA_.get(),
                                    &ERC20::balanceOf,
@@ -858,6 +875,8 @@ Order OrderBook::getFirstAsk() const
 
 std::vector<Order> OrderBook::getBids() const
 {
+  // Per-order gas from height 11, charged before the copy.
+  this->chargeNativeWork(this->bids_.size(), ORDERBOOK_ORDER_ITEM_COST);
   std::vector<Order> ret;
   for (auto it = this->bids_.cbegin(); it != this->bids_.cend(); ++it) {
     ret.push_back(*it);
@@ -867,6 +886,8 @@ std::vector<Order> OrderBook::getBids() const
 
 std::vector<Order> OrderBook::getAsks() const
 {
+  // Per-order gas from height 11, charged before the copy.
+  this->chargeNativeWork(this->asks_.size(), ORDERBOOK_ORDER_ITEM_COST);
   std::vector<Order> ret;
   for (auto it = this->asks_.cbegin(); it != this->asks_.cend(); ++it) {
     ret.push_back(*it);
@@ -879,6 +900,23 @@ std::tuple<std::vector<Order>,
            std::vector<StopOrder>>
 OrderBook::getUserOrders(const Address& user) const
 {
+  // From height 11 pay one word per scanned entry first, then (after
+  // a paid counting pass) the remaining words of every matching entry, all
+  // before any result is allocated. Heights <= 10 skip this block entirely.
+  if (this->isPostLegacyNativeFrame()) {
+    this->chargeNativeWork(uint256_t(this->asks_.size()) + this->bids_.size() + this->stops_.size(),
+                           ORDERBOOK_SCAN_ITEM_COST);
+    uint64_t matchedOrders = 0;
+    uint64_t matchedStops = 0;
+    for (auto it = this->asks_.cbegin(); it != this->asks_.cend(); ++it)
+      if (std::get<2>(*it) == user) ++matchedOrders;
+    for (auto it = this->bids_.cbegin(); it != this->bids_.cend(); ++it)
+      if (std::get<2>(*it) == user) ++matchedOrders;
+    for (auto it = this->stops_.cbegin(); it != this->stops_.cend(); ++it)
+      if (std::get<2>(*it) == user) ++matchedStops;
+    this->chargeNativeWork(matchedOrders, ORDERBOOK_ORDER_ITEM_COST - ORDERBOOK_SCAN_ITEM_COST);
+    this->chargeNativeWork(matchedStops, ORDERBOOK_STOP_ITEM_COST - ORDERBOOK_SCAN_ITEM_COST);
+  }
   std::tuple<std::vector<Order>, std::vector<Order>, std::vector<StopOrder>> ret;
   auto& bids = std::get<0>(ret);
   auto& asks = std::get<1>(ret);

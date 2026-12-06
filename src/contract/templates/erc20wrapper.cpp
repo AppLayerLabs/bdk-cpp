@@ -142,9 +142,19 @@ void ERC20Wrapper::setUserBalance(const Address& token, const Address& user, con
   // drop every other user's claim. Build the complete replacement map locally,
   // then journal it through SafeUnorderedMap::insert_or_assign so rollback
   // restores the prior inner map (no raw nested-map mutation).
-  const auto claims = this->tokensAndBalances_.get();
   boost::unordered_flat_map<Address, uint256_t, SafeHash> userClaims;
-  if (auto it = claims.find(token); it != claims.end()) userClaims = it->second;
+  if (this->isPostLegacyNativeFrame()) {
+    // From height 11 copy only this token's
+    // claims through the const lookup, which neither enrolls nor journals the
+    // map. The resulting inner map, the single journaled insert_or_assign
+    // below and the persisted rows are identical to the legacy branch; only
+    // the copy of every other token's claims is gone.
+    const auto& current = std::as_const(this->tokensAndBalances_);
+    if (auto it = current.find(token); it != current.cend()) userClaims = it->second;
+  } else {
+    const auto claims = this->tokensAndBalances_.get();
+    if (auto it = claims.find(token); it != claims.end()) userClaims = it->second;
+  }
   userClaims.insert_or_assign(user, value);
   this->tokensAndBalances_.insert_or_assign(token, std::move(userClaims));
 }

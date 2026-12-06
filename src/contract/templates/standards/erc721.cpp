@@ -238,11 +238,15 @@ Address ERC721::approve_(const Address& to, const uint256_t& tokenId, const Addr
   return owner;
 }
 
+// Creator-sized strings pay per returned word from height 11,
+// before the copy (inherited by ERC721Test and ERC721URIStorage).
 std::string ERC721::name() const {
+  this->chargeReturnedBytes(this->name_.size());
   return this->name_.get();
 }
 
 std::string ERC721::symbol() const {
+  this->chargeReturnedBytes(this->symbol_.size());
   return this->symbol_.get();
 }
 
@@ -261,7 +265,11 @@ Address ERC721::ownerOf(const uint256_t& tokenId) const {
 
 std::string ERC721::tokenURI(const uint256_t& tokenId) const {
   this->requireMinted_(tokenId);
-  return this->baseURI_() + tokenId.str();
+  // The decimal token id is at most 78 bytes; the URI is built
+  // and then paid per returned word from height 11, before it is returned.
+  std::string uri = this->baseURI_() + tokenId.str();
+  this->chargeReturnedBytes(uri.size());
+  return uri;
 }
 
 void ERC721::approve(const Address& to, const uint256_t& tokenId) {

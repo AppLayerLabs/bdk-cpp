@@ -10,6 +10,7 @@ See the LICENSE.txt file in the project root for more information.
 
 #include "../../../utils/uintconv.h"
 #include "../../../utils/strconv.h"
+#include "../../costs.h"
 
 #include <algorithm>
 #include <set>
@@ -167,7 +168,11 @@ Address DEXV2Factory::feeTo() const { return this->feeTo_.get(); }
 
 Address DEXV2Factory::feeToSetter() const { return this->feeToSetter_.get(); }
 
-std::vector<Address> DEXV2Factory::allPairs() const { return this->allPairs_.get(); }
+std::vector<Address> DEXV2Factory::allPairs() const {
+  // Per-pair gas from height 11, charged before the copy.
+  this->chargeNativeWork(this->allPairs_.size(), DEXV2_PAIR_ITEM_COST);
+  return this->allPairs_.get();
+}
 
 uint64_t DEXV2Factory::allPairsLength() const { return this->allPairs_.size(); }
 

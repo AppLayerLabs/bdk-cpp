@@ -8,6 +8,7 @@ See the LICENSE.txt file in the project root for more information.
 #include "systemcontract.h"
 
 #include "../../utils/strconv.h"
+#include "../costs.h"
 
 #include <algorithm>
 #include <set>
@@ -380,6 +381,9 @@ void SystemContract::unstake(const uint256_t& amount) {
 }
 
 void SystemContract::delegate(const std::string& validatorPubKey, const uint256_t& amount) {
+  // Per-candidate gas for the validators_ scan in
+  // recordDelegationDelta, from height 11, before any state change.
+  this->chargeNativeWork(this->validators_.size(), SYSTEM_VALIDATOR_SCAN_ITEM_COST);
   activateAccountingRollback();
   PubKey validator = pubKeyFromString(validatorPubKey);
   const Address& caller = this->getCaller();
@@ -430,6 +434,9 @@ void SystemContract::delegate(const std::string& validatorPubKey, const uint256_
 }
 
 void SystemContract::undelegate(const std::string& validatorPubKey, const uint256_t& amount) {
+  // Per-candidate gas for the validators_ scan in
+  // recordDelegationDelta, from height 11, before any state change.
+  this->chargeNativeWork(this->validators_.size(), SYSTEM_VALIDATOR_SCAN_ITEM_COST);
   activateAccountingRollback();
   PubKey validator = pubKeyFromString(validatorPubKey);
   const Address& caller = this->getCaller();

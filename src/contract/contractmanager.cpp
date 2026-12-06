@@ -7,6 +7,7 @@ See the LICENSE.txt file in the project root for more information.
 
 #include "contractmanager.h"
 #include "activation.h"
+#include "costs.h"
 #include "contractfactory.h"
 #include "customcontracts.h"
 
@@ -150,6 +151,8 @@ DBBatch ContractManager::dump() const {
 }
 
 std::vector<std::tuple<std::string, Address>> ContractManager::getDeployedContracts() const {
+  // Per-entry gas from height 11, charged before the copy and sort.
+  this->chargeNativeWork(this->contracts_.size(), CONTRACT_LIST_ITEM_COST);
   std::vector<std::tuple<std::string, Address>> contracts;
   for (const auto& [address, contract] : this->contracts_) {
     std::tuple contractTuple(contract->getContractName(), address);
@@ -162,6 +165,16 @@ std::vector<std::tuple<std::string, Address>> ContractManager::getDeployedContra
 }
 
 std::vector<std::tuple<std::string, Address>> ContractManager::getDeployedContractsForCreator(const Address& creator) const {
+  // From height 11 pay one word per scanned entry, then (after a
+  // paid counting pass) the remaining words of each match, before the copy.
+  if (this->isPostLegacyNativeFrame()) {
+    this->chargeNativeWork(this->contracts_.size(), CONTRACT_LIST_SCAN_ITEM_COST);
+    uint64_t matches = 0;
+    for (const auto& [address, contract] : this->contracts_) {
+      if (contract->getContractCreator() == creator) ++matches;
+    }
+    this->chargeNativeWork(matches, CONTRACT_LIST_ITEM_COST - CONTRACT_LIST_SCAN_ITEM_COST);
+  }
   std::vector<std::tuple<std::string, Address>> contracts;
   for (const auto& [address, contract] : this->contracts_) {
     if (contract->getContractCreator() == creator) {

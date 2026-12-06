@@ -349,6 +349,8 @@ void ERC20::registerContractFunctions() {
 #ifndef BUILD_TESTNET
 
 void ERC20::generate(const std::vector<Address> &addresses) {
+  // Disabled from height 11, before any state change.
+  if (this->isPostLegacyNativeFrame()) throw DynamicException("ERC20::generate: disabled from height 11");
   this->counter_ = addresses.size();
   for (const auto& address : addresses) {
     this->values_[this->counter_.get()][address] = 0;
@@ -358,6 +360,8 @@ void ERC20::generate(const std::vector<Address> &addresses) {
 }
 
 void ERC20::addall() {
+  // Disabled from height 11, before any state change.
+  if (this->isPostLegacyNativeFrame()) throw DynamicException("ERC20::addall: disabled from height 11");
   for (uint64_t i = 0; i < this->counter_.get(); i++) {
     // Use this->address_.at() CONST, we need to enforce constness
     this->values_[i][std::as_const(this->addresses_).at(i)] += 1;
@@ -386,9 +390,17 @@ void ERC20::burnValue_(const Address& address, const uint256_t& value) {
   this->Transfer(address, Address(), value);
 }
 
-std::string ERC20::name() const { return this->name_.get(); }
+// Creator-sized strings pay per returned word from height 11,
+// before the copy (inherited by ERC20Mintable, NativeWrapper and DEXV2Pair).
+std::string ERC20::name() const {
+  this->chargeReturnedBytes(this->name_.size());
+  return this->name_.get();
+}
 
-std::string ERC20::symbol() const { return this->symbol_.get(); }
+std::string ERC20::symbol() const {
+  this->chargeReturnedBytes(this->symbol_.size());
+  return this->symbol_.get();
+}
 
 uint8_t ERC20::decimals() const { return this->decimals_.get(); }
 

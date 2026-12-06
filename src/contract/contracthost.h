@@ -308,6 +308,15 @@ class ContractHost {
 
     uint256_t getRandomValue();
 
+    /**
+     * Charge state-proportional native work
+     * on the gas meter of the active native frame. Registered native methods
+     * run only under CppContractExecutor, which binds that meter; it is the
+     * same Gas object as the signed transaction, the calling EVM frame or the
+     * eth_call. Callers gate this on height (BaseContract::chargeNativeWork).
+     */
+    void useNativeWorkGas(const uint256_t& amount) { this->getCurrentGas().use(amount); }
+
 private:
   void abort() noexcept;
 

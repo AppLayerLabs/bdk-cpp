@@ -136,6 +136,35 @@ class BaseContract : public ContractLocals {
       if (capability != nullptr) capability->requireMutable();
     }
 
+    /**
+     * True only while this contract runs in a
+     * native frame bound to a host whose block height is above
+     * ContractActivation::lastLegacyHeight. Host-less (off-chain) use and
+     * every height <= lastLegacyHeight return false, so legacy execution is
+     * unchanged.
+     */
+    bool isPostLegacyNativeFrame() const;
+
+    /**
+     * From the first post-legacy height, charge `items * gasPerItem`
+     * on the gas meter of the active native frame before the state-proportional
+     * work starts. A product that does not fit 256 bits charges the maximum,
+     * which always runs the meter out of gas. No-op when
+     * isPostLegacyNativeFrame() is false.
+     * @throw OutOfGas (meter drained) when the frame cannot pay.
+     */
+    void chargeNativeWork(const uint256_t& items, uint64_t gasPerItem) const;
+
+    /**
+     * From the first post-legacy height, charge
+     * NATIVE_WORK_WORD_COST for every 32-byte word (ceil(size / 32), minimum
+     * one word) of a creator- or caller-sized string returned by a registered
+     * getter, before the string is copied. No-op when
+     * isPostLegacyNativeFrame() is false.
+     * @throw OutOfGas (meter drained) when the frame cannot pay.
+     */
+    void chargeReturnedBytes(std::size_t size) const;
+
   public:
     /**
      * Scoped native execution frame. Binds the active host, the immediate

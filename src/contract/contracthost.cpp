@@ -12,6 +12,9 @@ See the LICENSE.txt file in the project root for more information.
 #include "contracthost.h"
 #include "dynamiccontract.h"
 #include "activation.h"
+#include "costs.h"
+
+#include <limits>
 
 void requireMutableVariableUse(DynamicContract& contract) {
   contract.requireMutableVariableUse();
@@ -38,6 +41,23 @@ void SafeBase::markAsUsed() {
   if (systemBlockState_ && owner->getHost() == nullptr) return;
   registerVariableUse(*owner, *this);
   registered_ = true;
+}
+
+bool BaseContract::isPostLegacyNativeFrame() const {
+  return this->host_ != nullptr &&
+    this->host_->context().getBlockNumber() > ContractActivation::lastLegacyHeight;
+}
+
+void BaseContract::chargeNativeWork(const uint256_t& items, uint64_t gasPerItem) const {
+  if (gasPerItem == 0 || !this->isPostLegacyNativeFrame()) return;
+  const uint256_t max = std::numeric_limits<uint256_t>::max();
+  const uint256_t price(gasPerItem);
+  this->host_->useNativeWorkGas(items > max / price ? max : items * price);
+}
+
+void BaseContract::chargeReturnedBytes(std::size_t size) const {
+  const uint256_t words = (uint256_t(size) + 31) / 32;
+  this->chargeNativeWork(words == 0 ? uint256_t(1) : words, NATIVE_WORK_WORD_COST);
 }
 
 uint256_t ContractHost::getRandomValue() {
