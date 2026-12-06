@@ -867,12 +867,18 @@ std::vector<Row> erc20Rows() {
     const std::vector<Address> addresses = phase == 0 ? std::vector<Address>{kOther, kThird} : std::vector<Address>{kSender};
     return Msg{kSender, kTok, call("generate(address[])", addresses)};
   };
-  rows.push_back({.label = "ERC20.values_ via generate (nested map writes)", .kind = Kind::Direct,
-                  .setup = erc20Setup, .read = field<E20Values, ERC20>(kTok), .mutate = generate});
-  rows.push_back({.label = "ERC20.addresses_ via generate", .kind = Kind::Direct, .setup = erc20Setup,
-                  .read = field<E20Addresses, ERC20>(kTok), .mutate = generate});
-  rows.push_back({.label = "ERC20.counter_ via generate", .kind = Kind::Direct, .setup = erc20Setup,
-                  .read = field<E20Counter, ERC20>(kTok), .mutate = generate});
+  // Generate is refused from height 11 before any
+  // write, so at this world's height 11 only the abort path exists and every
+  // field and persisted row must stay unchanged.
+  rows.push_back({.label = "ERC20.values_ via generate (refused from height 11, no write)", .kind = Kind::AbortOnly,
+                  .setup = erc20Setup, .read = field<E20Values, ERC20>(kTok), .mutate = generate,
+                  .expectError = "disabled from height 11"});
+  rows.push_back({.label = "ERC20.addresses_ via generate (refused from height 11, no write)", .kind = Kind::AbortOnly,
+                  .setup = erc20Setup, .read = field<E20Addresses, ERC20>(kTok), .mutate = generate,
+                  .expectError = "disabled from height 11"});
+  rows.push_back({.label = "ERC20.counter_ via generate (refused from height 11, no write)", .kind = Kind::AbortOnly,
+                  .setup = erc20Setup, .read = field<E20Counter, ERC20>(kTok), .mutate = generate,
+                  .expectError = "disabled from height 11"});
 #endif
   return rows;
 }
