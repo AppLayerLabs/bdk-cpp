@@ -13,6 +13,15 @@ See the LICENSE.txt file in the project root for more information.
 #include "../../../utils/strconv.h"
 
 namespace {
+  /// See erc20.cpp. Change one entry through the map API (no
+  /// alias), creating it first as operator[] would. Used only from height 11.
+  template <typename Map, typename Key, typename Change>
+  void changeEntryWithoutAlias(Map& map, const Key& key, Change change) {
+    auto next = map.try_emplace(key).first->second;
+    change(next);
+    map.insert_or_assign(key, next);
+  }
+
   /// owners_ and tokenApprovals_ persist uint64_t keys, so a wider token ID
   /// would silently alias the token stored under its low 64 bits. Reject such
   /// IDs deterministically before any state is read or written. This keeps the
@@ -168,14 +177,27 @@ Address ERC721::update_(const Address& to, const uint256_t& tokenId, const Addre
   if (auth) {
     this->checkAuthorized_(from, auth, tokenId);
   }
-  if (from) {
-    this->tokenApprovals_[static_cast<uint64_t>(tokenId)] = Address();
-    this->balances_[from]--;
+  if (this->isPostLegacyNativeFrame()) {
+    // Same entries, values and order as below, without aliases.
+    const auto id = static_cast<uint64_t>(tokenId);
+    if (from) {
+      this->tokenApprovals_.insert_or_assign(id, Address());
+      changeEntryWithoutAlias(this->balances_, from, [](uint64_t& balance) { balance--; });
+    }
+    if (to) {
+      changeEntryWithoutAlias(this->balances_, to, [](uint64_t& balance) { balance++; });
+    }
+    this->owners_.insert_or_assign(id, to);
+  } else {
+    if (from) {
+      this->tokenApprovals_[static_cast<uint64_t>(tokenId)] = Address();
+      this->balances_[from]--;
+    }
+    if (to) {
+      this->balances_[to]++;
+    }
+    this->owners_[static_cast<uint64_t>(tokenId)] = to;
   }
-  if (to) {
-    this->balances_[to]++;
-  }
-  this->owners_[static_cast<uint64_t>(tokenId)] = to;
   this->Transfer(from, to, tokenId);
   return from;
 }
@@ -232,7 +254,12 @@ Address ERC721::approve_(const Address& to, const uint256_t& tokenId, const Addr
     throw DynamicException("ERC721::approve_: Not authorized");
   }
 
-  this->tokenApprovals_[static_cast<uint64_t>(tokenId)] = to;
+  if (this->isPostLegacyNativeFrame()) {
+    // Same entry and value as below, without an alias.
+    this->tokenApprovals_.insert_or_assign(static_cast<uint64_t>(tokenId), to);
+  } else {
+    this->tokenApprovals_[static_cast<uint64_t>(tokenId)] = to;
+  }
   this->Approval(owner, to, tokenId);
 
   return owner;

@@ -18,6 +18,23 @@ See the LICENSE.txt file in the project root for more information.
 #include <vector>
 
 namespace {
+  /**
+   * Change one map entry
+   * through the map API, so the transaction keeps no mutable alias of it and
+   * a later nested frame copies nothing for it. The entry is created first,
+   * value-initialized as operator[] creates it, so a checked-arithmetic
+   * failure in `change` leaves the same entries as the legacy
+   * `map[key] op= value` form. Used only from height 11.
+   */
+  template <typename Map, typename Key, typename Change>
+  void changeEntryWithoutAlias(Map& map, const Key& key, Change change) {
+    auto next = map.try_emplace(key).first->second;
+    change(next);
+    map.insert_or_assign(key, next);
+  }
+}
+
+namespace {
   /// Canonical auxiliary snapshot key tags. The prefix itself is contract-scoped.
   constexpr uint8_t AUX_TAG_MARKER = 0x4D;  ///< 'M': presence/version/count marker.
   constexpr uint8_t AUX_TAG_ADDRESS = 0x41; ///< 'A': ordered address record.
@@ -372,20 +389,32 @@ void ERC20::addall() {
 #endif
 
 void ERC20::mintValue_(const Address& address, const uint256_t& value) {
-  balances_[address] += value;
+  if (this->isPostLegacyNativeFrame()) {
+    changeEntryWithoutAlias(balances_, address, [&value](uint256_t& balance) { balance += value; });
+  } else {
+    balances_[address] += value;
+  }
   totalSupply_ += value;
   // TODO: Allow contract events during constructor, mintValue_ is called during constructor.
   // this->Transfer(Address(), address, value);
 }
 
 void ERC20::mint_(const Address& address, const uint256_t& value) {
-  balances_[address] += value;
+  if (this->isPostLegacyNativeFrame()) {
+    changeEntryWithoutAlias(balances_, address, [&value](uint256_t& balance) { balance += value; });
+  } else {
+    balances_[address] += value;
+  }
   totalSupply_ += value;
   this->Transfer(Address(), address, value);
 }
 
 void ERC20::burnValue_(const Address& address, const uint256_t& value) {
-  balances_[address] -= value;
+  if (this->isPostLegacyNativeFrame()) {
+    changeEntryWithoutAlias(balances_, address, [&value](uint256_t& balance) { balance -= value; });
+  } else {
+    balances_[address] -= value;
+  }
   totalSupply_ -= value;
   this->Transfer(address, Address(), value);
 }
@@ -412,8 +441,14 @@ uint256_t ERC20::balanceOf(const Address& owner) const {
 }
 
 bool ERC20::transfer(const Address &to, const uint256_t &value) {
-  this->balances_[this->getCaller()] -= value;
-  this->balances_[to] += value;
+  if (this->isPostLegacyNativeFrame()) {
+    // Same entries, values and order as below, without aliases.
+    changeEntryWithoutAlias(this->balances_, this->getCaller(), [&value](uint256_t& balance) { balance -= value; });
+    changeEntryWithoutAlias(this->balances_, to, [&value](uint256_t& balance) { balance += value; });
+  } else {
+    this->balances_[this->getCaller()] -= value;
+    this->balances_[to] += value;
+  }
   this->Transfer(this->getCaller(), to, value);
   return true;
 }
@@ -454,8 +489,14 @@ bool ERC20::transferFrom(
   } else {
     this->allowed_[from][this->getCaller()] -= value;
   }
-  this->balances_[from] -= value;
-  this->balances_[to] += value;
+  if (this->isPostLegacyNativeFrame()) {
+    // Same entries, values and order as below, without aliases.
+    changeEntryWithoutAlias(this->balances_, from, [&value](uint256_t& balance) { balance -= value; });
+    changeEntryWithoutAlias(this->balances_, to, [&value](uint256_t& balance) { balance += value; });
+  } else {
+    this->balances_[from] -= value;
+    this->balances_[to] += value;
+  }
   this->Transfer(from, to, value);
   return true;
 }

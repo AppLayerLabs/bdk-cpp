@@ -196,8 +196,15 @@ Address DEXV2Factory::createPair(const Address& tokenA, const Address& tokenB) {
   if (this->getPair(token0, token1) != Address()) throw DynamicException("DEXV2Factory::createPair: PAIR_EXISTS");
   auto pair = this->callCreateContract<DEXV2Pair>();
   this->callContractFunction(pair, &DEXV2Pair::initialize, token0, token1);
-  getPair_[token0][token1] = pair;
-  getPair_[token1][token0] = pair;
+  if (this->isPostLegacyNativeFrame()) {
+    // Journal only these two inner entries, so no later frame of
+    // the transaction copies either token's whole inner map.
+    getPair_.assignNested(token0, token1, pair);
+    getPair_.assignNested(token1, token0, pair);
+  } else {
+    getPair_[token0][token1] = pair;
+    getPair_[token1][token0] = pair;
+  }
   allPairs_.push_back(pair);
   return pair;
 }
