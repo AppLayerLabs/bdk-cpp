@@ -289,7 +289,12 @@ void ERC721::setApprovalForAll_(const Address& owner, const Address& operatorAdd
   if (operatorAddress == Address()) {
     throw DynamicException("ERC721::setApprovalForAll_: zero address");
   }
-  this->operatorAddressApprovals_[owner][operatorAddress] = approved;
+  if (this->isPostLegacyNativeFrame()) {
+    // Journal only this operator entry, not the owner's whole map.
+    this->operatorAddressApprovals_.assignNested(owner, operatorAddress, approved);
+  } else {
+    this->operatorAddressApprovals_[owner][operatorAddress] = approved;
+  }
   this->ApprovalForAll(owner, operatorAddress, approved);
 }
 

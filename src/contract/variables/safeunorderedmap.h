@@ -9,10 +9,15 @@ See the LICENSE.txt file in the project root for more information.
 #define SAFEUNORDEREDMAP_H
 
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
+#include <vector>
+#include <boost/unordered/unordered_flat_map.hpp>
+#include <boost/unordered/unordered_flat_set.hpp>
 #include "safealiasregistry.h"
 #include "safebase.h"
 #include "../../utils/safehash.h"
@@ -26,6 +31,16 @@ template <typename T> inline constexpr bool hasExactComparison =
   std::is_same_v<T, boost::unordered_flat_map<Address, uint256_t, SafeHash>> ||
   std::is_same_v<T, boost::unordered_flat_map<PubKey, uint64_t, SafeHash>> ||
   std::is_same_v<T, std::unordered_map<Address, uint256_t, SafeHash>>;
+
+// Transaction undo for single entries of a nested native map, kept
+// only for outer keys whose whole inner map is not already journaled.
+struct NoNestedJournal {};
+template <typename Key, typename T> struct NestedJournalOf { using type = NoNestedJournal; };
+template <typename Key, typename InnerKey, typename InnerValue>
+struct NestedJournalOf<Key, boost::unordered_flat_map<InnerKey, InnerValue, SafeHash>> {
+  using type = boost::unordered_flat_map<
+    Key, boost::unordered_flat_map<InnerKey, std::optional<InnerValue>, SafeHash>, SafeHash>;
+};
 }
 
 // TODO: somehow figure out a way to make loops work with this class (for (const auto& [key, value] : map) { ... })
@@ -43,6 +58,125 @@ template <typename Key, typename T> class SafeUnorderedMap : public SafeBase {
     Map value_; ///< Current value.
     Journal copy_; ///< First values for changed or exposed entries.
     bool resetJournalAtActivation_ = false;
+
+    // Rollback state of a post-legacy host transaction. It is
+    // allocated on first use under such a host and released when the host
+    // commits or reverts the map, so it never outlives the transaction.
+    struct ScopedAliasState {
+      uint64_t generation = 0; ///< ContractStack::generation() of the owning transaction.
+      boost::unordered_flat_set<Key, SafeHash> aliasedKeys; ///< Entries with a mutable alias.
+      boost::unordered_flat_map<Key, uint64_t, SafeHash> frameLogged; ///< Last frame epoch logged per entry.
+      uint64_t wholeLoggedEpoch = 0; ///< Last frame epoch with a whole-map undo.
+      bool iteratorAliased = false; ///< A mutable iterator can reach every entry.
+      bool listed = false; ///< Registered with the host for frame captures.
+      typename SafeUnorderedMapDetail::NestedJournalOf<Key, T>::type nested;
+    };
+    std::unique_ptr<ScopedAliasState> scoped_;
+
+    ContractStack* scopedStack() const {
+      if (getOwner() == nullptr) return nullptr;
+      auto* host = getActiveHost();
+      return host == nullptr ? nullptr : SafeAliasJournal::scoped(*host);
+    }
+
+    // State left by another transaction (for example a map that only logged
+    // a no-op erase and was never enrolled) is discarded, never reused.
+    ScopedAliasState& scopedState(const ContractStack& stack) {
+      const uint64_t generation = SafeAliasJournal::generation(stack);
+      if (!scoped_ || scoped_->generation != generation) {
+        auto fresh = std::make_unique<ScopedAliasState>();
+        fresh->generation = generation;
+        scoped_ = std::move(fresh);
+      }
+      return *scoped_;
+    }
+
+    void restoreFrameKey(const Key& key, const std::optional<T>& saved) {
+      if (saved) restoreSavedValue(key, *saved);
+      else value_.erase(key);
+    }
+
+    // Log the value an entry had before its first change in the current
+    // nested frame (an absent entry is logged as nullopt). Rolling a failed
+    // frame's log back newest first leaves every entry at its earliest logged
+    // value, which is its value at the start of that frame.
+    void logFrameKey(const Key& key, bool knownAbsent = false) {
+      auto* stack = scopedStack();
+      if (stack == nullptr) return;
+      const uint64_t epoch = SafeAliasJournal::frameEpoch(*stack);
+      if (epoch == 0) return;
+      auto& state = scopedState(*stack);
+      if (state.wholeLoggedEpoch == epoch) return;
+      auto logged = state.frameLogged.try_emplace(key, 0).first;
+      if (logged->second == epoch) return;
+      std::optional<T> saved;
+      if (!knownAbsent) {
+        if (auto current = value_.find(key); current != value_.end()) saved.emplace(current->second);
+      }
+      SafeAliasJournal::logUndo(*stack, [this, key, saved = std::move(saved)] { restoreFrameKey(key, saved); });
+      logged->second = epoch;
+    }
+
+    // Whole-map operations (clear, assignment, mutable iterators) log the
+    // whole map once per nested frame; they already cost a full pass.
+    void logFrameWhole() {
+      auto* stack = scopedStack();
+      if (stack == nullptr) return;
+      const uint64_t epoch = SafeAliasJournal::frameEpoch(*stack);
+      if (epoch == 0) return;
+      auto& state = scopedState(*stack);
+      if (state.wholeLoggedEpoch == epoch) return;
+      SafeAliasJournal::logUndo(*stack, [this, saved = value_] { restoreFrame(saved); });
+      state.wholeLoggedEpoch = epoch;
+    }
+
+    void noteScopedAlias(const Key* key) {
+      auto* stack = scopedStack();
+      if (stack == nullptr) return;
+      auto& state = scopedState(*stack);
+      if (key != nullptr) state.aliasedKeys.insert(*key);
+      else state.iteratorAliased = true;
+      if (!state.listed) {
+        SafeAliasJournal::noteAliased(*stack, *this, captureScopedAliases);
+        state.listed = true;
+      }
+    }
+
+    // Frame-start capture: an alias handed out earlier in the transaction can
+    // write without a map call, so its entry's current value is saved.
+    static SafeAliasRegistry::Action captureScopedAliases(SafeBase& variable) {
+      auto& map = static_cast<SafeUnorderedMap&>(variable);
+      if (!map.scoped_) return {};
+      const auto& state = *map.scoped_;
+      if (state.iteratorAliased) return [&map, saved = map.value_] { map.restoreFrame(saved); };
+      if (state.aliasedKeys.empty()) return {};
+      std::vector<std::pair<Key, std::optional<T>>> saved;
+      saved.reserve(state.aliasedKeys.size());
+      for (const auto& key : state.aliasedKeys) {
+        auto current = map.value_.find(key);
+        if (current == map.value_.end()) saved.emplace_back(key, std::nullopt);
+        else saved.emplace_back(key, current->second);
+      }
+      return [&map, saved = std::move(saved)] {
+        for (const auto& [key, value] : saved) map.restoreFrameKey(key, value);
+      };
+    }
+
+    // Apply single-entry nested undo after the whole-entry journal.
+    void restoreNestedJournal() {
+      if constexpr (!std::is_same_v<typename SafeUnorderedMapDetail::NestedJournalOf<Key, T>::type,
+                                    SafeUnorderedMapDetail::NoNestedJournal>) {
+        if (!scoped_) return;
+        for (const auto& [key, entries] : scoped_->nested) {
+          auto outer = value_.find(key);
+          if (outer == value_.end()) continue;
+          for (const auto& [innerKey, saved] : entries) {
+            if (saved) outer->second.insert_or_assign(innerKey, *saved);
+            else outer->second.erase(innerKey);
+          }
+        }
+      }
+    }
 
     void retainValues(Journal& journal) const {
       for (const auto& [key, value] : value_) {
@@ -173,7 +307,9 @@ template <typename Key, typename T> class SafeUnorderedMap : public SafeBase {
       // snapshot cannot leave partial undo state outside host finalization.
       markAsUsed();
       retainValues(copy_);
+      logFrameWhole();
       rememberMutableAlias();
+      noteScopedAlias(nullptr);
     }
 
     /** Undo a genuine insertion if enrollment or its new-key marker fails. */
@@ -182,6 +318,7 @@ template <typename Key, typename T> class SafeUnorderedMap : public SafeBase {
         markAsUsed();
         // Preserve any earlier first-state entry for an erased/reinserted key.
         this->copy_.try_emplace(inserted->first, std::nullopt);
+        logFrameKey(inserted->first, true);
       } catch (...) {
         this->value_.erase(inserted);
         throw;
@@ -237,6 +374,7 @@ template <typename Key, typename T> class SafeUnorderedMap : public SafeBase {
         retainValues(undo);
         for (const auto& entry : values) undo.try_emplace(entry.first, std::nullopt);
         markAsUsed();
+        logFrameWhole();
       }
       value_.swap(values);
       copy_.swap(undo);
@@ -335,7 +473,7 @@ template <typename Key, typename T> class SafeUnorderedMap : public SafeBase {
         // try_emplace will only insert if the key doesn't exist.
         this->copy_.try_emplace(key, std::in_place, value);
       }
-      markAsUsed(); this->value_.clear();
+      markAsUsed(); logFrameWhole(); this->value_.clear();
     }
 
     /**
@@ -452,6 +590,7 @@ template <typename Key, typename T> class SafeUnorderedMap : public SafeBase {
         } else {
           this->copy_.try_emplace(entry.first, std::nullopt);
         }
+        logFrameKey(entry.first);
         this->value_.insert(std::move(entry));
       }
     }
@@ -473,6 +612,7 @@ template <typename Key, typename T> class SafeUnorderedMap : public SafeBase {
           // No value found, insert a empty optional.
           this->copy_.try_emplace(item.first, std::nullopt);
         }
+        logFrameKey(item.first);
       }
       markAsUsed(); this->value_.insert(ilist);
     }
@@ -490,8 +630,10 @@ template <typename Key, typename T> class SafeUnorderedMap : public SafeBase {
       markAsUsed();
       retainValues(copy_);
       if (!this->value_.contains(nh.first)) this->copy_.try_emplace(nh.first, std::nullopt);
+      logFrameWhole();
       auto result = this->value_.insert(std::move(nh));
       rememberMutableAlias();
+      noteScopedAlias(nullptr);
       return result;
     }
 
@@ -508,7 +650,9 @@ template <typename Key, typename T> class SafeUnorderedMap : public SafeBase {
       requireMutableAccess();
       // Since node will be moved we can't rely on insert return as it'll be empty,
       // so we have to predict if insert will fail or not
-      if (!this->value_.contains(nh.first)) { markAsUsed(); this->copy_.try_emplace(nh.first, std::nullopt); }
+      if (!this->value_.contains(nh.first)) {
+        markAsUsed(); this->copy_.try_emplace(nh.first, std::nullopt); logFrameKey(nh.first, true);
+      }
       return this->value_.insert(hint, std::move(nh));
     }
 
@@ -527,7 +671,7 @@ template <typename Key, typename T> class SafeUnorderedMap : public SafeBase {
       } else {
         this->copy_.try_emplace(k, std::nullopt);
       }
-      markAsUsed(); return this->value_.insert_or_assign(k, obj);
+      markAsUsed(); logFrameKey(k); return this->value_.insert_or_assign(k, obj);
     }
 
     /**
@@ -544,7 +688,7 @@ template <typename Key, typename T> class SafeUnorderedMap : public SafeBase {
       } else {
         this->copy_.try_emplace(k, std::nullopt);
       }
-      markAsUsed(); return this->value_.insert_or_assign(std::move(k), std::move(obj));
+      markAsUsed(); logFrameKey(k); return this->value_.insert_or_assign(std::move(k), std::move(obj));
     }
 
     /**
@@ -565,7 +709,7 @@ template <typename Key, typename T> class SafeUnorderedMap : public SafeBase {
       } else {
         this->copy_.try_emplace(k, std::nullopt);
       }
-      markAsUsed(); return this->value_.insert_or_assign(hint, k, obj);
+      markAsUsed(); logFrameKey(k); return this->value_.insert_or_assign(hint, k, obj);
     }
 
     /**
@@ -586,7 +730,7 @@ template <typename Key, typename T> class SafeUnorderedMap : public SafeBase {
       } else {
         this->copy_.try_emplace(k, std::nullopt);
       }
-      markAsUsed(); return this->value_.insert_or_assign(hint, std::move(k), std::move(obj));
+      markAsUsed(); logFrameKey(k); return this->value_.insert_or_assign(hint, std::move(k), std::move(obj));
     }
 
     /**
@@ -650,6 +794,7 @@ template <typename Key, typename T> class SafeUnorderedMap : public SafeBase {
       if (!this->value_.contains(key)) {
         this->copy_.try_emplace(key, std::nullopt);
         markAsUsed();
+        logFrameKey(key, true);
       }
       return this->value_.try_emplace(std::move(key), std::forward<Args>(args)...);
     }
@@ -666,7 +811,9 @@ template <typename Key, typename T> class SafeUnorderedMap : public SafeBase {
       requireMutableAccess();
       // Only copy the value if key already exists (this overload doesn't return
       // a pair so we don't know if insertion was successful)
-      if (!this->value_.contains(key)) { markAsUsed(); this->copy_.try_emplace(key, std::nullopt); }
+      if (!this->value_.contains(key)) {
+        markAsUsed(); this->copy_.try_emplace(key, std::nullopt); logFrameKey(key, true);
+      }
       return this->value_.try_emplace(hint, key, std::forward<Args>(args)...);
     }
 
@@ -682,7 +829,9 @@ template <typename Key, typename T> class SafeUnorderedMap : public SafeBase {
       requireMutableAccess();
       // Only copy the value if key already exists (this overload doesn't return
       // a pair so we don't know if insertion was successful)
-      if (!this->value_.contains(key)) { markAsUsed(); this->copy_.try_emplace(key, std::nullopt); }
+      if (!this->value_.contains(key)) {
+        markAsUsed(); this->copy_.try_emplace(key, std::nullopt); logFrameKey(key, true);
+      }
       return this->value_.try_emplace(hint, std::move(key), std::forward<Args>(args)...);
     }
 
@@ -697,6 +846,7 @@ template <typename Key, typename T> class SafeUnorderedMap : public SafeBase {
       requireMutableAccess();
       if (auto itValue = this->value_.find((*pos).first); itValue != this->value_.end()) {
         this->copy_.try_emplace((*itValue).first, std::in_place, (*itValue).second);
+        logFrameKey((*itValue).first);
       }
       markAsUsed(); return this->value_.erase(pos); // segfaults if itValue == end() (doesn't exist), seems to be intended behaviour from std
     }
@@ -715,6 +865,7 @@ template <typename Key, typename T> class SafeUnorderedMap : public SafeBase {
       for (auto it = first; it != last; ++it) {
         if (auto itValue = this->value_.find((*it).first); itValue != this->value_.end()) {
           this->copy_.try_emplace((*itValue).first, std::in_place, (*itValue).second);
+          logFrameKey((*itValue).first);
         }
       }
       markAsUsed(); return this->value_.erase(first, last);
@@ -729,6 +880,7 @@ template <typename Key, typename T> class SafeUnorderedMap : public SafeBase {
       requireMutableAccess();
       if (auto itValue = this->value_.find(key); itValue != this->value_.end()) {
         this->copy_.try_emplace((*itValue).first, std::in_place, (*itValue).second);
+        logFrameKey((*itValue).first);
       }
       markAsUsed(); return this->value_.erase(key);
     }
@@ -753,8 +905,12 @@ template <typename Key, typename T> class SafeUnorderedMap : public SafeBase {
         this->copy_.try_emplace(key, std::nullopt);
       }
       if (!owned) markAsUsed();
+      logFrameKey(key);
       T& result = this->value_.at(key);
-      if (owned) rememberMutableAlias();
+      if (owned) {
+        rememberMutableAlias();
+        noteScopedAlias(&key);
+      }
       return result;
     }
     inline const T& at(const Key& key) const { return this->value_.at(key); }
@@ -773,8 +929,12 @@ template <typename Key, typename T> class SafeUnorderedMap : public SafeBase {
         this->copy_.try_emplace(key, std::nullopt);
       }
       if (!owned) markAsUsed();
+      logFrameKey(key);
       T& result = this->value_[key];
-      if (owned) rememberMutableAlias();
+      if (owned) {
+        rememberMutableAlias();
+        noteScopedAlias(&key);
+      }
       return result;
     }
     T& operator[](Key&& key) {
@@ -788,11 +948,58 @@ template <typename Key, typename T> class SafeUnorderedMap : public SafeBase {
         this->copy_.try_emplace(key, std::nullopt);
       }
       if (!owned) markAsUsed();
+      logFrameKey(key);
+      const Key aliased(key);
       T& result = this->value_[std::move(key)];
-      if (owned) rememberMutableAlias();
+      if (owned) {
+        rememberMutableAlias();
+        noteScopedAlias(&aliased);
+      }
       return result;
     }
     ///@}
+
+    /**
+     * Assign one entry of a nested native map, `map[key][innerKey] = value`,
+     * without exposing a mutable alias to the inner map. Under a post-legacy
+     * host only that (key, innerKey) entry is journaled, so the cost does not
+     * grow with the inner map. Elsewhere it is exactly the expression above.
+     */
+    template <typename InnerKey, typename InnerValue>
+      requires std::is_same_v<T, boost::unordered_flat_map<InnerKey, InnerValue, SafeHash>>
+    void assignNested(const Key& key, const InnerKey& innerKey, const InnerValue& value) {
+      auto* stack = scopedStack();
+      if (stack == nullptr) {
+        (*this)[key][innerKey] = value;
+        return;
+      }
+      requireMutableAccess();
+      markAsUsed();
+      if (!this->value_.contains(key)) {
+        // A created outer entry is undone whole: erased.
+        this->copy_.try_emplace(key, std::nullopt);
+        logFrameKey(key, true);
+        this->value_[key].insert_or_assign(innerKey, value);
+        return;
+      }
+      std::optional<InnerValue> saved;
+      {
+        const auto& inner = this->value_.find(key)->second;
+        if (auto current = inner.find(innerKey); current != inner.end()) saved.emplace(current->second);
+      }
+      if (!this->copy_.contains(key)) {
+        scopedState(*stack).nested[key].try_emplace(innerKey, saved);
+      }
+      if (SafeAliasJournal::frameEpoch(*stack) != 0) {
+        SafeAliasJournal::logUndo(*stack, [this, key, innerKey, saved] {
+          auto outer = value_.find(key);
+          if (outer == value_.end()) return;
+          if (saved) outer->second.insert_or_assign(innerKey, *saved);
+          else outer->second.erase(innerKey);
+        });
+      }
+      this->value_.find(key)->second.insert_or_assign(innerKey, value);
+    }
 
     ///@{
     /** Equality operator. Checks only the CURRENT value. */
@@ -807,6 +1014,7 @@ template <typename Key, typename T> class SafeUnorderedMap : public SafeBase {
         if (!value) value_.erase(key);
         else restoreSavedValue(key, *value);
       }
+      restoreNestedJournal();
       // Keep copy_ and enrollment: a still-live alias can write without
       // another map API call before the poisoned transaction reaches root.
       registered_ = true;
@@ -823,6 +1031,7 @@ template <typename Key, typename T> class SafeUnorderedMap : public SafeBase {
 
     void applyCommit() noexcept override {
       if (!hasStandaloneBaseline()) copy_.clear();
+      scoped_.reset();
       registered_ = false;
     }
 
@@ -837,6 +1046,7 @@ template <typename Key, typename T> class SafeUnorderedMap : public SafeBase {
           restoreSavedValue(key, *value);
         }
       }
+      restoreNestedJournal();
       if (hasStandaloneBaseline()) {
         // Keys introduced since the explicit boundary have already been erased.
         for (auto it = copy_.begin(); it != copy_.end();) {
@@ -846,6 +1056,7 @@ template <typename Key, typename T> class SafeUnorderedMap : public SafeBase {
       } else {
         copy_.clear();
       }
+      scoped_.reset();
       registered_ = false;
     }
 };

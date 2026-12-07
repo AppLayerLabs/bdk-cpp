@@ -15,6 +15,7 @@
 #include "packedmessages.h"
 #include "calltracer.h"
 #include "costs.h"
+#include "activation.h"
 
 // TODO: EVMC Static Mode Handling
 // TODO: Contract creating other contracts (EVM Factories)
@@ -41,6 +42,9 @@
  */
 
 class ContractHost {
+  // Post-legacy safe maps journal into the stack of their host.
+  friend struct SafeAliasJournal;
+
   public:
     enum class ExecutionMode { IncludedTransaction, Simulation };
     enum class Outcome { Success, Failure, DiscardSimulation };
@@ -65,7 +69,9 @@ class ContractHost {
                  ExecutionMode executionMode = ExecutionMode::IncludedTransaction,
                  bool* recoveryRequired = nullptr) :
     storage_(storage),
-    stack_(),
+    // From the first post-legacy height the stack keeps map rollback
+    // state for this transaction only (same height source as the native work gas).
+    stack_(context.getBlockNumber() > ContractActivation::lastLegacyHeight),
     executionMode_(executionMode),
     context_(context),
     recoveryRequired_(recoveryRequired),

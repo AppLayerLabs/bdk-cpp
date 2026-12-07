@@ -30,7 +30,16 @@ public:
     ContractStackFrame(ContractStack& stack, const ExecutionContext& context, size_t& depth)
       : ContractStackFrame(stack, stack.checkpoint()) {
       if (depth != 0) {
-        snapshots_ = SafeAliasRegistry::snapshot(context, SafeAliasRegistry::Boundary::Frame);
+        if (stack.scoped()) {
+          // Capture only entries aliased earlier in this
+          // transaction; first changes inside the frame are logged by the maps.
+          scopedCaptures_ = stack.captureAliasedMaps();
+          scopedLogMark_ = stack.frameLogMark();
+          stack.openFrame();
+          scopedFrame_ = true;
+        } else {
+          snapshots_ = SafeAliasRegistry::snapshot(context, SafeAliasRegistry::Boundary::Frame);
+        }
       }
       depth_ = &depth;
       ++depth;
@@ -41,8 +50,14 @@ public:
       if (depth_ != nullptr) --*depth_;
       if (!this->committed_) {
         stack_.rollbackFrameFrom(mark_);
-        stack_.restorePersistentAliases(snapshots_);
+        if (scopedFrame_) {
+          stack_.rollbackFrameLog(scopedLogMark_);
+          stack_.restoreFrameCaptures(scopedCaptures_);
+        } else {
+          stack_.restorePersistentAliases(snapshots_);
+        }
       }
+      if (scopedFrame_) stack_.closeFrame(this->committed_);
     }
     void commit() noexcept {
       this->committed_ = true;
@@ -53,6 +68,9 @@ public:
     ContractStack::Size mark_;
     size_t* depth_ = nullptr;
     std::vector<SafeAliasRegistry::Snapshot> snapshots_;
+    std::vector<SafeAliasRegistry::Action> scopedCaptures_;
+    ContractStack::Size scopedLogMark_ = 0;
+    bool scopedFrame_ = false;
     bool committed_ = false;
   };
 

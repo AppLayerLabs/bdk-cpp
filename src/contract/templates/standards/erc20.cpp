@@ -419,7 +419,12 @@ bool ERC20::transfer(const Address &to, const uint256_t &value) {
 }
 
 bool ERC20::approve(const Address &spender, const uint256_t &value) {
-  this->allowed_[this->getCaller()][spender] = value;
+  if (this->isPostLegacyNativeFrame()) {
+    // Journal only this allowance entry, not the owner's whole map.
+    this->allowed_.assignNested(this->getCaller(), spender, value);
+  } else {
+    this->allowed_[this->getCaller()][spender] = value;
+  }
   this->Approval(this->getCaller(), spender, value);
   return true;
 }
@@ -435,7 +440,20 @@ uint256_t ERC20::allowance(const Address& owner, const Address& spender) const {
 bool ERC20::transferFrom(
   const Address &from, const Address &to, const uint256_t &value
 ) {
-  this->allowed_[from][this->getCaller()] -= value;
+  if (this->isPostLegacyNativeFrame()) {
+    // Same checked subtraction and resulting entry as below, but
+    // only this allowance entry is journaled. An insufficient allowance
+    // throws before any write; the legacy form's provisional entries were
+    // always discarded by the failed native frame.
+    uint256_t remaining = 0;
+    if (const auto it = std::as_const(this->allowed_).find(from); it != this->allowed_.cend()) {
+      if (const auto it2 = it->second.find(this->getCaller()); it2 != it->second.cend()) remaining = it2->second;
+    }
+    remaining -= value;
+    this->allowed_.assignNested(from, this->getCaller(), remaining);
+  } else {
+    this->allowed_[from][this->getCaller()] -= value;
+  }
   this->balances_[from] -= value;
   this->balances_[to] += value;
   this->Transfer(from, to, value);

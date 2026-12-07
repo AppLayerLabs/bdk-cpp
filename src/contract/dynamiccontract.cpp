@@ -143,3 +143,23 @@ std::vector<SafeAliasRegistry::Snapshot> SafeAliasRegistry::snapshot(
   }
   return saved;
 }
+
+ContractStack* SafeAliasJournal::scoped(ContractHost& host) noexcept {
+  return host.stack_.scoped() ? &host.stack_ : nullptr;
+}
+
+uint64_t SafeAliasJournal::frameEpoch(const ContractStack& stack) noexcept {
+  return stack.frameEpoch();
+}
+
+uint64_t SafeAliasJournal::generation(const ContractStack& stack) noexcept {
+  return stack.generation();
+}
+
+void SafeAliasJournal::logUndo(ContractStack& stack, Action undo) {
+  stack.logFrameUndo(std::move(undo));
+}
+
+void SafeAliasJournal::noteAliased(ContractStack& stack, SafeBase& variable, FrameCapture capture) {
+  stack.noteAliasedMap(variable, capture);
+}
