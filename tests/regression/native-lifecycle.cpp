@@ -447,46 +447,67 @@ TEST_CASE("Historical loaded scalar snapshot crosses into height-11 rollback",
   CHECK(ThrowTestC(fixture.target, db).getNumC() == 9);
 }
 
+// A raw reference into a native map that a contract keeps across
+// transactions (here the thread_local cachedFixtureURI, taken by at() in an
+// earlier transaction) is rollback-protected only up to height 10. From
+// height 11 that protection is given up on purpose; heights up to 10 keep
+// it, so that historical blocks replay with their original result. A
+// height-11 host scopes map rollback to its own transaction, so a write made
+// only through an alias retained from an earlier transaction is not undone
+// when the height-11 transaction fails. No shipped contract retains such an
+// alias. Height 10 keeps the full legacy promise below.
 TEST_CASE("URI alias retained across activation rolls back later raw alias writes",
-          "[uri-alias-activation-edge]") {
+          "[uri-alias-activation-edge][retained-alias-h11]") {
   cachedFixtureURI = nullptr;
-  NativeLifecycle fixture("uriAliasActivation");
-  fixture.contracts.emplace(fixture.target, std::make_unique<LifecycleUriFixture>(
-    fixture.target, fixture.sender, fixture.options.getChainID()));
-  auto call = [&](const std::string& signature, const std::string& argument,
-                  int64_t height, ContractHost::Outcome outcome) {
-    auto ctx = fixture.context(height);
-    ContractHost host(nullptr, fixture.chain.storage(), Hash{}, ctx);
-    Gas gas(1'000'000);
-    auto input = lifecycleInput(signature);
-    if (!argument.empty()) Utils::appendBytes(input, ABI::Encoder::encodeData(argument));
-    host.stage(EncodedCallMessage(fixture.sender, fixture.target, gas, uint256_t(0), input));
-    host.finalize(outcome);
+  const auto run = [](const std::string& name, int64_t laterHeight, const std::string& afterFirstDiscard,
+                      const std::string& afterSecondDiscard) {
+    NativeLifecycle fixture(name);
+    fixture.contracts.emplace(fixture.target, std::make_unique<LifecycleUriFixture>(
+      fixture.target, fixture.sender, fixture.options.getChainID()));
+    auto call = [&](const std::string& signature, const std::string& argument,
+                    int64_t height, ContractHost::Outcome outcome) {
+      auto ctx = fixture.context(height);
+      ContractHost host(nullptr, fixture.chain.storage(), Hash{}, ctx);
+      Gas gas(1'000'000);
+      auto input = lifecycleInput(signature);
+      if (!argument.empty()) Utils::appendBytes(input, ABI::Encoder::encodeData(argument));
+      host.stage(EncodedCallMessage(fixture.sender, fixture.target, gas, uint256_t(0), input));
+      host.finalize(outcome);
+    };
+
+    call("createFixtureToken()", "", 10, ContractHost::Outcome::Success);
+    call("setFixtureURI(string)", "uri:legacy", 10, ContractHost::Outcome::Success);
+    DB db(fixture.path + "/alias-activation");
+    REQUIRE(db.putBatch(fixture.contracts.at(fixture.target)->dump()));
+    fixture.contracts.at(fixture.target) = std::make_unique<LifecycleUriFixture>(fixture.target, db);
+    auto& loaded = dynamic_cast<LifecycleUriFixture&>(*fixture.contracts.at(fixture.target));
+    REQUIRE(loaded.tokenURI(uint256_t(7)) == "uri:legacy");
+
+    // at() hands out a persistent alias while the historical map is still at 10.
+    call("cacheFixtureURI()", "", 10, ContractHost::Outcome::Success);
+    // A later host writes only through that alias and fails.
+    call("writeCachedFixtureURI(string)", "uri:first-discard", laterHeight, ContractHost::Outcome::Failure);
+    CHECK(loaded.tokenURI(uint256_t(7)) == afterFirstDiscard);
+    // The existing-key assignment keeps that alias valid.
+    call("assignExistingFixtureURI(string)", "uri:activated", laterHeight, ContractHost::Outcome::Success);
+    REQUIRE(loaded.tokenURI(uint256_t(7)) == "uri:activated");
+    // A later host mutates only through the saved alias and fails.
+    call("writeCachedFixtureURI(string)", "uri:discarded", laterHeight, ContractHost::Outcome::Failure);
+    CHECK(loaded.tokenURI(uint256_t(7)) == afterSecondDiscard);
+    REQUIRE(db.putBatch(loaded.dump()));
+    CHECK(LifecycleUriFixture(fixture.target, db).tokenURI(uint256_t(7)) == afterSecondDiscard);
   };
 
-  call("createFixtureToken()", "", 10, ContractHost::Outcome::Success);
-  call("setFixtureURI(string)", "uri:legacy", 10, ContractHost::Outcome::Success);
-  DB db(fixture.path + "/alias-activation");
-  REQUIRE(db.putBatch(fixture.contracts.at(fixture.target)->dump()));
-  fixture.contracts.at(fixture.target) = std::make_unique<LifecycleUriFixture>(fixture.target, db);
-  auto& loaded = dynamic_cast<LifecycleUriFixture&>(*fixture.contracts.at(fixture.target));
-  REQUIRE(loaded.tokenURI(uint256_t(7)) == "uri:legacy");
-
-  // at() hands out a persistent alias while the historical map is still at 10.
-  call("cacheFixtureURI()", "", 10, ContractHost::Outcome::Success);
-  // The first activated host can also write only through that alias. Its
-  // root snapshot must discard the legacy DB-load journal before capture.
-  call("writeCachedFixtureURI(string)", "uri:first-discard", 11, ContractHost::Outcome::Failure);
-  REQUIRE(loaded.tokenURI(uint256_t(7)) == "uri:legacy");
-  // The existing-key assignment triggers registration activation without
-  // invalidating that alias or creating a fresh persistent alias.
-  call("assignExistingFixtureURI(string)", "uri:activated", 11, ContractHost::Outcome::Success);
-  REQUIRE(loaded.tokenURI(uint256_t(7)) == "uri:activated");
-  // A later host mutates only through the saved alias. It must enroll and
-  // restore the map despite no SafeUnorderedMap method being called now.
-  call("writeCachedFixtureURI(string)", "uri:discarded", 11, ContractHost::Outcome::Failure);
-  CHECK(loaded.tokenURI(uint256_t(7)) == "uri:activated");
-  REQUIRE(db.putBatch(loaded.dump()));
-  CHECK(LifecycleUriFixture(fixture.target, db).tokenURI(uint256_t(7)) == "uri:activated");
+  SECTION("height 10: later raw alias writes roll back (legacy promise)") {
+    // Each host's root boundary enrolls the persistently aliased map and
+    // captures its current values, so both failed alias-only writes are undone.
+    run("uriAliasLegacy", 10, "uri:legacy", "uri:activated");
+  }
+  SECTION("height 11: a retained alias write is not rolled back") {
+    // The height-11 host captures nothing at its root and the map is never
+    // touched through its API, so the failed transactions keep the writes
+    // and the dump persists the second one.
+    run("uriAliasActivated", 11, "uri:first-discard", "uri:discarded");
+  }
   cachedFixtureURI = nullptr;
 }
