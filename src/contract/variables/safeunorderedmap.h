@@ -63,7 +63,6 @@ template <typename Key, typename T> class SafeUnorderedMap : public SafeBase {
     // allocated on first use under such a host and released when the host
     // commits or reverts the map, so it never outlives the transaction.
     struct ScopedAliasState {
-      uint64_t generation = 0; ///< ContractStack::generation() of the owning transaction.
       boost::unordered_flat_set<Key, SafeHash> aliasedKeys; ///< Entries with a mutable alias.
       boost::unordered_flat_map<Key, uint64_t, SafeHash> frameLogged; ///< Last frame epoch logged per entry.
       uint64_t wholeLoggedEpoch = 0; ///< Last frame epoch with a whole-map undo.
@@ -72,6 +71,10 @@ template <typename Key, typename T> class SafeUnorderedMap : public SafeBase {
       typename SafeUnorderedMapDetail::NestedJournalOf<Key, T>::type nested;
     };
     std::unique_ptr<ScopedAliasState> scoped_;
+    // ContractStack::generation() of the transaction that owns scoped_. Kept
+    // beside the pointer: the map grows by 16 bytes, so every contract layout
+    // keeps its subobject offsets modulo 16 (UBSan reports misaligned access otherwise).
+    uint64_t scopedGeneration_ = 0;
 
     ContractStack* scopedStack() const {
       if (getOwner() == nullptr) return nullptr;
@@ -83,10 +86,9 @@ template <typename Key, typename T> class SafeUnorderedMap : public SafeBase {
     // a no-op erase and was never enrolled) is discarded, never reused.
     ScopedAliasState& scopedState(const ContractStack& stack) {
       const uint64_t generation = SafeAliasJournal::generation(stack);
-      if (!scoped_ || scoped_->generation != generation) {
-        auto fresh = std::make_unique<ScopedAliasState>();
-        fresh->generation = generation;
-        scoped_ = std::move(fresh);
+      if (!scoped_ || scopedGeneration_ != generation) {
+        scoped_ = std::make_unique<ScopedAliasState>();
+        scopedGeneration_ = generation;
       }
       return *scoped_;
     }
