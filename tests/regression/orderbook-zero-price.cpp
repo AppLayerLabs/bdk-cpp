@@ -10,6 +10,9 @@
 //     moves asset A for nothing; its owner can cancel it and gets the exact
 //     escrow back, also after a reload from the database;
 //   * a single fill whose payment rounds to zero ends the matching round.
+//   * an order takes its ID before the first external call, so an order that a
+//     token places while it is called gets another ID (order-ID defect found in
+//     earlier versions: there, cancelling one of the two deleted both).
 // At height L everything behaves as before (pinned below).
 //
 // Two 8-decimal tokens: tick = lot = 10^4, so `amount` lots at `price` pay
@@ -26,9 +29,14 @@
 
 #include "../sdktestsuite.hpp"
 
+#include <evmone/evmone.h>
+
+#include <algorithm>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace zero_price_book {
@@ -64,6 +72,62 @@ struct Balances {
   bool operator==(const Balances&) const = default;
 };
 
+// A token that places an order in the book while one of its transfers runs.
+// balanceOf reports a large balance; transfer and transferFrom return true. A
+// 32-byte call stores a mode that applies to the next transfer only:
+//   1  call the book with `nested`
+//   2  the same, and then report a failed transfer
+Bytes callbackToken(const Bytes& nested) {
+  Bytes code;
+  std::map<std::string, size_t> labels;
+  std::vector<std::pair<size_t, std::string>> jumps;
+  const auto op = [&](std::initializer_list<int> bytes) {
+    for (const int byte : bytes) code.push_back(static_cast<uint8_t>(byte));
+  };
+  const auto push = [&](const Bytes& bytes) {
+    code.push_back(static_cast<uint8_t>(0x5f + bytes.size()));
+    Utils::appendBytes(code, bytes);
+  };
+  const auto jumpIf = [&](const std::string& label) {
+    op({0x61, 0, 0, 0x57});
+    jumps.emplace_back(code.size() - 3, label);
+  };
+  const auto label = [&](const std::string& name) {
+    labels[name] = code.size();
+    op({0x5b});
+  };
+  op({0x36, 0x60, 0x20, 0x14}); jumpIf("mode");
+  op({0x5f, 0x35, 0x60, 0xe0, 0x1c, 0x80});
+  push(call("balanceOf(address)")); op({0x14}); jumpIf("balance");
+  push(call("transfer(address,uint256)")); op({0x14}); jumpIf("transfer");
+  label("true");
+  op({0x60, 0x01, 0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3});
+  label("mode");
+  op({0x5f, 0x35, 0x5f, 0x55, 0x00});
+  label("balance");
+  op({0x60, 0x01, 0x60, 0xf8, 0x1b, 0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3});
+  label("transfer");
+  op({0x5f, 0x54, 0x80, 0x15}); jumpIf("true");
+  op({0x5f, 0x5f, 0x55});
+  // Write `nested` (selector and two words) to memory and CALL the book.
+  for (size_t from = 0; from < nested.size(); from += 32) {
+    Bytes word(nested.begin() + from, nested.begin() + std::min(from + 32, nested.size()));
+    word.resize(32, 0);
+    push(word); op({0x60, static_cast<int>(from), 0x52});
+  }
+  op({0x5f, 0x5f, 0x60, static_cast<int>(nested.size()), 0x5f, 0x5f});
+  push(Bytes(kBook.begin(), kBook.end())); op({0x5a, 0xf1, 0x15}); jumpIf("fail");
+  op({0x60, 0x01, 0x14}); jumpIf("true");
+  op({0x5f, 0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3});
+  label("fail");
+  op({0x5f, 0x5f, 0xfd});
+  for (const auto& [where, name] : jumps) {
+    code[where] = static_cast<uint8_t>(labels.at(name) >> 8);
+    code[where + 1] = static_cast<uint8_t>(labels.at(name));
+  }
+  return code;
+}
+
 uint64_t nextMarket() {
   static uint64_t sequence = 0;
   return ++sequence;
@@ -77,10 +141,12 @@ struct Market {
   ExecutionContext::Accounts accounts;
   ExecutionContext::Contracts contracts;
   ExecutionContext::EVMContracts code;
+  std::unique_ptr<evmc_vm, void (*)(evmc_vm*)> vm{evmc_create_evmone(), evmc_destroy};
   int64_t height = kLegacy;
   int reloads = 0;
 
-  explicit Market(const std::string& name)
+  // `tokenB` optionally replaces asset B with EVM code.
+  explicit Market(const std::string& name, const Bytes& tokenB = Bytes())
     : path(SDKTestSuite::createTestDumpPath(name + std::to_string(nextMarket()))), options(SDKTestSuite::getOptionsForTest(path)),
       chain(options, path) {
     for (const auto& who : {kAlice, kBob}) {
@@ -88,14 +154,23 @@ struct Market {
     }
     for (const auto& where : {kTokenA, kTokenB, kBook}) {
       auto native = NonNullUniquePtr<Account>(uint256_t(0), uint64_t(1));
-      native->contractType = ContractType::CPP;
+      if (where == kTokenB && !tokenB.empty()) {
+        auto shared = std::make_shared<Bytes>(tokenB);
+        native->code = shared;
+        native->codeHash = Utils::sha3(*shared);
+        native->contractType = ContractType::EVM;
+        code.emplace(Utils::sha3(*shared), shared);
+      } else {
+        native->contractType = ContractType::CPP;
+      }
       accounts.emplace(where, std::move(native));
     }
     contracts.emplace(kTokenA, std::make_unique<ERC20>("A", "A", uint8_t(8), kSupply, kTokenA, kAlice, options.getChainID()));
-    contracts.emplace(kTokenB, std::make_unique<ERC20>("B", "B", uint8_t(8), kSupply, kTokenB, kAlice, options.getChainID()));
+    if (tokenB.empty()) contracts.emplace(kTokenB, std::make_unique<ERC20>("B", "B", uint8_t(8), kSupply, kTokenB, kAlice, options.getChainID()));
     contracts.emplace(kBook, std::make_unique<OrderBook>(kTokenA, "A", uint8_t(8), kTokenB, "B", uint8_t(8),
                                                         kBook, kAlice, options.getChainID()));
     for (const auto& asset : {kTokenA, kTokenB}) {
+      if (!contracts.contains(asset)) continue;
       ok(kAlice, asset, call("transfer(address,uint256)", kBob, kBobFunds));
       for (const auto& who : {kAlice, kBob}) ok(who, asset, call("approve(address,uint256)", kBook, kSupply));
     }
@@ -107,7 +182,7 @@ struct Market {
       .blockNumber(height).blockTimestamp(1).txIndex(0).blockCoinbase(Address{})
       .txOrigin(from).blockHash(Hash{}).txHash(Hash{})
       .chainId(uint256_t(options.getChainID())).txGasPrice(uint256_t(0)).build();
-    ContractHost host(nullptr, chain.storage(), Hash{}, ctx);
+    ContractHost host(vm.get(), chain.storage(), Hash{}, ctx);
     Gas gas(10'000'000);
     std::optional<std::string> error;
     try {
@@ -357,4 +432,135 @@ TEST_CASE("A payment that rounds down to zero is treated like a zero price",
     CHECK_FALSE(market.cancel(kBob, "delBidLimitOrder", 3).has_value());
     CHECK(market.balances() == before);
   }
+}
+
+TEST_CASE("An order placed during a token transfer gets its own ID after the last legacy height",
+          "[regression][orderbook][orderbook-ids]") {
+  using namespace zero_price_book;
+  const int64_t height = GENERATE(kLegacy, kActive);
+  const bool active = height == kActive;
+  CAPTURE(height);
+  const auto arm = [](Market& market, uint64_t mode) {
+    market.ok(kAlice, kTokenB, ABI::Encoder::encodeData(uint256_t(mode)));
+  };
+  // The token owns the nested order. When it is an ask, its escrow is 2 lots of asset A.
+  const auto fund = [](Market& market) {
+    market.ok(kAlice, kTokenA, call("transfer(address,uint256)", kTokenB, uint256_t(2 * kLot)));
+    market.ok(kTokenB, kTokenA, call("approve(address,uint256)", kBook, kSupply));
+  };
+
+  SECTION("nested ask during a limit ask: each owner gets its own escrow back") {
+    Market market("bookAskIds",
+                  callbackToken(call("addAskLimitOrder(uint256,uint256)", uint256_t(2), uint256_t(9))));
+    fund(market);
+    const auto aliceStart = market.balance(kTokenA, kAlice);
+    market.height = height;
+    market.place(kBob, "addBidLimitOrder", 5, 7); // id 0
+    arm(market, 1);
+    // Fills 5 lots; paying Alice makes the token place its ask; 3 lots rest.
+    market.place(kAlice, "addAskLimitOrder", 8, 7);
+    CHECK(market.book().getNextOrderID() == 3);
+    const auto asks = market.book().getAsks();
+    REQUIRE(asks.size() == 2);
+    CHECK(std::get<2>(asks[0]) == kAlice);
+    CHECK(amountOf(asks[0]) == 3);
+    CHECK(idOf(asks[0]) == 1);
+    CHECK(std::get<2>(asks[1]) == kTokenB);
+    CHECK(amountOf(asks[1]) == 2);
+    CHECK(idOf(asks[1]) == (active ? 2 : 1));
+    CHECK(market.balance(kTokenA, kBook) == 5 * kLot);
+
+    CHECK_FALSE(market.cancel(kAlice, "delAskLimitOrder", 1).has_value());
+    CHECK(market.balance(kTokenA, kAlice) == aliceStart - 5 * kLot);
+    // The defect: Alice's cancellation also deleted the token's order, whose
+    // 2 lots then belong to no order.
+    CHECK(market.book().getAsks().size() == (active ? 1 : 0));
+    CHECK(market.balance(kTokenA, kBook) == 2 * kLot);
+    if (active) {
+      CHECK_FALSE(market.cancel(kTokenB, "delAskLimitOrder", 2).has_value());
+      CHECK(market.balance(kTokenA, kTokenB) == 2 * kLot);
+      CHECK(market.balance(kTokenA, kBook) == 0);
+      CHECK(market.book().getAsks().empty());
+    }
+  }
+  SECTION("nested bid during a limit bid") {
+    Market market("bookBidIds",
+                  callbackToken(call("addBidLimitOrder(uint256,uint256)", uint256_t(2), uint256_t(3))));
+    market.height = height;
+    market.place(kAlice, "addAskLimitOrder", 5, 7); // id 0
+    arm(market, 1);
+    market.place(kBob, "addBidLimitOrder", 8, 7);
+    CHECK(market.book().getNextOrderID() == 3);
+    const auto bids = market.book().getBids();
+    REQUIRE(bids.size() == 2);
+    CHECK(std::get<2>(bids[0]) == kBob);
+    CHECK(idOf(bids[0]) == 1);
+    CHECK(std::get<2>(bids[1]) == kTokenB);
+    CHECK(idOf(bids[1]) == (active ? 2 : 1));
+    CHECK_FALSE(market.cancel(kBob, "delBidLimitOrder", 1).has_value());
+    CHECK(market.book().getBids().size() == (active ? 1 : 0));
+  }
+  SECTION("nested ask during market orders") {
+    Market market("bookMarketIds",
+                  callbackToken(call("addAskLimitOrder(uint256,uint256)", uint256_t(1), uint256_t(9))));
+    fund(market);
+    market.height = height;
+    market.place(kBob, "addBidLimitOrder", 5, 7); // id 0
+    arm(market, 1);
+    market.place(kAlice, "addAskMarketOrder", 5, 0); // id 1
+    CHECK(market.book().getNextOrderID() == 3);
+    REQUIRE(market.book().getAsks().size() == 1);
+    CHECK(idOf(market.book().getFirstAsk()) == (active ? 2 : 1));
+    CHECK_FALSE(market.cancel(kTokenB, "delAskLimitOrder", active ? 2 : 1).has_value());
+
+    market.place(kAlice, "addAskLimitOrder", 5, 7); // id 3
+    arm(market, 1);
+    market.place(kBob, "addBidMarketOrder", 5, 0); // id 4
+    CHECK(market.book().getNextOrderID() == 6);
+    REQUIRE(market.book().getAsks().size() == 1);
+    CHECK(idOf(market.book().getFirstAsk()) == (active ? 5 : 4));
+  }
+  SECTION("a failed order gives its ID back, also after a nested order") {
+    Market market("bookRollbackIds",
+                  callbackToken(call("addAskLimitOrder(uint256,uint256)", uint256_t(2), uint256_t(9))));
+    fund(market);
+    market.height = height;
+    market.place(kBob, "addBidLimitOrder", 5, 7); // id 0
+    const auto balance = market.balance(kTokenA, kAlice);
+    arm(market, 2);
+    // The nested order is placed, then the token reports a failed payment.
+    CHECK(market.order(kAlice, "addAskLimitOrder", 8, 7).has_value());
+    CHECK(market.book().getNextOrderID() == 1);
+    CHECK(market.book().getAsks().empty());
+    REQUIRE(market.book().getBids().size() == 1);
+    CHECK(amountOf(market.book().getFirstBid()) == 5);
+    CHECK(market.balance(kTokenA, kAlice) == balance);
+    CHECK(market.balance(kTokenA, kTokenB) == 2 * kLot);
+    CHECK(market.balance(kTokenA, kBook) == 0);
+    // A refused order does not use an ID either, and the next one takes it.
+    CHECK(market.order(kBob, "addAskMarketOrder", kBobFunds, 0).has_value());
+    CHECK(market.book().getNextOrderID() == 1);
+    market.ok(kAlice, kTokenB, ABI::Encoder::encodeData(uint256_t(0)));
+    market.place(kAlice, "addAskLimitOrder", 1, 20);
+    CHECK(idOf(market.book().getFirstAsk()) == 1);
+  }
+}
+
+TEST_CASE("Ordinary orders keep the same IDs before and after the last legacy height",
+          "[regression][orderbook][orderbook-ids]") {
+  using namespace zero_price_book;
+  const int64_t height = GENERATE(kLegacy, kActive);
+  CAPTURE(height);
+  Market market("bookPlainIds");
+  market.height = height;
+  market.place(kAlice, "addAskLimitOrder", 5, 7);  // id 0
+  market.place(kBob, "addBidLimitOrder", 8, 7);    // id 1, 3 lots rest
+  CHECK(idOf(market.book().getFirstBid()) == 1);
+  market.place(kAlice, "addAskMarketOrder", 1, 0); // id 2
+  market.place(kAlice, "addAskLimitOrder", 4, 9);  // id 3
+  CHECK(idOf(market.book().getFirstAsk()) == 3);
+  market.place(kBob, "addBidMarketOrder", 4, 0);   // id 4
+  market.place(kBob, "addBidLimitOrder", 1, 8);    // id 5
+  CHECK(idOf(market.book().getFirstBid()) == 5);
+  CHECK(market.book().getNextOrderID() == 6);
 }

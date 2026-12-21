@@ -710,11 +710,25 @@ void OrderBook::transferToContract(const Address& assetAddress,
                              tokenAmount);
 }
 
+std::optional<uint256_t> OrderBook::reserveOrderID()
+{
+  if (!this->isPostLegacyNativeFrame()) return std::nullopt;
+  const uint256_t id = this->nextOrderID_.get();
+  ++this->nextOrderID_;
+  return id;
+}
+
+void OrderBook::finishOrderID(const std::optional<uint256_t>& reservedID)
+{
+  if (!reservedID.has_value()) ++this->nextOrderID_;
+}
+
 Order OrderBook::makeOrder(const uint256_t& tokenAmount,
                            const uint256_t& tokenPrice,
-                           const OrderType orderType) const
+                           const OrderType orderType,
+                           const std::optional<uint256_t>& reservedID) const
 {
-  return Order(this->nextOrderID_.get(),
+  return Order(reservedID.has_value() ? *reservedID : this->nextOrderID_.get(),
                this->getCurrentTimestamp(),
                this->getCaller(),
                tokenAmount,
@@ -734,6 +748,7 @@ void OrderBook::addBidLimitOrder(const uint256_t& tokenAmount,
     if (this->paysNothing(tokenAmount, tokenPrice))
       throw std::runtime_error("OrderBook::addBidLimitOrder: ZERO_PAYMENT");
   }
+  const auto orderID = this->reserveOrderID();
   // set the amount of B tokens available
   uint256_t tokensBTotalBalance = \
     this->callContractViewFunction(this->addressAssetB_.get(),
@@ -752,8 +767,9 @@ void OrderBook::addBidLimitOrder(const uint256_t& tokenAmount,
   this->transferToContract(this->addressAssetB_.get(), tokensBToBePaid);
   this->evaluateBidOrder(std::move(this->makeOrder(tokenAmount,
                                                    tokenPrice,
-                                                   OrderType::LIMIT)));
-  ++this->nextOrderID_;
+                                                   OrderType::LIMIT,
+                                                   orderID)));
+  this->finishOrderID(orderID);
 }
 
 void OrderBook::delBidLimitOrder(const uint256_t& id)
@@ -801,6 +817,7 @@ void OrderBook::addAskLimitOrder(const uint256_t& tokenAmount,
     if (this->paysNothing(tokenAmount, tokenPrice))
       throw std::runtime_error("OrderBook::addAskLimitOrder: ZERO_PAYMENT");
   }
+  const auto orderID = this->reserveOrderID();
   uint256_t tokensTotalBalance = \
     this->callContractViewFunction(this->addressAssetA_.get(),
                                    &ERC20::balanceOf,
@@ -824,8 +841,9 @@ void OrderBook::addAskLimitOrder(const uint256_t& tokenAmount,
   // this should be transfer to another thread of execution?
   this->evaluateAskOrder(std::move(this->makeOrder(tokenAmount,
                                                    tokenPrice,
-                                                   OrderType::LIMIT)));
-  ++this->nextOrderID_;
+                                                   OrderType::LIMIT,
+                                                   orderID)));
+  this->finishOrderID(orderID);
 }
 
 void OrderBook::delAskLimitOrder(const uint256_t& id)
@@ -855,6 +873,7 @@ void OrderBook::delAskLimitOrder(const uint256_t& id)
 void OrderBook::addAskMarketOrder(const uint256_t& tokenAmount,
                                   const uint256_t& tokenPrice)
 {
+  const auto orderID = this->reserveOrderID();
   // set tokens balance
   uint256_t tokenBalance = \
     this->callContractViewFunction(this->addressAssetA_.get(),
@@ -867,13 +886,14 @@ void OrderBook::addAskMarketOrder(const uint256_t& tokenAmount,
     throw std::runtime_error("OrderBook::addAskMarketOrder: INSUFFICIENT_BALANCE");
   }
   this->transferToContract(this->addressAssetA_.get(), tokenLotAmount);
-  this->evaluateAskOrder(std::move(this->makeOrder(tokenAmount, 0, OrderType::MARKET)));
-  ++this->nextOrderID_;
+  this->evaluateAskOrder(std::move(this->makeOrder(tokenAmount, 0, OrderType::MARKET, orderID)));
+  this->finishOrderID(orderID);
 }
 
 void OrderBook::addBidMarketOrder(const uint256_t& tokenAmount,
                                   const uint256_t& tokenPrice)
 {
+  const auto orderID = this->reserveOrderID();
   // set asset balance
   uint256_t tokenBalance = \
     this->callContractViewFunction(this->addressAssetB_.get(),
@@ -885,8 +905,8 @@ void OrderBook::addBidMarketOrder(const uint256_t& tokenAmount,
   if (tokensTick > tokenBalance) {
     throw std::runtime_error("OrderBook::addBidMarketOrder: INSUFFICIENT_BALANCE");
   }
-  this->evaluateMarketBidOrder(std::move(this->makeOrder(tokenAmount, 0, OrderType::MARKET)));
-  ++this->nextOrderID_;
+  this->evaluateMarketBidOrder(std::move(this->makeOrder(tokenAmount, 0, OrderType::MARKET, orderID)));
+  this->finishOrderID(orderID);
 }
 
 inline void OrderBook::updateLastPrice(const uint256_t &price)

@@ -199,14 +199,32 @@ private:
                                  const uint256_t& amount);
 
   /**
+   * Take the next order ID before the first external call of an add function.
+   * A token can place another order while it is called. If the ID were taken
+   * only at the end, both orders would get the same one, and cancelling either
+   * would delete both.
+   * @return the reserved ID, or nullopt at a legacy height.
+   */
+  std::optional<uint256_t> reserveOrderID();
+
+  /**
+   * Advance the ID counter at the end of an add function at a legacy height.
+   * @param reservedID the result of reserveOrderID().
+   */
+  void finishOrderID(const std::optional<uint256_t>& reservedID);
+
+  /**
    * Create a order.
    * @param tokenAmount the order asset amount.
    * @param tokenPrice the order asset prince.
+   * @param orderType the order type.
+   * @param reservedID the result of reserveOrderID().
    * @return Order the nearly created order.
    */
   Order makeOrder(const uint256_t& tokenAmount,
                   const uint256_t& tokenPrice,
-                  const OrderType orderType) const;
+                  const OrderType orderType,
+                  const std::optional<uint256_t>& reservedID) const;
 
   /**
    * Execute the order, i.e, transfer the token amount to the ask owner and
