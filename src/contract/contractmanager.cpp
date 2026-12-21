@@ -219,6 +219,13 @@ void ContractManager::ethCall(const evmc_message& callInfo, ContractHost* host) 
   if ((callInfo.flags & EVMC_STATIC) != 0 || host_->context().isReadOnly()) {
     throw DynamicException("ContractManager: Static calls trying to create a contract?!");
   }
+  // The attached
+  // value was already moved here and the new contract never receives it. After
+  // the last legacy height the call fails, which returns it to the sender.
+  if (context.getBlockNumber() > ContractActivation::lastLegacyHeight &&
+      (EVMCConv::evmcUint256ToUint256(callInfo.value) != 0 || this->getValue() != 0)) {
+    throw DynamicException("ContractManager: Value transfer to contract creation is not allowed");
+  }
   const auto creator = context.getAccount(caller);
   const uint64_t nonce = creator.getNonce();
   // State owns the top-level EOA envelope nonce. Both internal native creation
