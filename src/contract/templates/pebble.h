@@ -43,7 +43,16 @@ class Pebble : public virtual ERC721URIStorage, public virtual Ownable {
      */
     Address update_(const Address& to, const uint256_t& tokenId, const Address& auth) override;
 
+    /// Whether, after activation, an id is too wide to be a minted token.
+    bool isUnmintableId_(const uint256_t& tokenId) const;
+
+    /// Set whether an address is allowed to mint.
+    void setMinter_(const Address& minter, bool allowed);
+
   public:
+    using DescriptorOwner = Pebble;
+    using InheritedContracts = std::tuple<ERC721URIStorage, Ownable>;
+
     using ConstructorArguments = std::tuple<uint256_t>; ///< The contract's constructor arguments.
 
     /// Event for when an NFT is minted.
@@ -77,6 +86,7 @@ class Pebble : public virtual ERC721URIStorage, public virtual Ownable {
     /**
      * Get the token rarity for a given token ID.
      * @param tokenId The token ID to query.
+     * @return The rarity name, or "Unknown" if the token does not exist.
      */
     std::string getTokenRarity(const uint256_t& tokenId) const;
 
@@ -94,7 +104,7 @@ class Pebble : public virtual ERC721URIStorage, public virtual Ownable {
 
     ///@{
     /** Setter. */
-    void setRaritySeed(const uint256_t& seed);
+    void setRaritySeed(const uint256_t& seed); ///< Zero is refused after activation.
     void setGoldRarity(const uint256_t& rarity);
     void setDiamondRarity(const uint256_t& rarity);
     ///@}
@@ -156,7 +166,7 @@ class Pebble : public virtual ERC721URIStorage, public virtual Ownable {
       std::call_once(once, []() {
         DynamicContract::registerContractMethods<Pebble>(
           std::vector<std::string>{"maxSupply"},
-          std::make_tuple("mintNFT", &Pebble::mintNFT, FunctionTypes::NonPayable, std::vector<std::string>{"to"}),
+          std::make_tuple("mintNFT", &Pebble::mintNFT, FunctionTypes::NonPayable, std::vector<std::string>{"to", "num"}),
           std::make_tuple("getTokenRarity", &Pebble::getTokenRarity, FunctionTypes::View, std::vector<std::string>{"tokenId"}),
           std::make_tuple("totalSupply", &Pebble::totalSupply, FunctionTypes::View, std::vector<std::string>{}),
           std::make_tuple("maxSupply", &Pebble::maxSupply, FunctionTypes::View, std::vector<std::string>{}),
