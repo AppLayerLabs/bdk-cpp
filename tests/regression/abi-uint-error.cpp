@@ -200,11 +200,17 @@ TEST_CASE("Out-of-range uintN words raise the ABI error type at every height",
     INFO("height " << height);
     CHECK(std::get<0>(ABI::Decoder::decodeDataAtHeight<uint256_t>(wordOf(kMax), height)) == kMax);
     // The same word as a later argument, an array element and a tuple member.
+    // (std::vector<uint8_t> is `bytes` in the ABI, so the array holds uint16.)
     const Bytes bad = wordOf(uint256_t(0x100));
+    const Bytes badWide = wordOf(uint256_t(0x10000));
+    const std::string wideText = height > kLegacy ? kNewText : conversionText<uint16_t>(0x10000);
+    const auto array = rejection([&] { ABI::Decoder::decodeDataAtHeight<std::vector<uint16_t>>(
+      joined({wordOf(0x20), wordOf(2), wordOf(1), badWide}), height); });
+    REQUIRE(array.has_value());
+    CHECK(array->first);
+    CHECK(array->second == wideText);
     const std::vector<std::optional<std::pair<bool, std::string>>> nested{
       rejection([&] { ABI::Decoder::decodeDataAtHeight<uint256_t, uint8_t>(joined({wordOf(7), bad}), height); }),
-      rejection([&] { ABI::Decoder::decodeDataAtHeight<std::vector<uint8_t>>(
-        joined({wordOf(0x20), wordOf(2), wordOf(1), bad}), height); }),
       rejection([&] { ABI::Decoder::decodeDataAtHeight<std::tuple<uint8_t, uint256_t>>(
         joined({bad, wordOf(7)}), height); }),
     };
