@@ -43,9 +43,8 @@
 //   bytesN   any padding byte nonzero               invalid    rejected
 //   bytes32  any word (no padding)                  valid      the word
 //   uint8    0..255                                 valid      the value
-//   uint8    0x100 and above                        invalid    rejected by a checked
-//            conversion, not the ABI check (observed case below: out of
-//            scope)
+//   uint8    0x100 and above                        invalid    rejected; the text is the
+//            checked conversion's at 10 and the ABI check's from 11
 
 #ifndef BUILD_TESTNET
 
@@ -397,19 +396,18 @@ template <typename T> void uintRange(unsigned bits) {
 
 } // namespace
 
-TEST_CASE("Observed: uintN words above the type range are rejected by a checked conversion",
+TEST_CASE("Observed: uintN words above the type range are rejected at heights 10 and 11",
           "[regression][abi-uint-range-observed]") {
-  // Observation only; not gated or changed. Solidity's ABI coder
-  // v2 reverts on these words. BDK does not truncate them: the uintN aliases
-  // are checked boost types, so static_cast<T>(decodeUint(...)) throws at
-  // every height. The error is the conversion's own message, not one of the
-  // ABI noncanonical-word messages.
+  // Solidity's ABI coder v2 reverts on these words and BDK never truncated
+  // them. Only the error has changed: its type is that of
+  // the other noncanonical words, and from height 11 its text is too.
   const std::string conversion = "Could not convert to the target type - -value is out of range.";
   for (const int64_t height : {int64_t(10), int64_t(11)}) {
     INFO("height " << height);
+    const std::string message = height == 10 ? conversion : "ABI: noncanonical uint word";
     REQUIRE(std::get<0>(ABI::Decoder::decodeDataAtHeight<uint8_t>(word(0xff), height)) == 0xff);
-    REQUIRE_THROWS_WITH(ABI::Decoder::decodeDataAtHeight<uint8_t>(word(0x100), height), conversion);
-    REQUIRE_THROWS_WITH(ABI::Decoder::decodeDataAtHeight<uint8_t>(word(0x1ff), height), conversion);
+    REQUIRE_THROWS_WITH(ABI::Decoder::decodeDataAtHeight<uint8_t>(word(0x100), height), message);
+    REQUIRE_THROWS_WITH(ABI::Decoder::decodeDataAtHeight<uint8_t>(word(0x1ff), height), message);
   }
   uintRange<uint8_t>(8);
   uintRange<uint16_t>(16);

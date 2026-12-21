@@ -1784,7 +1784,22 @@ namespace ABI {
           context.chargeBytes(32);
           context.chargeWork();
           const uint256_t value = decodeUint(bytes, index);
-          return static_cast<T>(value);
+          if constexpr (std::is_same_v<T, uint256_t>) {
+            return value;
+          } else {
+            // Every uintN alias converts with a range check, at every height.
+            // The error is always std::invalid_argument, like the other
+            // noncanonical words. An EVM caller can read its text as return
+            // data and branch on it, so heights up to lastLegacyHeight keep
+            // the text of the conversion.
+            if (context.signedDomainValidation && value > uint256_t(std::numeric_limits<T>::max()))
+              throw std::invalid_argument("ABI: noncanonical uint word");
+            try {
+              return static_cast<T>(value);
+            } catch (const std::exception& error) {
+              throw std::invalid_argument(error.what());
+            }
+          }
         }
     };
 
