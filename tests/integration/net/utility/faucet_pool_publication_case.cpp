@@ -179,13 +179,17 @@ TEST_CASE("Thread pool destructor joins an active worker and runs its queued tas
   const auto third = taskFinishingWith(finishThird);
   auto firstStarted = first->started.get_future();
   auto secondStarted = second->started.get_future();
-  finishFirst.set_value();
 
   auto pool = std::make_unique<BS_publication::thread_pool_light>(1);
   pool->push_task(TrackedTask(first));
   REQUIRE(firstStarted.wait_for(10s) == std::future_status::ready);
   bool started = false;
-  pool_publication::afterUnlock = [&] { started = secondStarted.wait_for(10s) == std::future_status::ready; };
+  // The worker is still busy with the first task when the second is published.
+  // An idle worker would sleep until push_task() notifies it, after the pause.
+  pool_publication::afterUnlock = [&] {
+    finishFirst.set_value();
+    started = secondStarted.wait_for(10s) == std::future_status::ready;
+  };
   pool->push_task(TrackedTask(second));
   pool->push_task(TrackedTask(third));
 
