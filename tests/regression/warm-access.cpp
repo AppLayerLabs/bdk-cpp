@@ -433,7 +433,7 @@ TEST_CASE("Calls between native and EVM code share one warm set",
     // Native code pays its own entry price; the EVM callee pays for its cold
     // slot, and its native caller is already warm (it is the transaction target).
     // A fresh node, because each transaction enters the next block.
-    Node second("warmNativeCase");
+    Node second("warmNativeSecond");
     second.state().loadSnapshot(base, false);
     second.advanceTo(height);
     const auto native = second.run(probe, poke);

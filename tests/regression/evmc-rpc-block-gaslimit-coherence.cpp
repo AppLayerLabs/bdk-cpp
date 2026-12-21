@@ -133,8 +133,8 @@ TEST_CASE("GASLIMIT block RPC and replay agree on the current budget and actual 
       CHECK(executed[0]==21'000);
       // Empty selector branch: CALLDATASIZE2+PUSH3+JUMPI10+GASLIMIT2+
       // PUSH0(2)+SSTORE(20000 for add,100 for unchanged).
-      // EIP-2929: the first touch of the slot is cold above height 10, +2,000.
-      CHECK(executed[1]==(round==0?41'019:21'119)+2'000);CHECK(executed[2]==21'004);
+      // EIP-2929: SSTORE to a slot not yet accessed adds the 2,100 cold charge above height 10.
+      CHECK(executed[1]==(round==0?41'019:21'119)+2'100);CHECK(executed[2]==21'004);
       const auto report=env.chain.render(*block);
       CHECK(quantity(report["gasLimit"])==budget);
       CHECK(quantity(report["gasUsed"])==300'000);

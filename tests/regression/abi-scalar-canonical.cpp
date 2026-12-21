@@ -673,8 +673,9 @@ TEST_CASE("Signed noncanonical scalar calls fail identically at heights 10 and 1
     REQUIRE(receipt.has_value());
     CHECK(activatedOutcome.gas[i] == transactionGas);
     // EIP-2929: through the forwarder, the native probe is a cold
-    // account (+2,500) and the forwarder's slot is cold (+2,000) at height 11.
-    const uint64_t cold = activated->getTxs()[i]->getTo() == forwarder ? 2'500 + 2'000 : 0;
+    // account (+2,500) and the forwarder's SSTORE to a new slot adds the 2,100
+    // cold charge at height 11.
+    const uint64_t cold = activated->getTxs()[i]->getTo() == forwarder ? 2'500 + 2'100 : 0;
     CHECK(executedGas(*receipt) == std::max(legacyOutcome.gas[i] + calldata + cold, floor));
   }
   const auto heightEleven = original.snapshot("height-eleven");

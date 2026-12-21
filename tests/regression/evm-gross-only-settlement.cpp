@@ -328,8 +328,8 @@ TEST_CASE("Signed refundable SSTORE settlement receipts burned fees and replay r
   const Address deployed = env.deploy(Bytes{0x5f,0x35,0x5f,0x55,0x00});
   const auto added = env.apply(env.chain, deployed, Utils::makeBytes(Hash(uint256_t(7))), 1, 11);
   CHECK(added.used == 1'000'000);
-  // EIP-2929: the slot is cold on first access above height 10, +2,000.
-  CHECK(added.executed == 41'147 + 2'000);
+  // EIP-2929: SSTORE to a slot not yet accessed adds the 2,100 cold charge above height 10.
+  CHECK(added.executed == 41'147 + 2'100);
   const std::string image = env.root + "/before-clear";
   env.chain.state().saveSnapshot(image);
   const std::string restoreRoot = SDKTestSuite::createTestDumpPath("grossGasReplay");
@@ -338,7 +338,7 @@ TEST_CASE("Signed refundable SSTORE settlement receipts burned fees and replay r
   const auto direct = env.apply(env.chain, deployed, Bytes(32, 0), 2, 12);
   const auto replayed = env.apply(restored, deployed, Bytes(32, 0), 2, 12);
   CHECK(direct.used == 1'000'000);
-  CHECK(direct.executed == 24'035 + 2'000);
+  CHECK(direct.executed == 24'035 + 2'100);
   CHECK(replayed.used == direct.used);
   CHECK(replayed.executed == direct.executed);
   CHECK(replayed.hash == direct.hash);
