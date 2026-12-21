@@ -196,6 +196,7 @@ namespace TPEBBLE {
       sdk.callFunction(pebble, &Pebble::setDiamondRarity, uint256_t(1000000));
       sdk.callFunction(pebble, 0, minter, &Pebble::mintNFT, holder.address, uint64_t(25));
       sdk.callFunction(pebble, 0, holder, &Pebble::transferFrom, holder.address, minter.address, uint256_t(24));
+      sdk.callFunction(pebble, 0, holder, &Pebble::setApprovalForAll, minter.address, true);
       REQUIRE_THROWS(sdk.callFunction(pebble, &Pebble::setRaritySeed, uint256_t(0)));
       REQUIRE(sdk.callViewFunction(pebble, &Pebble::getTokenRarity, (uint256_t(1) << 64) + 3) == "Unknown");
       options = std::make_unique<Options>(sdk.getOptions());
@@ -208,6 +209,7 @@ namespace TPEBBLE {
     REQUIRE(sdk.callViewFunction(pebble, &Pebble::balanceOf, holder.address) == uint256_t(24));
     REQUIRE(sdk.callViewFunction(pebble, &Pebble::ownerOf, uint256_t(24)) == minter.address);
     REQUIRE(sdk.callViewFunction(pebble, &Pebble::getTokenRarity, uint256_t(24)) == "Diamond");
+    REQUIRE(sdk.callViewFunction(pebble, &Pebble::isApprovedForAll, holder.address, minter.address));
     REQUIRE_NOTHROW(sdk.callViewFunction(pebble, &Pebble::canMint, minter.address));
   }
 #endif

@@ -49,6 +49,11 @@
 #include <utility>
 #include <vector>
 
+#include <cerrno>
+#include <csignal>
+#include <sys/wait.h>
+#include <unistd.h>
+
 namespace pebble_contract {
 
 // Test-only access to production members ([temp.spec] waives access checks).
@@ -404,6 +409,25 @@ size_t countEvents(const Outcome& out, const std::string& signature) {
   });
 }
 
+// Whether the process outlives the body. A division by zero is a processor
+// fault that no exception handler sees, so it runs in a forked child.
+bool processSurvives(const std::function<void()>& body) {
+  (void)sharedStorage(); // opened before the fork
+  const pid_t child = ::fork();
+  if (child == 0) {
+    ::signal(SIGFPE, SIG_DFL);
+    ::signal(SIGALRM, SIG_DFL);
+    ::alarm(30);
+    try { body(); } catch (...) { ::_exit(2); }
+    ::_exit(0);
+  }
+  REQUIRE(child > 0);
+  int status = 0;
+  while (::waitpid(child, &status, 0) < 0 && errno == EINTR) {}
+  INFO("child wait status " << status);
+  return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
 // Every getter of the saved contract, checked against literal values.
 void requireSavedState(World& world) {
   CHECK(world.view<std::string>("name()") == "Pebble");
@@ -491,6 +515,44 @@ TEST_CASE("Pebble rows saved by ddf8cf31 load completely and stay usable",
   }
 }
 
+TEST_CASE("Pebble operator approvals survive a save and reload",
+          "[regression][pebble-contract][persistence][operators]") {
+  using namespace pebble_contract;
+  const auto approved = [](World& world, const Address& holder, const Address& who) {
+    return world.view<bool>("isApprovedForAll(address,address)", holder, who);
+  };
+  for (const int64_t height : {kLegacy, kActive}) {
+    CAPTURE(height);
+    // A ddf8cf31 snapshot holds no operator rows, so holders approve again.
+    World world = World::loaded(height, savedByUpstream());
+    CHECK_FALSE(approved(world, kAlice, kDave));
+    world.commit(kAlice, call("setApprovalForAll(address,bool)", kDave, true));
+    world.commit(kBob, call("setApprovalForAll(address,bool)", kDave, true));
+    world.commit(kBob, call("setApprovalForAll(address,bool)", kCarol, true));
+    world.commit(kBob, call("setApprovalForAll(address,bool)", kDave, false));
+
+    // One row per pair (holder || operator), on top of the untouched old rows.
+    Rows expected = savedByUpstream();
+    const std::string field = rowKey("operatorAddressApprovals_");
+    expected[field + kAliceHex + kDaveHex] = "01";
+    expected[field + kBobHex + kDaveHex] = "00";
+    expected[field + kBobHex + kCarolHex] = "01";
+    CHECK(rowsOf(*world.pebble) == expected);
+
+    World reloaded = World::loaded(height, rowsOf(*world.pebble));
+    CHECK(rowsOf(*reloaded.pebble) == expected);
+    CHECK(approved(reloaded, kAlice, kDave));
+    CHECK_FALSE(approved(reloaded, kBob, kDave));
+    CHECK(approved(reloaded, kBob, kCarol));
+    CHECK_FALSE(approved(reloaded, kAlice, kCarol));
+    // The reloaded approvals decide who may move a token.
+    reloaded.commit(kDave, call("transferFrom(address,address,uint256)", kAlice, kDave, uint256_t(0)));
+    CHECK(reloaded.ownerOf(0) == kDave);
+    (void)reloaded.refused(kDave, call("transferFrom(address,address,uint256)", kBob, kDave, uint256_t(1)));
+    CHECK(reloaded.ownerOf(1) == kBob);
+  }
+}
+
 TEST_CASE("Pebble with ids wider than one byte reloads every token",
           "[regression][pebble-contract][persistence]") {
   using namespace pebble_contract;
@@ -527,9 +589,7 @@ TEST_CASE("Pebble refuses a zero rarity seed and recovers from a stored one",
     World legacy = World::loaded(kLegacy, savedByUpstream());
     legacy.commit(kOwner, call("setRaritySeed(uint256)", uint256_t(0)));
     CHECK(legacy.view<uint256_t>("raritySeed()") == 0);
-    // Legacy pin: the draw then fails inside the integer library.
-    CHECK(legacy.refused(kMinter, call("mintNFT(address,uint64)", kDave, uint64_t(1)))
-            .find("Pebble: rarity seed is zero") == std::string::npos);
+    // The next draw at this height stops the whole process, so it is not run.
 
     World active = World::loaded(kActive, savedByUpstream());
     const auto error = active.run(kOwner, call("setRaritySeed(uint256)", uint256_t(0)), Mode::Commit).error;
@@ -546,6 +606,14 @@ TEST_CASE("Pebble refuses a zero rarity seed and recovers from a stored one",
     rows.at(rowKey("raritySeed_")) = word("00");
     World world = World::loaded(kActive, rows);
     CHECK(world.view<uint256_t>("raritySeed()") == 0);
+    // A transaction and a read-only call both used to stop the node (SIGFPE).
+    const Bytes mint = call("mintNFT(address,uint64)", kDave, uint64_t(3));
+    const Bytes draw = call("determineRarity(uint256)", uint256_t(7));
+    const bool mintSurvives = processSurvives([&] { (void)world.run(kMinter, mint, Mode::Commit); });
+    const bool drawSurvives = processSurvives([&] { (void)world.run(kStranger, draw, Mode::Discard); });
+    CHECK(mintSurvives);
+    CHECK(drawSurvives);
+    REQUIRE((mintSurvives && drawSurvives)); // otherwise the lines below would stop the test run
     // The rest of the contract keeps working, a draw reverts cleanly.
     CHECK(world.rarity(2) == "Diamond");
     world.commit(kBob, call("transferFrom(address,address,uint256)", kBob, kDave, uint256_t(2)));
