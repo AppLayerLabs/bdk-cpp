@@ -433,6 +433,7 @@ class ChildFailureProbe final : public DynamicContract {
              text(kForeign, kTokenA) + ",all=" + std::to_string(factory->allPairsLength());
     }
 
+  public:
     std::string systemState() const {
       const Address self = getContractAddress();
       const auto& stakes = std::as_const(system->*memberOf(SystemStakes{}));
@@ -732,7 +733,9 @@ TEST_CASE("Production maps under nested failure at the last legacy and the first
     INFO("body error: " << error.value_or(std::string()));
     CHECK_FALSE(error.has_value());
     CHECK(world.probe->observed == "stake=4 delegated=1 delta=1");
-    CHECK(static_cast<bool>(world.rows() != before));
+    // The commit is kept. (The system contract has no dump before the end of the
+    // block has applied the open delegation changes.)
+    CHECK(world.probe->systemState() == "stake=4 delegated=1 delta=1");
     return;
   }
   CHECK(world.contracts.size() == contracts);
