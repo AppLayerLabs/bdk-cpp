@@ -7,15 +7,18 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <future>
+#include <iostream>
 #include <map>
 #include <set>
 #include <thread>
+#include <vector>
 
 namespace {
 
@@ -220,12 +223,10 @@ TEST_CASE("Faucet burst with a stalled receipt stays bounded and pays each accep
   std::set<std::string> accepted;
 
   {
-    Faucet::FaucetWorker worker(faucet, upstream.endpoint());
-    worker.start();
     FaucetFront front(faucet);
 
-    // Fill every signer first, so the burst meets work in all three places:
-    // sent transactions, queued recipients and new requests.
+    // Give every signer a drip before the worker starts, so that all of them
+    // are sent before the first receipt stalls it.
     {
       HTTPSyncClient client("127.0.0.1", front.port());
       for (std::size_t number = 0; number < signerCount; ++number) {
@@ -233,6 +234,8 @@ TEST_CASE("Faucet burst with a stalled receipt stays bounded and pays each accep
         accepted.insert(recipientHex(number));
       }
     }
+    Faucet::FaucetWorker worker(faucet, upstream.endpoint());
+    worker.start();
     REQUIRE(eventually(60s, [&] {
       return upstream.stalledRequests() == 1 && upstream.payments().size() == signerCount;
     }));
