@@ -42,16 +42,28 @@ namespace {
   // left-padded address word after the selector.
   constexpr size_t getDeployedContractsForCreatorInputSize = 4 + 32;
 
+  /// A persisted field with one fixed width.
+  auto fixedWidth(const std::size_t width) {
+    return [width](const Bytes& field) { return field.size() == width; };
+  }
+
+  /// A uint64_t as Utils::uintToBytes() stores it: big endian without leading
+  /// zero bytes, so zero is the empty field. Any other form would alias the
+  /// row of the same number.
+  bool isShortestUint64(const Bytes& field) {
+    return field.empty() || (field.size() <= sizeof(uint64_t) && field.front() != 0);
+  }
+
   /// Validate every row of one persisted nested relation before native
-  /// construction. Both key and value widths are part of the on-disk layout;
-  /// a wrong width must be rejected here, because the native reader would
+  /// construction. The form of keys and values is part of the on-disk layout;
+  /// a wrong one must be rejected here, because the native reader would
   /// otherwise throw std::invalid_argument or silently alias a row.
-  void requireNestedRowWidths(
+  void requireNestedRows(
     const DB& db, const Bytes& prefix, const std::string& relation,
-    const std::size_t keyWidth, const std::size_t valueWidth
+    const auto& validKey, const auto& validValue
   ) {
     for (const auto& dbEntry : db.getBatch(prefix)) {
-      if (dbEntry.key.size() != keyWidth || dbEntry.value.size() != valueWidth) {
+      if (!validKey(dbEntry.key) || !validValue(dbEntry.value)) {
         throw DynamicException(
           "Read corrupt snapshot; malformed " + relation + " row"
         );
@@ -67,7 +79,7 @@ void ContractManager::validatePersistedNestedRows(
   // maps. Only those layouts are versioned here; an unsupported nested layout
   // is never reinterpreted through a different width.
   if (realTypeName != "ERC721" && realTypeName != "ERC721Test" &&
-      realTypeName != "ERC721URIStorage") {
+      realTypeName != "ERC721URIStorage" && realTypeName != "Pebble") {
     return;
   }
 
@@ -82,15 +94,17 @@ void ContractManager::validatePersistedNestedRows(
   };
 
   // owners_: uint64_t token id => 20-byte owner address.
-  requireNestedRowWidths(db, relationPrefix("owners_"), "ERC721 owners_", 8, 20);
+  requireNestedRows(db, relationPrefix("owners_"), "ERC721 owners_", isShortestUint64, fixedWidth(20));
   // balances_: 20-byte owner address => uint64_t balance.
-  requireNestedRowWidths(db, relationPrefix("balances_"), "ERC721 balances_", 20, 8);
+  requireNestedRows(db, relationPrefix("balances_"), "ERC721 balances_", fixedWidth(20), isShortestUint64);
   // tokenApprovals_: uint64_t token id => 20-byte approved address.
-  requireNestedRowWidths(db, relationPrefix("tokenApprovals_"), "ERC721 tokenApprovals_", 8, 20);
+  requireNestedRows(
+    db, relationPrefix("tokenApprovals_"), "ERC721 tokenApprovals_", isShortestUint64, fixedWidth(20)
+  );
   // operatorAddressApprovals_: 20-byte owner + 20-byte operator => one bool byte.
-  requireNestedRowWidths(
+  requireNestedRows(
     db, relationPrefix("operatorAddressApprovals_"),
-    "ERC721 operatorAddressApprovals_", 40, 1
+    "ERC721 operatorAddressApprovals_", fixedWidth(40), fixedWidth(1)
   );
 }
 

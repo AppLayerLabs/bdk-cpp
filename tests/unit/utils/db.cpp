@@ -14,6 +14,7 @@ See the LICENSE.txt file in the project root for more information.
 
 #include <algorithm>
 #include <filesystem>
+#include <iterator>
 #include <iostream>
 #include <map>
 #include <set>
@@ -970,6 +971,32 @@ namespace TDB {
    * The single unique tag lets this socket-free unit regression run in
    * parallel.
    */
+  TEST_CASE("DB opened as existing writes nothing into a directory without a database", "[unit][utils][db][db-empty-directory]") {
+    // Loading an empty snapshot directory left database files in it.
+    for (const auto mode : {DB::OpenMode::OpenExisting, DB::OpenMode::ReadOnly}) {
+      ScopedDbDir dir("db-empty-directory");
+      std::filesystem::create_directories(dir.path());
+      REQUIRE(std::filesystem::is_empty(dir.path()));
+      CHECK_THROWS_WITH(DB(dir.path(), mode), Catch::Matchers::ContainsSubstring("directory holds no database"));
+      CHECK(std::filesystem::is_empty(dir.path()));
+      std::filesystem::create_directory(dir.path() / "leftover");
+      CHECK_THROWS(DB(dir.path(), mode));
+      CHECK(std::distance(std::filesystem::directory_iterator(dir.path()), {}) == 1);
+    }
+    // A real database still opens in both modes, and the default constructor
+    // still creates one in an empty directory.
+    ScopedDbDir dir("db-empty-directory-default");
+    std::filesystem::create_directories(dir.path());
+    {
+      DB db{dir.path()};
+      REQUIRE(db.put(std::string("key"), std::string("value")));
+    }
+    for (const auto mode : {DB::OpenMode::OpenExisting, DB::OpenMode::ReadOnly}) {
+      DB db(dir.path(), mode);
+      CHECK(StrConv::bytesToString(db.get(std::string("key"))) == "value");
+    }
+  }
+
   TEST_CASE("DB getLastByPrefix excludes exact successor key", "[unit][utils][db][db-last-by-prefix-successor]") {
     SECTION("exact successor key is excluded and last prefix value returned") {
       ScopedDbDir dir("db-last-successor");
@@ -1002,6 +1029,22 @@ namespace TDB {
       REQUIRE(db.put(withPrefix(pfx, Bytes{0x01}), StrConv::stringToBytes("trailing-01")));
       REQUIRE(db.put(successor, StrConv::stringToBytes("successor-value")));
       CHECK(db.getLastByPrefix(pfx) == StrConv::stringToBytes("trailing-01"));
+    }
+
+    SECTION("trailing 0xff prefix with both keys right after its range") {
+      ScopedDbDir dir("db-last-successor-carry-short");
+      DB db{dir.path()};
+      REQUIRE(db.put(withPrefix(Bytes{0x10, 0xff}, Bytes{0x01}), StrConv::stringToBytes("inside-01")));
+      REQUIRE(db.put(withPrefix(Bytes{0x10, 0xff}, Bytes{0xff, 0xff}), StrConv::stringToBytes("inside-ff")));
+      REQUIRE(db.put(Bytes{0x11}, StrConv::stringToBytes("after-short")));
+      REQUIRE(db.put(Bytes{0x11, 0x00}, StrConv::stringToBytes("after-long")));
+      REQUIRE(db.put(Bytes{0x11, 0x00, 0x00}, StrConv::stringToBytes("after-longer")));
+      CHECK(db.getLastByPrefix(Bytes{0x10, 0xff}) == StrConv::stringToBytes("inside-ff"));
+      CHECK(db.getLastByPrefix(Bytes{0x10, 0xff, 0xff}) == StrConv::stringToBytes("inside-ff"));
+      CHECK(db.getLastByPrefix(Bytes{0x10}) == StrConv::stringToBytes("inside-ff"));
+      CHECK(db.getLastByPrefix(Bytes{0x11}) == StrConv::stringToBytes("after-longer"));
+      CHECK(db.getLastByPrefix(Bytes{0x0f, 0xff}).empty());
+      CHECK(db.getLastByPrefix(Bytes{0x12, 0xff}).empty());
     }
 
     SECTION("absent prefix returns empty without reading a neighbor") {

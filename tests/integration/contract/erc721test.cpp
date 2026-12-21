@@ -33,6 +33,15 @@ namespace TERC721Test {
       return reason.find("noncanonical") != std::string::npos;
     }
 
+    // A refused snapshot makes the node replay its blocks, which rebuilds the
+    // same state, so the state alone does not show that loading worked.
+    void requireSnapshotLoaded(const SDKTestSuite& sdk, uint64_t savedHeight) {
+      const auto& selection = sdk.getSnapshotSelection();
+      REQUIRE(selection.selected);
+      REQUIRE(static_cast<int>(selection.source) == 3); // CANONICAL
+      REQUIRE(selection.height == savedHeight);
+    }
+
     template <typename Operation> auto observeSqlite(const char* operation, Operation&& run) {
       try {
         return run();
@@ -319,6 +328,7 @@ namespace TERC721Test {
     SECTION("ERC721Test Creation + Dump") {
       Address ERC721Address;
       std::unique_ptr<Options> options;
+      uint64_t savedHeight = 0;
       {
         SDKTestSuite sdk = SDKTestSuite::createNewEnvironment("testERC721TestCreation");
         ERC721Address = sdk.deployContract<ERC721Test>(std::string("My Test NFT!"), std::string("NFT"), uint64_t(100));
@@ -336,12 +346,15 @@ namespace TERC721Test {
         REQUIRE(sdk.callViewFunction(ERC721Address, &ERC721::supportsInterface, Bytes4(Hex::toBytes("0x80ac58cd"))) == true);
         // Dump to database
         options = std::make_unique<Options>(sdk.getOptions());
-        sdk.saveSnapshot();
+        savedHeight = sdk.saveSnapshot();
+        // Only a snapshot below the last block is loaded on restart.
+        sdk.advanceChain();
       }
 
       // SDKTestSuite should automatically load the state from the DB if we construct it with an Options object
       // (The createNewEnvironment DELETES the DB if any is found)
       SDKTestSuite sdk(*options);
+      requireSnapshotLoaded(sdk, savedHeight);
       REQUIRE(sdk.callViewFunction(ERC721Address, &ERC721Test::name) == "My Test NFT!");
       REQUIRE(sdk.callViewFunction(ERC721Address, &ERC721Test::symbol) == "NFT");
       REQUIRE(sdk.callViewFunction(ERC721Address, &ERC721Test::maxTokens) == 100);
@@ -351,6 +364,7 @@ namespace TERC721Test {
     SECTION("ERC721Test 1 Token (Mint + Dump + Burn + Transfer)") {
       Address ERC721Address;
       std::unique_ptr<Options> options;
+      uint64_t savedHeight = 0;
       {
         SDKTestSuite sdk = SDKTestSuite::createNewEnvironment("testERC721TestOneToken");
         ERC721Address = sdk.deployContract<ERC721Test>(std::string("My Test NFT!"), std::string("NFT"), uint64_t(100));
@@ -366,12 +380,15 @@ namespace TERC721Test {
         REQUIRE(owner == sdk.getChainOwnerAccount().address);
         // Dump to database
         options = std::make_unique<Options>(sdk.getOptions());
-        sdk.saveSnapshot();
+        savedHeight = sdk.saveSnapshot();
+        // Only a snapshot below the last block is loaded on restart.
+        sdk.advanceChain();
       }
 
       // SDKTestSuite should automatically load the state from the DB if we construct it with an Options object
       // (The createNewEnvironment DELETES the DB if any is found)
       SDKTestSuite sdk(*options);
+      requireSnapshotLoaded(sdk, savedHeight);
       auto owner = sdk.callViewFunction(ERC721Address, &ERC721Test::ownerOf, uint256_t(0));
       REQUIRE(owner == sdk.getChainOwnerAccount().address);
       REQUIRE(sdk.callViewFunction(ERC721Address, &ERC721Test::balanceOf, sdk.getChainOwnerAccount().address) == 1);

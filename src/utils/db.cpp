@@ -109,6 +109,19 @@ DB::DB(const std::filesystem::path& path, OpenMode mode, bool compress) : path_(
       LOGERROR(message.c_str());
       throw DynamicException(message);
     }
+    // RocksDB also writes its LOG and LOCK files into a directory before it
+    // finds that no database is there. Every database has a CURRENT file, so a
+    // directory without one is refused while it is still untouched. A path
+    // that is not a directory keeps the RocksDB error.
+    const bool isDir = std::filesystem::is_directory(path, ec);
+    const bool hasDatabase = !ec && std::filesystem::exists(path / "CURRENT", ec);
+    if (ec || (isDir && !hasDatabase)) {
+      const std::string message =
+        "Failed to open DB '" + path.string() + "' (" + openModeName(mode) + "): " +
+        (ec ? ec.message() : "directory holds no database and this mode does not create one");
+      LOGERROR(message.c_str());
+      throw DynamicException(message);
+    }
   }
   if (compress) this->opts_.compression = rocksdb::kLZ4Compression; // Activate LZ4 compression for database entries if requested
 
@@ -316,6 +329,9 @@ Bytes DB::getLastByPrefix(const Bytes& pfx) const {
     if (overflow) [[unlikely]] {
       it->SeekToLast();
     } else [[likely]] {
+      // Drop the bytes that wrapped to zero. The first key after the prefix
+      // range of 10ff is 11, not 1100: 11 itself would lie between them.
+      nextPfx.resize(static_cast<std::size_t>(i + 2));
       const rocksdb::Slice successor(
         reinterpret_cast<const char*>(nextPfx.data()), nextPfx.size()
       );
