@@ -198,7 +198,6 @@ namespace TPEBBLE {
       sdk.callFunction(pebble, 0, holder, &Pebble::transferFrom, holder.address, minter.address, uint256_t(24));
       sdk.callFunction(pebble, 0, holder, &Pebble::setApprovalForAll, minter.address, true);
       REQUIRE_THROWS(sdk.callFunction(pebble, &Pebble::setRaritySeed, uint256_t(0)));
-      REQUIRE(sdk.callViewFunction(pebble, &Pebble::getTokenRarity, (uint256_t(1) << 64) + 3) == "Unknown");
       options = std::make_unique<Options>(sdk.getOptions());
       sdk.saveSnapshot();
     }

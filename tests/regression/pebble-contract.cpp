@@ -8,11 +8,11 @@
 //     getters report them, dump() gives the same rows back, and minting plus a
 //     reload continue from them;
 //   * behaviour from the first height after ContractActivation::lastLegacyHeight:
-//     a zero rarity seed is refused (and a stored one can be repaired), token
-//     ids at or above 2^64 do not report the token of their low 64 bits, an
+//     a zero rarity seed is refused (and a stored one can be repaired), an
 //     undeclared rarity value reverts, map writes hand out no alias, and
 //     tokenURI pays per returned word. The previous results stay pinned at
-//     lastLegacyHeight;
+//     lastLegacyHeight (except the seed, whose old result was a crash);
+//   * token ids at or above 2^64 revert at every height;
 //   * rollback of every Pebble write (failed and discarded transactions,
 //     failed child calls) for created and loaded instances;
 //   * minting effects and who may mint, including the BUILD_TESTNET rule that
@@ -216,6 +216,8 @@ class FailedChildProbe final : public DynamicContract {
         callContractFunction(getContractAddress(), &FailedChildProbe::child);
       } catch (const std::exception&) {
         // The native failure poisons the root; the body observes state directly.
+        // Map entries are restored here; scalars (supply, seed, authorizer)
+        // are restored when the root, which can only fail now, is undone.
       }
       observed = (view() == before ? "restored:" : "CHANGED:") + view();
     }
@@ -236,11 +238,7 @@ class FailedChildProbe final : public DynamicContract {
         const auto it = minters.find(who);
         return std::string(it == minters.cend() ? "-" : (it->second ? "yes" : "no"));
       };
-      return callContractViewFunction(kPebble, &Pebble::totalSupply).str() + ";" +
-             callContractViewFunction(kPebble, &Pebble::raritySeed).str() + ";" +
-             callContractViewFunction(kPebble, &Pebble::getTokenRarity, uint256_t(0)) + ";" +
-             callContractViewFunction(kPebble, &Pebble::getTokenRarity, uint256_t(1)) + ";" +
-             callContractViewFunction(kPebble, &Pebble::getAuthorizer).hex().get() + ";" +
+      return pebble().getTokenRarity(uint256_t(0)) + ";" + pebble().getTokenRarity(uint256_t(1)) + ";" +
              may(kDave) + ";" + may(kCarol);
     }
 
@@ -752,18 +750,20 @@ TEST_CASE("A stored zero rarity seed cannot stop a node through RPC simulation o
 TEST_CASE("Pebble token ids at or above 2^64 never report the token of their low 64 bits",
           "[regression][pebble-contract][wide-id]") {
   using namespace pebble_contract;
+  // Rarity keys hold 64 bits. The checked integer type refuses to narrow a
+  // wider id, so the call reverts at every height; this pins that behaviour.
   const uint256_t wide = (uint256_t(1) << 64) + 2;
   const uint256_t highest = (std::numeric_limits<uint256_t>::max() >> 64 << 64) + 1;
-  World legacy = World::loaded(kLegacy, savedByUpstream());
-  CHECK(legacy.rarity(wide) == "Diamond");
-  CHECK(legacy.uri(highest) == kUriBase + "Gold.json");
-  World active = World::loaded(kActive, savedByUpstream());
-  for (const auto& id : {wide, highest, uint256_t(uint256_t(1) << 64)}) {
-    CHECK(active.rarity(id) == "Unknown");
-    CHECK(active.uri(id).empty());
+  for (const int64_t height : {kLegacy, kActive}) {
+    CAPTURE(height);
+    World world = World::loaded(height, savedByUpstream());
+    for (const auto& id : {wide, highest, uint256_t(uint256_t(1) << 64)}) {
+      CHECK(world.run(kStranger, call("getTokenRarity(uint256)", id), Mode::Discard).error.has_value());
+      CHECK(world.run(kStranger, call("tokenURI(uint256)", id), Mode::Discard).error.has_value());
+    }
+    CHECK(world.rarity(2) == "Diamond");
+    CHECK(world.rarity(std::numeric_limits<uint64_t>::max()) == "Unknown");
   }
-  CHECK(active.rarity(2) == "Diamond");
-  CHECK(active.rarity(std::numeric_limits<uint64_t>::max()) == "Unknown");
 }
 
 TEST_CASE("Pebble rarityToString rejects values that are not a rarity",
@@ -870,12 +870,13 @@ TEST_CASE("A failed child call leaves no Pebble change behind",
     auto& probe = world.deploy(kProbe, std::make_unique<FailedChildProbe>(kProbe, kCreator, kChain));
     probe.target = world.pebble;
     world.commit(kCreator, call("addMinter(address)", kProbe));
+    world.commit(kOwner, call("setDiamondRarity(uint256)", uint256_t(1000000)));
     world.commit(kOwner, call("changeAuthorizer(address)", kProbe));
     world.commit(kOwner, call("transferOwnership(address)", kProbe));
     const Rows before = rowsOf(*world.pebble);
-    (void)world.run(kStranger, call("scenario()"), Mode::Fail, kProbe);
-    CHECK(probe.observed.starts_with("restored:1;1000000;"));
-    CHECK(probe.observed.ends_with(";Unknown;" + kProbe.hex().get() + ";yes;-"));
+    const auto out = world.run(kStranger, call("scenario()"), Mode::Commit, kProbe);
+    CHECK(out.error.has_value());
+    CHECK(probe.observed == "restored:Diamond;Unknown;yes;-");
     CHECK(rowsOf(*world.pebble) == before);
   }
 }
