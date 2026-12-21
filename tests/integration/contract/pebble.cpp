@@ -7,6 +7,7 @@ See the LICENSE.txt file in the project root for more information.
 
 #include "libs/catch2/catch_amalgamated.hpp"
 
+#include "contract/activation.h"
 #include "contract/templates/pebble.h"
 
 #include "../../sdktestsuite.hpp"
@@ -177,6 +178,39 @@ namespace TPEBBLE {
       REQUIRE(sdk.callViewFunction(pebbleAddr, &Pebble::getAuthorizer) == authorizerAccount.address);
     }
   }
+
+#ifndef BUILD_TESTNET
+  // Runs a whole node past the activation height (BUILD_TESTNET only lets one
+  // fixed account create a Pebble, which the test chain owner is not).
+  TEST_CASE("Pebble minted after activation survives a node restart", "[integration][contract][pebble][pebble-contract-node]") {
+    const TestAccount minter = TestAccount::newRandomAccount();
+    const TestAccount holder = TestAccount::newRandomAccount();
+    std::unique_ptr<Options> options;
+    Address pebble;
+    {
+      SDKTestSuite sdk = SDKTestSuite::createNewEnvironment("testPebbleAfterActivation", {minter, holder});
+      pebble = sdk.deployContract<Pebble>(uint256_t(100000));
+      while (static_cast<int64_t>(sdk.latest()->getNHeight()) <= ContractActivation::lastLegacyHeight) sdk.advanceChain();
+      sdk.callFunction(pebble, &Pebble::changeAuthorizer, sdk.getChainOwnerAccount().address);
+      sdk.callFunction(pebble, &Pebble::addMinter, minter.address);
+      sdk.callFunction(pebble, &Pebble::setDiamondRarity, uint256_t(1000000));
+      sdk.callFunction(pebble, 0, minter, &Pebble::mintNFT, holder.address, uint64_t(25));
+      sdk.callFunction(pebble, 0, holder, &Pebble::transferFrom, holder.address, minter.address, uint256_t(24));
+      REQUIRE_THROWS(sdk.callFunction(pebble, &Pebble::setRaritySeed, uint256_t(0)));
+      REQUIRE(sdk.callViewFunction(pebble, &Pebble::getTokenRarity, (uint256_t(1) << 64) + 3) == "Unknown");
+      options = std::make_unique<Options>(sdk.getOptions());
+      sdk.saveSnapshot();
+    }
+    SDKTestSuite sdk(*options);
+    REQUIRE(sdk.callViewFunction(pebble, &Pebble::totalSupply) == uint256_t(25));
+    REQUIRE(sdk.callViewFunction(pebble, &Pebble::totalDiamond) == uint64_t(25));
+    REQUIRE(sdk.callViewFunction(pebble, &Pebble::raritySeed) == uint256_t(1000000));
+    REQUIRE(sdk.callViewFunction(pebble, &Pebble::balanceOf, holder.address) == uint256_t(24));
+    REQUIRE(sdk.callViewFunction(pebble, &Pebble::ownerOf, uint256_t(24)) == minter.address);
+    REQUIRE(sdk.callViewFunction(pebble, &Pebble::getTokenRarity, uint256_t(24)) == "Diamond");
+    REQUIRE_NOTHROW(sdk.callViewFunction(pebble, &Pebble::canMint, minter.address));
+  }
+#endif
 
   TEST_CASE("Pebble GCC16 destructor rollback", "[integration][contract][pebble][gcc16-dtor-regression]") {
     SDKTestSuite sdk = SDKTestSuite::createNewEnvironment("testPebbleGCC16DestructorRollback");
