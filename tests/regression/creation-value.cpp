@@ -161,16 +161,18 @@ struct Node {
   std::optional<std::string> simulate(const Address& from, const Signed& item, bool estimate) {
     Gas gas(kGas);
     EncodedCallMessage message(from, *item.to, gas, uint256_t(item.value), item.data);
+    int64_t estimated = 0;
     try {
       if (estimate) {
-        CHECK(state().estimateGas(message) > 21'000);
+        estimated = state().estimateGas(message);
       } else {
         state().ethCall(message);
       }
-      return std::nullopt;
     } catch (const VMExecutionError& error) {
       return std::string(error.message());
     }
+    if (estimate) CHECK(estimated > 21'000);
+    return std::nullopt;
   }
 };
 

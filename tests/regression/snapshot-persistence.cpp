@@ -23,6 +23,7 @@
 
 #include "../sdktestsuite.hpp"
 
+#include <algorithm>
 #include <map>
 #include <memory>
 #include <optional>
@@ -169,7 +170,11 @@ TEST_CASE("A snapshot with minted ERC721Test and Pebble tokens loads and saves a
   calls.emplace_back(nft, call("approve(address,uint256)", approved, uint256_t(5)));
   calls.emplace_back(nft, call("setApprovalForAll(address,bool)", approved, true));
   calls.emplace_back(nft, call("burn(uint256)", uint256_t(1)));
-  original.apply(*original.block(calls));
+  // Five transactions of 5,000,000 gas fit into one block.
+  for (size_t from = 0; from < calls.size(); from += 5) {
+    const auto last = calls.begin() + static_cast<std::ptrdiff_t>(std::min(from + 5, calls.size()));
+    original.apply(*original.block({calls.begin() + static_cast<std::ptrdiff_t>(from), last}));
+  }
   const auto saved = original.snapshot("saved");
 
   // The stored form is the one the writer has always used.
