@@ -19,6 +19,11 @@ ERC721URIStorage::ERC721URIStorage(const Address& address, const DB& db)
   for (const auto& dbEntry : db.getBatch(this->getNewPrefix("tokenURIs_"))) {
     this->_tokenURIs[Utils::fromBigEndian<uint256_t>(dbEntry.key)] = StrConv::bytesToString(dbEntry.value);
   }
+  // The loaded values are the committed
+  // state. Without this the undo journal still says "absent" for each loaded
+  // URI, and the first failed or simulated legacy-height transaction after the
+  // load erases it. This applies at every height.
+  this->_tokenURIs.commit();
   ERC721URIStorage::registerContractFunctions();
   this->_tokenURIs.enableRegisterFromHeight(ContractActivation::lastLegacyHeight + 1);
 }

@@ -314,6 +314,21 @@ private:
   void evaluateAskOrder(Order&& askOrder);
 
   /**
+   * Check if an order pays nothing for its whole amount: its price is zero, or
+   * the payment rounds down to zero.
+   * @param tokenAmount the order asset amount.
+   * @param tokenPrice the order asset price.
+   * @return true if filling the whole order would move asset A for no asset B.
+   */
+  bool paysNothing(const uint256_t& tokenAmount, const uint256_t& tokenPrice) const;
+
+  /// First resting ask (lowest price) that does not pay nothing, or nullptr.
+  const Order* firstPayingAsk() const;
+
+  /// First resting bid (highest price) that does not pay nothing, or nullptr.
+  const Order* firstPayingBid() const;
+
+  /**
    * Find a matching ask order for an arbitrary bid order.
    * @param bidOrder the bid order.
    * @return A order pointer if an ask order was found, nullptr otherwise.

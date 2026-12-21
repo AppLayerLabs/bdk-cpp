@@ -250,9 +250,9 @@ TEST_CASE("Loaded native fields retain legacy height-10 rollback behavior",
     auto& loaded = dynamic_cast<LifecycleUriFixture&>(*fixture.contracts.at(fixture.target));
     REQUIRE(loaded.tokenURI(uint256_t(7)) == "uri:committed");
     call("setFixtureURI(string)", "uri:legacy-discard", ContractHost::Outcome::Failure, 10);
-    // The untouched base clears this URI on a discarded loaded mutation.
-    // The defect is retained at height 10 to preserve historical replay.
-    CHECK(loaded.tokenURI(uint256_t(7)) == "");
+    // A URI loaded from the database survives the first
+    // discarded transaction, also at a legacy height. It used to be erased.
+    CHECK(loaded.tokenURI(uint256_t(7)) == "uri:committed");
   }
 }
 

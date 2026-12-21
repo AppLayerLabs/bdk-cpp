@@ -46,6 +46,13 @@ struct NestedJournalOf<Key, boost::unordered_flat_map<InnerKey, InnerValue, Safe
 // TODO: somehow figure out a way to make loops work with this class (for (const auto& [key, value] : map) { ... })
 /**
  * Safe wrapper for a `boost::unordered_flat_map`. Used to safely store an unordered map within a contract.
+ *
+ * Rule for contract code: never keep a map reference, pointer or iterator after the transaction ends.
+ * operator[], at(), find() and begin() on a non-const map return direct access to the stored value. The map
+ * restores a write made through it only while the transaction that obtained it is running. After
+ * ContractActivation::lastLegacyHeight, a write in a later transaction through a kept reference is not
+ * undone if that transaction fails. Look the entry up again in each transaction.
+ *
  * @tparam Key The map's key type.
  * @tparam T The map's value type.
  * @see SafeBase

@@ -421,6 +421,34 @@ void OrderBook::executeOrder(const Address& askOwner,
   this->callContractFunctionChecked(this->addressAssetA_.get(), &ERC20::transfer, bidOwner, this->tokensLot(tokenAmount));
 }
 
+bool OrderBook::paysNothing(const uint256_t& tokenAmount,
+                            const uint256_t& tokenPrice) const
+{
+  if (tokenPrice == 0) return true;
+  if (tokenAmount == 0) return false;
+  // tick * amount * price < precision, tested factor by factor so that large
+  // operands cannot overflow before tokensToBePaid sees them.
+  const uint256_t& tick = this->tickSize_.get();
+  return tokenAmount < this->precision_ && tokenPrice < this->precision_ &&
+    tick < this->precision_ && tokenAmount * tokenPrice * tick < this->precision_;
+}
+
+const Order* OrderBook::firstPayingAsk() const
+{
+  for (auto it = this->asks_.cbegin(); it != this->asks_.cend(); ++it) {
+    if (!this->paysNothing(std::get<3>(*it), std::get<4>(*it))) return &(*it);
+  }
+  return nullptr;
+}
+
+const Order* OrderBook::firstPayingBid() const
+{
+  for (auto it = this->bids_.cbegin(); it != this->bids_.cend(); ++it) {
+    if (!this->paysNothing(std::get<3>(*it), std::get<4>(*it))) return &(*it);
+  }
+  return nullptr;
+}
+
 Order* OrderBook::findMatchAskOrder(const Order& bidOrder)
 {
   // auto& bidTokenAmount = std::get<3>(bidOrder);
@@ -428,8 +456,12 @@ Order* OrderBook::findMatchAskOrder(const Order& bidOrder)
   if (this->asks_.empty()) {
     return nullptr;
   }
-  // get the first ask order
-  const Order* askOrder = &(*(this->asks_.begin()));
+  // get the first ask order. After the last
+  // legacy height an old order that pays nothing is passed over. It stays in
+  // the book until its owner cancels it.
+  const Order* askOrder = this->isPostLegacyNativeFrame() ?
+    this->firstPayingAsk() : &(*(this->asks_.begin()));
+  if (askOrder == nullptr) return nullptr;
   auto& askTokenPrice = std::get<4>(*askOrder);
   auto& bidTokenPrice = std::get<4>(bidOrder);
   auto& bidOrderType = std::get<5>(bidOrder);
@@ -462,8 +494,11 @@ Order* OrderBook::findMatchBidOrder(const Order& askOrder)
   if (this->bids_.empty()) {
     return nullptr;
   }
-  // get the first bid order (the higher value)
-  const Order* bidOrder = &(*(this->bids_.begin()));
+  // get the first bid order (the higher value), passing over old orders that
+  // pay nothing after the last legacy height (see findMatchAskOrder)
+  const Order* bidOrder = this->isPostLegacyNativeFrame() ?
+    this->firstPayingBid() : &(*(this->bids_.begin()));
+  if (bidOrder == nullptr) return nullptr;
   // we want to sell for the higher bid price
   // but never not lower to the ask price limit
   auto& bidTokenPrice = std::get<4>(*bidOrder);
@@ -494,9 +529,10 @@ void OrderBook::evaluateMarketBidOrder(Order&& bidOrder)
   uint256_t bidTokensToBePaid = this->tokensTick(bidTokenAmount);
   // From height 11 a round that cannot fill
   // anything ends the market bid instead of re-inserting the same ask and
-  // spinning until out of gas, and a zero-priced resting ask ends it instead
-  // of dividing by zero. The unfilled remainder is dropped exactly like the
-  // existing end-of-book case (a market bid never rests or escrows).
+  // spinning until out of gas. The unfilled remainder is dropped exactly like
+  // the existing end-of-book case (a market bid never rests or escrows).
+  // Zero-priced resting asks are never returned as a match
+  // there, so the division below cannot be by zero.
   const bool stopWithoutProgress = this->isPostLegacyNativeFrame();
   // find the ask order
   while(((matchAskOrder = findMatchAskOrder(bidOrder)) != nullptr) and \
@@ -508,13 +544,14 @@ void OrderBook::evaluateMarketBidOrder(Order&& bidOrder)
     const auto askOwner = std::get<2>(*matchAskOrder);
     const auto askTokenAmount = std::get<3>(*matchAskOrder);
     const auto askTokenPrice = std::get<4>(*matchAskOrder);
-    if (stopWithoutProgress && askTokenPrice == 0) break;
     // compute the tokens amount and how much must be transfer (temporary variables)
     uint256_t tokenAmount = std::min(askTokenAmount, ((bidTokensToBePaid * 10000) / askTokenPrice));
     // No progress: nothing fills and consumeAskOrder would re-insert the same
     // ask unchanged. (A zero-amount ask is still erased as before.)
     if (stopWithoutProgress && tokenAmount == 0 && askTokenAmount > 0) break;
     uint256_t tokensToBePaid = this->tokensToBePaid(tokenAmount, askTokenPrice);
+    // Asset A never moves for a payment that rounds to zero.
+    if (stopWithoutProgress && tokenAmount > 0 && tokensToBePaid == 0) break;
     // Commit the fill against the stable identity before any external call. A
     // token callback can re-enter delAskLimitOrder for this identity; if the
     // order were still resting here the callback could refund the same escrow
@@ -549,6 +586,7 @@ void OrderBook::evaluateBidOrder(Order&& bidOrder)
   // owner. Track the real payment so the unused escrow can be returned instead
   // of being stranded in the contract and later spent by other callers.
   uint256_t bidTokensPaid = 0;
+  const bool refuseZeroPayment = this->isPostLegacyNativeFrame();
   while(((matchAskOrder = findMatchAskOrder(bidOrder)) != nullptr) and
         (bidTokenAmount > 0)) {
     // Copy the matched fields and stable identity before any external call;
@@ -560,6 +598,9 @@ void OrderBook::evaluateBidOrder(Order&& bidOrder)
     // compute the aTokens and bTokens to be transfered
     uint256_t tokenAmount = std::min(askTokenAmount, bidTokenAmount);
     uint256_t tokensToBePaid = this->tokensToBePaid(tokenAmount, askTokenPrice);
+    // Asset A never moves for a payment that rounds to zero; the
+    // remainder rests with its own escrow.
+    if (refuseZeroPayment && tokenAmount > 0 && tokensToBePaid == 0) break;
     // Commit the fill against the stable identity before any external call so a
     // re-entrant cancellation cannot refund escrow that is already being paid.
     this->consumeAskOrder(matchAskId, tokenAmount);
@@ -605,6 +646,7 @@ void OrderBook::evaluateAskOrder(Order&& askOrder)
   auto& askTokenAmount = std::get<3>(askOrder);
   // auto& askTokenPrice = std::get<4>(askOrder);
   auto& askOrderType = std::get<5>(askOrder);
+  const bool refuseZeroPayment = this->isPostLegacyNativeFrame();
   while (((matchBidOrder = findMatchBidOrder(askOrder)) != nullptr) and \
          (askTokenAmount > 0)) {
     // Copy the matched fields and stable identity before any external call;
@@ -616,6 +658,9 @@ void OrderBook::evaluateAskOrder(Order&& askOrder)
     // compute the asset and token amount
     uint256_t tokenAmount = std::min(askTokenAmount, bidTokenAmount);
     uint256_t tokensToBePaid = this->tokensToBePaid(tokenAmount, bidTokenPrice);
+    // Asset A never moves for a payment that rounds to zero; the
+    // remainder rests (limit) or is refunded (market) below.
+    if (refuseZeroPayment && tokenAmount > 0 && tokensToBePaid == 0) break;
     // Commit the fill against the stable identity before any external call so a
     // re-entrant cancellation cannot refund escrow that is already being paid.
     this->consumeBidOrder(matchBidId, tokenAmount);
@@ -681,6 +726,14 @@ void OrderBook::addBidLimitOrder(const uint256_t& tokenAmount,
                                  // we want to buy for the lowest price
                                  const uint256_t& tokenPrice)
 {
+  // After the last legacy height a bid that
+  // pays nothing is rejected before any call or state change, as asks are.
+  if (this->isPostLegacyNativeFrame()) {
+    if (tokenPrice == 0)
+      throw std::runtime_error("OrderBook::addBidLimitOrder: ZERO_PRICE");
+    if (this->paysNothing(tokenAmount, tokenPrice))
+      throw std::runtime_error("OrderBook::addBidLimitOrder: ZERO_PAYMENT");
+  }
   // set the amount of B tokens available
   uint256_t tokensBTotalBalance = \
     this->callContractViewFunction(this->addressAssetB_.get(),
@@ -740,9 +793,13 @@ void OrderBook::addAskLimitOrder(const uint256_t& tokenAmount,
 {
   // From height 11 a zero-priced ask is rejected
   // before any call or state change; it would otherwise sit at the top of the
-  // book and make every market bid divide by zero.
-  if (this->isPostLegacyNativeFrame() && tokenPrice == 0) {
-    throw std::runtime_error("OrderBook::addAskLimitOrder: ZERO_PRICE");
+  // book and make every market bid divide by zero. The same holds for
+  // a price at which the whole order would be paid zero after rounding.
+  if (this->isPostLegacyNativeFrame()) {
+    if (tokenPrice == 0)
+      throw std::runtime_error("OrderBook::addAskLimitOrder: ZERO_PRICE");
+    if (this->paysNothing(tokenAmount, tokenPrice))
+      throw std::runtime_error("OrderBook::addAskLimitOrder: ZERO_PAYMENT");
   }
   uint256_t tokensTotalBalance = \
     this->callContractViewFunction(this->addressAssetA_.get(),
