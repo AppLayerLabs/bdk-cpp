@@ -2,6 +2,7 @@
 #define BDK_EXECUTIONCONTEXT_H
 
 #include <atomic>
+#include <boost/unordered/unordered_flat_set.hpp>
 #include <set>
 #include <stack>
 #include "utils/dynamicexception.h"
@@ -21,6 +22,8 @@
 #define BDK_EXECUTIONCONTEXT_DESTRUCTION_JOURNAL 1
 #define BDK_EXECUTIONCONTEXT_OCCUPANCY_INDEX 1
 #define BDK_EXECUTIONCONTEXT_BLOCKHASH_HISTORY 1
+
+struct AccessListEntry; // utils/tx.h
 
 class ExecutionContext {
 public:
@@ -188,7 +191,7 @@ public:
 
   int64_t getBlockNumber() const { return blockNumber_; }
 
-  // Returns the native block timestamp in microseconds, not EVM seconds.
+  // Returns the native block timestamp in microseconds, the unit EVM TIMESTAMP exposes.
   int64_t getBlockTimestamp() const { return blockTimestamp_; }
 
   int64_t getTxIndex() const { return txIndex_; }
@@ -199,6 +202,12 @@ public:
   void setTxFeeReservation(const uint256_t& amount) { txFeeReservation_ = amount; }
 
   const uint256_t& getChainId() const { return chainId_; }
+
+  // The transaction's EIP-2930 access list, null when the caller supplied none.
+  // Not owned: the list must outlive this context.
+  void setAccessList(const std::vector<AccessListEntry>& accessList) noexcept { accessList_ = &accessList; }
+  void setAccessList(std::vector<AccessListEntry>&&) = delete;
+  const std::vector<AccessListEntry>* getAccessList() const noexcept { return accessList_; }
 
   void addEvent(Event event);
 
@@ -231,6 +240,17 @@ public:
 
   void registerEvmCreation(View<Address> address);
   bool selfdestructEvmAccount(View<Address> source, View<Address> beneficiary);
+
+  // EIP-2929 warm sets, from the first height after activation. Both calls add
+  // the entry to the transaction's set and return true when it was cold. The
+  // entry belongs to the current frame: a reverted frame makes it cold again.
+  // The origin and the coinbase (EIP-3651) are always warm. Reads of the chain
+  // state do not change, so this also works inside a static frame. An allocation
+  // failure throws and leaves the set unchanged.
+  bool usesAccessSets() const noexcept { return blockNumber_ > ContractActivation::lastLegacyHeight; }
+  bool warmAccount(View<Address> address);
+  bool warmStorage(View<Address> address, View<Hash> slot);
+  void warmAccessList(); // EIP-2930: the addresses and slots the transaction lists.
 
   BaseContract& getContract(View<Address> contractAddress);
 
@@ -357,6 +377,7 @@ private:
   friend class SafeAliasRegistry;
   void applyCommit() noexcept;
   void abort() noexcept;
+  template<typename Set, typename Key> bool warm(Set& set, const Key& key);
 
   Accounts& accounts_;
   Storage& storage_;
@@ -375,8 +396,7 @@ private:
   int64_t blockNumber_;
   int32_t messageFrameDepth_ = 0;
   // Native BDK block time in microseconds since the Unix epoch (the same unit
-  // as FinalizedBlock and the RPC timestamp). EVM TIMESTAMP is derived from it
-  // as whole seconds only when the EVMC tx context is built.
+  // as FinalizedBlock). EVM TIMESTAMP exposes it unchanged.
   int64_t blockTimestamp_;
   int64_t txIndex_;
   Address blockCoinbase_;
@@ -387,11 +407,14 @@ private:
   uint256_t txGasPrice_;
   std::shared_ptr<const BlockHashHistory> blockHashHistory_;
   uint256_t txFeeReservation_ = 0;
+  const std::vector<AccessListEntry>* accessList_ = nullptr;
   std::vector<Event> events_;
   TransientStorage transientStorage_;
   boost::unordered_flat_map<Address, Account*, SafeHash, SafeCompare> createdEvmAccounts_;
   DestructedAccounts destructedAccounts_;
   uint64_t destructionToken_ = 0;
+  boost::unordered_flat_set<Address, SafeHash, SafeCompare> accessedAccounts_;
+  boost::unordered_flat_set<StorageKey, SafeHash, SafeCompare> accessedStorage_;
   mutable std::atomic<bool> transientFault_{false};
   mutable std::atomic<int> transientFaultPoint_{0};
   OriginalStorage originalStorage_;

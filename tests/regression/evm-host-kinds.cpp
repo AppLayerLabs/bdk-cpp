@@ -39,7 +39,7 @@
 //   tx_origin              ORIGIN        signed transaction sender                      -
 //   block_coinbase         COINBASE      Ethereum address of the Comet proposer         -
 //   block_number           NUMBER        block height                                   -
-//   block_timestamp        TIMESTAMP     floor(native block microseconds / 1e6)         -
+//   block_timestamp        TIMESTAMP     native block microseconds                      microseconds, where Ethereum has seconds
 //   block_gas_limit        GASLIMIT      block budget 30,000,000                        2^24 per-tx cap at >= 11 is admission only
 //   block_prev_randao      PREVRANDAO    0                                              fixed value
 //   chain_id               CHAINID       node option chain id                           -
@@ -224,7 +224,7 @@ std::vector<Signed> operations() {
 std::vector<Bytes> expectedWords(const Options& options, uint64_t height, const Bytes& previousHash,
                                  const Address& self, const Address& caller, uint64_t value) {
   return {
-    word(options.getChainID()), word(height), word(1'700'000'000ULL), word(budget),
+    word(options.getChainID()), word(height), word(1'700'000'000'000'000ULL + height), word(budget),
     addressWord(sender), addressWord(validatorEth), word(price), word(price),
     word(0), word(0), word(0), previousHash,
     addressWord(self), addressWord(caller), word(value)
@@ -529,7 +529,7 @@ TEST_CASE("Unsupported and out-of-range EVMC kinds fail deterministically over s
           const auto field = [&](size_t i) { return Bytes(output.begin() + 32 * i, output.begin() + 32 * (i + 1)); };
           CHECK(field(0) == word(8080));
           CHECK(field(1) == word(height));
-          CHECK(field(2) == word(1'700'000'000ULL));
+          CHECK(field(2) == word(1'700'000'000'000'000ULL + height));
           CHECK(field(3) == word(budget));
           CHECK(field(4) == addressWord(sender));
           CHECK(field(5) == addressWord(validatorEth));
@@ -569,7 +569,7 @@ TEST_CASE("Every get_tx_context field and the EVM revision follow the selected p
       CHECK(Address(tx.tx_origin) == sender);
       CHECK(Address(tx.block_coinbase) == validatorEth);
       CHECK(tx.block_number == int64_t(height));
-      CHECK(tx.block_timestamp == 1'700'000'000);
+      CHECK(tx.block_timestamp == 1'700'000'000'000'000LL + int64_t(height));
       CHECK(tx.block_gas_limit == int64_t(budget));
       CHECK(same(tx.block_prev_randao, evmc_bytes32{}));
       CHECK(same(tx.chain_id, big(8080)));
@@ -590,7 +590,7 @@ TEST_CASE("Every get_tx_context field and the EVM revision follow the selected p
         const evmc_tx_context varied = executor.get_tx_context();
         CHECK(same(varied.tx_gas_price, big(7)));
         CHECK(same(varied.block_base_fee, big(price)));
-        CHECK(varied.block_timestamp == 1);
+        CHECK(varied.block_timestamp == 1'999'999);
         CHECK(varied.block_gas_limit == 1);
         CHECK(same(varied.chain_id, big(1)));
       }

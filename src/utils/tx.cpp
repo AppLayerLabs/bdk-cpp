@@ -485,9 +485,13 @@ void TxBlock::serializeVRS(Bytes& ret, const uint64_t& reqBytesR, const uint64_t
 }
 
 bool TxGas::allowsType2GasLimit(const uint256_t& gasLimit, uint64_t blockHeight) {
-  constexpr uint64_t osakaGasLimit = 16'777'216;
   return blockHeight <= static_cast<uint64_t>(ContractActivation::lastLegacyHeight)
       || gasLimit <= osakaGasLimit;
+}
+
+TxGas::Ruleset TxGas::rulesetAt(uint64_t blockHeight) {
+  return blockHeight > static_cast<uint64_t>(ContractActivation::lastLegacyHeight)
+    ? Ruleset::Osaka : selectedRuleset;
 }
 
 TxGas::Admission TxGas::checkAdmission(
@@ -498,7 +502,7 @@ TxGas::Admission TxGas::checkAdmission(
   // The EVMC host domain is a fixed ABI invariant, not a revision-scoped rule:
   // an unrepresentable gasLimit must never reach the int64 conversion.
   result.representable = gasLimit <= uint256_t(maxRepresentableGasLimit);
-  if (ruleset != Ruleset::Prague) {
+  if (ruleset == Ruleset::PrePrague) {
     // Before the selected activation the EIP-3860 initcode limit and the
     // type-2 intrinsic floor are not enforced, so pre-activation bodies that
     // were valid when included remain admissible.
@@ -509,10 +513,12 @@ TxGas::Admission TxGas::checkAdmission(
   }
   result.initcodeTooLarge = isCreate && uint256_t(data.size()) > uint256_t(maxInitcodeSize);
 
-  uint256_t intrinsic = uint256_t(intrinsicBaseGas);
-  for (const Byte byte : data) {
-    intrinsic += uint256_t((byte == 0) ? calldataZeroByteGas : calldataNonZeroByteGas);
-  }
+  uint64_t zeroBytes = 0;
+  for (const Byte byte : data) if (byte == 0) ++zeroBytes;
+  const uint256_t zeros(zeroBytes);
+  const uint256_t nonZeros(data.size() - zeroBytes);
+  uint256_t intrinsic = uint256_t(intrinsicBaseGas)
+    + zeros * calldataZeroByteGas + nonZeros * calldataNonZeroByteGas;
   if (isCreate) {
     intrinsic += ((uint256_t(data.size()) + 31) / 32) * uint256_t(initcodeWordGas);
   }
@@ -522,7 +528,11 @@ TxGas::Admission TxGas::checkAdmission(
   }
 
   result.intrinsicGas = intrinsic;
-  result.sufficient = gasLimit >= intrinsic;
+  if (ruleset == Ruleset::Osaka) {
+    result.floorGas = uint256_t(intrinsicBaseGas)
+      + (zeros + nonZeros * calldataTokensPerNonZeroByte) * calldataFloorTokenGas;
+  }
+  result.sufficient = gasLimit >= intrinsic && gasLimit >= result.floorGas;
   return result;
 }
 

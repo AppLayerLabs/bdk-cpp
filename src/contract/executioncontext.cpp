@@ -1,4 +1,5 @@
 #include "executioncontext.h"
+#include "utils/tx.h"
 
 #include <new>
 #include <limits>
@@ -232,6 +233,34 @@ bool ExecutionContext::selfdestructEvmAccount(View<Address> source, View<Address
   return firstRegistration;
 }
 
+template<typename Set, typename Key>
+bool ExecutionContext::warm(Set& set, const Key& key) {
+  if (!set.insert(key).second) return false;
+  // If the journal push throws, the undo record itself removes the entry.
+  auto undo = transactional::BasicTransactional(set,
+    [key = Key(key)](Set& accessed) noexcept { accessed.erase(key); });
+  transactions_.push(transactional::AnyTransactional(std::move(undo)));
+  return true;
+}
+
+bool ExecutionContext::warmAccount(View<Address> address) {
+  if (!usesAccessSets() || address == txOrigin_ || address == blockCoinbase_) return false;
+  return warm(accessedAccounts_, Address(address));
+}
+
+bool ExecutionContext::warmStorage(View<Address> address, View<Hash> slot) {
+  if (!usesAccessSets()) return false;
+  return warm(accessedStorage_, StorageKey(address, slot));
+}
+
+void ExecutionContext::warmAccessList() {
+  if (!usesAccessSets() || accessList_ == nullptr) return;
+  for (const auto& entry : *accessList_) {
+    warmAccount(entry.address);
+    for (const auto& key : entry.storageKeys) warmStorage(entry.address, Hash(key));
+  }
+}
+
 void ExecutionContext::finalizeDestructions() noexcept {
   if (destructedAccounts_.empty() || createdEvmAccounts_.empty()) return;
 
@@ -289,6 +318,7 @@ void ExecutionContext::addContract(View<Address> address, std::unique_ptr<BaseCo
   if (contract == nullptr) {
     throw DynamicException("attempt to insert null contract");
   }
+  warmAccount(address); // EIP-2929: a created address is warm.
 
   const auto [iterator, inserted] = contracts_.emplace(address, std::move(contract));
 
@@ -590,6 +620,8 @@ void ExecutionContext::applyCommit() noexcept {
   // transaction or a reused context.
   destructedAccounts_.clear();
   createdEvmAccounts_.clear();
+  accessedAccounts_.clear();
+  accessedStorage_.clear();
   destructionToken_ = 0;
 }
 
@@ -615,6 +647,8 @@ void ExecutionContext::abort() noexcept {
   // A poisoned root abort must not leave a destruction registration behind.
   destructedAccounts_.clear();
   createdEvmAccounts_.clear();
+  accessedAccounts_.clear();
+  accessedStorage_.clear();
   destructionToken_ = 0;
 }
 

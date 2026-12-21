@@ -100,6 +100,8 @@ void Storage::putTxAdditionalData(const TxAdditionalData& txData) {
   Bytes serialized;
   zpp::bits::out out(serialized);
   out(txData).or_throw();
+  // Rows without the value keep the exact bytes of every earlier version.
+  if (txData.executionGasUsed) out(*txData.executionGasUsed).or_throw();
   if (!blocksDb_.put(txData.hash, serialized, DBPrefix::txToAdditionalData)) {
     throw DynamicException("Could not write transaction metadata");
   }
@@ -112,6 +114,16 @@ std::optional<TxAdditionalData> Storage::getTxAdditionalData(const Hash& txHash)
   TxAdditionalData txData;
   zpp::bits::in in(serialized);
   in(txData).or_throw();
+  // A row ends after the fixed fields unless the transaction was included
+  // after activation. Then exactly one more uint64_t follows.
+  if (in.position() != serialized.size()) {
+    uint64_t executionGasUsed = 0;
+    in(executionGasUsed).or_throw();
+    if (in.position() != serialized.size()) {
+      throw DynamicException("Transaction metadata has trailing bytes");
+    }
+    txData.executionGasUsed = executionGasUsed;
+  }
   return txData;
 }
 

@@ -151,6 +151,11 @@ void processDepthBlockWithStack(State& state, const FinalizedBlock& block,
   if (run.error) std::rethrow_exception(run.error);
 }
 
+template <typename Row> uint64_t executedGas(const Row& row) {
+  if constexpr (requires { row.executionGasUsed; }) return row.executionGasUsed.value_or(row.gasUsed);
+  else return row.gasUsed;
+}
+
 struct Chain {
   const std::string root;
   const Options options;
@@ -191,6 +196,16 @@ struct Chain {
       CHECK(receipt->gasUsed == gas[i]);
     }
     return gas;
+  }
+
+  // Gas each transaction really used. From height 11 the receipt keeps it in a
+  // separate field, because gasUsed is the declared limit.
+  std::vector<uint64_t> executed(const FinalizedBlock& block) {
+    std::vector<uint64_t> result;
+    for (const auto& tx : block.getTxs()) {
+      result.push_back(executedGas(*chain.storage().getTxAdditionalData(tx->hash())));
+    }
+    return result;
   }
 
   std::string snapshot(const std::string& label) {
@@ -267,14 +282,16 @@ TEST_CASE("Native depth activation preserves signed height ten replay and gross 
   constexpr uint64_t expectedGasDeep = 1'045'216;
   const auto switched = original.block({walk(1024), walk(1025)});
   const auto gas = original.apply(*switched, {true, false});
-  CHECK((gas == std::vector<uint64_t>{expectedGasShallow, expectedGasDeep}));
+  CHECK((original.executed(*switched) == std::vector<uint64_t>{expectedGasShallow, expectedGasDeep}));
+  CHECK((gas == std::vector<uint64_t>{transactionGas, transactionGas}));
   CHECK(original.state().getNativeBalance(sender) ==
-        before - uint256_t(expectedGasShallow + expectedGasDeep) * price - 1);
+        before - uint256_t(2 * transactionGas) * price - 1);
   CHECK(original.state().getNativeNonce(sender) == 4);
   CHECK(original.state().getNativeBalance(probe) == 2);
   const auto heightEleven = original.snapshot("height-eleven");
   CHECK(visits(heightEleven) == 2049);
 
   CHECK(replay.apply(*switched, {true, false}) == gas);
+  CHECK(replay.executed(*switched) == original.executed(*switched));
   checkSameSnapshotRows(replay.snapshot("height-eleven"), heightEleven);
 }

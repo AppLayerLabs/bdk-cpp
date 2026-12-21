@@ -496,7 +496,7 @@ TEST_CASE("HTTP DATA boundary rejects odd-length DATA before execution or relay 
   sdk.getHttp().stop();
 }
 
-TEST_CASE("Decoded RPC timestamp agrees with executed TIMESTAMP and latest eth_call [rpc-timestamp-cross-oracle]",
+TEST_CASE("Decoded RPC seconds and executed microsecond TIMESTAMP describe the same block [rpc-timestamp-cross-oracle]",
           "[integration][net][httpjsonrpc][rpc-timestamp-cross-oracle]") {
   SDKTestSuite sdk = SDKTestSuite::createNewEnvironment("RPCTimestampCrossOracle");
   sdkPortRPC = sdk.getOptions().getHttpPort();
@@ -532,7 +532,7 @@ TEST_CASE("Decoded RPC timestamp agrees with executed TIMESTAMP and latest eth_c
   for (const uint8_t byte : events[0].getData()) {
     eventTimestamp = (eventTimestamp << 8) | uint256_t(byte);
   }
-  REQUIRE(eventTimestamp == uint256_t(expectedSeconds));
+  REQUIRE(eventTimestamp == uint256_t(static_cast<uint64_t>(nativeTimestamp)));
 
   sdk.getHttp().start();
   std::this_thread::sleep_for(std::chrono::milliseconds(100));
@@ -568,12 +568,16 @@ TEST_CASE("Decoded RPC timestamp agrees with executed TIMESTAMP and latest eth_c
   const std::string callBlockTimestampHex =
     callBlockResponse["result"]["timestamp"].get<std::string>();
   const uint64_t callBlockTimestamp = std::stoull(callBlockTimestampHex, nullptr, 16);
-  REQUIRE(callTimestamp == callBlockTimestamp);
+  const auto callBlock = sdk.getBlock(callNumber, nullptr);
+  REQUIRE(callBlock != nullptr);
+  REQUIRE(callTimestamp == static_cast<uint64_t>(callBlock->getTimestamp()));
+  REQUIRE(callTimestamp / 1'000'000 == callBlockTimestamp);
 
   // When no empty successor block intervened, the call observed exactly the captured
-  // block: emitted TIMESTAMP, latest-state eth_call and decoded RPC timestamp agree.
+  // block: emitted TIMESTAMP and latest-state eth_call agree to the microsecond and
+  // the decoded RPC timestamp is their whole second.
   if (callNumber == finalized.getNHeight()) {
-    REQUIRE(callTimestamp == rpcTimestamp);
+    REQUIRE(callTimestamp / 1'000'000 == rpcTimestamp);
     REQUIRE(callTimestamp == static_cast<uint64_t>(eventTimestamp));
   }
 

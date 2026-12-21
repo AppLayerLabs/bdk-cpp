@@ -129,6 +129,7 @@ class ContractHost {
         msg.gas().use(CONTRACT_EXECUTION_COST);
         stack_.preparePersistentAliases(context_);
         dispatched_ = true;
+        context_.warmAccessList();
         using Result = traits::MessageResult<std::remove_reference_t<decltype(msg)>>;
         if constexpr (std::same_as<Result, void>) {
           dispatchMessage(std::forward<decltype(msg)>(msg));

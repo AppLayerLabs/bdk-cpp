@@ -12,6 +12,7 @@
 #include "utils/finalizedblock.h"
 #include "../sdktestsuite.hpp"
 
+#include <algorithm>
 #include <functional>
 #include <initializer_list>
 #include <map>
@@ -495,6 +496,12 @@ struct Signed {
   Bytes data;
 };
 
+// The field does not exist in older revisions; the file must still build there.
+template <typename Row> uint64_t executedGas(const Row& row) {
+  if constexpr (requires { row.executionGasUsed; }) return row.executionGasUsed.value_or(row.gasUsed);
+  else return row.gasUsed;
+}
+
 struct Outcome {
   std::vector<bool> succeeded;
   std::vector<uint64_t> gas;
@@ -652,10 +659,23 @@ TEST_CASE("Signed noncanonical scalar calls fail identically at heights 10 and 1
   failedAndCharged(original, *activated, activatedOutcome, nonceBefore, balanceBefore);
   REQUIRE(activatedOutcome.gas.size() == legacyOutcome.gas.size());
   REQUIRE(activated->getTxs().size() == legacyOutcome.gas.size());
+  // From height 11 gasUsed is the declared gas
+  // limit, and the gas really used is the receipt's executionGasUsed, which is
+  // at least the EIP-7623 floor: 21000 + 10 per zero byte + 40 per
+  // nonzero byte.
   for (size_t i = 0; i < legacyOutcome.gas.size(); ++i) {
-    uint64_t calldata = 0;
-    for (const auto byte : activated->getTxs()[i]->getData()) calldata += byte == 0 ? 4 : 16;
-    CHECK(activatedOutcome.gas[i] == legacyOutcome.gas[i] + calldata);
+    uint64_t calldata = 0, floor = 21'000;
+    for (const auto byte : activated->getTxs()[i]->getData()) {
+      calldata += byte == 0 ? 4 : 16;
+      floor += byte == 0 ? 10 : 40;
+    }
+    const auto receipt = original.chain.storage().getTxAdditionalData(activated->getTxs()[i]->hash());
+    REQUIRE(receipt.has_value());
+    CHECK(activatedOutcome.gas[i] == transactionGas);
+    // EIP-2929: through the forwarder, the native probe is a cold
+    // account (+2,500) and the forwarder's slot is cold (+2,000) at height 11.
+    const uint64_t cold = activated->getTxs()[i]->getTo() == forwarder ? 2'500 + 2'000 : 0;
+    CHECK(executedGas(*receipt) == std::max(legacyOutcome.gas[i] + calldata + cold, floor));
   }
   const auto heightEleven = original.snapshot("height-eleven");
   CHECK(static_cast<bool>(rows(heightEleven, probePrefix()) == rows(heightNine, probePrefix())));

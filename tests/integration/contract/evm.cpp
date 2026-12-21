@@ -364,11 +364,10 @@ namespace TEVM {
       auto sdk = SDKTestSuite::createNewEnvironment("TimestampContract");
       const Address timestampContract = sdk.deployBytecode(timestampContractBytecode);
       const int64_t nativeBestBlockTimestamp = sdk.latest()->getTimestamp();
-      // FinalizedBlock/native time stays in microseconds; EVM TIMESTAMP is the
-      // floored whole-second value derived at the EVMC boundary.
-      const uint256_t bestBlockTimestamp = static_cast<uint64_t>(nativeBestBlockTimestamp) / 1'000'000;
+      // EVM TIMESTAMP is the native block time in microseconds, unchanged.
+      const uint256_t bestBlockTimestamp = static_cast<uint64_t>(nativeBestBlockTimestamp);
 
-      // The view function should return the latest block timestamp in seconds.
+      // The view function should return the latest block timestamp in microseconds.
       REQUIRE(sdk.callViewFunction(timestampContract, &TimestampContract::returnTimestamp) == bestBlockTimestamp);
 
       // Now we do a transaction that will emit an event with the block number and timestamp.
@@ -386,9 +385,9 @@ namespace TEVM {
       const uint256_t& eventBlockTimestamp = std::get<1>(eventData);
       const uint256_t& txBlockNumber = txInfo.blockHeight;
       const int64_t nativeTxBlockTimestamp = sdk.getBlock(txInfo.blockHeight, nullptr)->getTimestamp();
-      const uint256_t txBlockTimestamp = static_cast<uint64_t>(nativeTxBlockTimestamp) / 1'000'000;
-      // The event should match the current block number and the floored
-      // whole-second EVM timestamp, while native storage keeps microseconds.
+      const uint256_t txBlockTimestamp = static_cast<uint64_t>(nativeTxBlockTimestamp);
+      // The event should match the current block number and the exact native
+      // microsecond timestamp.
       REQUIRE(eventBlockNumber == txBlockNumber);
       REQUIRE(eventBlockTimestamp == txBlockTimestamp);
     }
@@ -422,7 +421,7 @@ namespace TEVM {
       nativeTimestamp = sdk.getBlock(txBlockHeight, nullptr)->getTimestamp();
 
       REQUIRE(eventBlockNumber == uint256_t(txBlockHeight));
-      REQUIRE(eventTimestamp == static_cast<uint64_t>(nativeTimestamp) / 1'000'000);
+      REQUIRE(eventTimestamp == static_cast<uint64_t>(nativeTimestamp));
       REQUIRE(viewTimestamp == eventTimestamp);
 
       options = std::make_unique<Options>(sdk.getOptions());
@@ -434,7 +433,7 @@ namespace TEVM {
     // run. The EVM view reads ContractGlobals::blockTimestamp_, which is only
     // repopulated by State::processBlock, so a bare replay cannot reflect the
     // persisted latest block. Re-execute on the replayed chain instead and
-    // cross-check the derived whole-second timestamp against that run's event,
+    // cross-check the microsecond timestamp against that run's event,
     // view and persisted native block time.
     SDKTestSuite replayed(*options);
     auto replayedEvents = replayed.getEvents(timestampTx);
@@ -445,10 +444,9 @@ namespace TEVM {
     REQUIRE(std::get<1>(replayedData) == eventTimestamp);
     REQUIRE(replayed.getBlock(txBlockHeight, nullptr)->getTimestamp() == nativeTimestamp);
     // Loading a snapshot may advance to a newer block, so the replay oracle must
-    // compare the persisted transaction block itself: its native value stays in
-    // microseconds and the floored whole-second derivation still equals the
-    // persisted event value.
-    REQUIRE(static_cast<uint64_t>(replayed.getBlock(txBlockHeight, nullptr)->getTimestamp()) / 1'000'000 == eventTimestamp);
+    // compare the persisted transaction block itself: its native microsecond
+    // value still equals the persisted event value.
+    REQUIRE(static_cast<uint64_t>(replayed.getBlock(txBlockHeight, nullptr)->getTimestamp()) == eventTimestamp);
 
     Hash replayedTx = replayed.callFunction(timestampContract, &TimestampContract::emitTimestamp);
     auto replayedTxInfo = replayed.getTx(replayedTx);
@@ -458,7 +456,7 @@ namespace TEVM {
     std::tuple<uint256_t, uint256_t> replayData =
       ABI::Decoder::decodeData<uint256_t, uint256_t>(replayEvents[0].getData());
     const int64_t replayedNativeTimestamp = replayed.getBlock(replayedTxInfo.blockHeight, nullptr)->getTimestamp();
-    const uint256_t replayedExpectedTimestamp = static_cast<uint64_t>(replayedNativeTimestamp) / 1'000'000;
+    const uint256_t replayedExpectedTimestamp = static_cast<uint64_t>(replayedNativeTimestamp);
     REQUIRE(std::get<1>(replayData) == replayedExpectedTimestamp);
     REQUIRE(replayed.callViewFunction(timestampContract, &TimestampContract::returnTimestamp) == replayedExpectedTimestamp);
   }

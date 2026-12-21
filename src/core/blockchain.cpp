@@ -65,7 +65,8 @@ TxAdditionalData accountTransactionGas(const Storage& storage, const TxBlock& tx
   const auto data = storage.getTxAdditionalData(hash);
   if (!data) throw DynamicException("Block transaction gas accounting is missing");
   if (data->hash != hash) throw DynamicException("Block transaction gas accounting hash does not match");
-  if (uint256_t(data->gasUsed) > tx.getGasLimit()) {
+  if (uint256_t(data->gasUsed) > tx.getGasLimit() ||
+      (data->executionGasUsed && *data->executionGasUsed > data->gasUsed)) {
     throw DynamicException("Block transaction gas accounting exceeds its gas limit");
   }
   const auto budget = static_cast<uint64_t>(COMETBFT_BLOCK_PARAM_MAX_GAS);
@@ -836,7 +837,7 @@ void Blockchain::incomingBlock(
         }
         const TxGas::Admission admission = TxGas::checkAdmission(
           preflightTx.getGasLimit(), preflightTx.getData(), !preflightTx.hasTo(),
-          preflightTx.getAccessList(), TxGas::selectedRuleset
+          preflightTx.getAccessList(), TxGas::rulesetAt(block->height)
         );
         if (!admission.representable || admission.initcodeTooLarge || !admission.sufficient) {
           throw DynamicException("Incoming block transaction fails gas-domain/intrinsic preflight");
@@ -976,6 +977,11 @@ void Blockchain::buildBlockProposal(
     const TxBlock& txBlock = *parsedTxs[i];
     // Exclude an oversized candidate before ranking replacements for the same nonce.
     if (!TxGas::allowsType2GasLimit(txBlock.getGasLimit(), admissionHeight)) continue;
+    // Likewise from activation a candidate below its intrinsic or EIP-7623 floor
+    // must not displace an admissible transaction with the same nonce.
+    if (const auto ruleset = TxGas::rulesetAt(admissionHeight); ruleset == TxGas::Ruleset::Osaka &&
+        !TxGas::checkAdmission(txBlock.getGasLimit(), txBlock.getData(), !txBlock.hasTo(),
+                               txBlock.getAccessList(), ruleset).sufficient) continue;
     const Address& fromAddr = txBlock.getFrom();
     const uint256_t& nonce = txBlock.getNonce();
     // We will compare how much transactions with the same nonce pay, ignoring the value transferred.
@@ -1533,9 +1539,10 @@ json Blockchain::getBlockJson(const FinalizedBlock* block, bool includeTransacti
   ret["difficulty"] = "0x1";
   ret["number"] = Hex::fromBytes(Utils::uintToBytes(block->getNHeight()),true).forRPC();
   ret["gasLimit"] = Hex::fromBytes(Utils::uintToBytes(static_cast<uint64_t>(COMETBFT_BLOCK_PARAM_MAX_GAS)),true).forRPC();
-  // The block gas-used value is the checked sum of the accounted execution gas of every
-  // transaction actually included in this block. The per-transaction value is the same
-  // gasUsed reported through ABCI tx results and stored in TxAdditionalData; it is never a
+  // The block gas-used value is the checked sum of the gas charged for every transaction
+  // actually included in this block (the declared gas limit after activation, the gross
+  // execution gas before it). The per-transaction value is the same gasUsed reported
+  // through ABCI tx results and stored in TxAdditionalData; it is never a
   // hardcoded sentinel and, for an admitted block, can never exceed the same budget
   // used by proposal admission and the EVMC execution context. Missing or impossible
   // accounting must fail the request: skipping or clamping would publish a false sum.
@@ -1714,6 +1721,29 @@ json Blockchain::eth_blockNumber(const json& request) {
   return Hex::fromBytes(Utils::uintToBytes(blockNumber), true).forRPC();
 }
 
+// EIP-2930 access list of an RPC transaction object. Absent or null means empty.
+static std::vector<AccessListEntry> parseAccessList(const json& request) {
+  std::vector<AccessListEntry> result;
+  const json& txJson = request["params"][0];
+  const auto field = txJson.find("accessList");
+  if (field == txJson.end() || field->is_null()) return result;
+  if (!field->is_array()) throw Error(-32602, "Expected an access list array");
+  result.reserve(field->size());
+  for (const json& item : *field) {
+    if (!item.is_object() || !item.contains("address")) {
+      throw Error(-32602, "Expected an access list entry with an address");
+    }
+    AccessListEntry entry{parse<Address>(item["address"]), {}};
+    if (const auto keys = item.find("storageKeys"); keys != item.end() && !keys->is_null()) {
+      if (!keys->is_array()) throw Error(-32602, "Expected an array of access list storage keys");
+      entry.storageKeys.reserve(keys->size());
+      for (const json& key : *keys) entry.storageKeys.push_back(parse<Hash>(key).asBytes());
+    }
+    result.push_back(std::move(entry));
+  }
+  return result;
+}
+
 json Blockchain::eth_call(const json& request) {
   std::optional<uint64_t> requestedBlock;
   auto [from, to, gas, value, data] = parseMessage(request, &requestedBlock);
@@ -1729,16 +1759,17 @@ json Blockchain::eth_call(const json& request) {
 json Blockchain::eth_estimateGas(const json& request) {
   std::optional<uint64_t> requestedBlock;
   auto [from, to, gas, value, data] = parseMessage(request, &requestedBlock);
+  const auto accessList = parseAccessList(request);
   std::shared_lock publicationLock(simulationPublicationMutex_);
 
   uint64_t gasUsed;
 
   if (!to) {
     EncodedCreateMessage msg(from, gas, value, data);
-    gasUsed = state().estimateGas(msg, requestedBlock);
+    gasUsed = state().estimateGas(msg, requestedBlock, accessList);
   } else {
     EncodedCallMessage msg(from, *to, gas, value, data);
-    gasUsed = state().estimateGas(msg, requestedBlock);
+    gasUsed = state().estimateGas(msg, requestedBlock, accessList);
   }
 
   return Hex::fromBytes(Utils::uintToBytes(static_cast<uint64_t>(gasUsed)), true).forRPC();
@@ -2058,6 +2089,10 @@ json Blockchain::eth_getTransactionReceipt(const json& request) {
   }
   ret["cumulativeGasUsed"] = Hex::fromBytes(Utils::uintToBytes(cumulativeGas), true).forRPC();
   ret["gasUsed"] = Hex::fromBytes(Utils::uintToBytes(txAddData.gasUsed), true).forRPC();
+  // BDK extension: gasUsed is the charged gas, this is what execution really used.
+  if (txAddData.executionGasUsed) {
+    ret["executionGasUsed"] = Hex::fromBytes(Utils::uintToBytes(*txAddData.executionGasUsed), true).forRPC();
+  }
   if (txAddData.contractAddress) {
     ret["contractAddress"] = txAddData.contractAddress.hex(true);
   } else {

@@ -205,7 +205,7 @@ TEST_CASE("Pinned VM reads configured host environment through real bytecode",
   };
   Bytes expected(192,0);
   expected[30]=0x1f; expected[31]=0x90; // chain ID 8080
-  expected[95]=1; // timestamp
+  expected[93]=0x0f; expected[94]=0x42; expected[95]=0x41; // timestamp 1,000,001 microseconds
   expected[125]=0x0f; expected[126]=0x42; expected[127]=0x40; // gas limit 1,000,000
   expected[140]=0xb8; expected[159]=1; // tx origin
   expected[172]=0xb8; expected[191]=5; // nonzero coinbase
@@ -334,7 +334,7 @@ TEST_CASE("Pinned VM reads the complete selected host environment at heights ten
       };
       store(0x46,0);   // CHAINID
       store(0x43,32);  // NUMBER
-      store(0x42,64);  // TIMESTAMP in seconds
+      store(0x42,64);  // TIMESTAMP in microseconds
       store(0x45,96);  // GASLIMIT
       store(0x32,128); // ORIGIN
       store(0x41,160); // COINBASE
@@ -356,7 +356,7 @@ TEST_CASE("Pinned VM reads the complete selected host environment at heights ten
         const auto raw=bytes::cast<evmc_address>(addressValue);
         std::copy(raw.bytes,raw.bytes+20,expected.begin()+index*32+12);
       };
-      word64(0,8080); word64(1,height); word64(2,1); word64(3,1'000'000);
+      word64(0,8080); word64(1,height); word64(2,1'000'001); word64(3,1'000'000);
       wordAddress(4,origin); wordAddress(5,address(5));
       word64(6,12'345); word64(7,2'500'000'000);
       if (height==11) word64(11,0x110a);

@@ -21,6 +21,13 @@ struct Chain : Blockchain {
   using Blockchain::Blockchain;
   json render(const FinalizedBlock& block) { return getBlockJson(&block,false); }
 };
+// From height 11 gasUsed is the declared limit and the
+// really used gas is a separate field.
+template<class Row>
+uint64_t executedGas(const Row& row) {
+  if constexpr (requires { row.executionGasUsed; }) return row.executionGasUsed.value_or(row.gasUsed);
+  else return row.gasUsed;
+}
 struct Fixture {
   const std::string root=SDKTestSuite::createTestDumpPath("blockGasCoherence");
   const Options options=SDKTestSuite::getOptionsForTest(root);
@@ -114,13 +121,23 @@ TEST_CASE("GASLIMIT block RPC and replay agree on the current budget and actual 
       const uint64_t nonce=env.chain.state().getNativeNonce(env.signer);
       const auto block=env.body({env.tx(recipient,nonce),env.tx(query,nonce+1),env.tx(reverter,nonce+2)});
       const auto used=Fixture::execute(env.chain,*block);
-      REQUIRE(used.size()==3);CHECK(used[0]==21'000);
+      REQUIRE(used.size()==3);
+      // Every round runs above height 10: each sender pays its declared 100,000.
+      REQUIRE(block->getNHeight()>10);
+      CHECK(used==std::vector<uint64_t>{100'000,100'000,100'000});
+      std::vector<uint64_t> executed;
+      for (const auto& transaction:block->getTxs()) {
+        const auto row=env.chain.storage().getTxAdditionalData(transaction->hash());
+        REQUIRE(row.has_value());executed.push_back(executedGas(*row));
+      }
+      CHECK(executed[0]==21'000);
       // Empty selector branch: CALLDATASIZE2+PUSH3+JUMPI10+GASLIMIT2+
       // PUSH0(2)+SSTORE(20000 for add,100 for unchanged).
-      CHECK(used[1]==(round==0?41'019:21'119));CHECK(used[2]==21'004);
+      // EIP-2929: the first touch of the slot is cold above height 10, +2,000.
+      CHECK(executed[1]==(round==0?41'019:21'119)+2'000);CHECK(executed[2]==21'004);
       const auto report=env.chain.render(*block);
       CHECK(quantity(report["gasLimit"])==budget);
-      CHECK(quantity(report["gasUsed"])==(round==0?83'023:63'123));
+      CHECK(quantity(report["gasUsed"])==300'000);
       const auto failed=env.chain.storage().getTxAdditionalData(block->getTxs()[2]->hash());
       REQUIRE(failed.has_value());CHECK_FALSE(failed->succeeded);
       const std::string committed=env.root+"/committed";
@@ -214,7 +231,7 @@ TEST_CASE("Signed included VM environment persists and replays at heights ten an
       "0x0000000000000000000000000000000000000000000000000000000000000002"))));
     CHECK(slot(imagePath, 0) == word(env.options.getChainID()));
     CHECK(slot(imagePath, 1) == word(height));
-    CHECK(slot(imagePath, 2) == word(1'700'000'000));
+    CHECK(slot(imagePath, 2) == word(1'700'000'000'000'000ULL + height));
     CHECK(slot(imagePath, 3) == word(budget));
     CHECK(slot(imagePath, 4) == addressWord(env.signer));
     CHECK(slot(imagePath, 5) == addressWord(validatorEth));

@@ -1198,12 +1198,14 @@ TEST_CASE("FinalizeBlock charges the exact type-2 intrinsic composition once",
   // The no-code call fix makes all three code-less CALLs succeed. The
   // intrinsic floor is checked for admission. Case i executes at height 10 + i:
   // height 10 keeps the legacy 21,000 charge, and from height 11
-  // the full type-2 intrinsic is charged exactly once.
+  // the full type-2 intrinsic is charged exactly once. The one-byte call also
+  // meets the EIP-7623 floor there: 21,000 + 40 is above
+  // its 21,016 intrinsic, so 21,040 is its smallest admissible limit.
   const std::vector<ChargeCase> cases{
     {"empty call", std::optional<Address>(recipient()), Bytes{}, {},
      uint256_t(21000), uint256_t(21000), 21000, true},
     {"one nonzero byte call", std::optional<Address>(recipient()), Bytes{0x01}, {},
-     uint256_t(21016), uint256_t(21016), 21016, true},
+     uint256_t(21040), uint256_t(21040), 21040, true},
     {"access-list call", std::optional<Address>(recipient()),
      Bytes{0x01, 0x02, 0x03, 0x04}, {accessEntry},
      uint256_t(25364), uint256_t(25364), 25364, true},

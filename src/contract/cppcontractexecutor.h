@@ -98,6 +98,7 @@ private:
       // Just rethrow the error, it will be handled by the caller
       throw;
     } catch (std::exception &e) {
+      if (isActivatedOutOfGas(e)) throw;
       std::string errorMessage = std::string("C++ Contract execution failed with reason \"") + e.what() + "\"" +
         " with from: " + Address(msg.from()).hex(true).get();
       if constexpr(concepts::HasToField<decltype(msg)>) {
@@ -165,6 +166,7 @@ private:
       // Just rethrow the error, it will be handled by the caller
       throw;
     } catch (std::exception &e) {
+      if (isActivatedOutOfGas(e)) throw;
       std::string errorMessage = std::string("C++ Contract execution failed with reason \"") + e.what() + "\"" +
         " with from: " + Address(msg.from()).hex(true).get();
       if constexpr(concepts::HasToField<decltype(msg)>) {
@@ -181,6 +183,14 @@ private:
     }
     // ContractManager owns the internal creator nonce for both adapters.
     return contractAddress;
+  }
+
+  // From the first height after activation native code that runs out of gas is
+  // reported as out of gas, exactly like EVM code.
+  // Earlier heights keep the wrapped execution error.
+  bool isActivatedOutOfGas(const std::exception& e) const noexcept {
+    return context_.getBlockNumber() > ContractActivation::lastLegacyHeight &&
+           dynamic_cast<const OutOfGas*>(&e) != nullptr;
   }
 
   template<typename C> C& getContractAs(View<Address> address) {

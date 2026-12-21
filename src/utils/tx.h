@@ -50,10 +50,15 @@ namespace TxGas {
   enum class Ruleset {
     PrePrague, ///< Before the selected EIP-3860/type-2 intrinsic activation.
     Prague,    ///< EIP-3860 top-level initcode rules plus the type-2 intrinsic floor.
+    Osaka,     ///< Prague rules plus the EIP-7623 calldata floor.
   };
 
   /// Ruleset selected for this build; matches the executor's EVMC_PRAGUE revision.
   inline constexpr Ruleset selectedRuleset = Ruleset::Prague;
+
+  /// Ruleset for a transaction included at `blockHeight`. Heights up to
+  /// ContractActivation::lastLegacyHeight keep `selectedRuleset`.
+  Ruleset rulesetAt(uint64_t blockHeight);
 
   /// Largest gas limit representable by the EVMC `int64_t` gas field.
   inline constexpr int64_t maxRepresentableGasLimit = std::numeric_limits<int64_t>::max();
@@ -72,6 +77,13 @@ namespace TxGas {
   /// Calldata intrinsic costs.
   inline constexpr uint64_t calldataZeroByteGas = 4;
   inline constexpr uint64_t calldataNonZeroByteGas = 16;
+  /// EIP-7623: a zero byte is one token, a nonzero byte is four, and the
+  /// transaction pays at least 21000 + 10 gas per token.
+  inline constexpr uint64_t calldataTokensPerNonZeroByte = 4;
+  inline constexpr uint64_t calldataFloorTokenGas = 10;
+
+  /// EIP-7825 per-transaction gas limit cap from Osaka activation.
+  inline constexpr uint64_t osakaGasLimit = 16'777'216;
 
   /// EIP-7825 limits every admitted type-2 envelope starting at Osaka activation.
   bool allowsType2GasLimit(const uint256_t& gasLimit, uint64_t blockHeight);
@@ -80,8 +92,9 @@ namespace TxGas {
   struct Admission {
     bool representable;       ///< `gasLimit` fits the EVMC `int64_t` gas field.
     bool initcodeTooLarge;    ///< CREATE initcode exceeds the EIP-3860 byte limit.
-    bool sufficient;          ///< `gasLimit` covers the computed intrinsic gas.
+    bool sufficient;          ///< `gasLimit` covers max(intrinsicGas, floorGas).
     uint256_t intrinsicGas;   ///< Computed intrinsic gas (saturating-free arithmetic).
+    uint256_t floorGas;       ///< EIP-7623 calldata floor, zero before `Ruleset::Osaka`.
   };
 
   /**
@@ -95,8 +108,12 @@ namespace TxGas {
    *
    * The EVMC `int64_t` representability invariant is always enforced. The
    * EIP-3860 initcode limit and the intrinsic-gas sufficiency floor are only
-   * enforced for `Ruleset::Prague`; under `Ruleset::PrePrague` those two
+   * enforced from `Ruleset::Prague`; under `Ruleset::PrePrague` those two
    * booleans are reported valid and `intrinsicGas` is zero.
+   *
+   * `Ruleset::Osaka` adds the EIP-7623 calldata floor. The floor counts only
+   * the transaction data (initcode for CREATE): access-list and initcode-word
+   * costs belong to the intrinsic side and never raise the floor.
    */
   Admission checkAdmission(
     const uint256_t& gasLimit, const Bytes& data, bool isCreate,
@@ -350,9 +367,19 @@ class TxBlock {
 /// Helper struct for separating additional (not required for tracing) data from a transaction.
 struct TxAdditionalData {
   Hash hash;  ///< The transaction's hash.
-  uint64_t gasUsed; ///< The cumulative gas used by the transaction.
+  uint64_t gasUsed; ///< The gas charged to the sender (the declared gas limit after activation).
   bool succeeded; ///< Whether the transaction suceeded or not.
   Address contractAddress;  ///< The address of the contract that made the transaction.
+  /// Gas the transaction really used, max(gross gas, EIP-7623 floor). Absent for
+  /// transactions included up to ContractActivation::lastLegacyHeight, where
+  /// `gasUsed` already is that value.
+  std::optional<uint64_t> executionGasUsed = std::nullopt;
+
+  /// Fixed row layout shared with every earlier version. `executionGasUsed` is
+  /// not part of it: Storage appends it after these fields when it is present.
+  constexpr static auto serialize(auto& archive, auto& self) {
+    return archive(self.hash, self.gasUsed, self.succeeded, self.contractAddress);
+  }
 };
 
 #endif // TX_H

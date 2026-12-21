@@ -104,6 +104,13 @@ struct ReplayChain : Blockchain {
     }
   }
 };
+// From height 11 gasUsed is the declared limit and the
+// really used gas is a separate field.
+template<class Row>
+uint64_t executedGas(const Row& row) {
+  if constexpr (requires { row.executionGasUsed; }) return row.executionGasUsed.value_or(row.gasUsed);
+  else return row.gasUsed;
+}
 struct Fixture {
   const std::string root=SDKTestSuite::createTestDumpPath("noCodeCross");
   const Options options=SDKTestSuite::getOptionsForTest(root);
@@ -126,14 +133,14 @@ struct Fixture {
     return std::make_shared<FinalizedBlock>(Address(Comet::getCometAddressFromPubKey(validator)),
       Hash{},Hash{},1'700'000'000'000'000ULL+number,number,std::move(txs),Hash(uint256_t(number)),Hash{});
   }
-  struct Outcome { bool success;uint64_t used; };
+  struct Outcome { bool success;uint64_t used;uint64_t executed; };
   static Outcome execute(Blockchain& chain,const FinalizedBlock& block) {
     std::vector<bool> ok;std::vector<uint64_t> used;std::vector<CometValidatorUpdate> updates;
     chain.state().processBlock(block,ok,used,updates);
     REQUIRE(ok.size()==1);REQUIRE(used.size()==1);
     const auto metadata=chain.storage().getTxAdditionalData(block.getTxs().front()->hash());
     REQUIRE(metadata.has_value());CHECK(metadata->succeeded==ok[0]);CHECK(metadata->gasUsed==used[0]);
-    return {bool(ok[0]),used[0]};
+    return {bool(ok[0]),used[0],executedGas(*metadata)};
   }
   Address deploy(const Bytes& code) {
     REQUIRE(code.size()<256);
@@ -285,15 +292,16 @@ TEST_CASE("Selected precompile routing and no-code effects survive snapshot relo
     uint64_t value;
     std::optional<uint64_t> gas;
   };
-  // Steps run at heights 9 to 13. From height 11 the type-2 calldata
-  // intrinsic is charged once: 256 zero bytes add 1024 and one
-  // nonzero byte adds 16.
+  // Steps run at heights 9 to 13. `gas` is the really used gas. From height 11
+  // the type-2 calldata intrinsic is taken once, and here the
+  // EIP-7623 floor is higher in both pinned steps: 256 zero bytes add
+  // 2560 (intrinsic 1024 + 375 of work), one nonzero byte adds 40 (intrinsic 16).
   const Step steps[] = {
     {Address{}, {0xab}, 0, 21'000},
     {bls, points, 0, 21'000},
-    {bls, points, 0, 22'399},
+    {bls, points, 0, 23'560},
     {router, {}, 0, std::nullopt},
-    {Address{}, {0xcd}, 7, 21'016},
+    {Address{}, {0xcd}, 7, 21'040},
   };
   std::vector<std::shared_ptr<FinalizedBlock>> history;
   std::vector<Fixture::Outcome> uninterrupted;
@@ -335,7 +343,8 @@ TEST_CASE("Selected precompile routing and no-code effects survive snapshot relo
       return executed;
     }();
     CHECK(result.success);
-    if (step.gas) CHECK(result.used == *step.gas);
+    if (step.gas) CHECK(result.executed == *step.gas);
+    CHECK(result.used == (height > 10 ? 1'000'000 : result.executed));
     CHECK(env.chain->state().getNativeNonce(env.sender) == nonce + 1);
     CHECK(env.chain->state().getNativeBalance(env.sender) ==
       balance - uint256_t(result.used) * 2'500'000'000ULL - step.value);
@@ -367,6 +376,7 @@ TEST_CASE("Selected precompile routing and no-code effects survive snapshot relo
     const auto& block = history[index];
     const auto repeated = Fixture::execute(*replay, *block);
     CHECK(repeated.used == uninterrupted[index].used);
+    CHECK(repeated.executed == uninterrupted[index].executed);
     CHECK(repeated.success == uninterrupted[index].success);
     if (block->getNHeight() == 11) {
       const auto restartImage = replayRoot + "/restart-at-11";

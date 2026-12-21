@@ -100,8 +100,16 @@ CometBlock blockAt(uint64_t height, std::vector<Bytes> transactions) {
   };
 }
 
+// From the activation height gasUsed is the charged gas (the
+// declared limit) and the really used gas is a separate field.
+template<class Row>
+uint64_t executedGas(const Row& row) {
+  if constexpr (requires { row.executionGasUsed; }) return row.executionGasUsed.value_or(row.gasUsed);
+  else return row.gasUsed;
+}
+
 struct Receipt {
-  uint64_t gas = 0;
+  uint64_t gas = 0;  // really used gas
   bool ok = false;
 };
 
@@ -156,7 +164,9 @@ struct Node {
       REQUIRE(stored.has_value());
       CHECK(stored->gasUsed == static_cast<uint64_t>(results[i].gasUsed));
       CHECK(stored->succeeded == (results[i].code == 0));
-      out.push_back(Receipt{static_cast<uint64_t>(results[i].gasUsed), results[i].code == 0});
+      // Charged gas: the used gas up to height 10, the declared limit above it.
+      CHECK(stored->gasUsed == (next > 10 ? calls[i].gas : executedGas(*stored)));
+      out.push_back(Receipt{executedGas(*stored), results[i].code == 0});
     }
     return out;
   }

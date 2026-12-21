@@ -106,6 +106,14 @@ protected:
   }
 };
 
+// From the activation height gasUsed is the charged gas (the
+// declared limit) and the really used gas is a separate field.
+template<class Row>
+uint64_t executedGas(const Row& row) {
+  if constexpr (requires { row.executionGasUsed; }) return row.executionGasUsed.value_or(row.gasUsed);
+  else return row.gasUsed;
+}
+
 struct StateFixture {
   const std::string root = SDKTestSuite::createTestDumpPath("grossGasState");
   const Options options = SDKTestSuite::getOptionsForTest(root);
@@ -119,7 +127,7 @@ struct StateFixture {
     chain.state().initChain(9, 1'700'000'000ULL, {{validator, 10}});
     chain.state().setBalance(signer, uint256_t("1000000000000000000000"));
   }
-  struct Outcome { Hash hash; uint64_t used; bool success; };
+  struct Outcome { Hash hash; uint64_t used; bool success; uint64_t executed; };
   Outcome apply(Chain& node, std::optional<Address> to, const Bytes& input,
                 uint64_t nonce, uint64_t height, bool expected = true) const {
     const auto before = node.state().getNativeBalance(signer);
@@ -145,7 +153,7 @@ struct StateFixture {
     CHECK(std::stoull(receipt["gasUsed"].get<std::string>(), nullptr, 16) == used.front());
     CHECK(receipt["effectiveGasPrice"] == "0x9502f900");
     CHECK(receipt["status"] == (expected ? "0x1" : "0x0"));
-    return {tx.hash(), used.front(), bool(success.front())};
+    return {tx.hash(), used.front(), bool(success.front()), executedGas(*metadata)};
   }
   Address deploy(const Bytes& runtime) {
     Bytes creation{0x60,uint8_t(runtime.size()),0x60,0x0a,0x5f,0x39,0x60,uint8_t(runtime.size()),0x5f,0xf3};
@@ -315,10 +323,13 @@ TEST_CASE("Signed refundable SSTORE settlement receipts burned fees and replay r
   // clean deletion, which produces a genuine EVMC refund counter of 4800.
   // Both run at heights 11 and 12, so the type-2 calldata intrinsic is also
   // charged once: 31 zero bytes and one nonzero byte add 140,
-  // 32 zero bytes add 128.
+  // 32 zero bytes add 128. The sender pays the declared 1,000,000;
+  // the gross amounts are the really used gas.
   const Address deployed = env.deploy(Bytes{0x5f,0x35,0x5f,0x55,0x00});
   const auto added = env.apply(env.chain, deployed, Utils::makeBytes(Hash(uint256_t(7))), 1, 11);
-  CHECK(added.used == 41'147);
+  CHECK(added.used == 1'000'000);
+  // EIP-2929: the slot is cold on first access above height 10, +2,000.
+  CHECK(added.executed == 41'147 + 2'000);
   const std::string image = env.root + "/before-clear";
   env.chain.state().saveSnapshot(image);
   const std::string restoreRoot = SDKTestSuite::createTestDumpPath("grossGasReplay");
@@ -326,8 +337,10 @@ TEST_CASE("Signed refundable SSTORE settlement receipts burned fees and replay r
   restored.state().loadSnapshot(image, false);
   const auto direct = env.apply(env.chain, deployed, Bytes(32, 0), 2, 12);
   const auto replayed = env.apply(restored, deployed, Bytes(32, 0), 2, 12);
-  CHECK(direct.used == 24'035);
+  CHECK(direct.used == 1'000'000);
+  CHECK(direct.executed == 24'035 + 2'000);
   CHECK(replayed.used == direct.used);
+  CHECK(replayed.executed == direct.executed);
   CHECK(replayed.hash == direct.hash);
   CHECK(restored.state().getNativeBalance(env.signer) == env.chain.state().getNativeBalance(env.signer));
   const std::string a = env.root + "/after", b = restoreRoot + "/after";

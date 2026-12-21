@@ -685,6 +685,9 @@ class DynamicContract : public BaseContract {
         }
         return (dynamic_cast<C*>(this)->*func)();
       } catch (const std::exception& e) {
+        // Out of gas keeps its identity from the first height after activation.
+        if (ContractGlobals::getBlockHeight() > static_cast<uint64_t>(ContractActivation::lastLegacyHeight) &&
+            dynamic_cast<const OutOfGas*>(&e) != nullptr) throw;
         throw DynamicException(e.what());
       }
     }

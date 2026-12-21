@@ -88,6 +88,11 @@ public:
       throw DynamicException("Message call depth exceeded");
     }
     ExecutionContext::MessageFrame messageFrame(context_);
+    // EIP-2929: the target of every call is warm for the rest of the caller's
+    // frame. The VM already did this for calls made by EVM code; the transaction
+    // target and calls made by native code are marked here. Native frames pay
+    // their own fixed entry price, never the cold surcharge.
+    if constexpr (concepts::CallMessage<M>) context_.warmAccount(messageCodeAddress(msg));
     auto checkpoint = context_.checkpoint();
     ContractStackFrame stackFrame(stack_, context_, frameDepth_);
 

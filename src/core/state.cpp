@@ -1696,6 +1696,24 @@ BlockExecutionContext State::requireExecutionContext(const std::optional<uint64_
   return *executionContext_;
 }
 
+namespace {
+
+// EVMC carries gas in a signed 64-bit field (evmc_message::gas). Reject an
+// unrepresentable RPC request before a host is built or a message dispatched.
+void requireRepresentableGas(const EncodedMessageVariant& msg) {
+  std::visit([](const auto& requested) {
+    if (static_cast<uint256_t>(requested.gas()) > uint256_t(TxGas::maxRepresentableGasLimit)) {
+      throw VMExecutionError(-32602, "Gas limit exceeds signed execution domain", Bytes());
+    }
+  }, msg);
+}
+
+uint64_t nextAdmissionHeight(uint64_t committedHeight) {
+  return committedHeight == std::numeric_limits<uint64_t>::max() ? committedHeight : committedHeight + 1;
+}
+
+} // namespace
+
 Bytes State::ethCall(EncodedStaticCallMessage& msg) {
   return ethCall(msg, std::nullopt);
 }
@@ -1711,6 +1729,7 @@ Bytes State::ethCall(EncodedMessageVariant msg, const std::optional<uint64_t>& r
   std::unique_lock lock(this->stateMutex_);
   blockHashHistory_->validate(height_);
   const auto blockContext = requireExecutionContext(requestedBlock);
+  requireRepresentableGas(msg);
   try {
     if (!std::holds_alternative<EncodedCallMessage>(msg) &&
         !std::holds_alternative<EncodedCreateMessage>(msg)) {
@@ -1759,125 +1778,123 @@ int64_t State::estimateGas(EncodedMessageVariant msg) {
   return estimateGas(std::move(msg), std::nullopt);
 }
 
-int64_t State::estimateGas(EncodedMessageVariant msg, const std::optional<uint64_t>& requestedBlock) {
+int64_t State::estimateGas(EncodedMessageVariant msg, const std::optional<uint64_t>& requestedBlock,
+                           const std::vector<AccessListEntry>& accessList) {
   std::unique_lock lock(this->stateMutex_);
   blockHashHistory_->validate(height_);
   const auto blockContext = requireExecutionContext(requestedBlock);
+  requireRepresentableGas(msg);
   try {
-    // EVMC uses a signed 64-bit gas field. Reject an unrepresentable request
-    // before constructing a host or dispatching either message variant.
-    std::visit([](const auto& requested) {
-      if (static_cast<uint256_t>(requested.gas()) >
-          uint256_t(std::numeric_limits<int64_t>::max())) {
-        throw VMExecutionError(-32602, "Gas limit exceeds signed execution domain", Bytes());
-      }
-    }, msg);
-    std::unique_ptr<ExecutionContext> context;
-    const EncodedCallMessage* callMessage = std::get_if<EncodedCallMessage>(&msg);
-    const EncodedCreateMessage* createMessage = nullptr;
-
-    if (callMessage) {
-      context = ExecutionContext::Builder{}
-        .storage(this->vmStorage_)
-        .storageOccupancy(this->vmStorageOccupancy_)
-        .accounts(this->accounts_)
-        .contracts(this->contracts_)
-        .evmContracts(this->evmContracts_)
-        .blockHash(blockContext.blockHash)
-        .blockHashHistory(blockHashHistory_)
-        .txHash(Hash())
-        .txOrigin(callMessage->from())
-        .blockCoinbase(blockContext.coinbase)
-        .txIndex(0)
-        .blockNumber(static_cast<int64_t>(blockContext.height))
-        .blockTimestamp(static_cast<int64_t>(blockContext.timeMicros))
-        .blockGasLimit(COMETBFT_BLOCK_PARAM_MAX_GAS)
-        .txGasPrice(FeeProfile::price)
-        .chainId(blockchain_.opt().getChainID())
-        .buildPtr();
-    } else {
-      createMessage = std::get_if<EncodedCreateMessage>(&msg);
-      if (createMessage == nullptr) {
-        throw DynamicException("Invalid message type for gas estimation");
-      }
-      context = ExecutionContext::Builder{}
-        .storage(this->vmStorage_)
-        .storageOccupancy(this->vmStorageOccupancy_)
-        .accounts(this->accounts_)
-        .contracts(this->contracts_)
-        .evmContracts(this->evmContracts_)
-        .blockHash(blockContext.blockHash)
-        .blockHashHistory(blockHashHistory_)
-        .txHash(Hash())
-        .txOrigin(createMessage->from())
-        .blockCoinbase(blockContext.coinbase)
-        .txIndex(0)
-        .blockNumber(static_cast<int64_t>(blockContext.height))
-        .blockTimestamp(static_cast<int64_t>(blockContext.timeMicros))
-        .blockGasLimit(COMETBFT_BLOCK_PARAM_MAX_GAS)
-        .txGasPrice(FeeProfile::price)
-        .chainId(blockchain_.opt().getChainID())
-        .buildPtr();
+    if (!std::holds_alternative<EncodedCallMessage>(msg) &&
+        !std::holds_alternative<EncodedCreateMessage>(msg)) {
+      throw DynamicException("Invalid message type for gas estimation");
     }
+    // The transaction can only enter the next block. Once that block is past the
+    // legacy heights, simulate with its rules. Only at the last legacy height do
+    // they differ from the latest block's rules, so only there the simulation
+    // runs at the next height. Everywhere else the contract sees the latest
+    // applied block, as in eth_call. Estimates for legacy inclusion heights are
+    // unchanged.
+    const uint64_t inclusionHeight = nextAdmissionHeight(blockContext.height);
+    const bool activated = inclusionHeight > static_cast<uint64_t>(ContractActivation::lastLegacyHeight);
+    const uint64_t executionHeight = activated
+      ? std::max(blockContext.height, static_cast<uint64_t>(ContractActivation::lastLegacyHeight) + 1)
+      : blockContext.height;
+    const Address origin = std::visit([](const auto& requested) { return Address(requested.from()); }, msg);
+    ExecutionContext context = ExecutionContext::Builder{}
+      .storage(this->vmStorage_)
+      .storageOccupancy(this->vmStorageOccupancy_)
+      .accounts(this->accounts_)
+      .contracts(this->contracts_)
+      .evmContracts(this->evmContracts_)
+      .blockHash(blockContext.blockHash)
+      .blockHashHistory(blockHashHistory_)
+      .txHash(Hash())
+      .txOrigin(origin)
+      .blockCoinbase(blockContext.coinbase)
+      .txIndex(0)
+      .blockNumber(static_cast<int64_t>(executionHeight))
+      .blockTimestamp(static_cast<int64_t>(blockContext.timeMicros))
+      .blockGasLimit(COMETBFT_BLOCK_PARAM_MAX_GAS)
+      .txGasPrice(FeeProfile::price)
+      .chainId(blockchain_.opt().getChainID())
+      .build();
 
     const Hash randomSeed = bytes::random();
     ContractHost host(
       this->vm_,
       this->blockchain_.storage(),
       randomSeed,
-      *context,
+      context,
       ContractHost::ExecutionMode::Simulation,
       &blockApplicationFailed_
     );
 
-    // A transaction included at height 11 or later is charged its full type-2
-    // intrinsic once (see processTransaction); the simulation host charges only
-    // the 21000 base, so add the remainder before applying the heuristic margin.
-    // Estimates for legacy inclusion heights are unchanged.
-    uint64_t intrinsicRemainder = 0;
-    const uint64_t inclusionHeight = blockContext.height == std::numeric_limits<uint64_t>::max()
-      ? blockContext.height : blockContext.height + 1;
-    if (inclusionHeight > static_cast<uint64_t>(ContractActivation::lastLegacyHeight)) {
-      std::visit([&intrinsicRemainder](const auto& requested) {
-        using Message = std::remove_cvref_t<decltype(requested)>;
-        Bytes payload;
-        bool isCreate = false;
-        if constexpr (std::same_as<Message, EncodedCreateMessage>) {
-          const auto code = requested.code();
-          payload.assign(code.begin(), code.end());
-          isCreate = true;
-        } else if constexpr (std::same_as<Message, EncodedCallMessage>) {
-          const auto input = requested.input();
-          payload.assign(input.begin(), input.end());
-        }
-        const TxGas::Admission admission = TxGas::checkAdmission(
-          static_cast<uint256_t>(requested.gas()), payload, isCreate, {}, TxGas::selectedRuleset);
-        intrinsicRemainder = static_cast<uint64_t>(
-          admission.intrinsicGas - uint256_t(CONTRACT_EXECUTION_COST));
-      }, msg);
-    }
+    context.setAccessList(accessList);
 
-    const int64_t estimate = std::visit([&host, intrinsicRemainder] (auto&& msg) {
-      const Gas& gas = msg.gas();
-      const int64_t initialGas(gas);
-      host.simulate(std::forward<decltype(msg)>(msg));
-      const uint256_t remaining = static_cast<uint256_t>(gas);
-      if (remaining > uint256_t(initialGas)) {
+    // Runs the message on `budget` and returns the gas it consumed there.
+    const auto simulate = [&host, &msg](Gas& budget) -> int64_t {
+      const uint256_t initial(budget);
+      std::visit([&host, &budget](const auto& requested) {
+        using Message = std::remove_cvref_t<decltype(requested)>;
+        if constexpr (std::same_as<Message, EncodedCreateMessage>) {
+          EncodedCreateMessage message(requested.from(), budget, requested.value(), requested.code());
+          host.simulate(message);
+        } else if constexpr (std::same_as<Message, EncodedCallMessage>) {
+          EncodedCallMessage message(requested.from(), requested.to(), budget, requested.value(), requested.input());
+          host.simulate(message);
+        }
+      }, msg);
+      const uint256_t remaining(budget);
+      if (remaining > initial) {
         throw VMExecutionError(-32603, "Gas meter increased during estimation", Bytes());
       }
-      // Keep the historical heuristic (used gas * 1.15, truncated) bit for bit
-      // wherever the product is representable. Converting a double at or above
-      // 2^63 to int64_t is undefined, so saturate those estimates instead.
-      const int64_t simulated = initialGas - static_cast<int64_t>(remaining);
-      const int64_t remainder = static_cast<int64_t>(intrinsicRemainder);
-      const int64_t used = simulated > std::numeric_limits<int64_t>::max() - remainder
-        ? std::numeric_limits<int64_t>::max() : simulated + remainder;
+      return static_cast<int64_t>(initial - remaining);
+    };
+    // Keep the historical heuristic (used gas * 1.15, truncated) bit for bit
+    // wherever the product is representable. Converting a double at or above
+    // 2^63 to int64_t is undefined, so saturate those estimates instead.
+    const auto withMargin = [](int64_t used) -> int64_t {
       const double scaled = static_cast<double>(used) * 1.15;
-      if (!(scaled < 9223372036854775808.0)) {
-        return std::numeric_limits<int64_t>::max();
-      }
+      if (!(scaled < 9223372036854775808.0)) return std::numeric_limits<int64_t>::max();
       return static_cast<int64_t>(scaled);
-    }, std::move(msg));
+    };
+
+    int64_t estimate = 0;
+    if (!activated) {
+      estimate = withMargin(simulate(std::visit([](auto& requested) -> Gas& { return requested.gas(); }, msg)));
+    } else {
+      // Same order as processTransaction: the gas limit is capped (EIP-7825) and
+      // must cover the intrinsic gas and the EIP-7623 floor; then the intrinsic
+      // is charged once. The host charges its 21000 base, so take the rest here.
+      const uint256_t limit = std::min(
+        std::visit([](const auto& requested) { return static_cast<uint256_t>(requested.gas()); }, msg),
+        uint256_t(TxGas::osakaGasLimit));
+      const TxGas::Admission admission = std::visit([&](const auto& requested) {
+        using Message = std::remove_cvref_t<decltype(requested)>;
+        Bytes payload;
+        if constexpr (std::same_as<Message, EncodedCreateMessage>) {
+          payload = Bytes(requested.code());
+        } else if constexpr (std::same_as<Message, EncodedCallMessage>) {
+          payload = Bytes(requested.input());
+        }
+        return TxGas::checkAdmission(limit, payload, std::same_as<Message, EncodedCreateMessage>,
+                                     accessList, TxGas::rulesetAt(inclusionHeight));
+      }, msg);
+      if (admission.initcodeTooLarge) {
+        throw VMExecutionError(-32000, "Initcode exceeds the maximum size", Bytes());
+      }
+      if (!admission.sufficient) {
+        throw VMExecutionError(-32000, "Gas required exceeds allowance (" + limit.str() + ")", Bytes());
+      }
+      const uint256_t remainder = admission.intrinsicGas - uint256_t(CONTRACT_EXECUTION_COST);
+      Gas budget(limit - remainder);
+      const int64_t used = simulate(budget) + static_cast<int64_t>(remainder);
+      // The floor is exact, so it is a lower bound and takes no margin.
+      estimate = std::min(
+        std::max(withMargin(used), static_cast<int64_t>(admission.floorGas)),
+        static_cast<int64_t>(TxGas::osakaGasLimit));
+    }
     host.finalize(ContractHost::Outcome::DiscardSimulation);
     return estimate;
   } catch (VMExecutionError& e) {
@@ -1934,14 +1951,6 @@ Bytes State::getContractCode(const Address &addr) const {
   }
   return AccountCodeIdentity(ExecutionContext::AccountView(it->second.get()), true, native).bytes();
 }
-
-namespace {
-
-uint64_t nextAdmissionHeight(uint64_t committedHeight) {
-  return committedHeight == std::numeric_limits<uint64_t>::max() ? committedHeight : committedHeight + 1;
-}
-
-} // namespace
 
 bool State::validateTransaction(const TxBlock& tx, bool affectsMempool, MempoolModel *mm,
                                 std::optional<uint64_t> blockHeight) {
@@ -2093,7 +2102,7 @@ bool State::validateTransactionInternal(const TxBlock& tx, bool affectsMempool, 
   {
     const TxGas::Admission admission = TxGas::checkAdmission(
       tx.getGasLimit(), tx.getData(), !tx.hasTo(), tx.getAccessList(),
-      TxGas::selectedRuleset
+      TxGas::rulesetAt(blockHeight)
     );
     if (!TxGas::allowsType2GasLimit(tx.getGasLimit(), blockHeight)
         || !admission.representable || admission.initcodeTooLarge || !admission.sufficient) {
@@ -2316,7 +2325,8 @@ bool State::validateProposalTransaction(
   // replacement/ejection policy cannot poison a later consensus decision.
   std::shared_lock<std::shared_mutex> lock(this->stateMutex_);
   if (blockApplicationFailed_) return false;
-  if (!TxGas::allowsType2GasLimit(tx.getGasLimit(), blockHeight.value_or(nextAdmissionHeight(height_)))) {
+  const uint64_t inclusionHeight = blockHeight.value_or(nextAdmissionHeight(height_));
+  if (!TxGas::allowsType2GasLimit(tx.getGasLimit(), inclusionHeight)) {
     return false;
   }
   const auto fee = FeeProfile::checkAdmission(tx);
@@ -2340,7 +2350,7 @@ bool State::validateProposalTransaction(
   {
     const TxGas::Admission admission = TxGas::checkAdmission(
       tx.getGasLimit(), tx.getData(), !tx.hasTo(), tx.getAccessList(),
-      TxGas::selectedRuleset
+      TxGas::rulesetAt(inclusionHeight)
     );
     if (!admission.representable || admission.initcodeTooLarge || !admission.sufficient) {
       return false;
@@ -2457,7 +2467,7 @@ void State::processBlock(
     }
     const TxGas::Admission admission = TxGas::checkAdmission(
       txPtr->getGasLimit(), txPtr->getData(), !txPtr->hasTo(), txPtr->getAccessList(),
-      TxGas::selectedRuleset
+      TxGas::rulesetAt(block.getNHeight())
     );
     if (!admission.representable || admission.initcodeTooLarge || !admission.sufficient) {
       throw DynamicException("Block transaction fails gas-domain/intrinsic preflight");
@@ -2605,7 +2615,7 @@ void State::processTransaction(
   // before any nonce, balance, contract, event, cache or durable mutation.
   const TxGas::Admission admission = TxGas::checkAdmission(
     tx.getGasLimit(), tx.getData(), !tx.hasTo(), tx.getAccessList(),
-    TxGas::selectedRuleset
+    TxGas::rulesetAt(blockContext.height)
   );
   if (!admission.representable || admission.initcodeTooLarge || !admission.sufficient) {
     throw DynamicException("Transaction fails gas-domain/intrinsic preflight");
@@ -2645,7 +2655,9 @@ void State::processTransaction(
   // the remainder is taken here. The preflight above guarantees gasLimit covers
   // the whole intrinsic, so this charge cannot run out of gas. Heights <= 10
   // keep the historical flat 21000 charge unchanged.
-  if (blockContext.height > static_cast<uint64_t>(ContractActivation::lastLegacyHeight)) {
+  const bool chargesDeclaredGas =
+    blockContext.height > static_cast<uint64_t>(ContractActivation::lastLegacyHeight);
+  if (chargesDeclaredGas) {
     gas.use(admission.intrinsicGas - uint256_t(CONTRACT_EXECUTION_COST));
   }
   TxAdditionalData txData{.hash = tx.hash()};
@@ -2674,7 +2686,11 @@ void State::processTransaction(
     .chainId(blockchain_.opt().getChainID())
     .build();
 
-  context.setTxFeeReservation(fee->reservation);
+  // Only the legacy settlement returns part of the reservation to the origin.
+  // After activation the reservation is the final fee: nothing comes back, so
+  // no credit to the origin may be refused on behalf of such a return.
+  if (!chargesDeclaredGas) context.setTxFeeReservation(fee->reservation);
+  context.setAccessList(tx.getAccessList());
   ContractHost host(
     this->vm_,
     blockchain_.storage(),
@@ -2704,15 +2720,23 @@ void State::processTransaction(
   if (!txData.succeeded) txData.contractAddress = Address{};
 
   ++fromNonce;
-  // BDK settlement is permanently gross-only. Refund
-  // counters never reduce successful or failed transaction gasUsed. The same
+  // BDK never refunds gas: refund counters reduce neither the
+  // gross gas nor any fee. txData.gasUsed is always the charged gas, and that one
   // quantity feeds metadata/receipts, FinalizeBlock and burned fees on replay.
   const uint64_t grossGasUsed = uint64_t(tx.getGasLimit() - uint256_t(gas));
-  txData.gasUsed = grossGasUsed;
-
-  // Return unused gas once; no EVMC refund counter participates. Incoming
-  // credits were bounded by ExecutionContext to retain room for this return.
-  fromBalance += fee->reservation - uint256_t(grossGasUsed) * FeeProfile::price;
+  if (chargesDeclaredGas) {
+    // The sender pays for the whole declared gas limit,
+    // successful or not. The reservation taken above is burned as it stands.
+    // The really used gas is kept beside it for the receipt, with the EIP-7623
+    // floor applied.
+    txData.gasUsed = uint64_t(tx.getGasLimit());
+    txData.executionGasUsed = std::max(grossGasUsed, uint64_t(admission.floorGas));
+  } else {
+    txData.gasUsed = grossGasUsed;
+    // Return unused gas once; no EVMC refund counter participates. Incoming
+    // credits were bounded by ExecutionContext to retain room for this return.
+    fromBalance += fee->reservation - uint256_t(grossGasUsed) * FeeProfile::price;
+  }
 
   if (blockchain_.storage().getIndexingMode() != IndexingMode::DISABLED) {
     blockchain_.storage().putTxAdditionalData(txData);
@@ -2722,7 +2746,7 @@ void State::processTransaction(
   // this transaction is now gone from the mempool. Update the mempool model.
   removeTxFromMempoolModel(tx);
   succeeded = txData.succeeded;
-  gasUsed = grossGasUsed;
+  gasUsed = txData.gasUsed;
 }
 
 uint256_t State::getNativeBalance(const Address &addr) const {

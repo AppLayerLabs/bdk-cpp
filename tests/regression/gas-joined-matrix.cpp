@@ -21,10 +21,14 @@
 //   [gas-joined-matrix]   signed joined matrix at heights 9-12
 //   [native-entry-charge] every native entry charges; pure native CPU is not metered
 //   [intrinsic-charge]    height-11 full intrinsic charge (standard gas)
-//   [calldata-bulk]       cap-sized zero calldata: charged in full at 11, refused above the cap
+//   [calldata-bulk]       largest zero calldata a capped tx can carry at 10 and (floor) at 11
 //
-// Charged gas: heights <= 10 keep the flat 21000 base;
-// from height 11 the full type-2 intrinsic above is charged exactly once.
+// Used gas: heights <= 10 keep the flat 21000 base;
+// from height 11 the full type-2 intrinsic above is taken exactly once.
+// From height 11: the sender pays the declared limit,
+// gasUsed reports it, the used gas is a separate receipt field, and the limit and
+// the used gas are at least the EIP-7623 floor 21000 + 10 per zero / 40 per
+// nonzero calldata byte.
 
 #include "libs/catch2/catch_amalgamated.hpp"
 
@@ -182,6 +186,19 @@ uint64_t intrinsicOf(const Bytes& data, bool create, uint64_t alAddresses = 0, u
   return gas;
 }
 
+// EIP-7623 calldata floor (from height 11).
+uint64_t floorOf(const Bytes& data) {
+  uint64_t gas = 21'000;
+  for (const auto byte : data) gas += (byte == 0) ? 10 : 40;
+  return gas;
+}
+
+template<class Row>
+uint64_t executedGas(const Row& row) {
+  if constexpr (requires { row.executionGasUsed; }) return row.executionGasUsed.value_or(row.gasUsed);
+  else return row.gasUsed;
+}
+
 // Calldata/access-list part of the intrinsic gas above the 21000 base.
 uint64_t intrinsicExtra(const Bytes& data, bool create, uint64_t alAddresses = 0, uint64_t alKeys = 0) {
   return intrinsicOf(data, create, alAddresses, alKeys) - baseGas;
@@ -261,6 +278,7 @@ struct Step {
   bool rejected;
   std::string reason;
   std::vector<CometExecTxResult> results;
+  std::vector<uint64_t> used = {};  // really used gas per transaction
 };
 
 void finalize(Blockchain& chain, const CometBlock& block, std::vector<CometExecTxResult>& results) {
@@ -293,7 +311,7 @@ Step reject(Node& node, const CometBlock& body, const std::string& reason) {
   for (size_t i = 0; i + 1 < body.txs.size(); ++i) {
     CHECK_FALSE(node.chain.storage().getTxAdditionalData(Utils::sha3(body.txs[i])).has_value());
   }
-  return Step{body, true, reason, {}};
+  return Step{body, true, reason, {}, {}};
 }
 
 // An accepted decided body through ProcessProposal and FinalizeBlock, with the
@@ -313,21 +331,26 @@ Step accept(Node& node, const CometBlock& body, const std::vector<uint64_t>& dec
   REQUIRE_NOTHROW(finalize(node.chain, body, results));
   REQUIRE(results.size() == body.txs.size());
   uint256_t fees = 0;
+  std::vector<uint64_t> used;
   for (size_t i = 0; i < declared.size(); ++i) {
     INFO("tx " << i);
     CHECK(results[i].gasWanted == static_cast<int64_t>(declared[i]));
     CHECK(results[i].gasUsed >= static_cast<int64_t>(baseGas));
     CHECK(results[i].gasUsed <= static_cast<int64_t>(declared[i]));
+    if (body.height >= 11) CHECK(results[i].gasUsed == static_cast<int64_t>(declared[i]));
     const auto receipt = node.chain.storage().getTxAdditionalData(Utils::sha3(body.txs[i]));
     REQUIRE(receipt.has_value());
     CHECK(receipt->gasUsed == static_cast<uint64_t>(results[i].gasUsed));
     CHECK(receipt->succeeded == (results[i].code == 0));
+    used.push_back(executedGas(*receipt));
+    CHECK(used.back() <= receipt->gasUsed);
+    if (body.height <= 10) CHECK(used.back() == receipt->gasUsed);
     fees += uint256_t(static_cast<uint64_t>(results[i].gasUsed)) * price;
   }
   CHECK(node.state().getHeight() == body.height);
   CHECK(node.nonce() == nonce + declared.size());
   CHECK(node.state().getNativeBalance(sender) == balance - fees);
-  return Step{body, false, "", results};
+  return Step{body, false, "", results, used};
 }
 
 // Replays every step on a node restored from a persisted snapshot.
@@ -350,12 +373,13 @@ void replaySteps(Node& node, const std::vector<Step>& steps) {
       const auto receipt = node.chain.storage().getTxAdditionalData(Utils::sha3(step.body.txs[i]));
       REQUIRE(receipt.has_value());
       CHECK(receipt->gasUsed == gas[i]);
+      CHECK(executedGas(*receipt) == step.used[i]);
       CHECK(receipt->succeeded == succeeded[i]);
     }
   }
 }
 
-// Measures the gross gas of spin(rounds) at `height` on a scratch node restored
+// Measures the used gas of spin(rounds) at `height` on a scratch node restored
 // from `snapshot`, so the first-decline cells hold under either intrinsic profile.
 uint64_t measureSpin(const std::string& snapshot, uint64_t height, uint64_t rounds, const std::string& label) {
   Node scratch(label);
@@ -366,7 +390,9 @@ uint64_t measureSpin(const std::string& snapshot, uint64_t height, uint64_t roun
   std::vector<uint64_t> gas;
   REQUIRE_NOTHROW(scratch.replay(body, succeeded, gas));
   REQUIRE(succeeded == std::vector<bool>{true});
-  return gas.front();
+  const auto receipt = scratch.chain.storage().getTxAdditionalData(Utils::sha3(body.txs.front()));
+  REQUIRE(receipt.has_value());
+  return executedGas(*receipt);
 }
 
 void checkSameRows(const std::string& replayed, const std::string& original) {
@@ -477,6 +503,7 @@ TEST_CASE("Joined signed tx/block intrinsic, tx-cap, block-budget and native-loo
     const auto& r = steps.back().results;
     CHECK(r[0].code == 0);
     CHECK(r[0].gasUsed == static_cast<int64_t>(osaka ? richIntrinsic : baseGas));
+    REQUIRE(floorOf(richData) < richIntrinsic);
     // Exact measured gas succeeds; one gas less is the first decline.
     CHECK(r[1].code == 0);
     CHECK(r[1].gasUsed == static_cast<int64_t>(used));
@@ -485,6 +512,7 @@ TEST_CASE("Joined signed tx/block intrinsic, tx-cap, block-budget and native-loo
     // The native loop entering one frame per round is ended by the tx gas cap.
     CHECK(r[3].code != 0);
     CHECK(r[3].gasUsed == static_cast<int64_t>(txCap));
+    CHECK(steps.back().used == std::vector<uint64_t>{osaka ? richIntrinsic : baseGas, used, used - 1, txCap});
 
     const auto after = original.snapshot("after-" + std::to_string(height));
     // Only the successful spin(5) persisted; failed loops rolled back every tick.
@@ -510,8 +538,7 @@ TEST_CASE("Joined signed tx/block intrinsic, tx-cap, block-budget and native-loo
     steps.push_back(reject(original, overBody, "block gas budget"));
     const auto fit = original.sign(eoa, {}, n + 1, blockBudget - txCap);
     steps.push_back(accept(original, blockAt(12, {first, fit}), {txCap, blockBudget - txCap}));
-    CHECK(steps.back().results[0].gasUsed == static_cast<int64_t>(baseGas));
-    CHECK(steps.back().results[1].gasUsed == static_cast<int64_t>(baseGas));
+    CHECK(steps.back().used == std::vector<uint64_t>{baseGas, baseGas});
   }
   const auto final12 = original.snapshot("after-12");
   CHECK(stored(final12, "ticks") == 20'010);
@@ -573,7 +600,7 @@ TEST_CASE("Every native entry charges and native CPU inside one body is not mete
     std::vector<int64_t> gas;
     for (size_t i = 0; i < forms.size(); ++i) {
       CHECK(steps.back().results[i].code == 0);
-      gas.push_back(steps.back().results[i].gasUsed);
+      gas.push_back(static_cast<int64_t>(steps.back().used[i]));
     }
     used.push_back(gas);
   }
@@ -631,19 +658,22 @@ TEST_CASE("Height 11 charges the full type-2 intrinsic exactly once; height 10 u
       node.sign(std::nullopt, initStop, n + 3, 1'000'000),
       node.sign(probe, tickData(), n + 4, tickIntrinsic + nativeCall - 1),
     };
+    REQUIRE(floorOf(tickData()) < tickIntrinsic + nativeCall - 1);
     std::vector<uint64_t> declared{richIntrinsic, 1'000'000, 1'000'000, 1'000'000, tickIntrinsic + nativeCall - 1};
     uint64_t estimate = 0;
     if (osaka) {
       // Inclusion height 11: the estimate covers the full intrinsic and is admissible.
       Gas gas(10'000'000);
       const int64_t value = node.state().estimateGas(EncodedCallMessage(sender, eoa, gas, uint256_t(0), wide));
-      CHECK(value >= static_cast<int64_t>(wideIntrinsic));
+      CHECK(value == static_cast<int64_t>(floorOf(wide)));
+      REQUIRE(floorOf(wide) > wideIntrinsic);
       estimate = static_cast<uint64_t>(std::max<int64_t>(value, 1));
       txs.push_back(node.sign(eoa, wide, n + 5, estimate));
       declared.push_back(estimate);
     }
     steps.push_back(accept(node, blockAt(height, txs), declared));
     const auto& r = steps.back().results;
+    const auto& used = steps.back().used;
     CHECK(r[0].code == 0);
     CHECK(r[1].code == 0);
     CHECK(r[2].code == 0);
@@ -656,15 +686,15 @@ TEST_CASE("Height 11 charges the full type-2 intrinsic exactly once; height 10 u
       CHECK(r[4].code == 0);
       CHECK(r[4].gasUsed == static_cast<int64_t>(baseGas + nativeCall));
     } else {
-      CHECK(r[0].gasUsed == static_cast<int64_t>(richIntrinsic));
-      CHECK(r[1].gasUsed == static_cast<int64_t>(tickIntrinsic + nativeCall));
-      CHECK(r[2].gasUsed == static_cast<int64_t>(intrinsicOf(spinData(3), false) + 4 * nativeCall));
-      CHECK(r[3].gasUsed == static_cast<int64_t>(121'000 + intrinsicExtra(initStop, true)));
+      CHECK(used[0] == richIntrinsic);
+      CHECK(used[1] == tickIntrinsic + nativeCall);
+      CHECK(used[2] == intrinsicOf(spinData(3), false) + 4 * nativeCall);
+      CHECK(used[3] == 121'000 + intrinsicExtra(initStop, true));
       // First decline: one gas below intrinsic + native entry fails, full limit charged.
       CHECK(r[4].code != 0);
       CHECK(r[4].gasUsed == static_cast<int64_t>(tickIntrinsic + nativeCall - 1));
       CHECK(r[5].code == 0);
-      CHECK(r[5].gasUsed == static_cast<int64_t>(wideIntrinsic));
+      CHECK(used[5] == floorOf(wide));
     }
   }
   const auto after = node.snapshot("after-11");
@@ -677,16 +707,20 @@ TEST_CASE("Height 11 charges the full type-2 intrinsic exactly once; height 10 u
   checkSameRows(replay.snapshot("after-11"), after);
 }
 
-TEST_CASE("Cap-sized zero calldata is charged its full intrinsic at height 11 and refused above the cap",
+TEST_CASE("Cap-sized zero calldata pays the calldata floor at height 11 and is refused above the cap",
           "[regression][calldata-bulk]") {
   using namespace JoinedGasMatrix;
-  // 21000 + 4 * 4,189,054 = 16,777,216: the largest zero calldata a capped tx can carry.
+  // 21000 + 4 * 4,189,054 = 16,777,216: the largest zero calldata by intrinsic gas alone.
   constexpr uint64_t fitting = (txCap - 21'000) / 4;
   static_assert(21'000 + 4 * fitting == txCap);
   const Bytes fits(fitting, 0x00);
-  const Bytes over(fitting + 1, 0x00);
   REQUIRE(intrinsicOf(fits, false) == txCap);
-  REQUIRE(intrinsicOf(over, false) == txCap + 4);
+  // From height 11 the EIP-7623 floor decides: 21000 + 10 * 1,675,621 = 16,777,210.
+  constexpr uint64_t floorFitting = (txCap - 21'000) / 10;
+  const Bytes floorFits(floorFitting, 0x00);
+  const Bytes over(floorFitting + 1, 0x00);
+  REQUIRE(floorOf(floorFits) == txCap - 6);
+  REQUIRE(floorOf(over) == txCap + 4);
 
   Node node("calldataBulk");
   node.state().initChain(9, epochSeconds, {{validator, 10}});
@@ -701,22 +735,25 @@ TEST_CASE("Cap-sized zero calldata is charged its full intrinsic at height 11 an
 
   // Height 11: one byte more cannot be admitted at any gas limit.
   const uint64_t n = node.nonce();
-  const auto underIntrinsic = node.sign(eoa, over, n, txCap);
+  const auto underFloor = node.sign(eoa, over, n, txCap);
+  const auto legacyFitting = node.sign(eoa, fits, n, txCap);
   const auto overCap = node.sign(eoa, over, n, txCap + 4);
-  for (const auto& raw : {underIntrinsic, overCap}) {
+  for (const auto& raw : {underFloor, legacyFitting, overCap}) {
     int64_t wanted = 0;
     bool admitted = true;
     node.chain.checkTx(raw, false, wanted, admitted);
     CHECK_FALSE(admitted);
     CHECK(node.chain.getUnconfirmedTx(Utils::sha3(raw)) == nullptr);
   }
-  steps.push_back(reject(node, blockAt(11, {underIntrinsic}), "gas-domain/intrinsic preflight"));
+  steps.push_back(reject(node, blockAt(11, {underFloor}), "gas-domain/intrinsic preflight"));
+  steps.push_back(reject(node, blockAt(11, {legacyFitting}), "gas-domain/intrinsic preflight"));
   steps.push_back(reject(node, blockAt(11, {overCap}), "Osaka transaction gas limit"));
 
   // The fitting tx is charged the whole cap and pays the whole fee.
-  steps.push_back(accept(node, blockAt(11, {node.sign(eoa, fits, n, txCap)}), {txCap}));
+  steps.push_back(accept(node, blockAt(11, {node.sign(eoa, floorFits, n, txCap)}), {txCap}));
   CHECK(steps.back().results[0].code == 0);
   CHECK(steps.back().results[0].gasUsed == static_cast<int64_t>(txCap));
+  CHECK(steps.back().used[0] == floorOf(floorFits));
   const auto after = node.snapshot("after-11");
 
   Node replay("calldataBulkReplay");

@@ -15,6 +15,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <limits>
 #include <map>
 #include <memory>
 #include <sstream>
@@ -273,6 +274,70 @@ TEST_CASE("All ten DEX operations complete at exact microsecond equality and dis
               CHECK(replayEvents[i].serializeForRPC()==events[i].serializeForRPC());
           }
         }
+      }
+    }
+  }
+}
+
+TEST_CASE("An EVM contract adds an offset to block.timestamp for the native router deadline",
+          "[regression][dex-deadline][evm-timestamp]") {
+  using namespace TDeadline;
+  Fixture env;
+  // Calldata: a signed 256-bit offset, then the router call. The contract
+  // replaces the deadline word (4 + 3 * 32) with TIMESTAMP + offset, forwards
+  // its value and calldata to the router, and returns or reverts with its output.
+  Bytes runtime{0x60,0x20,0x36,0x03,0x80,0x60,0x20,0x5f,0x37,0x5f,0x35,0x42,0x01,0x60,0x64,0x52,
+                0x5f,0x5f,0x82,0x5f,0x34,0x73};
+  Utils::appendBytes(runtime,env.router);
+  Utils::appendBytes(runtime,Bytes{0x5a,0xf1,0x3d,0x5f,0x5f,0x3e,0x60,0x36,0x57,0x3d,0x5f,0xfd,0x5b,0x3d,0x5f,0xf3});
+  REQUIRE(runtime.size()==58);REQUIRE(runtime[0x36]==0x5b);
+  Bytes creation{0x60,uint8_t(runtime.size()),0x60,0x0a,0x5f,0x39,0x60,uint8_t(runtime.size()),0x5f,0xf3};
+  Utils::appendBytes(creation,runtime);
+  const uint64_t t=epoch+123'456;
+  const auto nonce=env.chain.state().getNativeNonce(env.owner);
+  const TxBlock create(std::nullopt,env.owner,creation,env.options.getChainID(),nonce,uint256_t(0),0,price,2'000'000,env.key,{});
+  const auto creationBlock=std::make_shared<FinalizedBlock>(
+    Address(Comet::getCometAddressFromPubKey(env.validator)),Hash{},Hash{},t-1,env.chain.state().getHeight()+1,
+    std::vector<std::shared_ptr<TxBlock>>{std::make_shared<TxBlock>(create)},Hash(uint256_t(++env.serial)),Hash{});
+  REQUIRE(Fixture::execute(env.chain,*creationBlock).success);
+  const Address forwarder=generateContractAddress(nonce,env.owner);
+  REQUIRE(env.chain.state().getContractCode(forwarder)==runtime);
+  env.chain.state().saveSnapshot(env.root+"/forwarder");
+
+  const uint256_t minusOne=std::numeric_limits<uint256_t>::max();
+  for(const auto& [offset,succeeds]:std::vector<std::pair<uint256_t,bool>>{
+      {minusOne,false},{uint256_t(0),true},{uint256_t(1),true},{uint256_t(60'000'000),true}}) {
+    DYNAMIC_SECTION("offset="<<offset) {
+      env.chain.state().loadSnapshot(env.root+"/forwarder",false);
+      Bytes data=Utils::makeBytes(UintConv::uint256ToBytes(offset));
+      Utils::appendBytes(data,input("swapExactNativeForTokens",uint256_t(0),
+        std::vector<Address>{env.wrapped,env.a},recipient,uint256_t(0)));
+      const auto body=env.block(forwarder,amount,data,t);
+      const auto outcome=Fixture::execute(env.chain,*body);
+      CHECK(outcome.success==succeeds);
+      CHECK(env.query<uint256_t>(env.a,"balanceOf",recipient)==(succeeds?exactInputOutput:uint256_t(0)));
+      const auto trace=env.chain.storage().getCallTrace(body->getTxs()[0]->hash());
+      REQUIRE(trace.has_value());REQUIRE(trace->calls.size()==1);
+      // The router received the block time in microseconds plus the offset.
+      const uint256_t deadline=succeeds?uint256_t(t)+offset:uint256_t(t-1);
+      const auto word=Utils::makeBytes(UintConv::uint256ToBytes(deadline));
+      REQUIRE(trace->calls[0].input.size()>=132);
+      CHECK(std::equal(word.begin(),word.end(),trace->calls[0].input.begin()+100));
+      if(!succeeds) {
+        const std::string expired="EXPIRED";const auto& output=trace->calls[0].output;
+        CHECK(std::search(output.begin(),output.end(),expired.begin(),expired.end())!=output.end());
+      }
+      // eth_call and eth_estimateGas observe the same unit.
+      const auto simulate=[&](bool estimate) {
+        Gas gas(2'000'000);
+        const EncodedCallMessage msg(env.owner,forwarder,gas,amount,data);
+        if(estimate) return env.chain.state().estimateGas(msg)>0;
+        return !env.chain.state().ethCall(msg).empty();
+      };
+      for(const bool estimate:{false,true}) {
+        CAPTURE(estimate);
+        if(succeeds) CHECK(simulate(estimate));
+        else CHECK_THROWS(simulate(estimate));
       }
     }
   }

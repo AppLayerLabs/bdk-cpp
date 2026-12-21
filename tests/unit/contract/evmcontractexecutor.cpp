@@ -97,7 +97,7 @@ MockedEnvironment() -> MockedEnvironment<NoOpObserver>;
 namespace {
   // Socket-free fixture: ExecutionContext carries the native BDK block time in
   // microseconds (as FinalizedBlock does); the executor is the EVMC boundary.
-  struct TimestampSecondsFixture {
+  struct TimestampFixture {
     std::unique_ptr<evmc_vm, void(*)(evmc_vm*)> vm{evmc_create_evmone(), evmc_destroy};
     ExecutionContext::Storage storage;
     ExecutionContext::Accounts accounts;
@@ -106,7 +106,7 @@ namespace {
     ExecutionContext context;
     EvmContractExecutor executor;
 
-    explicit TimestampSecondsFixture(int64_t nativeMicroseconds)
+    explicit TimestampFixture(int64_t nativeMicroseconds)
       : context(ExecutionContext::Builder()
           .storage(storage).accounts(accounts).contracts(contracts).evmContracts(evmContracts)
           .blockGasLimit(30'000'000).blockNumber(7).blockTimestamp(nativeMicroseconds).txIndex(0)
@@ -117,27 +117,27 @@ namespace {
   };
 }
 
-TEST_CASE("EVM tx context floors native microsecond timestamps to whole seconds [evm-timestamp-seconds]",
-          "[unit][contract][evm-timestamp-seconds]") {
-  struct Case { int64_t nativeMicroseconds; int64_t expectedSeconds; };
+TEST_CASE("EVM tx context exposes the native microsecond timestamp unchanged [evm-timestamp-microseconds]",
+          "[unit][contract][evm-timestamp-microseconds]") {
+  struct Case { int64_t nativeMicroseconds; int64_t expected; };
   const Case cases[] = {
-    {1'000'000, 1},                  // remainder 0
-    {1'000'001, 1},                  // remainder 1
-    {1'999'999, 1},                  // remainder 999999
-    {2'000'000, 2},                  // next whole-second boundary
-    {3'600'000'000'000, 3'600'000},  // large native value stays microsecond based
+    {1'000'000, 1'000'000},          // remainder 0
+    {1'000'001, 1'000'001},          // remainder 1
+    {1'999'999, 1'999'999},          // remainder 999999
+    {2'000'000, 2'000'000},          // next whole-second boundary
+    {3'600'000'000'000, 3'600'000'000'000},
     {0, 0},
   };
   for (const auto& testCase : cases) {
-    TimestampSecondsFixture fixture(testCase.nativeMicroseconds);
+    TimestampFixture fixture(testCase.nativeMicroseconds);
     // The native source unit is preserved (microseconds) for FinalizedBlock/RPC.
     CHECK(fixture.context.getBlockTimestamp() == testCase.nativeMicroseconds);
-    // The EVMC boundary (and therefore the TIMESTAMP opcode) observes seconds.
-    CHECK(fixture.executor.get_tx_context().block_timestamp == testCase.expectedSeconds);
+    // The EVMC boundary (and therefore the TIMESTAMP opcode) observes the same value.
+    CHECK(fixture.executor.get_tx_context().block_timestamp == testCase.expected);
   }
 }
 
-TEST_CASE("EVM TIMESTAMP opcode observes floored whole seconds at boundaries [evm-timestamp-opcode-boundary]",
+TEST_CASE("EVM TIMESTAMP opcode observes exact native microseconds at second boundaries [evm-timestamp-opcode-boundary]",
           "[unit][contract][evm-timestamp-opcode-boundary]") {
   // Runtime: TIMESTAMP; PUSH0; MSTORE; PUSH1 0x20; PUSH0; RETURN.
   const Bytes runtime{0x42, 0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3};
@@ -145,18 +145,18 @@ TEST_CASE("EVM TIMESTAMP opcode observes floored whole seconds at boundaries [ev
   const Hash codeHash = Utils::sha3(runtime);
   const Address contract = bytes::hex("0x4200000000000000000000000000000000000007");
 
-  struct Case { int64_t nativeMicroseconds; uint64_t expectedSeconds; };
+  struct Case { int64_t nativeMicroseconds; uint64_t expected; };
   const Case cases[] = {
     {0, 0},
-    {1'000'000, 1},                  // remainder 0
-    {1'000'001, 1},                  // remainder 1
-    {1'999'999, 1},                  // remainder 999999
-    {2'000'000, 2},                  // next whole-second boundary
-    {3'600'000'000'000, 3'600'000},  // large native value stays microsecond based
+    {1'000'000, 1'000'000},          // remainder 0
+    {1'000'001, 1'000'001},          // remainder 1
+    {1'999'999, 1'999'999},          // remainder 999999
+    {2'000'000, 2'000'000},          // next whole-second boundary
+    {3'600'000'000'000, 3'600'000'000'000},
   };
 
   for (const auto& testCase : cases) {
-    TimestampSecondsFixture fixture(testCase.nativeMicroseconds);
+    TimestampFixture fixture(testCase.nativeMicroseconds);
     Account deployed;
     deployed.contractType = ContractType::EVM;
     deployed.code = code;
@@ -175,7 +175,7 @@ TEST_CASE("EVM TIMESTAMP opcode observes floored whole seconds at boundaries [ev
     for (const uint8_t byte : output) {
       observed = (observed << 8) | uint256_t(byte);
     }
-    REQUIRE(observed == uint256_t(testCase.expectedSeconds));
+    REQUIRE(observed == uint256_t(testCase.expected));
   }
 }
 

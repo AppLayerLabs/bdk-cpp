@@ -75,6 +75,9 @@ namespace ContractFactory {
           chainId
         );
       } catch (const std::exception& ex) {
+        // Out of gas keeps its identity from the first height after activation.
+        if (ContractGlobals::getBlockHeight() > static_cast<uint64_t>(ContractActivation::lastLegacyHeight) &&
+            dynamic_cast<const OutOfGas*>(&ex) != nullptr) throw;
         // TODO: If the contract constructor throws an exception, the contract is not created.
         // But the variables owned by the contract were registered as used in the ContractCallLogger.
         // Meaning: we throw here, the variables are freed (as TContract ceases from existing), but a reference to the variable is still

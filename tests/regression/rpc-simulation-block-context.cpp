@@ -173,7 +173,7 @@ struct Fixture {
   }
   Bytes evmExpected(uint64_t height,uint64_t ancestor) const {
     Bytes result;
-    word(result,height); word(result,(timeBase+height)/1'000'000);
+    word(result,height); word(result,timeBase+height);
     Utils::appendBytes(result,Bytes(12,0)); Utils::appendBytes(result,coinbase);
     word(result,0); word(result,2'500'000'000ULL);
     const Hash hash=ancestor>0 && ancestor<height && height-ancestor<=256 ? blockId(ancestor,identity) : Hash{};
@@ -520,7 +520,7 @@ TEST_CASE("Live two-node context simulation survives follower snapshot restart w
       if(!header) {++failures;continue;}
       const auto decoded=FinalizedBlock::fromRPC(rpc,node.getOptions().getChainID());
       Bytes expected;
-      word(expected,height);word(expected,isNative?decoded.getTimestamp():decoded.getTimestamp()/1'000'000);
+      word(expected,height);word(expected,decoded.getTimestamp());
       Utils::appendBytes(expected,Bytes(12,0));Utils::appendBytes(expected,expectedCoinbase);
       if(isNative) Utils::appendBytes(expected,decoded.getHash());
       else {word(expected,0);word(expected,2'500'000'000ULL);Utils::appendBytes(expected,height>1 && height<=257?firstHash:Hash{});}

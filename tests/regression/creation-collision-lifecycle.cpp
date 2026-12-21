@@ -196,7 +196,8 @@ TEST_CASE("Nested initcode destruction preserves creation status across activati
 
 TEST_CASE("Fixed-price admission preserves the initcode size and intrinsic gas boundary",
           "[regression][creation-collision-lifecycle]") {
-  for (const uint64_t height : {10, 11}) {
+  // The transaction enters block height + 1.
+  for (const uint64_t height : {9, 10, 11}) {
     CAPTURE(height);
     Chain fixture("creationAdmission" + std::to_string(height));
     fixture.state().initChain(height, 1'700'000'000ULL, {{validator, 10}});
@@ -215,9 +216,19 @@ TEST_CASE("Fixed-price admission preserves the initcode size and intrinsic gas b
     };
     // The BDK profile charges 21,000 base, 4 per zero byte and 2 per
     // initcode word. The oversized payload is still valid CALL calldata.
-    checks(std::nullopt, 49'152, 220'680, true);
-    checks(std::nullopt, 49'152, 220'679, false);
-    checks(std::nullopt, 49'153, 221'000, false);
-    checks(beneficiary, 49'153, 221'000, true);
+    if (height == 9) {
+      checks(std::nullopt, 49'152, 220'680, true);
+      checks(std::nullopt, 49'152, 220'679, false);
+      checks(std::nullopt, 49'153, 221'000, false);
+      checks(beneficiary, 49'153, 221'000, true);
+    } else {
+      // From block 11 the EIP-7623 floor is larger:
+      // 21,000 + 10 per zero byte.
+      checks(std::nullopt, 49'152, 512'520, true);
+      checks(std::nullopt, 49'152, 512'519, false);
+      checks(std::nullopt, 49'153, 512'530, false);
+      checks(beneficiary, 49'153, 512'530, true);
+      checks(beneficiary, 49'153, 512'529, false);
+    }
   }
 }

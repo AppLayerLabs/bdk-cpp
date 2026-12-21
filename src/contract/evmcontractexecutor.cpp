@@ -441,6 +441,9 @@ Address EvmContractExecutor::execute(EncodedCreateMessage& msg) {
   const auto vmAddress = std::exchange(pendingCreateAddress_, std::nullopt);
   const Address contractAddress = vmAddress ? *vmAddress :
     generateContractAddress(context_.getAccount(msg.from()).getNonce(), msg.from());
+  // EIP-2929: the created address is warm, also for a top-level creation, which
+  // has no VM caller that could have marked it.
+  context_.warmAccount(contractAddress);
   if (context_.inspectCreationDestination(contractAddress).collision()) {
     msg.gas().use(static_cast<uint256_t>(msg.gas()));
     throw ContractCollisionFailure{};
@@ -459,6 +462,9 @@ Address EvmContractExecutor::execute(EncodedSaltCreateMessage& msg) {
   const auto vmAddress = std::exchange(pendingCreateAddress_, std::nullopt);
   const Address contractAddress = vmAddress ? *vmAddress :
     generateContractAddress(msg.from(), msg.salt(), msg.code());
+  // EIP-2929: the created address is warm, also for a top-level creation, which
+  // has no VM caller that could have marked it.
+  context_.warmAccount(contractAddress);
   if (context_.inspectCreationDestination(contractAddress).collision()) {
     msg.gas().use(static_cast<uint256_t>(msg.gas()));
     throw ContractCollisionFailure{};
@@ -568,17 +574,15 @@ bool EvmContractExecutor::selfdestruct(const evmc::address& addr, const evmc::ad
 }
 
 evmc_tx_context EvmContractExecutor::get_tx_context() const noexcept {
-  // ExecutionContext carries the native BDK block time in microseconds, while
-  // EVMC exposes TIMESTAMP as whole Unix seconds. Convert only here, at the
-  // EVMC boundary, flooring nonnegative native microseconds; the native value
-  // (FinalizedBlock/RPC) is never rewritten.
-  static constexpr int64_t kNativeMicrosecondsPerSecond = 1'000'000;
+  // TIMESTAMP is the native BDK block time in microseconds, at every height.
+  // Deployed contracts and the native DEX deadline use this
+  // unit. Only the eth_getBlock RPC view converts to seconds.
   return evmc_tx_context{
     .tx_gas_price = EVMCConv::uint256ToEvmcUint256(context_.getTxGasPrice()),
     .tx_origin = bytes::cast<evmc_address>(context_.getTxOrigin()),
     .block_coinbase = bytes::cast<evmc_address>(context_.getBlockCoinbase()),
     .block_number = context_.getBlockNumber(),
-    .block_timestamp = context_.getBlockTimestamp() / kNativeMicrosecondsPerSecond,
+    .block_timestamp = context_.getBlockTimestamp(),
     .block_gas_limit = context_.getBlockGasLimit(),
     .block_prev_randao = {},
     .chain_id = EVMCConv::uint256ToEvmcUint256(context_.getChainId()),
@@ -624,12 +628,33 @@ void EvmContractExecutor::emit_log(const evmc::address& addr, const uint8_t* dat
   }
 }
 
+// EIP-2929 from the first height after activation; earlier heights keep the
+// historical always-warm price. The VM asks in the caller's frame, before the
+// child frame's checkpoint, so a failed child leaves its own address warm while
+// a failed caller makes it cold again. The answer cannot throw through EVMC: an
+// allocation failure is latched and fails the whole transaction body.
 evmc_access_status EvmContractExecutor::access_account(const evmc::address& addr) noexcept {
-  return EVMC_ACCESS_WARM;
+  try {
+    if (!context_.usesAccessSets()) return EVMC_ACCESS_WARM;
+    const View<Address> address(addr);
+    const PrecompiledContractExecutor precompiles{RandomGen(Hash{}), context_.getBlockNumber()};
+    if (PrecompiledContractExecutor::isOsakaPrecompile(address) || precompiles.isPrecompiled(address)) {
+      return EVMC_ACCESS_WARM;
+    }
+    return context_.warmAccount(address) ? EVMC_ACCESS_COLD : EVMC_ACCESS_WARM;
+  } catch (...) {
+    context_.latchStorageFault();
+    return EVMC_ACCESS_COLD;
+  }
 }
 
 evmc_access_status EvmContractExecutor::access_storage(const evmc::address& addr, const evmc::bytes32& key) noexcept {
-  return EVMC_ACCESS_WARM;
+  try {
+    return context_.warmStorage(addr, key) ? EVMC_ACCESS_COLD : EVMC_ACCESS_WARM;
+  } catch (...) {
+    context_.latchStorageFault();
+    return EVMC_ACCESS_COLD;
+  }
 }
 
 evmc::bytes32 EvmContractExecutor::get_transient_storage(const evmc::address &addr, const evmc::bytes32 &key) const noexcept {

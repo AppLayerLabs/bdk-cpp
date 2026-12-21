@@ -49,6 +49,12 @@ Storage& offlineStorage() {
 
 struct HostResult { bool succeeded; Bytes output; uint64_t gasUsed; };
 
+template<class Row>
+uint64_t storedExecutedGas(const Row& row) {
+  if constexpr (requires { row.executionGasUsed; }) return row.executionGasUsed.value_or(row.gasUsed);
+  else return row.gasUsed;
+}
+
 struct HostFixture {
   ExecutionContext::Accounts accounts;
   ExecutionContext::Storage slots;
@@ -229,8 +235,12 @@ TEST_CASE("Nested Osaka MODEXP uses standard child gas and exceptional halt",
   successWord.back() = 1;
   CHECK(cheap.output == successWord);
   CHECK(cheapInvalid.output == successWord);
-  CHECK(accepted.gasUsed == cheap.gasUsed + 500 + 3); // One word of returndata copy.
-  CHECK(rejected.gasUsed == cheapInvalid.gasUsed + 0x30000); // All forwarded gas.
+  // EIP-2929: at height 11 the control's target 0x12 is an empty
+  // account, cold on first access (2,600 instead of 100); MODEXP at 0x05 is a
+  // precompile and always warm.
+  constexpr uint64_t coldTarget = 2'500;
+  CHECK(accepted.gasUsed + coldTarget == cheap.gasUsed + 500 + 3); // One word of returndata copy.
+  CHECK(rejected.gasUsed + coldTarget == cheapInvalid.gasUsed + 0x30000); // All forwarded gas.
 
   HostFixture legacy(10);
   legacy.installCaller(callProgram(opcode, 5));
@@ -238,11 +248,11 @@ TEST_CASE("Nested Osaka MODEXP uses standard child gas and exceptional halt",
   REQUIRE(old.succeeded);
   if (opcode == 0xf4) {
     CHECK(old.output == successWord);
-    CHECK(old.gasUsed == cheap.gasUsed);
+    CHECK(old.gasUsed + coldTarget == cheap.gasUsed);
   } else {
     CHECK(old.output == expected);
     const uint64_t legacyWrapper = opcode == 0xfa ? 0 : 1000;
-    CHECK(old.gasUsed == cheap.gasUsed + legacyWrapper + 200 + 3);
+    CHECK(old.gasUsed + coldTarget == cheap.gasUsed + legacyWrapper + 200 + 3);
   }
 }
 
@@ -292,7 +302,9 @@ TEST_CASE("Osaka MODEXP enforces full-width header boundaries through every host
   const uint64_t copiedWords = (outputSize + 31) / 32;
   const uint64_t wordsAfter = std::max<uint64_t>(3, copiedWords + 1);
   const uint64_t copyAndExpand = 3 * copiedWords + 3 * (wordsAfter - 3) + wordsAfter * wordsAfter / 512;
-  CHECK(result.gasUsed == baseline.gasUsed + (admitted ? charge + copyAndExpand : 0x60000));
+  // EIP-2929: the control's empty target 0x12 is cold at height 11
+  // (+2,500); MODEXP at 0x05 is a warm precompile.
+  CHECK(result.gasUsed + 2'500 == baseline.gasUsed + (admitted ? charge + copyAndExpand : 0x60000));
 }
 
 TEST_CASE("Both MODEXP profiles agree with pinned evmone output vectors",
@@ -405,9 +417,12 @@ TEST_CASE("MODEXP inclusion and snapshot replay agree across heights 10, 11 and 
       input[63] = 1; // A header-only 1025-byte exponent, with empty base and modulus.
     }
     const bool expectedSuccess = height != 11;
-    // Height 12 also pays the 99-byte calldata intrinsic once:
-    // 21'500 + 468.
-    const uint64_t expectedGas = height == 10 ? 22'200 : height == 11 ? gasLimit : 21'968;
+    // From height 11 the sender pays the declared limit.
+    const uint64_t expectedGas = height == 10 ? 22'200 : gasLimit;
+    // Height 12 uses 21'500 + 468 for the 99-byte calldata intrinsic, which is
+    // below the EIP-7623 floor of 93 zero and 6 nonzero bytes:
+    // 21'000 + 10 * 93 + 40 * 6.
+    const uint64_t executedGas = height == 12 ? 22'170 : expectedGas;
     const uint64_t nonce = height - 10;
     const TxBlock signedTx(std::optional<Address>{modexpAddress}, signer, input, options.getChainID(),
                            nonce, value, 0, price, gasLimit, key, {});
@@ -430,6 +445,7 @@ TEST_CASE("MODEXP inclusion and snapshot replay agree across heights 10, 11 and 
       REQUIRE(record.has_value());
       CHECK(record->succeeded == expectedSuccess);
       CHECK(record->gasUsed == expectedGas);
+      CHECK(storedExecutedGas(*record) == executedGas);
       CHECK(node->state().getHeight() == height);
       CHECK(node->state().getNativeNonce(signer) == nonce + 1);
       CHECK(node->state().getNativeBalance(signer) == signerBalance);

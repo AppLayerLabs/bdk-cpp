@@ -10,9 +10,10 @@
 //   emitter runtime  = PUSH0 CALLDATALOAD PUSH0 PUSH0 LOG1 STOP
 //                    = 2 + 3 + 2 + 2 + (375 + 375) + 0 = 759
 //   CREATE           = 100000 BDK creation charge + 0 deposit for empty runtime
-// Charged gas: heights <= 10 keep the documented flat 21000 base (coarse
-// profile); height >= 11 charges the full intrinsic once (standard type-2
-// gas). Price is the fixed 2.5 gwei gross price.
+// Used gas: heights <= 10 keep the documented flat 21000 base (coarse
+// profile); height >= 11 takes the full intrinsic once (standard gas
+// rules). From height 11 the sender pays the declared limit and gasUsed reports
+// it; the used gas is the separate executionGasUsed. Price is the fixed 2.5 gwei gross price.
 //
 // Only type-2 envelopes are supported; every other envelope is rejected
 // before mutation at eth_sendRawTransaction, CheckTx, ProcessProposal,
@@ -155,7 +156,7 @@ uint64_t intrinsicOf(const Form& form) {
   return gas;
 }
 
-uint64_t chargedGas(const Form& form, uint64_t height) {
+uint64_t executedGas(const Form& form, uint64_t height) {
   const uint64_t base = height >= 11 ? intrinsicOf(form) : 21'000;
   return form.to ? base + emitterExecution : base + 100'000;
 }
@@ -374,7 +375,7 @@ TEST_CASE("Every signed type-2 access-list form authorizes, executes, indexes an
     for (size_t i = 0; i < all.size(); ++i) {
       const Form& form = all[i];
       INFO("form " << form.label);
-      const uint64_t expected = chargedGas(form, height);
+      const uint64_t expected = height >= 11 ? limits[i] : executedGas(form, height);
       const Hash hash = Utils::sha3(raws[i]);
       CHECK(results[i].code == 0);
       CHECK(results[i].gasWanted == static_cast<int64_t>(limits[i]));
@@ -397,6 +398,8 @@ TEST_CASE("Every signed type-2 access-list form authorizes, executes, indexes an
       const json receipt = node.chain.eth_getTransactionReceipt(byHash(hash));
       CHECK(receipt.at("status") == "0x1");
       CHECK(receipt.at("gasUsed") == quantity(expected));
+      CHECK(receipt.contains("executionGasUsed") == (height >= 11));
+      if (height >= 11) CHECK(receipt.value("executionGasUsed", "") == quantity(executedGas(form, height)));
       CHECK(receipt.at("cumulativeGasUsed") == quantity(cumulative));
       CHECK(receipt.at("transactionIndex") == quantity(i));
       CHECK(receipt.at("blockNumber") == quantity(height));
@@ -511,6 +514,6 @@ TEST_CASE("Unsupported envelopes are rejected at RPC, CheckTx, ProcessProposal, 
     REQUIRE_NOTHROW(finalize(node.chain, blockAt(height, {valid.raw}), results));
     REQUIRE(results.size() == 2);
     CHECK(results[0].code == 0);
-    CHECK(results[0].gasUsed == static_cast<int64_t>(height >= 11 ? intrinsicOf(form) : 21'000));
+    CHECK(results[0].gasUsed == static_cast<int64_t>(height >= 11 ? 50'000 : 21'000));
   }
 }
