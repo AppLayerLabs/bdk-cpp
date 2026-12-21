@@ -31,7 +31,10 @@
 #include "contract/templates/pebble.h"
 #include "contract/variables/safeunorderedmap.h"
 #include "core/blockchain.h"
+#include "core/comet.h"
+#include "core/feeprofile.h"
 #include "utils/db.h"
+#include "utils/finalizedblock.h"
 #include "utils/jsonabi.h"
 
 #include "../sdktestsuite.hpp"
@@ -409,24 +412,99 @@ size_t countEvents(const Outcome& out, const std::string& signature) {
   });
 }
 
-// Whether the process outlives the body. A division by zero is a processor
-// fault that no exception handler sees, so it runs in a forked child.
+// Whether the process outlives the body, which may throw. A division by zero is
+// a processor fault that no exception handler sees, so the body runs in a
+// forked child and the other checks of this file still report their results.
+// The body must only simulate: the child shares the parent's open databases.
 bool processSurvives(const std::function<void()>& body) {
   (void)sharedStorage(); // opened before the fork
-  const pid_t child = ::fork();
-  if (child == 0) {
-    ::signal(SIGFPE, SIG_DFL);
-    ::signal(SIGALRM, SIG_DFL);
-    ::alarm(30);
-    try { body(); } catch (...) { ::_exit(2); }
-    ::_exit(0);
-  }
-  REQUIRE(child > 0);
   int status = 0;
-  while (::waitpid(child, &status, 0) < 0 && errno == EINTR) {}
-  INFO("child wait status " << status);
+  // A child that stalls (a lock another thread held during the fork) is retried;
+  // a crash is not.
+  for (int attempt = 0; attempt < 3; ++attempt) {
+    const pid_t child = ::fork();
+    if (child == 0) {
+      ::signal(SIGFPE, SIG_DFL);
+      ::signal(SIGALRM, SIG_DFL);
+      ::alarm(10);
+      try { body(); } catch (...) {}
+      ::_exit(0);
+    }
+    REQUIRE(child > 0);
+    while (::waitpid(child, &status, 0) < 0 && errno == EINTR) {}
+    if (!(WIFSIGNALED(status) && WTERMSIG(status) == SIGALRM)) break;
+  }
+  if (WIFSIGNALED(status)) WARN("child stopped by signal " << WTERMSIG(status));
   return WIFEXITED(status) && WEXITSTATUS(status) == 0;
 }
+
+#ifndef BUILD_TESTNET
+// A real, never started Blockchain: blocks go through State::processBlock and
+// calls through the eth_call and eth_estimateGas methods the RPC server uses.
+// (BUILD_TESTNET lets only one fixed account, whose key is not here, create a
+// Pebble; the RPC code itself does not depend on that switch.)
+struct RpcChain {
+  struct Node : Blockchain {
+    using Blockchain::Blockchain;
+  };
+  const PrivKey key{Hash(uint256_t(4))};
+  const Address owner = Secp256k1::toAddress(Secp256k1::toUPub(key));
+  const Bytes validator = Secp256k1::toPub(PrivKey(Hash(uint256_t(2)))).asBytes();
+  const Options options = SDKTestSuite::getOptionsForTest(SDKTestSuite::createTestDumpPath("pebbleRpc"));
+  Node node{options, "pebble-rpc"};
+  uint64_t nonce = 0, height = 0;
+  Hash parent;
+  Address pebble;
+
+  RpcChain() {
+    node.state().initChain(0, 1'700'000'000, {{validator, 10}});
+    node.state().setBalance(owner, uint256_t("1000000000000000000000"));
+    REQUIRE(apply(ProtocolContractAddresses.at("ContractManager"),
+                  call("createNewPebbleContract(uint256)", uint256_t(1000))));
+    for (const auto& [name, address] : node.state().getCppContracts()) if (name == "Pebble") pebble = address;
+    REQUIRE(pebble != Address());
+    REQUIRE(apply(pebble, call("changeAuthorizer(address)", owner)));
+    REQUIRE(apply(pebble, call("addMinter(address)", owner)));
+  }
+
+  // One block with one transaction of the owner; returns its receipt status.
+  bool apply(const Address& to, const Bytes& data) {
+    std::vector<std::shared_ptr<TxBlock>> txs{std::make_shared<TxBlock>(
+      to, owner, data, options.getChainID(), uint256_t(nonce++), uint256_t(0),
+      FeeProfile::price, FeeProfile::price, uint256_t(2'000'000), key)};
+    ++height;
+    const Hash hash(uint256_t(height + 100));
+    FinalizedBlock block(Address(Comet::getCometAddressFromPubKey(validator)), Hash(parent), Hash{},
+                         1'700'000'000'000'000ULL + height, height, std::move(txs), Hash(hash), Hash{});
+    std::vector<bool> success;
+    std::vector<uint64_t> gas;
+    std::vector<CometValidatorUpdate> updates;
+    node.state().processBlock(block, success, gas, updates);
+    parent = hash;
+    REQUIRE(success.size() == 1);
+    return success.front();
+  }
+
+  json request(const Bytes& data) const {
+    return json{{"params", json::array({json{{"from", owner.hex(true).get()}, {"to", pebble.hex(true).get()},
+      {"gas", "0x1e8480"}, {"data", Hex::fromBytes(data, true).get()}}, "latest"})}};
+  }
+  std::string ethCall(const Bytes& data) { return node.eth_call(request(data)).get<std::string>(); }
+  std::string estimate(const Bytes& data) { return node.eth_estimateGas(request(data)).get<std::string>(); }
+
+  // Error text and revert data of a refused request, or "accepted".
+  static std::string refusal(const std::function<void()>& body) {
+    try {
+      body();
+    } catch (const VMExecutionError& error) {
+      return std::string(error.what()) + "|" + StrConv::bytesToString(error.data());
+    } catch (const std::exception& error) {
+      return error.what();
+    }
+    return "accepted";
+  }
+};
+#endif
 
 // Every getter of the saved contract, checked against literal values.
 void requireSavedState(World& world) {
@@ -609,7 +687,7 @@ TEST_CASE("Pebble refuses a zero rarity seed and recovers from a stored one",
     // A transaction and a read-only call both used to stop the node (SIGFPE).
     const Bytes mint = call("mintNFT(address,uint64)", kDave, uint64_t(3));
     const Bytes draw = call("determineRarity(uint256)", uint256_t(7));
-    const bool mintSurvives = processSurvives([&] { (void)world.run(kMinter, mint, Mode::Commit); });
+    const bool mintSurvives = processSurvives([&] { (void)world.run(kMinter, mint, Mode::Discard); });
     const bool drawSurvives = processSurvives([&] { (void)world.run(kStranger, draw, Mode::Discard); });
     CHECK(mintSurvives);
     CHECK(drawSurvives);
@@ -627,6 +705,49 @@ TEST_CASE("Pebble refuses a zero rarity seed and recovers from a stored one",
     CHECK(world.view<uint256_t>("totalSupply()") == 8);
   }
 }
+
+#ifndef BUILD_TESTNET
+TEST_CASE("A stored zero rarity seed cannot stop a node through RPC simulation or a block",
+          "[regression][pebble-contract][zero-seed][zero-seed-rpc]") {
+  using namespace pebble_contract;
+  RpcChain chain;
+  REQUIRE(static_cast<int64_t>(chain.height) < kLegacy);
+  REQUIRE(chain.apply(chain.pebble, call("setRaritySeed(uint256)", uint256_t(0)))); // still accepted here
+  while (static_cast<int64_t>(chain.height) < kActive) {
+    REQUIRE(chain.apply(chain.pebble, call("setGoldRarity(uint256)", uint256_t(10))));
+  }
+  const Bytes draw = call("determineRarity(uint256)", uint256_t(7));
+  const Bytes mint = call("mintNFT(address,uint64)", kDave, uint64_t(2));
+  const std::vector<std::pair<std::string, std::function<void()>>> requests{
+    {"eth_call determineRarity", [&] { chain.ethCall(draw); }},
+    {"eth_estimateGas determineRarity", [&] { chain.estimate(draw); }},
+    {"eth_call mintNFT", [&] { chain.ethCall(mint); }},
+    {"eth_estimateGas mintNFT", [&] { chain.estimate(mint); }}};
+  bool survived = true;
+  for (const auto& [name, body] : requests) {
+    INFO(name);
+    const bool one = processSurvives(body);
+    CHECK(one);
+    survived = survived && one;
+  }
+  REQUIRE(survived); // otherwise the lines below would stop the test run
+
+  for (const auto& [name, body] : requests) {
+    INFO(name);
+    CHECK(RpcChain::refusal(body).find("Pebble: rarity seed is zero") != std::string::npos);
+  }
+  // A block with such a mint is applied with a failed transaction, and a new
+  // zero is refused, so the stored one can only be replaced by a valid seed.
+  CHECK_FALSE(chain.apply(chain.pebble, mint));
+  CHECK_FALSE(chain.apply(chain.pebble, call("setRaritySeed(uint256)", uint256_t(0))));
+  CHECK(chain.apply(chain.pebble, call("setRaritySeed(uint256)", uint256_t(1000000))));
+  CHECK(decode<uint256_t>(Hex::toBytes(chain.ethCall(call("raritySeed()")))) == 1000000);
+  CHECK(decode<uint8_t>(Hex::toBytes(chain.ethCall(draw))) == 1); // 7 is inside the Gold limit of 10
+  CHECK(chain.estimate(draw) != "0x0");
+  CHECK(chain.apply(chain.pebble, mint));
+  CHECK(decode<uint256_t>(Hex::toBytes(chain.ethCall(call("totalSupply()")))) == 2);
+}
+#endif
 
 TEST_CASE("Pebble token ids at or above 2^64 never report the token of their low 64 bits",
           "[regression][pebble-contract][wide-id]") {
