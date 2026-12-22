@@ -234,7 +234,9 @@ TEST_CASE("eth_call and estimateGas report the rejection of a native creation wi
   setUp(node, kLegacy);
   REQUIRE(node.apply({probe, call("spawn()"), 9})); // The probe now owns coins.
   REQUIRE(node.state().getHeight() == kLegacy);
-  // A simulation runs at the height of the latest block.
+  // eth_call runs at the height of the latest block. estimateGas uses the rules
+  // of the next block, so at the last legacy height an estimate already
+  // sees the rejection, on every route.
   for (const bool active : {false, true}) {
     if (active) REQUIRE(node.apply({forwarder, createToken()}));
     REQUIRE((node.state().getHeight() > kLegacy) == active);
@@ -246,8 +248,8 @@ TEST_CASE("eth_call and estimateGas report the rejection of a native creation wi
       for (const auto& [from, to] : routes) {
         CAPTURE(active, estimate, from.hex().get(), to.hex().get());
         const auto error = node.simulate(from, {to, createToken(), 1}, estimate);
-        CHECK(error.has_value() == active);
-        if (active && to == manager()) {
+        CHECK(error.has_value() == (active || estimate));
+        if ((active || estimate) && to == manager()) {
           CHECK_THAT(error.value_or(""), Catch::Matchers::ContainsSubstring(kRejected));
         }
         CHECK_FALSE(node.simulate(from, {to, createToken()}, estimate).has_value());

@@ -61,7 +61,8 @@ namespace TNativeWrapper {
   static void requireWork(SDKTestSuite& sdk, const Hash& txHash, uint64_t legacyWork, const Bytes& data) {
     const auto receipt = sdk.getStorage().getTxAdditionalData(txHash);
     REQUIRE(receipt.has_value());
-    const bool activated = sdk.getState().getHeight() > ContractActivation::lastLegacyHeight;
+    // The inclusion height: empty blocks can move the chain on afterwards.
+    const bool activated = sdk.getTx(txHash).blockHeight > ContractActivation::lastLegacyHeight;
     const auto executed = executionGas(*receipt);
     REQUIRE(executed.has_value() == activated);
     uint64_t calldata = 0;

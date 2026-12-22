@@ -277,8 +277,10 @@ TEST_CASE("tokenURI pays exactly one word charge per started word from the first
         CAPTURE(proxy.hex().get());
         const auto paid = world.ok(proxy, viaEvm(kNft, child, read));
         // The child gas word can cost other calldata, but nothing else differs:
-        // stage() charges no calldata intrinsic.
-        CHECK(paid.used == legacy.used + charge);
+        // stage() charges no calldata intrinsic. Above the last legacy height the
+        // first CALL/STATICCALL to kNft is also cold (EIP-2929): 2,600 - 100.
+        constexpr uint64_t coldTarget = 2'600 - 100;
+        CHECK(paid.used == legacy.used + charge + coldTarget);
         CHECK(paid.output == legacy.output);
         CHECK(decoded(paid.output) == uri);
         // One gas less in the child frame: the whole transaction body fails.
