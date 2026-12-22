@@ -8,6 +8,7 @@ See the LICENSE.txt file in the project root for more information.
 #include "libs/catch2/catch_amalgamated.hpp"
 
 #include <algorithm>
+#include <optional>
 
 #include "contract/templates/standards/erc20.h"
 #include "contract/templates/nativewrapper.h"
@@ -51,11 +52,18 @@ namespace TNativeWrapper {
   // the charged declared limit and the work is executionGasUsed, which also
   // counts the calldata and the EIP-7623 floor. Up to that height gasUsed
   // is the work itself. Both cases are pinned, whatever the inclusion height.
+  // The base (tests-only baseline) has no executionGasUsed member: it reads as absent there.
+  template<class Row> static std::optional<uint64_t> executionGas(const Row& row) {
+    if constexpr (requires { row.executionGasUsed; }) return row.executionGasUsed;
+    else return std::nullopt;
+  }
+
   static void requireWork(SDKTestSuite& sdk, const Hash& txHash, uint64_t legacyWork, const Bytes& data) {
     const auto receipt = sdk.getStorage().getTxAdditionalData(txHash);
     REQUIRE(receipt.has_value());
     const bool activated = sdk.getState().getHeight() > ContractActivation::lastLegacyHeight;
-    REQUIRE(receipt->executionGasUsed.has_value() == activated);
+    const auto executed = executionGas(*receipt);
+    REQUIRE(executed.has_value() == activated);
     uint64_t calldata = 0;
     uint64_t tokens = 0;
     for (const auto byte : data) {
@@ -64,7 +72,7 @@ namespace TNativeWrapper {
     }
     const uint64_t expected = activated
       ? std::max(legacyWork + calldata, uint64_t(21'000) + 10 * tokens) : legacyWork;
-    REQUIRE(receipt->executionGasUsed.value_or(receipt->gasUsed) == expected);
+    REQUIRE(executed.value_or(receipt->gasUsed) == expected);
     REQUIRE(receipt->gasUsed >= expected);
   }
 

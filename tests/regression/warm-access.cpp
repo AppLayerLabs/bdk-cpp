@@ -410,7 +410,10 @@ TEST_CASE("An address whose creation failed stays warm for its creator",
   // a failure of the creating frame itself would make it cold again. Each
   // creator runs CREATE or CREATE2 (salt 0) and then BALANCE of the address in
   // its calldata. The same transaction with an unrelated cold address as the
-  // argument must cost exactly one cold surcharge more.
+  // argument must cost exactly one cold surcharge more. The unrelated address
+  // has its zero bytes where the predicted one has them, so both calldatas cost
+  // the same: a CREATE that burns its 63/64 share would otherwise turn a
+  // calldata difference into a rounded 1/64 of it.
   Node node("warmFailedCreate");
   node.init();
   const auto creatorCode = [](uint8_t opcode, const Bytes& initcode) {
@@ -427,7 +430,7 @@ TEST_CASE("An address whose creation failed stays warm for its creator",
     {"CREATE2, initcode out of gas", 0xf5, Bytes{0xfe}, false},
     {"CREATE2, collision", 0xf5, Bytes{0x00}, true},
   };
-  struct Prepared { const Case* c; Address creator; Address predicted; };
+  struct Prepared { const Case* c; Address creator; Address predicted; Address control; };
   std::vector<Prepared> prepared;
   for (const auto& c : cases) {
     const auto creator = node.deploy(creatorCode(c.opcode, c.initcode));
@@ -439,7 +442,9 @@ TEST_CASE("An address whose creation failed stays warm for its creator",
       REQUIRE(node.run(creator, ABI::Encoder::encodeData(stranger)).ok);
       REQUIRE(node.state().getNativeNonce(predicted) == 1);
     }
-    prepared.push_back({&c, creator, predicted});
+    Bytes control = predicted.asBytes();
+    for (auto& byte : control) if (byte != 0) byte = byte == 0xff ? 0xfe : byte + 1;
+    prepared.push_back({&c, creator, predicted, Address(control)});
   }
   const auto base = node.snapshot("base");
   REQUIRE(node.height() < legacy);
@@ -449,7 +454,7 @@ TEST_CASE("An address whose creation failed stays warm for its creator",
       INFO("height " << height);
       std::vector<Used> used;
       std::vector<Bytes> data;
-      for (const auto& target : {p.predicted, stranger}) {
+      for (const auto& target : {p.predicted, p.control}) {
         Node scratch("warmFailedCreateCase");
         scratch.state().loadSnapshot(base, false);
         scratch.advanceTo(height);
@@ -460,10 +465,8 @@ TEST_CASE("An address whose creation failed stays warm for its creator",
         CHECK(scratch.state().getContractCode(p.predicted).empty());
         CHECK(scratch.state().getNativeNonce(p.predicted) == (p.c->collide ? 1 : 0));
       }
-      const auto difference = static_cast<int64_t>(used[1].gas) - static_cast<int64_t>(used[0].gas);
-      const auto calldataDifference =
-        static_cast<int64_t>(intrinsicExtra(data[1])) - static_cast<int64_t>(intrinsicExtra(data[0]));
-      CHECK(difference == (height > legacy ? static_cast<int64_t>(coldAccount - warm) + calldataDifference : 0));
+      REQUIRE(intrinsicExtra(data[0]) == intrinsicExtra(data[1]));
+      CHECK(used[1].gas - used[0].gas == (height > legacy ? coldAccount - warm : 0));
     }
   }
 }
