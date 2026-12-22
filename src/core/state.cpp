@@ -750,6 +750,14 @@ void unpublishFailedGeneration(
     std::error_code ec;
     std::filesystem::remove(target / kPublicationCertificate, ec);
     if (ec) SLOGERROR("Snapshot unpublish could not remove the certificate: " + ec.message());
+    // Make the removal durable before the rename, so that a certificate that
+    // already reached the disk cannot come back after a crash. A failure here
+    // is logged only: the rename below still takes the generation out of use.
+    try {
+      snapshotFsyncDirectory(target);
+    } catch (const std::exception& ex) {
+      SLOGERROR("Snapshot unpublish could not sync the certificate removal: " + std::string(ex.what()));
+    }
     const std::filesystem::path evidence =
       root / (target.filename().string() + ".incomplete." + snapshotUniqueNonce());
     std::filesystem::rename(target, evidence, ec);
@@ -1196,7 +1204,9 @@ void State::writeSnapshotLocked(const std::string& where) {
 
 void State::loadOldSnapshot(const std::string& where) {
   LOGDEBUG("Found old snapshots directory, attempting to load genesis state from it: " + where);
-  DB snapshotDb(where);
+  // Open existing data only: a missing or empty directory is refused, not
+  // created and accepted as an old chain without accounts.
+  DB snapshotDb(where, DB::OpenMode::OpenExisting);
   // Legacy input has no modern completeness certificate. Decode and validate
   // all identity partitions locally before changing any live container.
   decltype(accounts_) stagedAccounts;
@@ -1291,8 +1301,9 @@ void State::loadSnapshot(
 
   LOGINFO("Loading snapshot from: " + where);
 
-  // DB directory & instance (uncompressed)
-  DB in(where);
+  // DB directory & instance (uncompressed). Open existing data only: a
+  // missing or empty directory is refused, never created.
+  DB in(where, DB::OpenMode::OpenExisting);
 
   // Read and validate the height/time metadata pair *before* wiping the state, so that a
   // corrupt snapshot cannot leave this State half-reset. height_ and timeMicros_ are a
