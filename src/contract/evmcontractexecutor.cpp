@@ -441,9 +441,10 @@ Address EvmContractExecutor::execute(EncodedCreateMessage& msg) {
   const auto vmAddress = std::exchange(pendingCreateAddress_, std::nullopt);
   const Address contractAddress = vmAddress ? *vmAddress :
     generateContractAddress(context_.getAccount(msg.from()).getNonce(), msg.from());
-  // EIP-2929: the created address is warm, also for a top-level creation, which
-  // has no VM caller that could have marked it.
-  context_.warmAccount(contractAddress);
+  // EIP-2929: a top-level creation has no VM caller, so its created address is
+  // marked here. A host-reached creation was already marked by call(), before
+  // the child checkpoint, so a failed initcode or collision keeps it warm.
+  if (!vmAddress) context_.warmAccount(contractAddress);
   if (context_.inspectCreationDestination(contractAddress).collision()) {
     msg.gas().use(static_cast<uint256_t>(msg.gas()));
     throw ContractCollisionFailure{};
@@ -462,9 +463,10 @@ Address EvmContractExecutor::execute(EncodedSaltCreateMessage& msg) {
   const auto vmAddress = std::exchange(pendingCreateAddress_, std::nullopt);
   const Address contractAddress = vmAddress ? *vmAddress :
     generateContractAddress(msg.from(), msg.salt(), msg.code());
-  // EIP-2929: the created address is warm, also for a top-level creation, which
-  // has no VM caller that could have marked it.
-  context_.warmAccount(contractAddress);
+  // EIP-2929: a top-level creation has no VM caller, so its created address is
+  // marked here. A host-reached creation was already marked by call(), before
+  // the child checkpoint, so a failed initcode or collision keeps it warm.
+  if (!vmAddress) context_.warmAccount(contractAddress);
   if (context_.inspectCreationDestination(contractAddress).collision()) {
     msg.gas().use(static_cast<uint256_t>(msg.gas()));
     throw ContractCollisionFailure{};
@@ -758,6 +760,11 @@ evmc::Result EvmContractExecutor::call(const evmc_message& msg) noexcept {
       auto nonceCheckpoint = context_.checkpoint();
       context_.createAccount(creator).setNonce(creatorNonce + 1);
       nonceCheckpoint.commit();
+      // EIP-2929: the created address is warm from here on, also when the
+      // initcode reverts, runs out of gas or collides. Mark it outside the
+      // child checkpoint below, as geth does before its snapshot; only a
+      // failure of the enclosing frame makes it cold again.
+      context_.warmAccount(Address(msg.recipient));
       pendingCreateAddress_ = Address(msg.recipient);
     } catch (...) {
       // Journal/allocation faults are native failures. The child result cannot

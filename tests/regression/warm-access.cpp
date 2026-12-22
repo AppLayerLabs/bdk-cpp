@@ -4,7 +4,7 @@
 //   - EIP-2929/2930/3651: the first access to an address costs 2600 and to a
 //     storage slot 2100, later ones 100, with sets that follow frame reverts;
 //     origin, transaction target, coinbase, precompiles, the access list and
-//     created addresses start warm;
+//     created addresses start warm, a created address also when its creation fails;
 //   - native code that runs out of gas below an EVM caller is out of gas for that
 //     caller and in the trace, not a revert with an error string.
 // Heights up to the constant keep the always-warm price and the old error.
@@ -398,6 +398,72 @@ TEST_CASE("A reverted frame makes its first accesses cold again and keeps its ca
       const auto used = scratch.run(c.to);
       CHECK(used.ok);
       CHECK(used.gas == 21'000 + c.body + (height > legacy ? c.cold : 0));
+    }
+  }
+}
+
+TEST_CASE("An address whose creation failed stays warm for its creator",
+          "[regression][warm-access]") {
+  using namespace WarmAccessCases;
+  // As in geth, the created address joins the warm set before the child frame
+  // starts, so a reverted, out-of-gas or colliding initcode leaves it warm; only
+  // a failure of the creating frame itself would make it cold again. Each
+  // creator runs CREATE or CREATE2 (salt 0) and then BALANCE of the address in
+  // its calldata. The same transaction with an unrelated cold address as the
+  // argument must cost exactly one cold surcharge more.
+  Node node("warmFailedCreate");
+  node.init();
+  const auto creatorCode = [](uint8_t opcode, const Bytes& initcode) {
+    const auto size = static_cast<uint8_t>(initcode.size());
+    const Bytes salt = opcode == 0xf5 ? Bytes{0x5f} : Bytes{};
+    return joined({Bytes{static_cast<uint8_t>(0x5f + size)}, initcode, Bytes{0x5f, 0x52}, // MSTORE(0, initcode)
+                   salt, Bytes{0x60, size, 0x60, static_cast<uint8_t>(32 - size), 0x5f, opcode, 0x50},
+                   Bytes{0x5f, 0x35, 0x31, 0x50, 0x00}}); // BALANCE(CALLDATALOAD(0)), STOP
+  };
+  struct Case { std::string label; uint8_t opcode; Bytes initcode; bool collide; };
+  const std::vector<Case> cases{
+    {"CREATE, reverting initcode", 0xf0, Bytes{0x5f, 0x5f, 0xfd}, false},
+    {"CREATE2, reverting initcode", 0xf5, Bytes{0x5f, 0x5f, 0xfd}, false},
+    {"CREATE2, initcode out of gas", 0xf5, Bytes{0xfe}, false},
+    {"CREATE2, collision", 0xf5, Bytes{0x00}, true},
+  };
+  struct Prepared { const Case* c; Address creator; Address predicted; };
+  std::vector<Prepared> prepared;
+  for (const auto& c : cases) {
+    const auto creator = node.deploy(creatorCode(c.opcode, c.initcode));
+    REQUIRE(node.state().getNativeNonce(creator) == 1);
+    const auto predicted = c.opcode == 0xf5
+      ? generateContractAddress(creator, Hash(), c.initcode) : generateContractAddress(1, creator);
+    // The collision case first creates its empty destination (nonce 1).
+    if (c.collide) {
+      REQUIRE(node.run(creator, ABI::Encoder::encodeData(stranger)).ok);
+      REQUIRE(node.state().getNativeNonce(predicted) == 1);
+    }
+    prepared.push_back({&c, creator, predicted});
+  }
+  const auto base = node.snapshot("base");
+  REQUIRE(node.height() < legacy);
+  for (const auto& p : prepared) {
+    INFO(p.c->label);
+    for (const uint64_t height : {legacy, legacy + 1}) {
+      INFO("height " << height);
+      std::vector<Used> used;
+      std::vector<Bytes> data;
+      for (const auto& target : {p.predicted, stranger}) {
+        Node scratch("warmFailedCreateCase");
+        scratch.state().loadSnapshot(base, false);
+        scratch.advanceTo(height);
+        data.push_back(ABI::Encoder::encodeData(target));
+        used.push_back(scratch.run(p.creator, data.back()));
+        CHECK(used.back().ok);
+        // The creation failed: no code, and no account unless it collided.
+        CHECK(scratch.state().getContractCode(p.predicted).empty());
+        CHECK(scratch.state().getNativeNonce(p.predicted) == (p.c->collide ? 1 : 0));
+      }
+      const auto difference = static_cast<int64_t>(used[1].gas) - static_cast<int64_t>(used[0].gas);
+      const auto calldataDifference =
+        static_cast<int64_t>(intrinsicExtra(data[1])) - static_cast<int64_t>(intrinsicExtra(data[0]));
+      CHECK(difference == (height > legacy ? static_cast<int64_t>(coldAccount - warm) + calldataDifference : 0));
     }
   }
 }

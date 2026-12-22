@@ -7,9 +7,12 @@ See the LICENSE.txt file in the project root for more information.
 
 #include "libs/catch2/catch_amalgamated.hpp"
 
+#include <algorithm>
+
 #include "contract/templates/standards/erc20.h"
 #include "contract/templates/nativewrapper.h"
 #include "contract/abi.h"
+#include "contract/activation.h"
 #include "contract/contractmanager.h"
 #include "contract/costs.h"
 
@@ -42,6 +45,32 @@ namespace TNativeWrapper {
     REQUIRE(receipt->succeeded);
     REQUIRE(receipt->gasUsed > 0);
     return receipt->gasUsed;
+  }
+
+  // Above ContractActivation::lastLegacyHeight gasUsed is
+  // the charged declared limit and the work is executionGasUsed, which also
+  // counts the calldata and the EIP-7623 floor. Up to that height gasUsed
+  // is the work itself. Both cases are pinned, whatever the inclusion height.
+  static void requireWork(SDKTestSuite& sdk, const Hash& txHash, uint64_t legacyWork, const Bytes& data) {
+    const auto receipt = sdk.getStorage().getTxAdditionalData(txHash);
+    REQUIRE(receipt.has_value());
+    const bool activated = sdk.getState().getHeight() > ContractActivation::lastLegacyHeight;
+    REQUIRE(receipt->executionGasUsed.has_value() == activated);
+    uint64_t calldata = 0;
+    uint64_t tokens = 0;
+    for (const auto byte : data) {
+      calldata += byte == 0 ? 4 : 16;
+      tokens += byte == 0 ? 1 : 4;
+    }
+    const uint64_t expected = activated
+      ? std::max(legacyWork + calldata, uint64_t(21'000) + 10 * tokens) : legacyWork;
+    REQUIRE(receipt->executionGasUsed.value_or(receipt->gasUsed) == expected);
+    REQUIRE(receipt->gasUsed >= expected);
+  }
+
+  static Bytes selector(const std::string& signature) {
+    const auto digest = Utils::sha3(StrConv::stringToBytes(signature));
+    return Bytes(digest.begin(), digest.begin() + 4);
   }
 
   TEST_CASE("NativeWrapper fully withdraws the outstanding claim", "[integration][contract][nativewrapper]") {
@@ -97,7 +126,7 @@ namespace TNativeWrapper {
 
       Hash depositTx = sdk.callFunction(nativeWrapper, &NativeWrapper::deposit, amountToTransfer);
       const auto depositGas = includedGrossGas(sdk, depositTx);
-      REQUIRE(depositGas == CONTRACT_EXECUTION_COST + CPP_CONTRACT_CALL_COST);
+      requireWork(sdk, depositTx, CONTRACT_EXECUTION_COST + CPP_CONTRACT_CALL_COST, selector("deposit()"));
 
       REQUIRE(sdk.getNativeBalance(nativeWrapper) == amountToTransfer);
       REQUIRE(sdk.getNativeBalance(owner) == balanceBeforeDeposit - amountToTransfer - fixedGasPrice * depositGas);
@@ -107,7 +136,9 @@ namespace TNativeWrapper {
       const auto balanceBeforeWithdraw = sdk.getNativeBalance(owner);
       Hash withdrawTx = sdk.callFunction(nativeWrapper, &NativeWrapper::withdraw, amountToWithdraw);
       const auto withdrawGas = includedGrossGas(sdk, withdrawTx);
-      REQUIRE(withdrawGas == CONTRACT_EXECUTION_COST + CPP_CONTRACT_CALL_COST);
+      Bytes withdrawData = selector("withdraw(uint256)");
+      Utils::appendBytes(withdrawData, ABI::Encoder::encodeData(amountToWithdraw));
+      requireWork(sdk, withdrawTx, CONTRACT_EXECUTION_COST + CPP_CONTRACT_CALL_COST, withdrawData);
 
       REQUIRE(sdk.getNativeBalance(nativeWrapper) == amountToTransfer - amountToWithdraw);
       REQUIRE(sdk.getNativeBalance(owner) == balanceBeforeWithdraw + amountToWithdraw - fixedGasPrice * withdrawGas);
