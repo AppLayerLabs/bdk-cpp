@@ -12,6 +12,7 @@ See the LICENSE.txt file in the project root for more information.
 #include "contract/trace/call.h"
 #include "utils/dynamicexception.h"
 #include "utils/tx.h"
+#include "contract/activation.h"
 #include "contract/templates/randomnesstest.h"
 #include "contract/templates/simplecontract.h"
 
@@ -807,15 +808,26 @@ namespace THTTPJsonRPC {
       //json eth_blockNumberResponse = requestMethod("eth_blockNumber", json::array());
       //REQUIRE(eth_blockNumberResponse["result"] == Hex::fromUint(sdk.getLatestHeight(), true).forRPC());
 
-      json eth_estimateGasResponse = requestMethod("eth_estimateGas", json::array({json::object({
-        {"from", sdk.getOptions().getChainOwner().hex(true) },
-        {"to", "0xaaA85B2B2bD0bFdF6Bc5D0d61B6192c53818567b"},
-        {"gas", "0xffffff"},
-        {"gasPrice", "0x9502f900"},
-        {"value", "0x1"}
-      }), "latest"}));
-
-      REQUIRE(eth_estimateGasResponse["result"] == "0x5e55");
+      // A plain transfer uses 21,000: the estimate is 21,000 x 1.15 = 24,149 (0x5e55)
+      // when the next block is a legacy height and 21,000 x 1.05 = 22,050 (0x5622)
+      // after. Repeat if a block landed during the call.
+      json eth_estimateGasResponse;
+      uint64_t estimateHeight = 0;
+      bool stable = false;
+      for (int attempt = 0; attempt < 10 && !stable; ++attempt) {
+        estimateHeight = sdk.getState().getHeight();
+        eth_estimateGasResponse = requestMethod("eth_estimateGas", json::array({json::object({
+          {"from", sdk.getOptions().getChainOwner().hex(true) },
+          {"to", "0xaaA85B2B2bD0bFdF6Bc5D0d61B6192c53818567b"},
+          {"gas", "0xffffff"},
+          {"gasPrice", "0x9502f900"},
+          {"value", "0x1"}
+        }), "latest"}));
+        stable = sdk.getState().getHeight() == estimateHeight;
+      }
+      REQUIRE(stable);
+      const bool nextIsActivated = estimateHeight + 1 > static_cast<uint64_t>(ContractActivation::lastLegacyHeight);
+      REQUIRE(eth_estimateGasResponse["result"] == (nextIsActivated ? "0x5622" : "0x5e55"));
 
       json eth_gasPriceResponse = requestMethod("eth_gasPrice", json::array());
       REQUIRE(eth_gasPriceResponse["result"] == "0x9502f900");

@@ -1862,11 +1862,14 @@ int64_t State::estimateGas(EncodedMessageVariant msg, const std::optional<uint64
       }
       return static_cast<int64_t>(initial - remaining);
     };
-    // Keep the historical heuristic (used gas * 1.15, truncated) bit for bit
-    // wherever the product is representable. Converting a double at or above
-    // 2^63 to int64_t is undefined, so saturate those estimates instead.
-    const auto withMargin = [](int64_t used) -> int64_t {
-      const double scaled = static_cast<double>(used) * 1.15;
+    // Margin on the used gas, truncated: the historical 1.15 bit for bit for a
+    // legacy inclusion height, 1.05 once the next block is past the legacy
+    // heights (the sender pays the whole declared gas, so the
+    // margin is never returned). Converting a double at or above 2^63 to int64_t
+    // is undefined, so saturate those estimates instead.
+    const double margin = activated ? 1.05 : 1.15;
+    const auto withMargin = [margin](int64_t used) -> int64_t {
+      const double scaled = static_cast<double>(used) * margin;
       if (!(scaled < 9223372036854775808.0)) return std::numeric_limits<int64_t>::max();
       return static_cast<int64_t>(scaled);
     };

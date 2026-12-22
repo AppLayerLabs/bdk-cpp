@@ -27,6 +27,7 @@ See the LICENSE.txt file in the project root for more information.
 #include "libs/catch2/catch_amalgamated.hpp"
 
 #include "../sdktestsuite.hpp"
+#include "bytes/hex.h"
 #include "core/blockchain.h"
 #include "core/comet.h"
 #include "libs/base64.hpp"

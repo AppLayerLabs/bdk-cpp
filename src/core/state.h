@@ -566,7 +566,8 @@ class State : public Log::LogicalLocationProvider {
      * @param msg The call or creation to simulate. Its gas is the simulation budget.
      * @param requestedBlock Optional block selector; only the latest State height is supported.
      * @param accessList The EIP-2930 access list the transaction will carry.
-     * @return The estimated gas limit, with the historical 1.15 margin on the used gas.
+     * @return The estimated gas limit: the used gas times 1.05 when the next block is past
+     *         ContractActivation::lastLegacyHeight, times the historical 1.15 before, truncated.
      */
     int64_t estimateGas(EncodedMessageVariant msg);
     int64_t estimateGas(EncodedMessageVariant msg, const std::optional<uint64_t>& requestedBlock,

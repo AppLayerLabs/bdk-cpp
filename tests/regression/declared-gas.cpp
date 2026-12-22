@@ -404,7 +404,8 @@ TEST_CASE("A transaction below the floor cannot displace a valid one with the sa
 TEST_CASE("Gas estimates use the next block's rules, the access list, the floor and the cap",
           "[regression][declared-gas]") {
   using namespace DeclaredGas;
-  const auto margin = [](uint64_t used) { return static_cast<uint64_t>(static_cast<double>(used) * 1.15); };
+  // The margin is 1.05 for an inclusion height past the legacy heights.
+  const auto margin = [](uint64_t used) { return static_cast<uint64_t>(static_cast<double>(used) * 1.05); };
   const Bytes wide(1'000, 0x01);
   const json list = json::array({json{{"address", eoa.hex(true).get()},
     {"storageKeys", json::array({Hash(uint256_t(1)).hex(true).get(), Hash(uint256_t(2)).hex(true).get()})}}});
@@ -422,7 +423,7 @@ TEST_CASE("Gas estimates use the next block's rules, the access list, the floor 
   (void)node.finalize(blockAt(legacy, {}));
   const auto before = node.snapshot("before");
   CHECK(estimate(node, estimateRequest(eoa, {})) == margin(21'000));
-  // 37,000 x 1.15 = 42,550 is below the exact floor.
+  // 37,000 x 1.05 = 38,850 is below the exact floor.
   CHECK(estimate(node, estimateRequest(eoa, wide)) == 61'000);
   CHECK(estimate(node, estimateRequest(eoa, {}, list)) == margin(21'000 + 2'400 + 2 * 1'900));
   CHECK(estimate(node, estimateRequest(std::nullopt, Bytes{0x00})) == margin(121'006));
@@ -435,11 +436,11 @@ TEST_CASE("Gas estimates use the next block's rules, the access list, the floor 
   CHECK(estimate(node, estimateRequest(eoa, {}, nullptr, "0x7fffffffffffffff")) == margin(21'000));
   const Bytes bulk(1'600'000, 0x00);
   CHECK(estimate(node, estimateRequest(eoa, bulk, nullptr, "0xffffffff")) == 16'021'000);
-  const Bytes heavy(950'000, 0x01); // intrinsic 15,221,000; with the margin above the cap; floor 38,021,000
+  const Bytes heavy(950'000, 0x01); // intrinsic 15,221,000; floor 38,021,000 is above the cap
   CHECK_THROWS(node.chain.eth_estimateGas(estimateRequest(eoa, heavy, nullptr, "0xffffffff")));
   json longList = json::array({json{{"address", eoa.hex(true).get()}, {"storageKeys", json::array()}}});
   for (uint64_t i = 0; i < 8'500; ++i) longList[0]["storageKeys"].push_back(Hash(uint256_t(i)).hex(true).get());
-  // 21,000 + 2,400 + 16,150,000 = 16,173,400 fits; x 1.15 would not.
+  // 21,000 + 2,400 + 16,150,000 = 16,173,400 fits; x 1.05 would not.
   CHECK(estimate(node, estimateRequest(eoa, {}, longList, "0xffffffff")) == txCap);
   // A transaction that cannot be admitted with the offered gas has no estimate.
   CHECK_THROWS(node.chain.eth_estimateGas(estimateRequest(eoa, wide, nullptr, quantity(60'999))));
@@ -469,6 +470,38 @@ TEST_CASE("Gas estimates use the next block's rules, the access list, the floor 
   std::vector<CometExecTxResult> results;
   REQUIRE_NOTHROW(results = node.finalize(body));
   for (const auto& result : results) CHECK(result.code == 0);
+}
+
+TEST_CASE("The estimate margin is 1.15 for a legacy inclusion height and 1.05 after it",
+          "[regression][declared-gas][estimate-margin]") {
+  using namespace DeclaredGas;
+  // Truncated double products, as the product computes them.
+  const auto times = [](uint64_t used, double factor) {
+    return static_cast<uint64_t>(static_cast<double>(used) * factor);
+  };
+  Node node("estimateMargin");
+  node.start(legacy - 1);
+  // The transaction would enter the last legacy block: 1.15, bit for bit.
+  CHECK(estimate(node, estimateRequest(eoa, {})) == 24'149); // 21,000 x 1.15 = 24,149.999...
+  CHECK(times(21'000, 1.15) == 24'149);
+  CHECK(estimate(node, estimateRequest(eoa, Bytes(1'000, 0x01))) == 24'149); // calldata is not charged there
+
+  (void)node.finalize(blockAt(legacy, {}));
+  // The transaction would enter the first new block: 1.05.
+  CHECK(estimate(node, estimateRequest(eoa, {})) == 22'050);
+  CHECK(times(21'000, 1.05) == 22'050);
+  CHECK(estimate(node, estimateRequest(std::nullopt, Bytes{0x00})) == 127'056);
+  CHECK(times(121'006, 1.05) == 127'056);
+  const json pair = json::array({json{{"address", eoa.hex(true).get()},
+    {"storageKeys", json::array({Hash(uint256_t(1)).hex(true).get(), Hash(uint256_t(2)).hex(true).get()})}}});
+  CHECK(estimate(node, estimateRequest(eoa, {}, pair)) == 28'560); // (21,000 + 2,400 + 2 x 1,900) x 1.05
+  // 21,000 + 2,400 + 8,000 x 1,900 = 15,223,400: x 1.05 = 15,984,570 fits under
+  // the cap, x 1.15 = 17,506,910 would have been capped.
+  json keys = json::array({json{{"address", eoa.hex(true).get()}, {"storageKeys", json::array()}}});
+  for (uint64_t i = 0; i < 8'000; ++i) keys[0]["storageKeys"].push_back(Hash(uint256_t(i)).hex(true).get());
+  CHECK(estimate(node, estimateRequest(eoa, {}, keys, "0xffffffff")) == 15'984'570);
+  CHECK(15'984'570 < txCap);
+  CHECK(times(15'223'400, 1.15) > txCap);
 }
 
 TEST_CASE("Simulations refuse gas above the signed EVM domain at every height",
