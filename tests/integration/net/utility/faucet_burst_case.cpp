@@ -545,8 +545,11 @@ TEST_CASE("The drip queue keeps an exact FIFO count under concurrent producers a
         for (std::size_t s = 0; s < edgeAttempts; ++s) {
           // An upper bound of the real outstanding count: it also includes the
           // pushes in progress and the batch being completed but not yet counted.
-          const auto outstanding = ++reserved - completed.load();
-          if (outstanding > capacity + producers + maxBatch) ++overBound;
+          // `reserved` is read first and `completed` only grows, so a pause between
+          // the two reads can only lower the difference. It can even turn negative.
+          const auto reservedNow = static_cast<std::ptrdiff_t>(++reserved);
+          const auto completedNow = static_cast<std::ptrdiff_t>(completed.load());
+          if (reservedNow - completedNow > static_cast<std::ptrdiff_t>(capacity + producers + maxBatch)) ++overBound;
           const auto address = addressOf(p, s);
           if (queue.tryPush(address)) {
             admittedBy[p].push_back(address);
