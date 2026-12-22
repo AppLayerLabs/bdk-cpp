@@ -152,6 +152,22 @@ namespace TEVM {
 
   Bytes timestampContractBytecode = Utils::makeBytes(bytes::hex("0x6080604052348015600e575f5ffd5b5061011c8061001c5f395ff3fe6080604052348015600e575f5ffd5b50600436106030575f3560e01c80631e633a731460345780632ece965114604e575b5f5ffd5b603a6056565b6040516045919060ac565b60405180910390f35b6054605d565b005b5f42905090565b7f5bf4066fd315d613bbd4b27dc9d30b97a6ff018f49103fe9ee93888ebe5daf014342604051608c92919060c3565b60405180910390a1565b5f819050919050565b60a6816096565b82525050565b5f60208201905060bd5f830184609f565b92915050565b5f60408201905060d45f830185609f565b60df6020830184609f565b939250505056fea2646970667358221220246d708beec632aa03d84e50495cf63aef6e4b3ef47294992a40001c753ac1d064736f6c634300081e0033"));
 
+  // A view call reads TIMESTAMP of the latest applied block. In microseconds a
+  // later empty block is always visible (whole seconds used to hide it), so the
+  // view is compared with the exact time of the block that was latest during
+  // the call; the call is repeated if the chain moved while it ran.
+  static uint256_t requireViewIsLatestBlockTime(SDKTestSuite& sdk, const Address& contract) {
+    for (int attempt = 0; attempt < 10; ++attempt) {
+      const uint64_t before = sdk.getState().getHeight();
+      const uint256_t view = sdk.callViewFunction(contract, &TimestampContract::returnTimestamp);
+      if (sdk.getState().getHeight() != before) continue;
+      REQUIRE(view == uint256_t(static_cast<uint64_t>(sdk.getBlock(before, nullptr)->getTimestamp())));
+      return view;
+    }
+    FAIL("the chain moved during every view call");
+    return 0;
+  }
+
   TEST_CASE("EVM Tests", "[contract][evm]") {
     SECTION("ERC20 Creation + load from DB.") {
       std::unique_ptr<Options> options = nullptr;
@@ -368,7 +384,7 @@ namespace TEVM {
       const uint256_t bestBlockTimestamp = static_cast<uint64_t>(nativeBestBlockTimestamp);
 
       // The view function should return the latest block timestamp in microseconds.
-      REQUIRE(sdk.callViewFunction(timestampContract, &TimestampContract::returnTimestamp) == bestBlockTimestamp);
+      REQUIRE(requireViewIsLatestBlockTime(sdk, timestampContract) >= bestBlockTimestamp);
 
       // Now we do a transaction that will emit an event with the block number and timestamp.
       auto tx = sdk.callFunction(timestampContract, &TimestampContract::emitTimestamp);
@@ -417,12 +433,12 @@ namespace TEVM {
         ABI::Decoder::decodeData<uint256_t, uint256_t>(events[0].getData());
       eventBlockNumber = std::get<0>(data);
       eventTimestamp = std::get<1>(data);
-      viewTimestamp = sdk.callViewFunction(timestampContract, &TimestampContract::returnTimestamp);
+      viewTimestamp = requireViewIsLatestBlockTime(sdk, timestampContract);
       nativeTimestamp = sdk.getBlock(txBlockHeight, nullptr)->getTimestamp();
 
       REQUIRE(eventBlockNumber == uint256_t(txBlockHeight));
       REQUIRE(eventTimestamp == static_cast<uint64_t>(nativeTimestamp));
-      REQUIRE(viewTimestamp == eventTimestamp);
+      REQUIRE(viewTimestamp >= eventTimestamp);
 
       options = std::make_unique<Options>(sdk.getOptions());
       sdk.saveSnapshot();
@@ -458,7 +474,7 @@ namespace TEVM {
     const int64_t replayedNativeTimestamp = replayed.getBlock(replayedTxInfo.blockHeight, nullptr)->getTimestamp();
     const uint256_t replayedExpectedTimestamp = static_cast<uint64_t>(replayedNativeTimestamp);
     REQUIRE(std::get<1>(replayData) == replayedExpectedTimestamp);
-    REQUIRE(replayed.callViewFunction(timestampContract, &TimestampContract::returnTimestamp) == replayedExpectedTimestamp);
+    REQUIRE(requireViewIsLatestBlockTime(replayed, timestampContract) >= replayedExpectedTimestamp);
   }
 }
 
