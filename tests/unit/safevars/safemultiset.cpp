@@ -7,6 +7,7 @@ See the LICENSE.txt file in the project root for more information.
 
 #include "libs/catch2/catch_amalgamated.hpp"
 
+#include "contract/activation.h"
 #include "contract/contracthost.h"
 #include "contract/dynamiccontract.h"
 #include "contract/variables/safemultiset.h"
@@ -18,9 +19,13 @@ See the LICENSE.txt file in the project root for more information.
 
 #include <cstdint>
 #include <filesystem>
+#include <functional>
+#include <iterator>
 #include <memory>
 #include <set>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include "../../sdktestsuite.hpp"
 
@@ -42,16 +47,23 @@ namespace TSafeMultiSet {
       bool journaled() const { return this->registered_; }
     };
 
+    // The same, with keys that show a move and an in-place construction.
+    struct ObservableTextSet : SafeMultiSet<std::string> {
+      using SafeMultiSet<std::string>::SafeMultiSet;
+      bool journaled() const { return this->registered_; }
+    };
+
     ExecutionContext makeContext(
       ExecutionContext::Storage& slots,
       ExecutionContext::Accounts& accounts,
       ExecutionContext::Contracts& contracts,
       ExecutionContext::EVMContracts& evmContracts,
-      const Address& origin
+      const Address& origin,
+      int64_t height = 1
     ) {
       return ExecutionContext::Builder()
         .storage(slots).accounts(accounts).contracts(contracts).evmContracts(evmContracts)
-        .blockGasLimit(1'000'000).blockNumber(1).blockTimestamp(1).txIndex(0)
+        .blockGasLimit(1'000'000).blockNumber(height).blockTimestamp(1).txIndex(0)
         .blockCoinbase(Address{}).txOrigin(origin).blockHash(Hash{}).txHash(Hash{})
         .chainId(uint256_t(8080)).txGasPrice(uint256_t(0)).build();
     }
@@ -345,6 +357,151 @@ namespace TSafeMultiSet {
       CHECK(right.get() == IntSet{uint64_t(1)});
       CHECK_FALSE(left.journaled());
       CHECK_FALSE(right.journaled());
+    }
+  }
+
+  // Every write and iterator method with no
+  // direct test, once undone with its host and once committed.
+  TEST_CASE(
+    "SafeMultiSet write and iterator methods enroll, commit and revert exactly",
+    "[safemultiset-method-journal]"
+  ) {
+    using TextSet = std::multiset<std::string>;
+    struct Method {
+      std::string name;
+      std::function<void(ObservableTextSet&)> run;
+      TextSet after;
+    };
+    const TextSet baseline{"a", "b", "b", "d"};
+    const std::vector<Method> methods{
+      {"clear", [](auto& set) { set.clear(); }, {}},
+      {"insert copy", [](auto& set) {
+        const std::string key("c");
+        CHECK(*set.insert(key) == "c");
+        CHECK(key == "c");
+      }, {"a", "b", "b", "c", "d"}},
+      {"insert move", [](auto& set) {
+        std::string key("c");
+        CHECK(*set.insert(std::move(key)) == "c");
+        CHECK(key.empty());
+      }, {"a", "b", "b", "c", "d"}},
+      {"insert copy with hint", [](auto& set) {
+        const std::string key("c");
+        CHECK(*set.insert(set.get().find("d"), key) == "c");
+        CHECK(key == "c");
+      }, {"a", "b", "b", "c", "d"}},
+      {"insert move with hint", [](auto& set) {
+        std::string key("c");
+        CHECK(*set.insert(set.get().find("d"), std::move(key)) == "c");
+        CHECK(key.empty());
+      }, {"a", "b", "b", "c", "d"}},
+      {"insert range", [](auto& set) {
+        const std::vector<std::string> keys{"e", "a"};
+        set.insert(keys.begin(), keys.end());
+      }, {"a", "a", "b", "b", "d", "e"}},
+      {"insert list", [](auto& set) {
+        set.insert(std::initializer_list<std::string>{"e", "a"});
+      }, {"a", "a", "b", "b", "d", "e"}},
+      {"emplace", [](auto& set) {
+        CHECK(*set.emplace(3, 'c') == "ccc");
+      }, {"a", "b", "b", "ccc", "d"}},
+      {"emplace_hint", [](auto& set) {
+        CHECK(*set.emplace_hint(set.get().find("d"), 3, 'c') == "ccc");
+      }, {"a", "b", "b", "ccc", "d"}},
+      {"erase iterator", [](auto& set) {
+        CHECK(*set.erase(set.get().find("b")) == "b"); // The other "b" follows.
+      }, {"a", "b", "d"}},
+      {"erase range", [](auto& set) {
+        CHECK(*set.erase(set.get().lower_bound("b"), set.get().upper_bound("b")) == "d");
+      }, {"a", "d"}},
+      {"erase key", [](auto& set) {
+        CHECK(set.erase(std::string("b")) == 2);
+      }, {"a", "d"}},
+      {"erase_if", [](auto& set) {
+        CHECK(set.erase_if([](const std::string& key) { return key != "b"; }) == 2);
+      }, {"b", "b"}},
+      {"extract iterator", [](auto& set) {
+        CHECK(set.extract(set.get().find("b")).value() == "b");
+      }, {"a", "b", "d"}},
+      {"extract key copy", [](auto& set) {
+        const std::string key("b");
+        CHECK(set.extract(key).value() == "b");
+      }, {"a", "b", "d"}},
+      {"extract key move", [](auto& set) {
+        CHECK(set.extract(std::string("b")).value() == "b");
+      }, {"a", "b", "d"}},
+      // The non-const iterators and find() enroll the set but cannot change a key.
+      {"begin", [](auto& set) { CHECK(*set.begin() == "a"); }, baseline},
+      {"end", [](auto& set) { CHECK(*std::prev(set.end()) == "d"); }, baseline},
+      {"rbegin", [](auto& set) { CHECK(*set.rbegin() == "d"); }, baseline},
+      {"rend", [](auto& set) { CHECK(*std::prev(set.rend()) == "a"); }, baseline},
+      {"find", [](auto& set) { CHECK(*set.find("b") == "b"); }, baseline},
+      {"whole iteration", [](auto& set) {
+        CHECK(std::vector<std::string>(set.begin(), set.end()) ==
+              std::vector<std::string>{"a", "b", "b", "d"});
+        CHECK(std::vector<std::string>(set.rbegin(), set.rend()) ==
+              std::vector<std::string>{"d", "b", "b", "a"});
+      }, baseline},
+    };
+
+    const std::string root = Utils::getTestDumpPath() + "/safeMultiSetMethodJournal";
+    std::filesystem::remove_all(root);
+    OfflineChain chain(SDKTestSuite::getOptionsForTest(root), "safe-multiset-method-journal");
+    std::unique_ptr<evmc_vm, void(*)(evmc_vm*)> vm(evmc_create_evmone(), evmc_destroy);
+    REQUIRE(vm != nullptr);
+    const Address origin = SDKTestSuite::chainOwnerAccount().address;
+
+    for (const int64_t height : {ContractActivation::lastLegacyHeight,
+                                 ContractActivation::lastLegacyHeight + 1}) {
+      for (const auto& method : methods) {
+        CAPTURE(height, method.name);
+        ExecutionContext::Storage slots;
+        ExecutionContext::Accounts accounts;
+        ExecutionContext::Contracts contracts;
+        ExecutionContext::EVMContracts evmContracts;
+        accounts.emplace(origin, NonNullUniquePtr<Account>(uint256_t(0), uint64_t(0)));
+        DynamicContract owner(
+          "SafeMultiSetOwner", Address(Utils::randBytes(20)),
+          Address(Utils::randBytes(20)), uint64_t(8080)
+        );
+        ObservableTextSet set(&owner);
+        for (const auto& key : baseline) set.insert(key);
+        set.commit();
+        set.enableRegister();
+
+        // One transaction body. The host is destroyed without a successful end, so
+        // it reverts every enrolled variable to its last committed value.
+        const auto transaction = [&](const std::function<void()>& body) {
+          ExecutionContext context =
+            makeContext(slots, accounts, contracts, evmContracts, origin, height);
+          ContractHost host(vm.get(), chain.storage(), Hash{}, context);
+          owner.withHost(&host, body);
+        };
+
+        transaction([&]() {
+          CHECK_FALSE(set.journaled());
+          method.run(set);
+          CHECK(set.journaled());
+          CHECK(set.get() == method.after);
+        });
+        CHECK(set.get() == baseline);
+        CHECK_FALSE(set.journaled());
+
+        transaction([&]() {
+          method.run(set);
+          set.commit();
+          CHECK_FALSE(set.journaled());
+        });
+        CHECK(set.get() == method.after);
+
+        // The commit also moved the undo point: a later failure returns to it.
+        transaction([&]() {
+          set.insert(std::string("z"));
+          CHECK(set.count("z") == 1);
+        });
+        CHECK(set.get() == method.after);
+        CHECK_FALSE(set.journaled());
+      }
     }
   }
 }

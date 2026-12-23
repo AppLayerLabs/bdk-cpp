@@ -91,7 +91,15 @@ void StaticCapabilityProbe::registerContract() {
       std::make_tuple("attackRevert", &StaticCapabilityProbe::attackRevert, FunctionTypes::View,
                       std::vector<std::string>{}),
       std::make_tuple("attackEnableRegister", &StaticCapabilityProbe::attackEnableRegister,
-                      FunctionTypes::View, std::vector<std::string>{}));
+                      FunctionTypes::View, std::vector<std::string>{}),
+      std::make_tuple("visited", &StaticCapabilityProbe::visited, FunctionTypes::View,
+                      std::vector<std::string>{}),
+      std::make_tuple("visitOther", &StaticCapabilityProbe::visitOther, FunctionTypes::View,
+                      std::vector<std::string>{"target"}),
+      std::make_tuple("visitOtherFails", &StaticCapabilityProbe::visitOtherFails,
+                      FunctionTypes::View, std::vector<std::string>{"target"}),
+      std::make_tuple("readOther", &StaticCapabilityProbe::readOther, FunctionTypes::View,
+                      std::vector<std::string>{"target"}));
   });
 }
 
@@ -120,6 +128,25 @@ uint256_t StaticCapabilityProbe::attackEnableRegister() const {
   return disabled_.get();
 }
 
+void StaticCapabilityProbe::visited() const {}
+
+void StaticCapabilityProbe::visitOther(const Address& target) const {
+  callContractViewFunction(target, &StaticCapabilityProbe::visited);
+}
+
+bool StaticCapabilityProbe::visitOtherFails(const Address& target) const {
+  try {
+    callContractViewFunction(target, &StaticCapabilityProbe::visited);
+  } catch (const std::exception&) {
+    return true;
+  }
+  return false;
+}
+
+uint256_t StaticCapabilityProbe::readOther(const Address& target) const {
+  return callContractViewFunction(target, &StaticCapabilityProbe::enrolled);
+}
+
 DBBatch StaticCapabilityProbe::dump() const {
   DBBatch batch = BaseContract::dump();
   batch.push_back(StrConv::stringToBytes("enrolled_"),
@@ -141,7 +168,12 @@ void StaticCapabilityProbe::registerContractFunctions() {
     std::make_tuple("attackRevert", &StaticCapabilityProbe::attackRevert, FunctionTypes::View,
                     this),
     std::make_tuple("attackEnableRegister", &StaticCapabilityProbe::attackEnableRegister,
-                    FunctionTypes::View, this));
+                    FunctionTypes::View, this),
+    std::make_tuple("visited", &StaticCapabilityProbe::visited, FunctionTypes::View, this),
+    std::make_tuple("visitOther", &StaticCapabilityProbe::visitOther, FunctionTypes::View, this),
+    std::make_tuple("visitOtherFails", &StaticCapabilityProbe::visitOtherFails,
+                    FunctionTypes::View, this),
+    std::make_tuple("readOther", &StaticCapabilityProbe::readOther, FunctionTypes::View, this));
 }
 
 // ---------------------------------------------------------------------------

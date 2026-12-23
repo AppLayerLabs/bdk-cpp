@@ -24,6 +24,9 @@ See the LICENSE.txt file in the project root for more information.
  * three View entry points that attempt public commit()/revert()/enableRegister()
  * operations. Those View entry points let an EVM STATICCALL reach the native
  * capability guard so the guard, not the ABI layer, is what rejects them.
+ *
+ * The visit*() and readOther() View entry points go the other way: they call
+ * another contract, native or EVM, from inside a native read-only method.
  */
 class StaticCapabilityProbe : public DynamicContract {
   public:
@@ -73,6 +76,20 @@ class StaticCapabilityProbe : public DynamicContract {
 
     /// View entry point that attempts enableRegister() on the disabled counter.
     uint256_t attackEnableRegister() const;
+
+    /// View entry point without effect or result; the callee visit*() selects.
+    void visited() const;
+
+    /// View entry point that calls visited() on another contract. Having no
+    /// result to decode, it fails only when the callee itself fails.
+    void visitOther(const Address& target) const;
+
+    /// Same call, but the failure is caught here.
+    /// @return `true` if the callee failed.
+    bool visitOtherFails(const Address& target) const;
+
+    /// View entry point that returns enrolled() of another contract.
+    uint256_t readOther(const Address& target) const;
 
     DBBatch dump() const override; ///< Dump method.
 
