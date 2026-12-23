@@ -257,9 +257,11 @@ Storage& offlineStorage() {
   return chain.storage();
 }
 
+// Outputs are compared as hex text. Catch2 prints a byte vector as raw characters,
+// and its line wrapping aborts on 0xff instead of reporting the failed row.
 struct Outcome {
   bool ok;
-  Bytes output;
+  std::string output;
   uint64_t gasUsed;
   std::string error;
 };
@@ -299,15 +301,15 @@ struct Fixture {
     EncodedCallMessage message(kSender, target, gas, uint256_t(0), View<Bytes>(input));
     ContractHost host(vm.get(), offlineStorage(), Hash{}, context);
     try {
-      Bytes output = host.execute(message);
-      return {true, std::move(output), budget - uint64_t(gas), {}};
+      const Bytes output = host.execute(message);
+      return {true, Hex::fromBytes(output).get(), budget - uint64_t(gas), {}};
     } catch (const std::exception& error) {
       return {false, {}, budget - uint64_t(gas), error.what()};
     }
   }
 
   // The STATICCALL route of a contract, with an exact gas limit for the precompile.
-  Bytes nested(uint16_t target, uint64_t gasLimit, const std::string& input) {
+  std::string nested(uint16_t target, uint64_t gasLimit, const std::string& input) {
     const Outcome result = call(kCaller, Hex::toBytes(word(target) + word(gasLimit) + input));
     REQUIRE(result.ok);
     return result.output;
@@ -430,15 +432,13 @@ TEST_CASE("bn254, KZG and BLS precompiles return published results at exact gas 
   for (const auto& row : kAccepted) {
     CAPTURE(row.name);
     Fixture fixture;
-    const Bytes expected = Hex::toBytes(row.output);
-
     const Outcome direct = fixture.call(at(row.address), Hex::toBytes(row.input));
     CHECK(direct.ok);
-    CHECK(direct.output == expected);
+    CHECK(direct.output == row.output);
     CHECK(direct.gasUsed == CONTRACT_EXECUTION_COST + row.gas);
 
-    CHECK(fixture.nested(row.address, row.gas, row.input) == Hex::toBytes(word(1) + row.output));
-    CHECK(fixture.nested(row.address, row.gas - 1, row.input) == Hex::toBytes(word(0)));
+    CHECK(fixture.nested(row.address, row.gas, row.input) == word(1) + row.output);
+    CHECK(fixture.nested(row.address, row.gas - 1, row.input) == word(0));
   }
 }
 
@@ -453,6 +453,6 @@ TEST_CASE("bn254, KZG and BLS precompiles reject invalid points, field values an
     CHECK(direct.error == PrecompileFailure{}.what());
     CHECK(direct.gasUsed == kBudget);
 
-    CHECK(fixture.nested(row.address, 1'000'000, row.input) == Hex::toBytes(word(0)));
+    CHECK(fixture.nested(row.address, 1'000'000, row.input) == word(0));
   }
 }

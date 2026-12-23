@@ -469,6 +469,16 @@ namespace TSafeMultiSet {
         set.commit();
         set.enableRegister();
 
+        // The value, also seen through the const iterators, which never enroll.
+        const auto holds = [&](const TextSet& expected) {
+          using Keys = std::vector<std::string>;
+          const bool enrolled = set.journaled();
+          CHECK(set.get() == expected);
+          CHECK(Keys(set.cbegin(), set.cend()) == Keys(expected.begin(), expected.end()));
+          CHECK(Keys(set.crbegin(), set.crend()) == Keys(expected.rbegin(), expected.rend()));
+          CHECK(set.journaled() == enrolled);
+        };
+
         // One transaction body. The host is destroyed without a successful end, so
         // it reverts every enrolled variable to its last committed value.
         const auto transaction = [&](const std::function<void()>& body) {
@@ -482,9 +492,9 @@ namespace TSafeMultiSet {
           CHECK_FALSE(set.journaled());
           method.run(set);
           CHECK(set.journaled());
-          CHECK(set.get() == method.after);
+          holds(method.after);
         });
-        CHECK(set.get() == baseline);
+        holds(baseline);
         CHECK_FALSE(set.journaled());
 
         transaction([&]() {
@@ -492,14 +502,14 @@ namespace TSafeMultiSet {
           set.commit();
           CHECK_FALSE(set.journaled());
         });
-        CHECK(set.get() == method.after);
+        holds(method.after);
 
         // The commit also moved the undo point: a later failure returns to it.
         transaction([&]() {
           set.insert(std::string("z"));
           CHECK(set.count("z") == 1);
         });
-        CHECK(set.get() == method.after);
+        holds(method.after);
         CHECK_FALSE(set.journaled());
       }
     }

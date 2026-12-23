@@ -56,6 +56,10 @@ template <typename... Args> Bytes call(const std::string& signature, const Args&
   return data;
 }
 
+std::string encoded(const auto& value) {
+  return Hex::fromBytes(ABI::Encoder::encodeData(value), true).get();
+}
+
 // Runs `prologue`, then deploys `runtime`.
 Bytes initCode(const Bytes& runtime, const Bytes& prologue = {}) {
   const auto size = static_cast<uint8_t>(runtime.size());
@@ -187,12 +191,13 @@ struct Fixture {
     return address;
   }
 
-  Bytes ethCall(const Bytes& data) {
+  // The returned hex text.
+  std::string ethCall(const Bytes& data) {
     const json request{{"params", json::array({json{
       {"from", kSender.hex(true).get()}, {"to", probe.hex(true).get()},
       {"gas", Hex::fromBytes(Utils::uintToBytes(kGasLimit), true).forRPC()},
       {"data", Hex::fromBytes(data, true).get()}}, "latest"})}};
-    return Hex::toBytes(chain.eth_call(request).get<std::string>());
+    return chain.eth_call(request).get<std::string>();
   }
 
   std::string snapshot() {
@@ -223,10 +228,10 @@ struct Fixture {
     const auto events = eventRows(root);
     const auto inventory = chain.state().simulationInventoryForTest();
     operation();
-    CHECK(rows(snapshot()) == state);
-    CHECK(rows(root + "/blocksDb/") == blocks);
+    CHECK((rows(snapshot()) == state));
+    CHECK((rows(root + "/blocksDb/") == blocks));
     CHECK(eventRows(root) == events);
-    CHECK(chain.state().simulationInventoryForTest() == inventory);
+    CHECK((chain.state().simulationInventoryForTest() == inventory));
   }
 };
 
@@ -244,10 +249,10 @@ TEST_CASE("An EVM contract called by a native view cannot write by transaction o
   const Image beforeRead = env.image();
   CHECK(env.apply(env.probe, call("readOther(address)", reader)).succeeded);
   CHECK(env.apply(env.probe, call("visitOther(address)", reader)).succeeded);
-  CHECK(env.image() == beforeRead);
+  CHECK((env.image() == beforeRead));
   env.unchanged([&] {
-    CHECK(env.ethCall(call("readOther(address)", reader)) == ABI::Encoder::encodeData(uint256_t(42)));
-    CHECK(env.ethCall(call("visitOtherFails(address)", reader)) == ABI::Encoder::encodeData(false));
+    CHECK(env.ethCall(call("readOther(address)", reader)) == encoded(uint256_t(42)));
+    CHECK(env.ethCall(call("visitOtherFails(address)", reader)) == encoded(false));
   });
 
   for (const auto& attempt : attempts()) {
@@ -260,14 +265,14 @@ TEST_CASE("An EVM contract called by a native view cannot write by transaction o
     // Transaction, failure propagated: the transaction fails.
     const auto failed = env.apply(env.probe, visit);
     CHECK_FALSE(failed.succeeded);
-    CHECK(env.image() == before);
+    CHECK((env.image() == before));
 
     // Transaction, failure caught by the view: the transaction succeeds, and the
     // static violation has taken all the gas, so the attempt was not just skipped.
     const auto caught = env.apply(env.probe, visitCaught);
     CHECK(caught.succeeded);
     CHECK(caught.executionGas == kGasLimit);
-    CHECK(env.image() == before);
+    CHECK((env.image() == before));
 
     env.unchanged([&] {
       try {
@@ -278,7 +283,7 @@ TEST_CASE("An EVM contract called by a native view cannot write by transaction o
         const std::string frame = "fail from: " + env.probe.hex(true).get() + " to: " + writer.hex(true).get();
         CHECK_THAT(std::string(error.message()), Catch::Matchers::ContainsSubstring(frame));
       }
-      CHECK(env.ethCall(visitCaught) == ABI::Encoder::encodeData(true));
+      CHECK(env.ethCall(visitCaught) == encoded(true));
     });
 
     // Control: called directly, outside a read-only frame, the same attempt works.
