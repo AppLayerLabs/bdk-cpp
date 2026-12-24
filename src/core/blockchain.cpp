@@ -1436,7 +1436,7 @@ void Blockchain::currentCometBFTHeight(const uint64_t height, const json& lastBl
         const std::string error = "Refusing to start: cannot load the old chain snapshot in " +
           oldChainSnapshot.string() + ": " + ex.what() +
           ". Copy the complete folder again, or remove it to start without the old balances.";
-        LOGERROR(error);
+        LOGERROR(std::string(error));
         throw DynamicException(error);
       }
     }

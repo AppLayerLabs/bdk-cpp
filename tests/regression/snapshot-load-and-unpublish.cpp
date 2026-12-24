@@ -35,6 +35,7 @@ See the LICENSE.txt file in the project root for more information.
 #include "utils/ecdsa.h"
 #include "utils/utils.h"
 
+#include <algorithm>
 #include <array>
 #include <cerrno>
 #include <csignal>
@@ -333,6 +334,24 @@ TEST_CASE("Startup refuses every old-chain snapshot that it cannot read complete
     REQUIRE_FALSE(logs.empty());
     for (const auto& log : logs) fs::resize_file(log, 0);
     reason = "it has no accounts";
+  }
+  // Most accounts are there, so before, the node started without the last ones.
+  SECTION("a database whose last log was cut while it was copied") {
+    writeAccounts(folder);
+    {
+      DB reopened(folder, DB::OpenMode::OpenExisting); // moves the rows from the log to a table
+      DBBatch batch;
+      batch.push_back(Bytes(20, 0x52), Account(uint256_t(7), 7).serialize(), DBPrefix::nativeAccounts);
+      REQUIRE(reopened.putBatch(batch));
+    }
+    REQUIRE_FALSE(files(".sst").empty());
+    const auto logs = files(".log");
+    REQUIRE_FALSE(logs.empty());
+    const fs::path last = *std::max_element(logs.begin(), logs.end()); // the names are ordered numbers
+    const auto size = fs::file_size(last);
+    REQUIRE(size > 40);
+    fs::resize_file(last, size - 20); // in the middle of the new account
+    reason = "Corruption";
   }
   SECTION("a database with a damaged table") {
     writeAccounts(folder);

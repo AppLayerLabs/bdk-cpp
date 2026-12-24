@@ -21,6 +21,7 @@
 #include <optional>
 #include <sstream>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <sys/resource.h>
@@ -161,4 +162,42 @@ TEST_CASE("A new CometBFT key file is private and a linked one stays a link",
   CHECK(read(kept).find("VALIDATOR_NEW") != std::string::npos);
   CHECK_FALSE(home.hasStagingFile());
   CHECK_FALSE(fs::exists(kept.string() + ".bdk-tmp"));
+}
+
+// An operator can prepare the links before the keys exist, for example into a
+// protected directory. The new key must arrive there and nowhere else.
+TEST_CASE("A link to a key file that does not exist yet stays a link",
+          "[regression][comet-files]") {
+  using namespace comet_files;
+  const Home home;
+  REQUIRE(configure(home.options("NODE_OLD", "VALIDATOR_OLD", "GENESIS_OLD")).empty());
+  const fs::path nodeKey = home.config() / "node_key.json";
+  const fs::path validatorKey = home.config() / "priv_validator_key.json";
+  const fs::path secret = home.config().parent_path() / "secret";
+  REQUIRE(fs::create_directory(secret));
+  REQUIRE(fs::remove(nodeKey));
+  REQUIRE(fs::remove(validatorKey));
+  fs::create_symlink(fs::absolute(secret / "node.json"), nodeKey);
+  // Relative to the directory of the link, and through a second link.
+  fs::create_symlink("../secret/current.json", validatorKey);
+  fs::create_symlink("validator.json", secret / "current.json");
+
+  REQUIRE(configure(home.options("NODE_NEW", "VALIDATOR_NEW", "GENESIS_OLD")).empty());
+
+  CHECK(fs::is_symlink(nodeKey));
+  CHECK(fs::is_symlink(validatorKey));
+  CHECK(fs::is_symlink(secret / "current.json"));
+  const std::vector<std::pair<std::string, std::string>> created{
+    {"node.json", "NODE_NEW"}, {"validator.json", "VALIDATOR_NEW"}
+  };
+  for (const auto& [name, marker] : created) {
+    INFO(name);
+    const fs::path file = secret / name;
+    REQUIRE(fs::is_regular_file(fs::symlink_status(file)));
+    CHECK(read(file).find(marker) != std::string::npos);
+    // Older versions created these private keys readable by everyone.
+    CHECK(fs::status(file).permissions() == (fs::perms::owner_read | fs::perms::owner_write));
+    CHECK_FALSE(fs::exists(file.string() + ".bdk-tmp"));
+  }
+  CHECK_FALSE(home.hasStagingFile());
 }

@@ -51,6 +51,13 @@ if [[ $scenario == occupied ]]; then
   mkdir "$COMETBFT_ROOT"
   echo mine > "$COMETBFT_ROOT/keep"
 fi
+if [[ $scenario == offline ]]; then
+  # The first download fails. Later the address answers again.
+  mv "$upstream" "$upstream.away"
+  if (fetch_cometbft); then echo no-error >> "$root/refused"; fi
+  if [[ -e $COMETBFT_ROOT ]]; then echo leftover >> "$root/refused"; fi
+  mv "$upstream.away" "$upstream"
+fi
 if ! (fetch_cometbft); then echo fetch >> "$root/refused"; exit 0; fi
 case $scenario in
   another) git -C "$COMETBFT_ROOT" commit --quiet --allow-empty -m another ;;
@@ -67,7 +74,7 @@ esac
     out << in.rdbuf();
     return out.str();
   };
-  std::string scenario = GENERATE("moved", "another", "modified", "occupied");
+  std::string scenario = GENERATE("moved", "offline", "another", "modified", "occupied");
   CAPTURE(scenario);
   std::string root = fs::absolute(SDKTestSuite::createTestDumpPath("cometPin-" + scenario)).string();
   std::string script = (fs::path(__FILE__).parent_path().parent_path().parent_path() / "deps/scripts/cometbft.sh").string();
@@ -90,8 +97,9 @@ esac
   const fs::path source = fs::path(root) / "src/cometbft";
   const fs::path installed = fs::path(root) / "target/bin/cometbft-bdk";
   const std::string refused = read(fs::path(root) / "refused");
-  if (scenario == "moved") {
+  if (scenario == "moved" || scenario == "offline") {
     // The branch already points to a later commit; the pinned one is built.
+    // A failed download leaves nothing behind, so the next run works.
     CHECK(refused.empty());
     CHECK(read(installed) == "pinned\n");
   } else if (scenario == "occupied") {

@@ -15,6 +15,7 @@ See the LICENSE.txt file in the project root for more information.
 //   * output of a short cometbft run was lost after its first empty line.
 //   * a request for /abci_info on the CometBFT RPC port stopped the node.
 //   * looking up the random value of a block as a transaction was an error.
+//   * a node that needed more than 5 s to replay old blocks never started.
 
 #include "libs/catch2/catch_amalgamated.hpp"
 
@@ -29,12 +30,15 @@ See the LICENSE.txt file in the project root for more information.
 #include "../sdktestsuite.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <csignal>
 #include <cstdlib>
 #include <filesystem>
 #include <format>
 #include <fstream>
 #include <memory>
+#include <stop_token>
 #include <string>
 #include <thread>
 #include <utility>
@@ -172,6 +176,83 @@ std::string withoutTrailingNewlines(std::string text) {
   while (!text.empty() && text.back() == '\n') text.pop_back();
   return text;
 }
+
+// The CometBFT process that a node in this process has started, or 0.
+pid_t cometProcess() {
+  for (const auto& task : fs::directory_iterator("/proc/self/task")) {
+    std::ifstream children(task.path() / "children");
+    for (pid_t child = 0; children >> child;) {
+      std::ifstream command("/proc/" + std::to_string(child) + "/comm");
+      std::string name;
+      if (std::getline(command, name) && name == "cometbft-bdk") return child;
+    }
+  }
+  return 0;
+}
+
+// A real node. It has no snapshot, so at each start CometBFT sends it all old
+// blocks again, and opens its RPC port only after that. Something can happen
+// while the node applies the first of them.
+class ReplayingNode : public Blockchain {
+  public:
+    enum class Incident { None, SlowBlock, CometDies, Interrupt };
+
+    ReplayingNode(const Options& options, Incident incident) : Blockchain(options), incident_(incident) {}
+    ~ReplayingNode() override { stop(); }
+
+    // The error of the start, or an empty string. Gives up after 40 s.
+    std::string tryStart() {
+      const std::jthread limit([this](std::stop_token done) {
+        for (int i = 0; i < 400 && !done.stop_requested(); ++i) std::this_thread::sleep_for(100ms);
+        if (!done.stop_requested()) {
+          gaveUp = true;
+          interrupt_.request_stop();
+        }
+      });
+      try {
+        start(interrupt_.get_token());
+      } catch (const std::exception& error) {
+        return error.what();
+      }
+      return "";
+    }
+
+    void incomingBlock(
+      std::unique_ptr<CometBlock> block, Bytes& appHash,
+      std::vector<CometExecTxResult>& txResults, std::vector<CometValidatorUpdate>& validatorUpdates
+    ) override {
+      const Incident incident = incident_.exchange(Incident::None);
+      if (incident != Incident::None) {
+        heldHeight = block->height;
+        heldAt = std::chrono::steady_clock::now();
+        const pid_t comet = cometProcess();
+        cometFound = comet != 0;
+        if (incident == Incident::SlowBlock) {
+          std::this_thread::sleep_for(7s);
+        } else if (incident == Incident::CometDies) {
+          if (cometFound) ::kill(comet, SIGKILL);
+        } else {
+          interrupt_.request_stop();
+          // The node must end CometBFT now and not wait for this block.
+          const fs::path process = "/proc/" + std::to_string(comet);
+          for (int i = 0; i < 100 && fs::exists(process); ++i) std::this_thread::sleep_for(100ms);
+          cometEnded = !fs::exists(process);
+        }
+      }
+      Blockchain::incomingBlock(std::move(block), appHash, txResults, validatorUpdates);
+    }
+
+    // What happened at the incident. Complete when a failed start returns.
+    std::atomic<uint64_t> heldHeight = 0;
+    std::chrono::steady_clock::time_point heldAt;
+    bool cometFound = false;
+    bool cometEnded = false;
+    std::atomic<bool> gaveUp = false;
+
+  private:
+    std::atomic<Incident> incident_;
+    std::stop_source interrupt_;
+};
 
 } // namespace mempool_and_blocks
 
@@ -401,4 +482,55 @@ TEST_CASE("Public requests do not disturb a running node",
   }
   CHECK(running);
   CHECK_NOTHROW(node.advanceChainWithStatus({}, 5'000));
+}
+
+TEST_CASE("A node starts however long it takes to replay its old blocks",
+          "[regression][long-replay]") {
+  using namespace mempool_and_blocks;
+  using Catch::Matchers::ContainsSubstring;
+  using Incident = ReplayingNode::Incident;
+  const std::string root = SDKTestSuite::createTestDumpPath("testLongReplay");
+  const Options options = SDKTestSuite::getOptionsForTest(root);
+
+  uint64_t height = 0;
+  {
+    ReplayingNode node(options, Incident::None);
+    REQUIRE(node.tryStart() == "");
+    for (int i = 0; i < 300 && height < 3; ++i) {
+      std::this_thread::sleep_for(100ms);
+      height = node.state().getHeight();
+    }
+    REQUIRE(height >= 3);
+  }
+  {
+    // The node does not wait for a CometBFT that is gone.
+    ReplayingNode node(options, Incident::CometDies);
+    const std::string error = node.tryStart();
+    const auto waited = std::chrono::steady_clock::now() - node.heldAt;
+    INFO(error);
+    REQUIRE(node.heldHeight.load() == 1);
+    REQUIRE(node.cometFound);
+    CHECK_FALSE(node.gaveUp.load());
+    CHECK_THAT(error, ContainsSubstring("Can't connect to the cometbft RPC port"));
+    CHECK(static_cast<bool>(waited < 15s));
+  }
+  {
+    // The operator stops the node during the replay.
+    ReplayingNode node(options, Incident::Interrupt);
+    const std::string error = node.tryStart();
+    INFO(error);
+    REQUIRE(node.heldHeight.load() == 1);
+    REQUIRE(node.cometFound);
+    CHECK_FALSE(node.gaveUp.load());
+    CHECK_THAT(error, ContainsSubstring("Blockchain startup interrupted"));
+    CHECK(node.cometEnded);
+  }
+  {
+    // Without the fix: "Can't connect to the cometbft RPC port" after 5 s, at each start.
+    ReplayingNode node(options, Incident::SlowBlock);
+    const std::string error = node.tryStart();
+    REQUIRE(node.heldHeight.load() == 1);
+    CHECK(error == "");
+    if (error.empty()) CHECK(node.state().getHeight() >= height);
+  }
 }
