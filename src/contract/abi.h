@@ -1753,7 +1753,7 @@ namespace ABI {
           // have M magnitude bits. Both advertise Solidity intM, whose
           // accepted values are [-2^(M-1), 2^(M-1)-1]. Validate before the
           // narrowing cast so the C++ representation cannot admit or wrap an
-          // out-of-domain ABI word. Historical height-10 decoding stays as is.
+          // out-of-domain ABI word. Decoding up to the last legacy height stays as is.
           constexpr unsigned width = std::numeric_limits<T>::digits +
             (std::is_integral_v<T> ? 1 : 0);
           static_assert(width >= 8 && width <= 256 && width % 8 == 0);
@@ -1966,7 +1966,7 @@ namespace ABI {
         rejectSiblingFrameOverlap(dynamicFrames);
         // Complete-word decoding: no dynamic tail may begin inside the actual
         // head, including inline array bodies and static or offset words that
-        // follow the member. Legacy (height 10) decoding is unchanged.
+        // follow the member. Decoding up to the last legacy height is unchanged.
         if (completeWordTargets)
           for (const size_t target : dynamicTargets)
             if (target < headEnd)

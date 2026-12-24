@@ -15,6 +15,7 @@ See the LICENSE.txt file in the project root for more information.
 #include "../utils/options.h"
 #include "../utils/bucketcache.h"
 #include "../utils/finalizedblock.h"
+#include "../utils/writerprioritymutex.h"
 #include "comet.h"
 #include "state.h"
 #include "storage.h"
@@ -99,6 +100,10 @@ class Blockchain : public CometListener, public NodeRPCInterface, public Log::Lo
       bool selected = false;        ///< True once a verified selection is bound.
     };
 
+    // Declared before comet_, so they outlive its last state transition.
+    std::mutex consensusFailureMutex_; ///< Protects consensusFailureHandler_.
+    std::function<void()> consensusFailureHandler_; ///< See setConsensusFailureHandler().
+
     State state_;     ///< Blockchain state.
     Comet comet_;     ///< CometBFT consensus engine driver.
     HTTPServer http_; ///< HTTP server.
@@ -123,7 +128,8 @@ class Blockchain : public CometListener, public NodeRPCInterface, public Log::Lo
     std::shared_mutex mempoolMutex_; ///< Mutex protecting mempool_.
     // RPC simulations cross State and finalized publication as one operation.
     // Lock order is publication -> State; read-only decoding happens first.
-    mutable std::shared_mutex simulationPublicationMutex_;
+    // A waiting block goes before later RPC calls. Never take it twice in one thread.
+    mutable WriterPriorityMutex simulationPublicationMutex_;
 
     uint64_t persistStateSkipCount_ = 0; ///< Live Commit count since the last automatic snapshot; replay/catch-up Commits never advance it.
 
@@ -357,6 +363,15 @@ class Blockchain : public CometListener, public NodeRPCInterface, public Log::Lo
      */
     void start();
     void start(std::stop_token cancellation);
+
+    /**
+     * Set the function to call when the consensus driver has failed for good. The node
+     * then answers RPC requests from its last state but applies no more blocks. It is
+     * called at once if that has already happened.
+     * @param handler The function. It can run in the driver's own thread, so it must
+     *                only signal another thread and never stop the node itself.
+     */
+    void setConsensusFailureHandler(std::function<void()> handler);
 
     /**
      * Stop the blockchain node. If not running, does nothing.

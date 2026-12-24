@@ -18,9 +18,18 @@ See the LICENSE.txt file in the project root for more information.
 
 #include <new>
 
+/**
+ * Records the calls of one transaction for debug_trace*.
+ * A trace keeps the input and output of every frame, which can be far more than
+ * the memory a transaction pays for. When the record passes its limit the tracer
+ * drops the data and reports that there is no trace. Execution is not affected.
+ */
 template<typename MessageHandler>
 class CallTracer {
 public:
+  /// Largest trace of one transaction, in bytes of memory.
+  static constexpr size_t maxTraceBytes = size_t{16} * 1024 * 1024;
+
   CallTracer(MessageHandler handler, IndexingMode indexingMode) 
     : handler_(std::move(handler)), rootCall_(), callStack_(), indexingMode_(indexingMode) {}
 
@@ -28,7 +37,7 @@ public:
   decltype(auto) onMessage(Message&& msg) {
     using Result = traits::MessageResult<Message>;
 
-    if (indexingMode_ != IndexingMode::RPC_TRACE) {
+    if (!startFrame()) {
       return handler_.onMessage(std::forward<Message>(msg));
     }
 
@@ -47,6 +56,7 @@ public:
 
     try {
       callTrace.input = messageInputEncoded(msg);
+      charge(callTrace.input);
     } catch (const std::bad_alloc&) {
       // Allocation failure while building the diagnostic input is
       // nonrecoverable and must not be swallowed as a benign encoding error.
@@ -72,9 +82,10 @@ public:
         try {
           if constexpr (concepts::PackedMessage<Message>) {
             callTrace.output = ABI::Encoder::encodeData<Result>(result);
-          } else {
+          } else if (!limitReached_) {
             callTrace.output = result;
           }
+          charge(callTrace.output);
         } catch (const std::bad_alloc&) {
           throw;
         } catch (const std::exception& ignored) {}
@@ -93,6 +104,7 @@ public:
       if (error.what()) {
         try {
           callTrace.output = ABI::Encoder::encodeError(error.what());
+          charge(callTrace.output);
         } catch (const std::exception& ignored) {}
       }
 
@@ -107,7 +119,7 @@ public:
   }
 
   decltype(auto) onMessage(concepts::CreateMessage auto&& msg) {
-    if (indexingMode_ != IndexingMode::RPC_TRACE) {
+    if (!startFrame()) {
       return handler_.onMessage(std::forward<decltype(msg)>(msg));
     }
 
@@ -129,6 +141,7 @@ public:
 
     try {
       callTrace.input = creationInput(msg);
+      charge(callTrace.input);
     } catch (const std::bad_alloc&) {
       // Nonrecoverable allocation failure in diagnostic payload construction.
       throw;
@@ -151,6 +164,7 @@ public:
       if (error.what()) {
         try {
           callTrace.output = ABI::Encoder::encodeError(error.what());
+          charge(callTrace.output);
         } catch (const std::exception& ignored) {}
       }
 
@@ -166,11 +180,33 @@ public:
 
   MessageHandler& handler() { return handler_; }
 
-  bool hasCallTrace() const { return rootCall_ != nullptr; }
+  bool hasCallTrace() const { return rootCall_ != nullptr && !limitReached_; }
 
   const trace::Call& getCallTrace() const { return *rootCall_; }
 
 private:
+  /// Whether the next message gets a frame. Once the limit is reached no later
+  /// message does, so a nested frame cannot end up under the wrong parent.
+  bool startFrame() {
+    if (indexingMode_ != IndexingMode::RPC_TRACE) return false;
+    if (callStack_.empty()) { // A new root call starts a new record.
+      traceBytes_ = 0;
+      limitReached_ = false;
+    }
+    return use(sizeof(trace::Call));
+  }
+
+  /// Count recorded data, and free it when the limit is reached.
+  void charge(Bytes& data) {
+    if (!use(data.size())) Bytes().swap(data);
+  }
+
+  bool use(size_t bytes) {
+    if (limitReached_ || bytes > maxTraceBytes - traceBytes_) limitReached_ = true;
+    else traceBytes_ += bytes;
+    return !limitReached_;
+  }
+
   /**
    * Pushes a frame on construction and completes it exactly once on
    * destruction. Completion records the consumed gas and pops the frame, so
@@ -225,6 +261,8 @@ private:
   std::unique_ptr<trace::Call> rootCall_;
   std::stack<trace::Call*> callStack_;
   IndexingMode indexingMode_;
+  size_t traceBytes_ = 0;     ///< Bytes recorded for the current root call.
+  bool limitReached_ = false; ///< Set when the record passed maxTraceBytes.
 };
 
 #endif // CONTRACT_CALLTRACER_H

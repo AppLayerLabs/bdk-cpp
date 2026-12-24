@@ -83,11 +83,14 @@ void SystemContract::recordDelegationDelta(const PubKey& validator, const uint64
   // check that the current validator votes + the current delegation delta + the new delta won't
   // end outside of uint64_t range. if OK, save as intermediary int256_t at delegationDeltas_.
   int256_t checker = 0;
-  for (int i = 0; i < validators_.size(); ++i) {
+  // Read-only access: the mutable operator[] would copy every scanned entry
+  // into the rollback journal.
+  const auto& candidates = std::as_const(validators_);
+  for (uint64_t i = 0; i < candidates.size(); ++i) {
     // if validator not found, current delegated amount is 0, meaning no base value
     // to consider in overflow calculation (checker == 0).
-    if (validators_[i] == validator) {
-      checker = validatorVotes_[i];
+    if (candidates[i] == validator) {
+      checker = std::as_const(validatorVotes_)[i];
       break;
     }
   }
@@ -172,18 +175,18 @@ SystemContract::SystemContract(
   if (!std::equal(digest.cbegin(), digest.cend(), manifestValue.cbegin() + 8))
     throw DynamicException("SystemContract: delegations_ manifest digest mismatch");
 
+  // Collect every record in one local map and store each delegator once. get()
+  // copies the whole nested map, so calling it per record made loading quadratic.
+  decltype(this->delegations_.get()) loadedDelegations;
   for (const auto& record : relationRecords) {
     const View<Bytes> recordKey(record.first);
     const Address delegator(recordKey.subspan(3, 20));
     const PubKey validator(recordKey.subspan(23, 33));
     const uint64_t votes = Utils::fromBigEndian<uint64_t>(View<Bytes>(record.second));
-    // Build the complete per-delegator map locally and write it back through the
-    // journaled outer map instead of mutating the nested map in place.
-    const auto delegations = this->delegations_.get();
-    boost::unordered_flat_map<PubKey, uint64_t, SafeHash> validatorVotes;
-    if (auto it = delegations.find(delegator); it != delegations.end()) validatorVotes = it->second;
-    validatorVotes.insert_or_assign(validator, votes);
-    this->delegations_.insert_or_assign(delegator, std::move(validatorVotes));
+    loadedDelegations[delegator].insert_or_assign(validator, votes);
+  }
+  for (const auto& [delegator, validatorVotes] : loadedDelegations) {
+    this->delegations_.insert_or_assign(delegator, validatorVotes);
   }
   this->delegations_.commit();
   for (const auto& dbEntry : db.getBatch(this->getNewPrefix("validators_"))) {
@@ -273,6 +276,7 @@ void SystemContract::checkpointVariables() {
 void SystemContract::rememberLegacyAccountingBoundary() {
   legacyStakesAtBoundary_ = stakes_.get();
   legacyDelegationsAtBoundary_ = delegations_.get();
+  legacyTargetSlotsAtBoundary_ = targetSlots_.get();
 }
 
 void SystemContract::registerContractFunctions() {
@@ -315,10 +319,23 @@ void SystemContract::prepareAccountingActivationBlock() {
     stakes_.restoreCommittedBlockValuesAtActivation(*legacyStakesAtBoundary_);
     delegations_.restoreCommittedBlockValuesAtActivation(*legacyDelegationsAtBoundary_);
   }
+  // Slot votes left by a discarded legacy simulation exist on that node only.
+  // finishBlock() always ends with the modified flag cleared, so a set flag at
+  // this point is residue as well.
+  if (legacyTargetSlotsAtBoundary_) {
+    targetSlots_.restoreCommittedBlockValuesAtActivation(*legacyTargetSlotsAtBoundary_);
+    targetSlotsModified_ = false;
+    targetSlotsModified_.commit();
+  }
   delegationDeltas_.clearForBlockFinalizer();
   zeroMarkerRetirements_.clearForBlockFinalizer();
+  forgetLegacyAccountingBoundary();
+}
+
+void SystemContract::forgetLegacyAccountingBoundary() {
   legacyStakesAtBoundary_.reset();
   legacyDelegationsAtBoundary_.reset();
+  legacyTargetSlotsAtBoundary_.reset();
 }
 
 void SystemContract::stake() {
@@ -382,7 +399,7 @@ void SystemContract::unstake(const uint256_t& amount) {
 
 void SystemContract::delegate(const std::string& validatorPubKey, const uint256_t& amount) {
   // Per-candidate gas for the validators_ scan in
-  // recordDelegationDelta, from height 11, before any state change.
+  // recordDelegationDelta, after the last legacy height, before any state change.
   this->chargeNativeWork(this->validators_.size(), SYSTEM_VALIDATOR_SCAN_ITEM_COST);
   activateAccountingRollback();
   PubKey validator = pubKeyFromString(validatorPubKey);
@@ -435,7 +452,7 @@ void SystemContract::delegate(const std::string& validatorPubKey, const uint256_
 
 void SystemContract::undelegate(const std::string& validatorPubKey, const uint256_t& amount) {
   // Per-candidate gas for the validators_ scan in
-  // recordDelegationDelta, from height 11, before any state change.
+  // recordDelegationDelta, after the last legacy height, before any state change.
   this->chargeNativeWork(this->validators_.size(), SYSTEM_VALIDATOR_SCAN_ITEM_COST);
   activateAccountingRollback();
   PubKey validator = pubKeyFromString(validatorPubKey);
@@ -508,10 +525,14 @@ void SystemContract::voteSlots(const std::string& validatorPubKey, const uint64_
   if (vAddr != this->getCaller()) {
     throw DynamicException("Caller is not the validator");
   }
-  // Find elected validator
+  // Find elected validator. There can be fewer candidates than slots, so the
+  // search must also stop at the end of the list. Read-only access keeps the
+  // list out of the rollback journal.
   bool found = false;
-  for (int i = 0; i < numSlots_.get(); ++i) {
-    if (validators_[i] == validator) {
+  const auto& candidates = std::as_const(validators_);
+  const uint64_t electedCount = std::min<uint64_t>(numSlots_.get(), candidates.size());
+  for (uint64_t i = 0; i < electedCount; ++i) {
+    if (candidates[i] == validator) {
       found = true;
       break;
     }
@@ -525,6 +546,11 @@ void SystemContract::voteSlots(const std::string& validatorPubKey, const uint64_
 }
 
 void SystemContract::finishBlock(std::vector<std::pair<PubKey, uint64_t>>& validatorDeltas) {
+  const bool postLegacy = ContractGlobals::getBlockHeight() > ContractActivation::lastLegacyHeight;
+  // A contract loaded from a snapshot above the activation height never runs the
+  // activation block, so release its copy of the claims here.
+  if (postLegacy) forgetLegacyAccountingBoundary();
+
   // if no delegation deltas and no numslots-change votes,
   // then it is guraanteed that there's nothing to do
   bool changedDelegations = !delegationDeltas_.empty();
@@ -562,6 +588,28 @@ void SystemContract::finishBlock(std::vector<std::pair<PubKey, uint64_t>>& valid
   while (dit != delegationDeltas_.cend()) {
     votedValidators[dit->first] += dit->second;
     ++dit;
+  }
+
+  // After the last legacy height a candidate without votes leaves the list. It is
+  // not in the CometBFT set at that point: either this block takes away its last
+  // votes (and the removal is reported below) or it never got any. Keeping it would
+  // let it take a slot again later, and CometBFT stops the chain when it is told to
+  // remove a validator it does not have.
+  // A genesis validator that still has its zero marker and never had votes stays,
+  // because CometBFT still has it with its genesis power.
+  if (postLegacy && changedDelegations) {
+    std::map<PubKey, uint64_t> oldVotes;
+    for (const auto& vv : old) oldVotes.emplace(vv.validator, vv.votes);
+    const auto& deltas = std::as_const(delegationDeltas_);
+    for (auto delta = deltas.cbegin(); delta != deltas.cend(); ++delta) {
+      const auto voted = votedValidators.find(delta->first);
+      if (voted == votedValidators.end() || voted->second != 0) continue;
+      const auto before = oldVotes.find(delta->first);
+      const bool hadNoVotes = before != oldVotes.end() && before->second == 0;
+      const bool markerRetired =
+        std::as_const(zeroMarkerRetirements_).find(delta->first) != zeroMarkerRetirements_.cend();
+      if (!hadNoVotes || markerRetired) votedValidators.erase(voted);
+    }
   }
 
   // Use votedValidators to build the `sorted` set, which will sort the
@@ -718,8 +766,9 @@ void SystemContract::finishBlock(std::vector<std::pair<PubKey, uint64_t>>& valid
       auto it = sorted.begin();
       while (it != sorted.end() && j < numSlots_.get()) {
         // also note that if a validator candidate is fully undelegated (receives 0 votes)
-        // it will simply disappear from validators_ / validatorVotes_ / sorted / etc.
-        // and so this will also guaranteed not match, resulting in newVote == 0 and
+        // it disappears from validators_ / validatorVotes_ / sorted / etc. after the last
+        // legacy height (before it, the candidate stays with 0 votes). Either way
+        // newVote == 0, and
         // if that's different than the voting power it had before, it will generate a
         // validatorDeltas update below with a voting power of 0 (power 0 update is
         // interpreted by CometBFT as "remove this validator from consensus").
@@ -774,7 +823,10 @@ void SystemContract::finishBlock(std::vector<std::pair<PubKey, uint64_t>>& valid
           break;
         }
       }
-      if (!wasAlreadyElected) {
+      // A candidate that enters a slot without votes gets no update after the last
+      // legacy height. Power 0 means "remove": CometBFT refuses it for a validator it
+      // does not have, and a genesis validator that returns must keep its power.
+      if (!wasAlreadyElected && (!postLegacy || vv.votes > 0)) {
         // vv.validator is elected now, but was not elected before
         // remember that CometBFT validator updates with positive power mean
         // that we do include the validator in the active validator set.

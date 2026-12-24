@@ -47,7 +47,7 @@ public:
 
   RandomGen& randomGenerator() { return randomGen_; }
 
-  bool isPrecompiled(View<Address> address) const;
+  static bool isPrecompiled(View<Address> address);
 
   static constexpr bool usesOsaka(int64_t height) noexcept {
     return height > ContractActivation::lastLegacyHeight;

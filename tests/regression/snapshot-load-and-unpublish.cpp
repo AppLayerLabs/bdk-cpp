@@ -42,6 +42,7 @@ See the LICENSE.txt file in the project root for more information.
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <iterator>
 #include <map>
 #include <memory>
@@ -59,6 +60,7 @@ See the LICENSE.txt file in the project root for more information.
 
 namespace {
   constexpr const char* snapCertificate = ".publication-certified-v1";
+  constexpr const char* heightRefusal = "Refusing to start: cannot load the old chain snapshot";
 
   Address snapAccount() { return bytes::hex("0x5032000000000000000000000000000000000012"); }
   uint256_t snapBalance() { return uint256_t(12'000'012); }
@@ -278,15 +280,84 @@ TEST_CASE("An old-chain directory without a database is refused and stays empty"
     CHECK(chain.state().getHeight() == 7);
     CHECK(chain.state().getNativeBalance(snapAccount()) == snapBalance());
   }
-  SECTION("startup does not record an empty directory as a loaded old chain") {
+  // Before, startup logged the error and went on
+  // without the old balances.
+  SECTION("startup refuses an empty directory") {
     const std::string path = SDKTestSuite::createTestDumpPath("oldChainEmptyStart");
     const Options options = SDKTestSuite::getOptionsForTest(path);
     const std::string empty = path + "/old_chain_snapshot";
     REQUIRE(std::filesystem::create_directory(empty));
     Blockchain chain(options, path);
-    snapStart(chain, snapSourceReplayBaseline);
+    CHECK_THROWS_WITH(chain.currentCometBFTHeight(0, json::object()), Catch::Matchers::ContainsSubstring(heightRefusal));
     CHECK(snapNames(empty).empty());
   }
+}
+
+TEST_CASE("Startup refuses every old-chain snapshot that it cannot read completely",
+          "[regression][old-chain]") {
+  namespace fs = std::filesystem;
+  const std::string path = SDKTestSuite::createTestDumpPath("nodeOldChain");
+  const Options options = SDKTestSuite::getOptionsForTest(path);
+  const fs::path folder = fs::path(path) / "old_chain_snapshot";
+  const auto writeAccounts = [&](const fs::path& where) {
+    DB db(where);
+    DBBatch batch;
+    for (uint64_t i = 1; i <= 200; ++i) {
+      Bytes key(20, 0x51);
+      key.back() = static_cast<uint8_t>(i);
+      batch.push_back(key, Account(uint256_t(i), i).serialize(), DBPrefix::nativeAccounts);
+    }
+    REQUIRE(db.putBatch(batch));
+  };
+  const auto files = [&](const std::string& extension) {
+    std::vector<fs::path> found;
+    for (const auto& entry : fs::directory_iterator(folder)) {
+      if (entry.path().extension() == extension) found.push_back(entry.path());
+    }
+    return found;
+  };
+  std::string reason;
+  SECTION("a plain file") {
+    std::ofstream(folder) << "not a folder";
+  }
+  SECTION("a link to a folder that is not there") {
+    fs::create_directory_symlink(fs::path(path) / "gone", folder);
+  }
+  SECTION("a folder with other files only") {
+    REQUIRE(fs::create_directory(folder));
+    std::ofstream(folder / "readme.txt") << "copy failed";
+  }
+  SECTION("a database whose last rows were not copied") {
+    writeAccounts(folder);
+    const auto logs = files(".log");
+    REQUIRE_FALSE(logs.empty());
+    for (const auto& log : logs) fs::resize_file(log, 0);
+    reason = "it has no accounts";
+  }
+  SECTION("a database with a damaged table") {
+    writeAccounts(folder);
+    { const DB reopened(folder, DB::OpenMode::OpenExisting); } // moves the rows from the log to a table
+    const auto tables = files(".sst");
+    REQUIRE_FALSE(tables.empty());
+    for (const auto& table : tables) {
+      std::fstream bytes(table, std::ios::in | std::ios::out | std::ios::binary);
+      bytes.seekp(64);
+      bytes << std::string(64, '\x7f');
+      REQUIRE(bytes.good());
+    }
+  }
+  Blockchain chain(options, path);
+  CHECK_THROWS_WITH(chain.currentCometBFTHeight(0, json::object()),
+                    Catch::Matchers::ContainsSubstring(heightRefusal) && Catch::Matchers::ContainsSubstring(reason));
+
+  // After the folder is repaired the same program starts with the old balances.
+  fs::remove_all(folder);
+  writeAccounts(folder);
+  Blockchain repaired(options, path);
+  snapStart(repaired, snapSourceDirectory);
+  Bytes last(20, 0x51);
+  last.back() = 200;
+  CHECK(repaired.state().getNativeBalance(Address(last)) == uint256_t(200));
 }
 
 // These two pin behaviour that the stricter loading must not change: they pass before

@@ -15,6 +15,11 @@
 //     earlier versions: there, cancelling one of the two deleted both).
 // At height L everything behaves as before (pinned below).
 //
+// After L a market bid takes the lots asked
+// for, spends at most the buyer's balance and never pays more than its price
+// argument (0 = no limit). At L it still fails when the best ask is larger than
+// the bid or its price is above 1.0 (price 10'000).
+//
 // Two 8-decimal tokens: tick = lot = 10^4, so `amount` lots at `price` pay
 // amount * price of asset B and move amount * 10^4 of asset A.
 
@@ -32,6 +37,7 @@
 #include <evmone/evmone.h>
 
 #include <algorithm>
+#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
@@ -272,7 +278,7 @@ TEST_CASE("A zero-price limit order is accepted at the last legacy height and re
   CHECK(market.book().getNextOrderID() == next);
   CHECK(market.book().getBids().empty());
   CHECK(market.book().getAsks().empty());
-  // The market functions ignore their price argument; zero stays valid there.
+  // Zero stays valid for market orders: "no limit" for a bid, ignored for an ask.
   market.place(kAlice, "addAskLimitOrder", 2, 3);
   market.place(kBob, "addBidMarketOrder", 2, 0);
   CHECK(market.book().getAsks().empty());
@@ -563,4 +569,142 @@ TEST_CASE("Ordinary orders keep the same IDs before and after the last legacy he
   market.place(kBob, "addBidLimitOrder", 1, 8);    // id 5
   CHECK(idOf(market.book().getFirstBid()) == 5);
   CHECK(market.book().getNextOrderID() == 6);
+}
+
+TEST_CASE("A market bid buys what it asks for whatever the size and price of the best ask",
+          "[regression][market-bid]") {
+  using namespace zero_price_book;
+  struct Case { std::string label; uint64_t ask; uint64_t price; uint64_t bid; };
+  const auto c = GENERATE(Case{"ask larger than the bid at 1.0", 10, 10'000, 4}, Case{"price 2.5", 5, 25'000, 5},
+                          Case{"larger ask at 2.5", 9, 25'000, 5}, Case{"larger ask at a low price", 9, 7, 5});
+  CAPTURE(c.label);
+  Market market("bookBuy");
+  market.place(kAlice, "addAskLimitOrder", c.ask, c.price);
+  const auto start = market.balances();
+  // Last legacy height: every one of these purchases fails and changes nothing.
+  CHECK(market.order(kBob, "addBidMarketOrder", c.bid, 0).has_value());
+  CHECK(market.balances() == start);
+
+  market.height = kActive;
+  market.place(kBob, "addBidMarketOrder", c.bid, 0);
+  const auto now = market.balances();
+  CHECK(now.bobA == start.bobA + c.bid * kLot);
+  CHECK(now.bobB == start.bobB - c.bid * c.price);
+  CHECK(now.aliceB == start.aliceB + c.bid * c.price);
+  CHECK(now.bookA == (c.ask - c.bid) * kLot);
+  CHECK(now.bookB == 0);
+  CHECK(market.book().getLastPrice() == c.price);
+  CHECK(market.book().getBids().empty());
+  const auto asks = market.book().getAsks();
+  REQUIRE(asks.size() == (c.ask == c.bid ? 0 : 1));
+  if (!asks.empty()) CHECK(amountOf(asks[0]) == c.ask - c.bid);
+}
+
+TEST_CASE("A market bid never pays more than its highest price",
+          "[regression][market-bid]") {
+  using namespace zero_price_book;
+  struct Case { uint64_t limit; uint64_t lots; uint64_t paid; };
+  // Asks: 3 at 7, 5 at 9, 4 at 20. The bid asks for 10 lots.
+  const auto c = GENERATE(Case{0, 10, 21 + 45 + 40}, Case{20, 10, 21 + 45 + 40}, Case{19, 8, 21 + 45},
+                          Case{9, 8, 21 + 45}, Case{8, 3, 21}, Case{7, 3, 21}, Case{6, 0, 0});
+  CAPTURE(c.limit);
+  Market market("bookLimit");
+  market.height = kActive;
+  market.place(kAlice, "addAskLimitOrder", 3, 7);
+  market.place(kAlice, "addAskLimitOrder", 5, 9);
+  market.place(kAlice, "addAskLimitOrder", 4, 20);
+  const auto start = market.balances();
+  market.place(kBob, "addBidMarketOrder", 10, c.limit);
+  const auto now = market.balances();
+  CHECK(now.bobA == start.bobA + c.lots * kLot);
+  CHECK(now.bobB == start.bobB - c.paid); // the price of the asks, not the limit
+  CHECK(now.aliceB == start.aliceB + c.paid);
+  CHECK(now.bookA == (12 - c.lots) * kLot);
+  CHECK(now.bookB == 0);
+  // What was not bought is dropped: nothing rests in the book.
+  CHECK(market.book().getBids().empty());
+}
+
+TEST_CASE("A market bid spends at most the buyer's balance",
+          "[regression][market-bid]") {
+  using namespace zero_price_book;
+  Market market("bookFunds");
+  const auto leaveBob = [&](uint64_t funds) {
+    const auto have = market.balance(kTokenB, kBob);
+    market.ok(kBob, kTokenB, call("transfer(address,uint256)", kAlice, have - funds));
+  };
+  SECTION("a balance that pays for a part of the order") {
+    market.place(kAlice, "addAskLimitOrder", 3, 7);
+    market.place(kAlice, "addAskLimitOrder", 5, 9);
+    leaveBob(50);
+    const auto start = market.balances();
+    // Last legacy height: 8 lots needed a balance of 8 * tick, whatever they cost.
+    const auto refused = market.order(kBob, "addBidMarketOrder", 8, 0);
+    REQUIRE(refused.has_value());
+    CHECK_THAT(*refused, Catch::Matchers::ContainsSubstring("INSUFFICIENT_BALANCE"));
+    market.height = kActive;
+    market.place(kBob, "addBidMarketOrder", 8, 0);
+    const auto now = market.balances();
+    CHECK(now.bobA == start.bobA + 6 * kLot); // 3 at 7, then 3 of the 5 at 9
+    CHECK(now.bobB == 2);
+    CHECK(amountOf(market.book().getFirstAsk()) == 2);
+  }
+  SECTION("no balance") {
+    market.place(kAlice, "addAskLimitOrder", 3, 7);
+    leaveBob(0);
+    market.height = kActive;
+    const auto start = market.balances();
+    const auto next = market.book().getNextOrderID();
+    const auto refused = market.order(kBob, "addBidMarketOrder", 1, 0);
+    REQUIRE(refused.has_value());
+    CHECK_THAT(*refused, Catch::Matchers::ContainsSubstring("INSUFFICIENT_BALANCE"));
+    CHECK(market.balances() == start);
+    CHECK(market.book().getNextOrderID() == next);
+  }
+  SECTION("an allowance below the cost fails the whole order") {
+    market.place(kAlice, "addAskLimitOrder", 3, 7);
+    market.place(kAlice, "addAskLimitOrder", 5, 9);
+    market.ok(kBob, kTokenB, call("approve(address,uint256)", kBook, uint256_t(21)));
+    market.height = kActive;
+    const auto start = market.balances();
+    CHECK(market.order(kBob, "addBidMarketOrder", 8, 0).has_value());
+    CHECK(market.balances() == start);
+    CHECK(market.book().getAsks().size() == 2);
+    market.place(kBob, "addBidMarketOrder", 3, 0);
+    CHECK(market.balances().bobB == start.bobB - 21);
+  }
+  SECTION("payments that are rounded down: the most lots the balance pays for") {
+    market.reload(10); // `amount` lots at `price` pay amount * price / 1000
+    market.place(kAlice, "addAskLimitOrder", 5000, 3);
+    leaveBob(5);
+    market.height = kActive;
+    market.place(kBob, "addBidMarketOrder", 5000, 0);
+    // 1999 * 3 / 1000 = 5 (rounded down); 2000 lots would cost 6.
+    CHECK(amountOf(market.book().getFirstAsk()) == 5000 - 1999);
+    CHECK(market.balance(kTokenB, kBob) == 0);
+  }
+  SECTION("the largest amount and price do not overflow") {
+    const uint256_t huge = std::numeric_limits<uint256_t>::max();
+    market.place(kAlice, "addAskLimitOrder", 3, 7);
+    market.place(kAlice, "addAskLimitOrder", 1, huge);
+    market.height = kActive;
+    const auto start = market.balances();
+    market.place(kBob, "addBidMarketOrder", huge, huge);
+    CHECK(market.balances().bobA == start.bobA + 3 * kLot);
+    CHECK(market.balances().bobB == start.bobB - 21);
+    CHECK(market.book().getAsks().size() == 1);
+  }
+}
+
+TEST_CASE("A token balance near the largest number does not overflow a market bid",
+          "[regression][market-bid]") {
+  using namespace zero_price_book;
+  // This token reports a balance of 2^248 for everybody.
+  Market market("bookSaturate", callbackToken(Bytes()));
+  market.height = kActive;
+  market.place(kAlice, "addAskLimitOrder", 5, 25'000);
+  const auto start = market.balance(kTokenA, kBob);
+  market.place(kBob, "addBidMarketOrder", 4, 0);
+  CHECK(market.balance(kTokenA, kBob) == start + 4 * kLot);
+  CHECK(amountOf(market.book().getFirstAsk()) == 1);
 }

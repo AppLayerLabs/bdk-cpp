@@ -403,9 +403,10 @@ TEST_CASE("A no-progress market bid spins to out of gas at height 10 and termina
   SECTION("no-progress round") {
     Node node("marketSpin");
     const Book book = makeBook(node);
-    // The ask is priced so that the bid budget (10^4) buys 0 lots: every round
-    // fills tokenAmount 0 and, before height 11, re-inserts the same ask.
-    REQUIRE(node.exec(book.book, orderCall("addAskLimitOrder", 1, uint256_t(1'000'000'000))).ok);
+    // One lot costs more than the buyer owns (10^15; the legacy budget is only
+    // 10^4), so the bid buys 0 lots: every round fills tokenAmount 0 and, before
+    // height 11, re-inserts the same ask.
+    REQUIRE(node.exec(book.book, orderCall("addAskLimitOrder", 1, uint256_t("10000000000000000"))).ok);
     node.advanceTo(10);
     const auto spun = node.exec(book.book, marketBid, 1'000'000);
     CHECK_FALSE(spun.ok);

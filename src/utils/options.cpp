@@ -8,6 +8,8 @@ See the LICENSE.txt file in the project root for more information.
 #include "options.h"
 #include "utils.h"
 
+#include <limits>
+
 namespace {
 bool isReleaseNativeRegistryGenesis(const json& appState) {
   const auto registry = appState.find("bdk_native_registry");
@@ -88,6 +90,10 @@ Options::Options(
 Options Options::fromFile(const std::string& rootPath) {
   try {
     json options = Utils::readJson(rootPath + "/options.json");
+    const auto httpPort = options["httpPort"].get<uint64_t>();
+    if (httpPort == 0 || httpPort > std::numeric_limits<uint16_t>::max()) {
+      throw DynamicException("httpPort must be between 1 and 65535, got " + std::to_string(httpPort));
+    }
 
     return Options(
       options["rootPath"].get<std::string>(),
@@ -96,7 +102,7 @@ Options Options::fromFile(const std::string& rootPath) {
       options["chainID"].get<uint64_t>(),
       Address(Hex::toBytes(options["chainOwner"].get<std::string>())),
       uint256_t(options["chainOwnerInitialBalance"].get<std::string>()),
-      options["httpPort"].get<uint64_t>(),
+      static_cast<uint16_t>(httpPort),
       options["eventBlockCap"].get<uint64_t>(),
       options["eventLogCap"].get<int64_t>(),
       options["stateDumpTrigger"].get<uint64_t>(),

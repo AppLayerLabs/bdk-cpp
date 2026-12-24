@@ -234,7 +234,7 @@ public:
 
   bool isDestructed(View<Address> accountAddress) const;
 
-  // EIP-6780 applies after height 10. The execution height is shared
+  // EIP-6780 applies after the last legacy height. The execution height is shared
   // by block processing, replay and simulation.
   bool usesEip6780() const noexcept { return blockNumber_ > ContractActivation::lastLegacyHeight; }
 

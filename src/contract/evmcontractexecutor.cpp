@@ -4,6 +4,7 @@
 #include "bytes/hex.h"
 #include "activation.h"
 #include "common.h"
+#include "errortext.h"
 #include "outofgas.h"
 #include "precompiledcontractexecutor.h"
 #include "utils/evmcconv.h"
@@ -255,14 +256,14 @@ Bytes EvmContractExecutor::executeEvmcMessage(evmc_vm* vm, const evmc_host_inter
         this->deepestError_ = std::make_unique<VMExecutionError>(
          -32000,
           "EVM Contract execution failed with "
-            + ((!reason.empty()) ? "\"" + reason + "\" " : "unknown reason ")
+            + ((!reason.empty()) ? "\"" + ErrorText::reason(reason, context_.getBlockNumber()) + "\" " : "unknown reason ")
             + "with the deepest "
             + ((msg.recipient.bytes != msg.code_address.bytes) ? "DELEGATED CALL " : "CALL ")
             + "fail from: "
             + Address(msg.sender).hex(true).get()
             + " to: " + Address(msg.recipient).hex(true).get()
             + " code address: " + Address(msg.code_address).hex(true).get()
-            + " and input: " + Hex::fromBytes(View<Bytes>(msg.input_data, msg.input_size), true).get(),
+            + " and input: " + ErrorText::input(View<Bytes>(msg.input_data, msg.input_size), true, context_.getBlockNumber()),
             std::move(frameData)
         );
         throw *this->deepestError_;
@@ -417,9 +418,8 @@ Bytes EvmContractExecutor::execute(EncodedCallCodeMessage& msg) {
   // code or storage mutation. Direct executor use has no externally seeded
   // generator, so the custom randomness precompile uses a deterministic seed
   // here; dispatcher-owned execution keeps its own generator and is unaffected.
-  if (PrecompiledContractExecutor precompiles{RandomGen(Hash{}), context_.getBlockNumber()};
-      precompiles.isPrecompiled(msg.codeAddress())) {
-    return precompiles.execute(msg);
+  if (PrecompiledContractExecutor::isPrecompiled(msg.codeAddress())) {
+    return PrecompiledContractExecutor{RandomGen(Hash{}), context_.getBlockNumber()}.execute(msg);
   }
 
   // Native code is never entered for CALLCODE. Refuse before any native or
@@ -639,8 +639,7 @@ evmc_access_status EvmContractExecutor::access_account(const evmc::address& addr
   try {
     if (!context_.usesAccessSets()) return EVMC_ACCESS_WARM;
     const View<Address> address(addr);
-    const PrecompiledContractExecutor precompiles{RandomGen(Hash{}), context_.getBlockNumber()};
-    if (PrecompiledContractExecutor::isOsakaPrecompile(address) || precompiles.isPrecompiled(address)) {
+    if (PrecompiledContractExecutor::isOsakaPrecompile(address) || PrecompiledContractExecutor::isPrecompiled(address)) {
       return EVMC_ACCESS_WARM;
     }
     return context_.warmAccount(address) ? EVMC_ACCESS_COLD : EVMC_ACCESS_WARM;

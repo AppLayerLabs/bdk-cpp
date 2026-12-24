@@ -54,6 +54,26 @@ The node refuses `snapshots/0` because its certificate is missing or wrong. Repl
 4. Put the good copy in place. If it has its own attempt file, copy that file too.
 5. Start the node.
 
+## "Refusing to start: cannot load the old chain snapshot"
+
+`<node folder>/old_chain_snapshot/` holds the accounts of the old chain. The node reads it at a start from block 0. If the folder is there but damaged, incomplete or empty, the node does not start: without the old balances it would build a different chain than the other nodes.
+
+1. Stop the node.
+2. Copy the complete folder again from a good source.
+3. Start the node.
+
+Remove the folder only if this chain must start without the old balances. Without the folder the node starts as usual.
+
+## Do not delete CometBFT blocks by hand
+
+CometBFT keeps its own copy of the blocks in `<node folder>/comet/data/`. The node needs them to recover:
+
+1. It loads the newest valid snapshot that is older than the last CometBFT block. Example: block 5000.
+2. It asks CometBFT for block 5000. **If that block is missing, the node does not start.**
+3. CometBFT sends blocks 5001 and later again, up to its last block. **If one is missing, the node cannot continue.**
+
+So never delete or prune files in `comet/data/` to save space, and never restore a `comet/data/` copy that starts after your newest snapshot. If blocks are already gone, use a newer snapshot from another node, together with its attempt file, or synchronise the node from the start.
+
 ## Limits
 
 - The certificate says the content was complete when it was saved. It is not a checksum of the files. Loading a snapshot can add small database files to its folder, and this is normal.

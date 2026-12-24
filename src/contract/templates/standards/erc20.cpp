@@ -24,7 +24,7 @@ namespace {
    * a later nested frame copies nothing for it. The entry is created first,
    * value-initialized as operator[] creates it, so a checked-arithmetic
    * failure in `change` leaves the same entries as the legacy
-   * `map[key] op= value` form. Used only from height 11.
+   * `map[key] op= value` form. Used only after the last legacy height.
    */
   template <typename Map, typename Key, typename Change>
   void changeEntryWithoutAlias(Map& map, const Key& key, Change change) {
@@ -366,8 +366,8 @@ void ERC20::registerContractFunctions() {
 #ifndef BUILD_TESTNET
 
 void ERC20::generate(const std::vector<Address> &addresses) {
-  // Disabled from height 11, before any state change.
-  if (this->isPostLegacyNativeFrame()) throw DynamicException("ERC20::generate: disabled from height 11");
+  // Disabled after the last legacy height, before any state change.
+  if (this->isPostLegacyNativeFrame()) throw DynamicException("ERC20::generate: disabled after the last legacy height");
   this->counter_ = addresses.size();
   for (const auto& address : addresses) {
     this->values_[this->counter_.get()][address] = 0;
@@ -377,8 +377,8 @@ void ERC20::generate(const std::vector<Address> &addresses) {
 }
 
 void ERC20::addall() {
-  // Disabled from height 11, before any state change.
-  if (this->isPostLegacyNativeFrame()) throw DynamicException("ERC20::addall: disabled from height 11");
+  // Disabled after the last legacy height, before any state change.
+  if (this->isPostLegacyNativeFrame()) throw DynamicException("ERC20::addall: disabled after the last legacy height");
   for (uint64_t i = 0; i < this->counter_.get(); i++) {
     // Use this->address_.at() CONST, we need to enforce constness
     this->values_[i][std::as_const(this->addresses_).at(i)] += 1;
@@ -419,7 +419,7 @@ void ERC20::burnValue_(const Address& address, const uint256_t& value) {
   this->Transfer(address, Address(), value);
 }
 
-// Creator-sized strings pay per returned word from height 11,
+// Creator-sized strings pay per returned word after the last legacy height,
 // before the copy (inherited by ERC20Mintable, NativeWrapper and DEXV2Pair).
 std::string ERC20::name() const {
   this->chargeReturnedBytes(this->name_.size());

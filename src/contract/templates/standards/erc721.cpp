@@ -14,7 +14,7 @@ See the LICENSE.txt file in the project root for more information.
 
 namespace {
   /// See erc20.cpp. Change one entry through the map API (no
-  /// alias), creating it first as operator[] would. Used only from height 11.
+  /// alias), creating it first as operator[] would. Used only after the last legacy height.
   template <typename Map, typename Key, typename Change>
   void changeEntryWithoutAlias(Map& map, const Key& key, Change change) {
     auto next = map.try_emplace(key).first->second;
@@ -265,7 +265,7 @@ Address ERC721::approve_(const Address& to, const uint256_t& tokenId, const Addr
   return owner;
 }
 
-// Creator-sized strings pay per returned word from height 11,
+// Creator-sized strings pay per returned word after the last legacy height,
 // before the copy (inherited by ERC721Test and ERC721URIStorage).
 std::string ERC721::name() const {
   this->chargeReturnedBytes(this->name_.size());
@@ -293,7 +293,7 @@ Address ERC721::ownerOf(const uint256_t& tokenId) const {
 std::string ERC721::tokenURI(const uint256_t& tokenId) const {
   this->requireMinted_(tokenId);
   // The decimal token id is at most 78 bytes; the URI is built
-  // and then paid per returned word from height 11, before it is returned.
+  // and then paid per returned word after the last legacy height, before it is returned.
   std::string uri = this->baseURI_() + tokenId.str();
   this->chargeReturnedBytes(uri.size());
   return uri;

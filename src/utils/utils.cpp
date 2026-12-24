@@ -116,6 +116,7 @@ std::string Utils::getSignalName(int signum) {
   std::string n;
   if (signum == SIGINT) n = "SIGINT";
   else if (signum == SIGHUP) n = "SIGHUP";
+  else if (signum == SIGTERM) n = "SIGTERM";
   else n = "Unknown signal";
   n += " (" + std::to_string(signum) + ")";
   return n;

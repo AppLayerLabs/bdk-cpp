@@ -99,18 +99,18 @@ DEXV2Factory::DEXV2Factory(const Address &address, const DB& db
   if (!std::equal(digest.cbegin(), digest.cend(), manifestValue.cbegin() + 8))
     throw DynamicException("DEXV2Factory: getPair_ manifest digest mismatch");
 
+  // Collect every record in one local map and store each token once. get()
+  // copies the whole nested map, so calling it per record made loading quadratic.
+  decltype(this->getPair_.get()) loadedPairs;
   for (const auto& record : relationRecords) {
     const View<Bytes> recordKey(record.first);
     const Address tokenA(recordKey.subspan(3, 20));
     const Address tokenB(recordKey.subspan(23, 20));
     const Address pair(View<Bytes>(record.second));
-    // Build the complete per-token map locally and write it back through the
-    // journaled outer map instead of mutating the nested map in place.
-    const auto pairs = this->getPair_.get();
-    boost::unordered_flat_map<Address, Address, SafeHash> tokenPairs;
-    if (auto it = pairs.find(tokenA); it != pairs.end()) tokenPairs = it->second;
-    tokenPairs.insert_or_assign(tokenB, pair);
-    this->getPair_.insert_or_assign(tokenA, std::move(tokenPairs));
+    loadedPairs[tokenA].insert_or_assign(tokenB, pair);
+  }
+  for (const auto& [token, tokenPairs] : loadedPairs) {
+    this->getPair_.insert_or_assign(token, tokenPairs);
   }
 
   this->feeTo_.commit();
@@ -169,7 +169,7 @@ Address DEXV2Factory::feeTo() const { return this->feeTo_.get(); }
 Address DEXV2Factory::feeToSetter() const { return this->feeToSetter_.get(); }
 
 std::vector<Address> DEXV2Factory::allPairs() const {
-  // Per-pair gas from height 11, charged before the copy.
+  // Per-pair gas after the last legacy height, charged before the copy.
   this->chargeNativeWork(this->allPairs_.size(), DEXV2_PAIR_ITEM_COST);
   return this->allPairs_.get();
 }

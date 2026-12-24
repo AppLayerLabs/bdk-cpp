@@ -90,18 +90,18 @@ ERC20Wrapper::ERC20Wrapper(const Address& contractAddress, const DB& db
   if (!std::equal(digest.cbegin(), digest.cend(), manifestValue.cbegin() + 8))
     throw DynamicException("ERC20Wrapper: tokensAndBalances_ manifest digest mismatch");
 
+  // Collect every record in one local map and store each token once. get()
+  // copies the whole nested map, so calling it per record made loading quadratic.
+  decltype(this->tokensAndBalances_.get()) loadedClaims;
   for (const auto& record : records) {
     const View<Bytes> recordKey(record.first);
     const Address token(recordKey.subspan(3, 20));
     const Address user(recordKey.subspan(23, 20));
     const uint256_t claim = Utils::fromBigEndian<uint256_t>(View<Bytes>(record.second));
-    // Build the complete per-token map locally and write it back through the
-    // journaled outer map instead of mutating the nested map in place.
-    const auto claims = this->tokensAndBalances_.get();
-    boost::unordered_flat_map<Address, uint256_t, SafeHash> userClaims;
-    if (auto it = claims.find(token); it != claims.end()) userClaims = it->second;
-    userClaims.insert_or_assign(user, claim);
-    this->tokensAndBalances_.insert_or_assign(token, std::move(userClaims));
+    loadedClaims[token].insert_or_assign(user, claim);
+  }
+  for (const auto& [token, userClaims] : loadedClaims) {
+    this->tokensAndBalances_.insert_or_assign(token, userClaims);
   }
 
   this->tokensAndBalances_.commit();
@@ -168,6 +168,11 @@ void ERC20Wrapper::withdraw(const Address& token, const uint256_t& value) {
   const uint256_t reserveBefore = this->getContractBalance(token);
   if (reserveBefore < value) throw DynamicException("ERC20Wrapper: Not enough reserve");
   const uint256_t recipientBefore = this->callContractViewFunction(token, &ERC20::balanceOf, caller);
+  // Reduce the claim before the token call: a token can call its receiver, and
+  // the receiver must not be able to spend the same claim again. A failed call
+  // reverts this write too. Up to the last legacy height the order is unchanged.
+  const bool claimFirst = this->isPostLegacyNativeFrame();
+  if (claimFirst) this->setUserBalance(token, caller, userBalance - value);
   this->callContractFunctionChecked(token, &ERC20::transfer, caller, value);
   const uint256_t reserveAfter = this->getContractBalance(token);
   if (reserveAfter != reserveBefore - value)
@@ -175,7 +180,7 @@ void ERC20Wrapper::withdraw(const Address& token, const uint256_t& value) {
   const uint256_t recipientAfter = this->callContractViewFunction(token, &ERC20::balanceOf, caller);
   if (recipientAfter < recipientBefore || recipientAfter - recipientBefore != value)
     throw DynamicException("ERC20Wrapper: Recipient movement does not match withdraw amount");
-  this->setUserBalance(token, caller, userBalance - value);
+  if (!claimFirst) this->setUserBalance(token, caller, userBalance - value);
 }
 
 void ERC20Wrapper::transferTo(const Address& token, const Address& to, const uint256_t& value) {
@@ -185,6 +190,9 @@ void ERC20Wrapper::transferTo(const Address& token, const Address& to, const uin
   const uint256_t reserveBefore = this->getContractBalance(token);
   if (reserveBefore < value) throw DynamicException("ERC20Wrapper: Not enough reserve");
   const uint256_t recipientBefore = this->callContractViewFunction(token, &ERC20::balanceOf, to);
+  // Same order as in withdraw().
+  const bool claimFirst = this->isPostLegacyNativeFrame();
+  if (claimFirst) this->setUserBalance(token, caller, userBalance - value);
   this->callContractFunctionChecked(token, &ERC20::transfer, to, value);
   const uint256_t reserveAfter = this->getContractBalance(token);
   if (reserveAfter != reserveBefore - value)
@@ -192,7 +200,7 @@ void ERC20Wrapper::transferTo(const Address& token, const Address& to, const uin
   const uint256_t recipientAfter = this->callContractViewFunction(token, &ERC20::balanceOf, to);
   if (recipientAfter < recipientBefore || recipientAfter - recipientBefore != value)
     throw DynamicException("ERC20Wrapper: Recipient movement does not match transfer amount");
-  this->setUserBalance(token, caller, userBalance - value);
+  if (!claimFirst) this->setUserBalance(token, caller, userBalance - value);
 }
 
 void ERC20Wrapper::deposit(const Address& token, const uint256_t& value) {

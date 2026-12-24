@@ -62,10 +62,16 @@ int main(int argc, char* argv[]) try {
     return signalExit();
   }
 
+  // Without its consensus driver the node cannot apply blocks any more. Stop with
+  // an error code, so that a service manager can restart it.
+  blockchain->setConsensusFailureHandler([] { bdk::DaemonStopSignals::requestStop(); });
+
   SLOGINFOP("Main thread waiting for interrupt signal...");
   const int received = signals.wait();
   if (received > 0) {
     SLOGINFOP("Main thread stopping due to interrupt signal: " + Utils::getSignalName(received));
+  } else {
+    SLOGERRORP("Main thread stopping because the consensus driver failed.");
   }
 
   // Shut down the node

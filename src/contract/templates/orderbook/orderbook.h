@@ -319,9 +319,19 @@ private:
    * Evaluate the bid order, i.e, try to find the a matching ask order and
    * execute the order pair, if the order isn't filled the bid order is not
    * added to bid order list.
-   * @param bidOrder the bid order.
+   * @param bidOrder the bid order. Its price is the highest one to accept (0 = no limit).
+   * @param bidOwnerBalance the asset B balance of the bid owner, the most the
+   * order may cost after the last legacy height.
    */
-  void evaluateMarketBidOrder(Order&& bidOrder);
+  void evaluateMarketBidOrder(Order&& bidOrder, const uint256_t& bidOwnerBalance);
+
+  /**
+   * Get the largest amount that can be bought with the given funds.
+   * @param funds the asset B amount to spend.
+   * @param tokenPrice the order asset price, not zero.
+   * @return the largest amount whose payment (rounded down) is not above the funds.
+   */
+  uint256_t affordableAmount(const uint256_t& funds, const uint256_t& tokenPrice) const;
 
   /**
    * Evaluate the ask order, i.e, try to find the a matching bid order and
@@ -460,14 +470,14 @@ public:
 
   /// Getter for `tickerAssetA_`.
   std::string getTickerAssetA() const {
-    // Creator-sized ticker pays per returned word from height 11.
+    // Creator-sized ticker pays per returned word after the last legacy height.
     this->chargeReturnedBytes(this->tickerAssetA_.size());
     return this->tickerAssetA_.get();
   }
 
   /// Getter for `tickerAssetB_`.
   std::string getTickerAssetB() const {
-    // Creator-sized ticker pays per returned word from height 11.
+    // Creator-sized ticker pays per returned word after the last legacy height.
     this->chargeReturnedBytes(this->tickerAssetB_.size());
     return this->tickerAssetB_.get();
   }
@@ -559,15 +569,18 @@ public:
   /**
    * Add a market ask order to be evaluated.
    * @param assetAmount the market ask order asset amount.
-   * @param assetPrice the market ask order asset price.
+   * @param assetPrice ignored: the order sells at the price of the bids.
    */
   void addAskMarketOrder(const uint256_t& assetAmount,
                          const uint256_t& assetPrice);
 
   /**
-   * Add a market bid order to be evaluated.
+   * Add a market bid order to be evaluated: buy the amount from the cheapest
+   * asks, as far as the caller's asset B balance and the book allow. What
+   * cannot be bought is dropped.
    * @param assetAmount the market bid order asset amount.
-   * @param assetPrice the market bid order asset price.
+   * @param assetPrice the highest price to accept per unit, 0 for no limit.
+   * Up to ContractActivation::lastLegacyHeight it is ignored.
    */
   void addBidMarketOrder(const uint256_t& assetAmount,
                          const uint256_t& assetPrice);

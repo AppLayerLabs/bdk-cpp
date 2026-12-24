@@ -872,13 +872,13 @@ std::vector<Row> erc20Rows() {
   // field and persisted row must stay unchanged.
   rows.push_back({.label = "ERC20.values_ via generate (refused from height 11, no write)", .kind = Kind::AbortOnly,
                   .setup = erc20Setup, .read = field<E20Values, ERC20>(kTok), .mutate = generate,
-                  .expectError = "disabled from height 11"});
+                  .expectError = "disabled after the last legacy height"});
   rows.push_back({.label = "ERC20.addresses_ via generate (refused from height 11, no write)", .kind = Kind::AbortOnly,
                   .setup = erc20Setup, .read = field<E20Addresses, ERC20>(kTok), .mutate = generate,
-                  .expectError = "disabled from height 11"});
+                  .expectError = "disabled after the last legacy height"});
   rows.push_back({.label = "ERC20.counter_ via generate (refused from height 11, no write)", .kind = Kind::AbortOnly,
                   .setup = erc20Setup, .read = field<E20Counter, ERC20>(kTok), .mutate = generate,
-                  .expectError = "disabled from height 11"});
+                  .expectError = "disabled after the last legacy height"});
 #endif
   return rows;
 }

@@ -471,24 +471,15 @@ void WebsocketRPCConnection<T>::rpcCancelAllAsyncRequests(const std::string& err
   //
   // Sync promises are cancelled separately by rpcDoReset().
   json rpcClosedResponse = rpcMakeInternalError(errorMessage);
-  // The rpcAsyncSent_ map is what gets filled in with pending requestIDs, so
-  // we need to collect all those IDs
-  std::vector<uint64_t> requestIds;
-  requestIds.reserve(rpcAsyncSent_.size());
-  std::unique_lock<std::mutex> sentLock(rpcAsyncSentMutex_);
-  for (const auto& kv : rpcAsyncSent_) {
-    const uint64_t& requestId = kv.first;
-    requestIds.push_back(requestId);
-  }
+  // The rpcAsyncSent_ map is what gets filled in with pending requestIDs.
   // Don't need and should not erase rpcAsyncSent_ elements here because the user has
   // to "manually" collect both the rpcAsyncSent_ and the rpcAsyncResponseMap_ entries now
   // via some rpcGetXX() method.
-  sentLock.unlock();
   // Manufacture erroneous JSON-RPC responses for all requests that were pending
   {
-    std::scoped_lock reqLock(rpcAsyncResponseMapMutex_);
-    for (uint64_t requestId : requestIds) {
-      rpcAsyncResponseMap_[requestId] = rpcClosedResponse;
+    std::scoped_lock lock(rpcAsyncSentMutex_, rpcAsyncResponseMapMutex_);
+    for (const auto& kv : rpcAsyncSent_) {
+      rpcAsyncResponseMap_[kv.first] = rpcClosedResponse;
     }
   }
   rpcAsyncResponseCv_.notify_one();
@@ -773,12 +764,15 @@ uint64_t WebsocketRPCConnection<T>::rpcGetNextAsyncResponse(json& outResponse, T
     outResponse = it->second;
     rpcAsyncResponseMap_.erase(it);
   }
-  // If you have a response (rpcAsyncResponseMap_ entry) then you necessarily have a T in rpcAsyncSent_.
+  // If you have a response (rpcAsyncResponseMap_ entry) then you normally have a T in rpcAsyncSent_.
   // And if every request always gets a response set eventually (which is required for this
   // class to be correct) then both objects get eventually cleared by rpcGetNextAsyncResponse.
+  // The exception is a cancel that runs between the two steps here: it answers the same request
+  // a second time. That answer has no request data left, so drop it.
   {
     std::scoped_lock lock(rpcAsyncSentMutex_);
     auto it = rpcAsyncSent_.find(requestId);
+    if (it == rpcAsyncSent_.end()) return 0;
     outRequestData = it->second;
     rpcAsyncSent_.erase(it);
   }
@@ -1142,6 +1136,15 @@ using CometRPCRequestType = std::variant<
   DefaultAsyncRPCType
 >;
 
+/// Saved output of a cometbft process. The two threads that read it share the
+/// ownership, because they can outlive the function that started the process.
+struct CometProcessOutput {
+  std::mutex mutex;                  ///< Protects out and err.
+  std::string out;                   ///< Standard output, without the last line break.
+  std::string err;                   ///< Standard error, without the last line break.
+  std::atomic<bool> errDone = false; ///< Set when standard error has ended.
+};
+
 // ---------------------------------------------------------------------------------------
 // CometImpl class
 // ---------------------------------------------------------------------------------------
@@ -1175,7 +1178,6 @@ class CometImpl : public ABCIHandler, public Log::LogicalLocationProvider {
     std::unique_ptr<ABCIServer> abciServer_; ///< TCP server for cometbft ABCI connection
 
     std::unique_ptr<boost::process::child> process_; ///< boost::process that points to the internally-tracked async cometbft process
-    std::string processStdout_, processStderr_; ///< Buffers for saving the output of process_ (if not redirecting to the log file).
     std::shared_ptr<std::atomic<bool>> processDone_; ///< Set to `true` when process_ (likely) exited.
 
     std::mutex stateMutex_; //< Serializes start() and stop() calls
@@ -1213,8 +1215,8 @@ class CometImpl : public ABCIHandler, public Log::LogicalLocationProvider {
     static void doStartCometBFT(
       const std::vector<std::string>& cometArgs,
       std::unique_ptr<boost::process::child>& process, std::shared_ptr<std::atomic<bool>> processDone,
-      std::string* processStdout = nullptr, std::string* processStderr = nullptr, std::string instanceId = ""
-    ); ///< Start CometBFT utility function.
+      std::shared_ptr<CometProcessOutput> output = nullptr, std::string instanceId = ""
+    ); ///< Start CometBFT utility function. The output goes to `output` if given, else to the log.
     static void doStopCometBFT(
       std::unique_ptr<boost::process::child>& process, std::string instanceId = ""
     ); ///< Stop CometBFT utility function.
@@ -1484,7 +1486,8 @@ void CometImpl::runCometBFT(
 ) {
   std::unique_ptr<boost::process::child> process;
   std::shared_ptr<std::atomic<bool>> processDone = std::make_shared<std::atomic<bool>>(false);
-  doStartCometBFT(cometArgs, process, processDone, outStdout, outStderr, instanceId);
+  auto output = std::make_shared<CometProcessOutput>();
+  doStartCometBFT(cometArgs, process, processDone, output, instanceId);
   int runTries = 100; // Wait at most 10 seconds for cometbft to finish normally
   while (!(*processDone) && --runTries > 0) {
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
@@ -1502,6 +1505,13 @@ void CometImpl::runCometBFT(
     }
     throw DynamicException(ii + "runCometBFT() timed out while waiting for cometbft child process; terminated it. ");
   }
+  // The process is gone, so its stderr ends too. Wait for the last lines, but not for ever.
+  for (int i = 0; i < 100 && !output->errDone; ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  std::scoped_lock lock(output->mutex);
+  if (outStdout) *outStdout = output->out;
+  if (outStderr) *outStderr = output->err;
 }
 
 void CometImpl::checkCometBFT() {
@@ -1585,20 +1595,8 @@ void CometImpl::cleanup() {
 
   // Stop and destroy the ABCI net engine, if any
   if (abciServer_) {
-    LOGTRACE("Waiting for abciServer_ networking to stop running (a side-effect of the cometbft process exiting.)");
-    // wait up to 4s for the ABCI connection to close from the cometbft end
-    // we don't actually need to wait at all for this, but it's arguably better if cometbft is gone
-    //   before we close the ABCI app server.
-    int waitRunningTries = 200;
-    while (abciServer_->running() && --waitRunningTries > 0) {
-      LOGXTRACE("abciServer_ networking not stopped yet, waiting...");
-      std::this_thread::sleep_for(std::chrono::milliseconds(20));
-    }
-    if (waitRunningTries) {
-      LOGTRACE("abciServer_ networking has stopped running, we can now stop the ABCI net engine.");
-    } else {
-      LOGDEBUG("WARNING: abciServer_ has not stopped running after waiting (cometbft might still be up); will stop the ABCI net engine regardless.");
-    }
+    // The cometbft process is gone. The server does not stop by itself when its
+    // peer closes the connection; stop() joins its workers and drains callbacks.
     abciServer_->stop();
     LOGTRACE("abciServer_ networking engine stopped.");
     abciServer_.reset();
@@ -1629,11 +1627,8 @@ void CometImpl::cleanup() {
 
 void CometImpl::startCometBFT(const std::vector<std::string>& cometArgs, bool saveOutput) {
   try {
-    if (saveOutput) {
-      doStartCometBFT(cometArgs, process_, processDone_, &processStdout_, &processStderr_, instanceIdStr_);
-    } else {
-      doStartCometBFT(cometArgs, process_, processDone_, nullptr, nullptr, instanceIdStr_);
-    }
+    doStartCometBFT(cometArgs, process_, processDone_,
+      saveOutput ? std::make_shared<CometProcessOutput>() : nullptr, instanceIdStr_);
   } catch (const std::exception& ex) {
     // A non-recoverable error
     // The ABCI server will be stopped/collected during stop()
@@ -1648,7 +1643,7 @@ void CometImpl::stopCometBFT() {
 
 void CometImpl::doStartCometBFT(
   const std::vector<std::string>& cometArgs, std::unique_ptr<boost::process::child>& process,
-  std::shared_ptr<std::atomic<bool>> processDone, std::string* processStdout, std::string* processStderr,
+  std::shared_ptr<std::atomic<bool>> processDone, std::shared_ptr<CometProcessOutput> output,
   std::string instanceId
 ) {
   if (process) {
@@ -1661,8 +1656,6 @@ void CometImpl::doStartCometBFT(
     ii = instanceId + "|";
   }
 
-  if (processStdout) { *processStdout = ""; }
-  if (processStderr) { *processStderr = ""; }
   if (processDone) { *processDone = false; }
 
   // execute either setpriv or cometbft directly
@@ -1747,12 +1740,15 @@ void CometImpl::doStartCometBFT(
 
   // Spawn two detached threads to pump stdout and stderr to bdk.log.
   // They should go away naturally when process is terminated.
-  std::thread stdout_thread([bpout, pidStr, processStdout, processDone, ii]() {
+  // They read until the stream ends: if they stopped earlier, the pipe would fill
+  // up and block the process. They can outlive the caller, so they own what they write to.
+  std::thread stdout_thread([bpout, pidStr, output, processDone, ii]() {
     std::string line;
-    while (*bpout && std::getline(*bpout, line) && !line.empty()) {
-      if (processStdout) {
+    while (std::getline(*bpout, line)) {
+      if (output) {
         GLOGXTRACE(ii + "CometBFT: " + line);
-        *processStdout += line + '\n';
+        std::scoped_lock lock(output->mutex);
+        output->out += line + '\n';
       } else {
         // Leaving cometbft output to TRACE is probably optimal.
         // This makes DEBUG logs far less verbose (when the bug is unrelated to consensus traffic).
@@ -1760,16 +1756,20 @@ void CometImpl::doStartCometBFT(
       }
     }
     // remove trailing \n so that e.g. the node id from cometbft show-node-id is exactly processStdout without a need to trim it.
-    if (processStdout) { if (!processStdout->empty()) { processStdout->pop_back(); } }
+    if (output) {
+      std::scoped_lock lock(output->mutex);
+      if (!output->out.empty()) output->out.pop_back();
+    }
     GLOGTRACE(ii+"cometbft stdout stream pump thread finished, cometbft pid = " + pidStr);
-    if (processDone) { *processDone = true; } // if actually interested in reading processStderr_ you can just e.g. sleep(1s) first
+    if (processDone) { *processDone = true; } // stderr has its own flag in the output
   });
-  std::thread stderr_thread([bperr, pidStr, processStderr, ii]() {
+  std::thread stderr_thread([bperr, pidStr, output, ii]() {
     std::string line;
-    while (*bperr && std::getline(*bperr, line) && !line.empty()) {
-      if (processStderr) {
+    while (std::getline(*bperr, line)) {
+      if (output) {
         GLOGXTRACE(ii + "CometBFT(stderr): " + line);
-        *processStderr += line + '\n';
+        std::scoped_lock lock(output->mutex);
+        output->err += line + '\n';
       } else {
         // Leaving cometbft output to TRACE is probably optimal.
         // This makes DEBUG logs far less verbose (when the bug is unrelated to consensus traffic).
@@ -1777,7 +1777,11 @@ void CometImpl::doStartCometBFT(
         GLOGTRACE(ii + "CometBFT(stderr): " + line);
       }
     }
-    if (processStderr) { if (!processStderr->empty()) { processStderr->pop_back(); } }
+    if (output) {
+      std::scoped_lock lock(output->mutex);
+      if (!output->err.empty()) output->err.pop_back();
+      output->errDone = true;
+    }
     GLOGTRACE(ii+"cometbft stderr stream pump thread finished, cometbft pid = " + pidStr);
   });
   stdout_thread.detach();
@@ -1822,6 +1826,89 @@ void CometImpl::doStopCometBFT(std::unique_ptr<boost::process::child>& process, 
     process.reset(); // this signals that we are ready to call startCometBFT() again
     SLOGTRACE(ii+"CometBFT process terminated");
   }
+}
+
+// Replace one file of the comet home as a whole. The content is staged in a
+// ".bdk-tmp" sibling, written, fsynced and closed with every result checked, and
+// then renamed over the destination. The rename is the only commit point: any
+// failure before it leaves the previous file byte-identical and removes the
+// staging file. A process killed while staging cannot clean up; nothing reads
+// that leftover and the next replacement removes it.
+//
+// The mode of the previous file is kept, and its owner too when the process may
+// set it (root). A new file is private to its owner, because some of these files
+// hold private keys. A symbolic link keeps pointing to its target, which is the
+// file that is replaced. A file that already has the content is left alone.
+void replaceCometConfigFile(const std::string& path, const std::string& content) {
+  std::error_code ec;
+  std::filesystem::path target(path);
+  if (std::filesystem::is_symlink(target, ec)) {
+    const auto resolved = std::filesystem::canonical(target, ec);
+    if (!ec) target = resolved;
+  }
+  const std::string staging = target.string() + ".bdk-tmp";
+  std::filesystem::remove(staging, ec);
+
+  if (std::ifstream current(target, std::ios::binary); current.is_open()) {
+    std::ostringstream existing;
+    existing << current.rdbuf();
+    if (!current.bad() && existing.str() == content) return;
+  }
+
+  int fd = -1;
+  const auto fail = [&](const std::string& what, const int error) {
+    throw DynamicException(what + " while replacing " + path + ": " + std::strerror(error));
+  };
+  try {
+    fd = ::open(staging.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (fd < 0) fail("Could not open the temporary file", errno);
+
+    std::string_view remaining(content);
+    while (!remaining.empty()) {
+      const ssize_t written = ::write(fd, remaining.data(), remaining.size());
+      if (written < 0) {
+        if (errno == EINTR) continue;
+        fail("Could not write the temporary file", errno);
+      }
+      remaining.remove_prefix(static_cast<size_t>(written));
+    }
+
+    if (struct stat previous{}; ::stat(target.c_str(), &previous) == 0) {
+      if (::fchmod(fd, previous.st_mode & 07777) != 0) fail("Could not keep the file permissions", errno);
+      // Only a privileged process may change ownership; best effort here.
+      if (::geteuid() == 0 && ::fchown(fd, previous.st_uid, previous.st_gid) != 0) {
+        SLOGWARNING("Could not keep the owner of " + path + ": " + std::strerror(errno));
+      }
+    }
+
+    if (::fsync(fd) != 0) fail("Could not flush the temporary file", errno);
+#if defined(BUILD_TESTS)
+    // Test-only fault injection: a failing close(2) on a regular local file
+    // cannot be produced from outside the process. The descriptor is closed
+    // before the injected failure is reported.
+    const bool injectedCloseFailure = std::getenv("BDK_TEST_ONLY_COMET_CONFIG_CLOSE_FAILURE") != nullptr;
+#else
+    constexpr bool injectedCloseFailure = false;
+#endif
+    const int closeResult = ::close(fd);
+    const int closeError = (closeResult != 0) ? errno : EIO;
+    fd = -1;
+    if (closeResult != 0 || injectedCloseFailure) fail("Could not close the temporary file", closeError);
+
+    if (::rename(staging.c_str(), target.c_str()) != 0) fail("Could not rename the temporary file", errno);
+  } catch (...) {
+    if (fd >= 0) ::close(fd);
+    std::filesystem::remove(staging, ec);
+    throw;
+  }
+
+  // Make the rename itself durable. The file is already replaced, so a failure
+  // here is only logged.
+  const int directory = ::open(target.parent_path().c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  if (directory < 0 || ::fsync(directory) != 0) {
+    SLOGWARNING("Could not fsync the directory of " + path + ": " + std::strerror(errno));
+  }
+  if (directory >= 0) ::close(directory);
 }
 
 void CometImpl::workerLoop() {
@@ -2416,200 +2503,27 @@ void CometImpl::workerLoopInner() {
     // and the forced sub-table shapes were validated. A rejected configuration
     // therefore leaves all preexisting comet files byte-identical.
     //
-    // Remaining limit (documented, not eliminated): a crash between these file
-    // replacements can still leave a mixed old/new set on disk. This change only
-    // guarantees that *deterministic* CONFIG/DATA rejections happen before the
-    // first replacement.
-    if (hasNodeKey) {
-      std::ofstream outputFile(cometConfigNodeKeyPath);
-      if (!outputFile.is_open()) {
+    // Each file is replaced as a whole (see replaceCometConfigFile), so none of
+    // them can be left empty or cut. Remaining limit: a crash between two
+    // replacements leaves a mix of old and new files, which the next start
+    // corrects because it publishes the whole set again.
+    const auto publish = [&](const std::string& path, const std::string& content) {
+      try {
+        replaceCometConfigFile(path, content);
+      } catch (...) {
         setErrorCode(CometError::FATAL);
-        throw DynamicException("Cannot open comet nodeKey file for writing: " + cometConfigNodeKeyPath);
+        throw;
       }
-      outputFile << nodeKeyJSON.dump(4);
-      outputFile.close();
-      if (outputFile.fail()) {
-        setErrorCode(CometError::FATAL);
-        throw DynamicException("Failed to write comet nodeKey file: " + cometConfigNodeKeyPath);
-      }
-    }
-
-    if (hasPrivValidatorKey) {
-      std::ofstream outputFile(cometConfigPrivValidatorKeyPath);
-      if (!outputFile.is_open()) {
-        setErrorCode(CometError::FATAL);
-        throw DynamicException("Cannot open comet privValidatorKey file for writing: " + cometConfigPrivValidatorKeyPath);
-      }
-      outputFile << privValidatorKeyJSON.dump(4);
-      outputFile.close();
-      if (outputFile.fail()) {
-        setErrorCode(CometError::FATAL);
-        throw DynamicException("Failed to write comet privValidatorKey file: " + cometConfigPrivValidatorKeyPath);
-      }
-    }
-
-    // NOTE: If genesis option is required, must test for it earlier.
-    if (hasGenesis) {
-      std::ofstream outputFile(cometConfigGenesisPath);
-      if (!outputFile.is_open()) {
-        setErrorCode(CometError::FATAL);
-        throw DynamicException("Cannot open comet genesis file for writing: " + cometConfigGenesisPath);
-      }
-      outputFile << genesisJSON.dump(4);
-      outputFile.close();
-      if (outputFile.fail()) {
-        setErrorCode(CometError::FATAL);
-        throw DynamicException("Failed to write comet genesis file: " + cometConfigGenesisPath);
-      }
-    }
-
-    // Atomically replace config.toml. The complete TOML document is staged in a
-    // sibling temporary file on the same filesystem, written with explicit POSIX
-    // write/fsync/close calls so a write, flush or close failure is detected
-    // before the destination is touched, and then committed with a single
-    // rename(). The rename is the only commit point: any failure before it
-    // leaves the prior complete config.toml byte-identical (the old truncating
-    // std::ofstream destroyed it before the write was known to have succeeded)
-    // and removes the staging file.
-    //
-    // A process killed in the middle of the write cannot run cleanup, so it may
-    // leave a stale ".bdk-tmp" behind. That file is never read as a config: the
-    // next configuration run unconditionally removes it before staging its own
-    // document, so a stale temp cannot become the published config.toml.
-    //
-    // The prior file's mode is carried over to the replacement before the
-    // rename. Ownership is preserved too when the process is privileged enough
-    // to set it (root); otherwise the staged file keeps the creating user's
-    // ownership, which is the normal expectation for a single-user home.
-    const std::string configTomlTempPath = cometConfigTomlPath + ".bdk-tmp";
-
-    std::error_code configTomlStatusEc;
-    const std::filesystem::file_status configTomlPriorStatus =
-      std::filesystem::status(cometConfigTomlPath, configTomlStatusEc);
-    const bool configTomlHadPriorFile =
-      !configTomlStatusEc && configTomlPriorStatus.type() != std::filesystem::file_type::not_found;
-
-    // Discard any staging file left by an interrupted earlier attempt.
-    std::error_code configTomlStaleEc;
-    std::filesystem::remove(configTomlTempPath, configTomlStaleEc);
-
-    auto removeConfigTomlTemp = [&]() {
-      std::error_code cleanupEc;
-      std::filesystem::remove(configTomlTempPath, cleanupEc);
     };
+    // Render the TOML first: an error here must not leave a partial file set.
+    std::ostringstream configTomlDocument;
+    configTomlDocument << configToml;
 
-    int configTomlTempFd = -1;
-    try {
-      // Serialize the full document first so a TOML rendering error cannot
-      // leave any file behind either.
-      std::ostringstream configTomlStream;
-      configTomlStream << configToml;
-      const std::string configTomlDocument = configTomlStream.str();
-
-      configTomlTempFd = ::open(
-        configTomlTempPath.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600
-      );
-      if (configTomlTempFd < 0) {
-        setErrorCode(CometError::FATAL);
-        throw DynamicException(
-          "Could not open temporary file for writing: " + configTomlTempPath +
-          ": " + std::strerror(errno)
-        );
-      }
-
-      const char* configTomlData = configTomlDocument.data();
-      std::size_t configTomlRemaining = configTomlDocument.size();
-      while (configTomlRemaining > 0) {
-        const ssize_t written = ::write(
-          configTomlTempFd, configTomlData, configTomlRemaining
-        );
-        if (written < 0) {
-          if (errno == EINTR) continue;
-          setErrorCode(CometError::FATAL);
-          throw DynamicException(
-            "Could not write temporary file: " + configTomlTempPath +
-            ": " + std::strerror(errno)
-          );
-        }
-        configTomlData += written;
-        configTomlRemaining -= static_cast<std::size_t>(written);
-      }
-
-      if (configTomlHadPriorFile) {
-        struct stat configTomlPriorStat;
-        if (::stat(cometConfigTomlPath.c_str(), &configTomlPriorStat) == 0) {
-          if (::fchmod(configTomlTempFd, configTomlPriorStat.st_mode & 07777) != 0) {
-            setErrorCode(CometError::FATAL);
-            throw DynamicException(
-              "Could not preserve config.toml permissions on temporary file: " +
-              configTomlTempPath + ": " + std::strerror(errno)
-            );
-          }
-          // Only a privileged process may change ownership; best effort here.
-          if (::geteuid() == 0) {
-            ::fchown(configTomlTempFd, configTomlPriorStat.st_uid, configTomlPriorStat.st_gid);
-          }
-        }
-      }
-
-      if (::fsync(configTomlTempFd) != 0) {
-        setErrorCode(CometError::FATAL);
-        throw DynamicException(
-          "Failed to flush temporary file properly: " + configTomlTempPath +
-          ": " + std::strerror(errno)
-        );
-      }
-      // Test-only fault injection: close(2) on a regular local file is not
-      // portably reproducible from outside the process, so the focused
-      // regression sets BDK_TEST_ONLY_COMET_CONFIG_CLOSE_FAILURE in a
-      // disposable child to exercise this close-failure branch. The variable is
-      // never set by the daemon or by normal tests, and the file descriptor is
-      // still closed before the injected failure is reported so the staging
-      // file is removed by the shared cleanup below instead of being renamed.
-      const bool configTomlCloseInjectedFailure =
-        std::getenv("BDK_TEST_ONLY_COMET_CONFIG_CLOSE_FAILURE") != nullptr;
-      const int configTomlCloseResult = ::close(configTomlTempFd);
-      if (configTomlCloseResult != 0 || configTomlCloseInjectedFailure) {
-        const int configTomlCloseError =
-          (configTomlCloseResult != 0) ? errno : EIO;
-        configTomlTempFd = -1;
-        setErrorCode(CometError::FATAL);
-        throw DynamicException(
-          "Failed to close temporary file properly: " + configTomlTempPath +
-          ": " + std::strerror(configTomlCloseError)
-        );
-      }
-      configTomlTempFd = -1;
-
-      if (::rename(configTomlTempPath.c_str(), cometConfigTomlPath.c_str()) != 0) {
-        setErrorCode(CometError::FATAL);
-        throw DynamicException(
-          "Could not atomically replace config.toml: " + std::string(std::strerror(errno))
-        );
-      }
-
-      // Make the rename itself durable. The document is already committed at
-      // this point, so a directory fsync failure must not be reported as a
-      // failed configuration: log and continue.
-      const std::filesystem::path configTomlDir =
-        std::filesystem::path(cometConfigTomlPath).parent_path();
-      if (!configTomlDir.empty()) {
-        const int configTomlDirFd = ::open(
-          configTomlDir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC
-        );
-        if (configTomlDirFd >= 0) {
-          if (::fsync(configTomlDirFd) != 0) {
-            LOGWARNING(std::string("Could not fsync comet config directory after config.toml replace: ") +
-              std::strerror(errno));
-          }
-          ::close(configTomlDirFd);
-        }
-      }
-    } catch (...) {
-      if (configTomlTempFd >= 0) ::close(configTomlTempFd);
-      removeConfigTomlTemp();
-      throw;
-    }
+    if (hasNodeKey) publish(cometConfigNodeKeyPath, nodeKeyJSON.dump(4));
+    if (hasPrivValidatorKey) publish(cometConfigPrivValidatorKeyPath, privValidatorKeyJSON.dump(4));
+    // NOTE: If genesis option is required, must test for it earlier.
+    if (hasGenesis) publish(cometConfigGenesisPath, genesisJSON.dump(4));
+    publish(cometConfigTomlPath, configTomlDocument.str());
 
     setState(CometState::CONFIGURED);
 
@@ -3188,7 +3102,9 @@ void CometImpl::info(const tendermint::abci::RequestInfo& req, tendermint::abci:
   //
   // If the application hasn't reacted appropriately to the CometListener::currentCometBFTHeight() callback,
   // here we will have to error out, which is better than having cometbft error out downstream from this.
-  if (lastCometBFTBlockHeight_ < height) {
+  // Only the first Info of a cometbft process is the handshake. Later ones come from its RPC (abci_info)
+  // while new blocks are applied, and the block store height was read at start-up.
+  if (infoCount_ == 0 && lastCometBFTBlockHeight_ < height) {
     LOGFATALP_THROW("FATAL: Comet app height is " + std::to_string(height) + " but cometbft block store is at previous height " + std::to_string(lastCometBFTBlockHeight_));
   }
 

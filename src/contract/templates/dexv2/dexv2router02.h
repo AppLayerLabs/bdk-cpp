@@ -370,7 +370,7 @@ class DEXV2Router02 : public DynamicContract {
             std::vector<std::string>{"amountOutMin", "path", "to", "deadline"}
           ),
           std::make_tuple("swapTokensForExactNative", &DEXV2Router02::swapTokensForExactNative, FunctionTypes::Payable,
-            std::vector<std::string>{"amountIn", "amountOutMin", "path", "to", "deadline"}
+            std::vector<std::string>{"amountOut", "amountInMax", "path", "to", "deadline"}
           ),
           std::make_tuple("swapExactTokensForNative", &DEXV2Router02::swapExactTokensForNative, FunctionTypes::Payable,
             std::vector<std::string>{"amountIn", "amountOutMin", "path", "to", "deadline"}

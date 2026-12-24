@@ -18,6 +18,7 @@
 #include "contract/variables/safeuint.h"
 #include "core/blockchain.h"
 #include "core/comet.h"
+#include "net/http/jsonrpc/call.h"
 #include "utils/db.h"
 #include "utils/ecdsa.h"
 #include "utils/finalizedblock.h"
@@ -599,4 +600,71 @@ TEST_CASE("Access costs of an EVM token transfer and a storage-heavy call",
   CHECK(after[0] == before[0] + intrinsicExtra(transfer) + 2 * (coldSlot - warm));
   CHECK(after[1] == before[1] + 50 * (coldSlot - warm));
   CHECK(after[2] == before[2] + intrinsicExtra({}, list));
+}
+
+TEST_CASE("eth_call warms the access list it is given and only that",
+          "[regression][eth-call-list]") {
+  using namespace WarmAccessCases;
+  // Returns GAS before minus GAS after `ops`, which is their cost + POP + GAS.
+  const auto measure = [](const Bytes& ops) {
+    return joined({Bytes{0x5a}, ops, Bytes{0x50, 0x5a, 0x90, 0x03, 0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3}});
+  };
+  const Bytes readAccount = measure(joined({push(stranger), Bytes{0x31}}));
+  Node node("callList");
+  node.init();
+  const auto slot = node.deploy(measure(Bytes{0x5f, 0x54})); // SLOAD(0)
+  const auto account = node.deploy(readAccount);             // BALANCE(stranger)
+
+  const auto rpc = [&](const std::optional<Address>& to, const json& list, const Bytes& data = {}) {
+    json transaction{{"from", sender.hex(true).get()}, {"data", Hex::fromBytes(data, true).get()}};
+    if (to) transaction["to"] = to->hex(true).get();
+    if (!list.is_discarded()) transaction["accessList"] = list;
+    return jsonrpc::call(json{{"jsonrpc", "2.0"}, {"id", 1}, {"method", "eth_call"},
+      {"params", json::array({transaction, "latest"})}}, node.chain);
+  };
+  const auto cost = [&](const std::optional<Address>& to, const json& list, const Bytes& data = {}) {
+    const json answer = rpc(to, list, data);
+    INFO(answer.dump());
+    REQUIRE(answer.contains("result"));
+    return static_cast<uint64_t>(UintConv::bytesToUint256(Hex::toBytes(answer.at("result").get<std::string>())));
+  };
+  const auto entry = [](const Address& address, const std::vector<uint64_t>& keys) {
+    json out{{"address", address.hex(true).get()}, {"storageKeys", json::array()}};
+    for (const auto key : keys) out["storageKeys"].push_back(Hash(uint256_t(key)).hex(true).get());
+    return out;
+  };
+  const json absent = json(json::value_t::discarded);
+  constexpr uint64_t slotOverhead = 6;
+  constexpr uint64_t accountOverhead = 7;
+
+  for (const uint64_t height : {legacy, legacy + 1}) {
+    node.advanceTo(height);
+    (void)node.finalize(blockAt(height, {}));
+    INFO("height " << height);
+    const uint64_t slotFirst = height > legacy ? coldSlot : warm;
+    const uint64_t accountFirst = height > legacy ? coldAccount : warm;
+    for (const json& list : {absent, json(nullptr), json::array(), json::array({entry(slot, {1})}),
+                             json::array({entry(account, {0})})}) {
+      CHECK(cost(slot, list) == slotOverhead + slotFirst);
+    }
+    CHECK(cost(slot, json::array({entry(slot, {0})})) == slotOverhead + warm);
+    CHECK(cost(slot, json::array({entry(stranger, {}), entry(slot, {1, 0})})) == slotOverhead + warm);
+    CHECK(cost(account, absent) == accountOverhead + accountFirst);
+    CHECK(cost(account, json::array({entry(stranger, {})})) == accountOverhead + warm);
+    // The call without a target runs initcode; its result is the returned code.
+    CHECK(cost(std::nullopt, absent, readAccount) == accountOverhead + accountFirst);
+    CHECK(cost(std::nullopt, json::array({entry(stranger, {})}), readAccount) == accountOverhead + warm);
+    // Nothing stays warm for the next call.
+    CHECK(cost(slot, absent) == slotOverhead + slotFirst);
+    CHECK(cost(account, absent) == accountOverhead + accountFirst);
+  }
+  for (const json& wrong : {json("0x"), json(1), json::object(), json::array({1}), json::array({json::object()}),
+                            json::array({json{{"address", "0x12"}}}),
+                            json::array({json{{"address", slot.hex(true).get()}, {"storageKeys", "0x00"}}}),
+                            json::array({json{{"address", slot.hex(true).get()}, {"storageKeys", {"0x00"}}}})}) {
+    const json answer = rpc(slot, wrong);
+    INFO(wrong.dump() << " -> " << answer.dump());
+    REQUIRE(answer.contains("error"));
+    CHECK(answer.at("error").at("code") == -32602);
+  }
 }

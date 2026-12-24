@@ -21,6 +21,7 @@ set(UTILS_HEADERS
   ${CMAKE_SOURCE_DIR}/src/utils/evmcconv.h
   ${CMAKE_SOURCE_DIR}/src/utils/intconv.h
   ${CMAKE_SOURCE_DIR}/src/utils/uintconv.h
+  ${CMAKE_SOURCE_DIR}/src/utils/writerprioritymutex.h
   PARENT_SCOPE
 )
 

@@ -281,7 +281,7 @@ TEST_CASE("Creations made by native contracts send no coins and keep working",
   CHECK(node.balance(manager()) == managerBefore);
 }
 
-TEST_CASE("Coins sent to ContractManager without a creation: a call fails, a native payout stays there",
+TEST_CASE("Coins sent to ContractManager without a creation: a call fails, a native payout fails after the last legacy height",
           "[regression][creation-value]") {
   using namespace creation_value;
   install();
@@ -297,12 +297,25 @@ TEST_CASE("Coins sent to ContractManager without a creation: a call fails, a nat
     CHECK_FALSE(node.apply({target, call("getDeployedContracts()"), 5}));
   }
   CHECK(node.balance(manager()) == managerBefore);
-  // Unchanged behaviour, not a creation: a payout by a native contract is a
-  // plain transfer and does not call the receiver.
+  // A payout by a native contract is a plain transfer that does not call the
+  // receiver. After the last legacy height it
+  // fails, so the coins are not lost.
   REQUIRE(node.apply({probe, call("spawn()"), 7}));
-  CHECK(node.apply({probe, call("pay(address,uint256)", manager(), uint256_t(3))}));
-  CHECK(node.balance(manager()) == managerBefore + 3);
-  CHECK(node.balance(probe) == 4);
+  const Bytes pay = call("pay(address,uint256)", manager(), uint256_t(3));
+  CHECK(node.apply({probe, pay}) == !active);
+  CHECK(node.balance(manager()) == managerBefore + (active ? 0 : 3));
+  CHECK(node.balance(probe) == (active ? 7 : 4));
+  if (active) {
+    for (const bool estimate : {false, true}) {
+      const auto error = node.simulate(sender, {probe, pay}, estimate);
+      CHECK_THAT(error.value_or(""), Catch::Matchers::ContainsSubstring("Value transfer to the ContractManager is not allowed"));
+    }
+  }
+  // A payout of nothing and one to another native contract still work.
+  CHECK(node.apply({probe, call("pay(address,uint256)", manager(), uint256_t(0))}));
+  const uint256_t factoryBefore = node.balance(factory);
+  CHECK(node.apply({probe, call("pay(address,uint256)", factory, uint256_t(2))}));
+  CHECK(node.balance(factory) == factoryBefore + 2);
 }
 
 #endif // BUILD_TESTNET

@@ -21,7 +21,7 @@ See the LICENSE.txt file in the project root for more information.
  * Chain governor contract
  *
  * NOTE: All token amounts are saved internally in uint64_t and multiplied by 1'000'000'000,
- * so any amounts under 0.000000001 are kept by the contract (effectively burned).
+ * so any amount that is not a multiple of 0.000000001 is rejected.
  *
  * NOTE: Maximum supported voting power or delegation is ~9.2 billion tokens (int64_t, since
  * that's the type used by CometBFT for validator voting power): it should not be possible to
@@ -37,6 +37,7 @@ class SystemContract : public DynamicContract {
     void doRegister();
     void checkpointVariables();
     void rememberLegacyAccountingBoundary();
+    void forgetLegacyAccountingBoundary();
 
     void forEachStateVariable(auto&& visit) {
       std::apply([&](auto&... variable) { (visit(static_cast<SafeBase&>(variable)), ...); },
@@ -92,9 +93,7 @@ class SystemContract : public DynamicContract {
 
     /// Sorted list of all validator candidate vote totals.
     /// Indices in validatorVotes_ match indices in validators_.
-    /// For simplicity, it is just not allowed for two validators to have the exact same amount of votes,
-    /// so any inbound vote that will cause a value collision will loop decreasing the delegated amount by
-    /// 1 unit until the collision is resolved (or the delegation fails with an amount of 0).
+    /// Two validators can have the same amount of votes; the public key then decides their order.
     SafeVector<uint64_t> validatorVotes_;
 
     /// List of queued validator delegation changes (increases/decreases in votes).
@@ -118,11 +117,13 @@ class SystemContract : public DynamicContract {
     /// a snapshot is taken.
     SafeUnorderedMap<PubKey, uint64_t> zeroMarkerRetirements_;
 
-    // In-memory canonical height-10 claims. A legacy discarded simulation may
-    // mutate ownerless nested maps after the last block; activation restores the
-    // committed pair before clearing its discarded block accumulators.
+    // In-memory canonical claims and slot votes of the last legacy block. A
+    // discarded legacy simulation may change these ownerless maps after the last
+    // block; activation restores the committed values before clearing the
+    // discarded block accumulators.
     std::optional<decltype(stakes_.get())> legacyStakesAtBoundary_;
     std::optional<decltype(delegations_.get())> legacyDelegationsAtBoundary_;
+    std::optional<decltype(targetSlots_.get())> legacyTargetSlotsAtBoundary_;
 
   public:
     using ConstructorArguments = std::tuple<
@@ -156,7 +157,7 @@ class SystemContract : public DynamicContract {
       const Address& address, const Address& creator, const uint64_t& chainId
     );
 
-    /// Drop only block-scoped ownerless simulation residue before height 11
+    /// Drop only ownerless legacy simulation residue before the first post-legacy
     /// transaction execution, outside any transaction's rollback journal.
     void prepareAccountingActivationBlock();
 
@@ -199,6 +200,10 @@ class SystemContract : public DynamicContract {
 
     /**
      * Called by the node at the end of block processing to obtain the pending validator set delta.
+     * After the last legacy height an update with power 0 is only made for a validator that CometBFT has:
+     * one that loses its last votes or its slot, or a genesis validator whose zero marker is removed.
+     * NOTE: Do not remove the zero marker of a genesis validator that got votes and lost them again before
+     * that height. CometBFT no longer has it, and the contract cannot tell the two cases apart.
      * NOTE: Unregistered function, not callable from other contracts.
      * @param validatorDeltas Validator set updates, which are validator public keys and their new voting powers (0 to remove).
      */
@@ -207,7 +212,7 @@ class SystemContract : public DynamicContract {
     /**
      * Get a reference to the ordered validator list.
      * NOTE: Unregistered function, not callable from other contracts.
-     * @return List of all validator public keys which have delegations (may be more than the number of slots).
+     * @return List of all validator public keys which have delegations (may be more or fewer than the number of slots).
      */
     SafeVector<PubKey>& getValidators() { return validators_; }
 

@@ -165,7 +165,7 @@ DBBatch ContractManager::dump() const {
 }
 
 std::vector<std::tuple<std::string, Address>> ContractManager::getDeployedContracts() const {
-  // Per-entry gas from height 11, charged before the copy and sort.
+  // Per-entry gas after the last legacy height, charged before the copy and sort.
   this->chargeNativeWork(this->contracts_.size(), CONTRACT_LIST_ITEM_COST);
   std::vector<std::tuple<std::string, Address>> contracts;
   for (const auto& [address, contract] : this->contracts_) {
@@ -179,7 +179,7 @@ std::vector<std::tuple<std::string, Address>> ContractManager::getDeployedContra
 }
 
 std::vector<std::tuple<std::string, Address>> ContractManager::getDeployedContractsForCreator(const Address& creator) const {
-  // From height 11 pay one word per scanned entry, then (after a
+  // After the last legacy height pay one word per scanned entry, then (after a
   // paid counting pass) the remaining words of each match, before the copy.
   if (this->isPostLegacyNativeFrame()) {
     this->chargeNativeWork(this->contracts_.size(), CONTRACT_LIST_SCAN_ITEM_COST);
@@ -226,11 +226,20 @@ void ContractManager::ethCall(const evmc_message& callInfo, ContractHost* host) 
       (EVMCConv::evmcUint256ToUint256(callInfo.value) != 0 || this->getValue() != 0)) {
     throw DynamicException("ContractManager: Value transfer to contract creation is not allowed");
   }
+  if (callInfo.input_size > CPP_CONTRACT_CREATION_FREE_BYTES) {
+    this->chargeNativeWork(callInfo.input_size - CPP_CONTRACT_CREATION_FREE_BYTES,
+                           CPP_CONTRACT_CREATION_BYTE_COST);
+  }
   const auto creator = context.getAccount(caller);
   const uint64_t nonce = creator.getNonce();
   // State owns the top-level EOA envelope nonce. Both internal native creation
   // adapters reach this operation, which owns contract-creator increments.
-  const bool internalCreator = creator.getContractType() != ContractType::NOT_A_CONTRACT;
+  // An EVM contract that still runs its constructor has no contract type yet.
+  // After the last legacy height every creator except the transaction's sender
+  // counts, or its next creation would get the same address again.
+  const bool internalCreator = creator.getContractType() != ContractType::NOT_A_CONTRACT ||
+    (context.getBlockNumber() > ContractActivation::lastLegacyHeight &&
+     caller != Address(context.getTxOrigin()));
   if (internalCreator && nonce == std::numeric_limits<uint64_t>::max()) {
     throw DynamicException("ContractManager: creator nonce exhausted");
   }

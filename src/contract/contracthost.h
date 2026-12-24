@@ -77,7 +77,9 @@ class ContractHost {
     recoveryRequired_(recoveryRequired),
     blockScope_(context.getBlockCoinbase(), context.getBlockHash(),
                 uint64_t(context.getBlockNumber()), uint64_t(context.getBlockTimestamp())),
-    messageHandler_(MessageDispatcher(context_, stack_, CppContractExecutor(context_, *this), EvmContractExecutor(context_, vm, storage.getIndexingMode()), PrecompiledContractExecutor(RandomGen(randomnessSeed), context_.getBlockNumber())), storage.getIndexingMode()) {
+    messageHandler_(MessageDispatcher(context_, stack_, CppContractExecutor(context_, *this), EvmContractExecutor(context_, vm, storage.getIndexingMode()), PrecompiledContractExecutor(RandomGen(randomnessSeed), context_.getBlockNumber())),
+      // The trace of a simulation is never stored, so do not collect it.
+      executionMode == ExecutionMode::Simulation ? IndexingMode(IndexingMode::DISABLED) : storage.getIndexingMode()) {
       messageHandler_.handler().evmExecutor().setMessageHandler(AnyEncodedMessageHandler::from(messageHandler_)); // TODO: is this really required?
     }
 
@@ -391,6 +393,14 @@ public:
       msg.nativePayout = true;
       this->dispatchMessage(std::move(msg));
       return;
+    }
+
+    // Nobody can take coins out of the
+    // ContractManager. After the last legacy height a payout to it fails, which
+    // returns the coins. A plain call with coins already fails at every height.
+    if (value != 0 && context_.getBlockNumber() > ContractActivation::lastLegacyHeight &&
+        target == ProtocolContractAddresses.at("ContractManager")) {
+      throw DynamicException("ContractManager: Value transfer to the ContractManager is not allowed");
     }
 
     // CPP contracts stay ledger-only. EOAs and absent addresses are a

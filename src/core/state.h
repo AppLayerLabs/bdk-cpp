@@ -222,6 +222,13 @@ class State : public Log::LogicalLocationProvider {
     void removeTxFromMempoolModel(const TxBlock& tx, MempoolModelIt& fromIt, MempoolModelNonceIt& nonceIt, MempoolModelHashIt& hashIt);
 
     /**
+     * Helper that removes every entry of an account from mempoolModel_ whose nonce
+     * is already used. Only one transaction per nonce is ever included or rechecked
+     * by its hash, so its replacements would stay for ever.
+     */
+    void removeUsedNoncesFromMempoolModel(const Address& from);
+
+    /**
      * Doesn't acquire the state mutex.
      */
     bool validateTransactionInternal(const TxBlock& tx, bool affectsMempool, MempoolModel *mm,
@@ -449,8 +456,9 @@ class State : public Log::LogicalLocationProvider {
      * Called by Blockchain when it detects a old snapshot during startup, to attempt to load it instead of starting from scratch.
      * May throw on errors.
      * @param where Existing DB directory name the snapshot will be read from.
+     * @return The number of accounts in the snapshot.
      */
-    void loadOldSnapshot(const std::string& where);
+    size_t loadOldSnapshot(const std::string& where);
 
     /**
      * Get the blockchain block height currently reflected by this machine state.
@@ -525,6 +533,21 @@ class State : public Log::LogicalLocationProvider {
                              std::optional<uint64_t> blockHeight = std::nullopt);
 
     /**
+     * Remove a transaction from the internal mempool model because CometBFT did not take it.
+     * CometBFT never asks about such a transaction again, so nothing else would remove it.
+     * If CometBFT does have it, the next recheck adds it back.
+     * @param tx The transaction to forget.
+     */
+    void forgetUnrelayedTransaction(const TxBlock& tx);
+
+    /**
+     * Get the hash of the last applied block.
+     * @param height The height the caller expects that block to have.
+     * @return The hash, or nothing if the last applied block has another height or is not known.
+     */
+    std::optional<Hash> getAppliedBlockHash(uint64_t height) const;
+
+    /**
      * Validate one transaction as part of a consensus block proposal against the canonical
      * State plus a caller-owned proposal model.
      *
@@ -552,7 +575,9 @@ class State : public Log::LogicalLocationProvider {
      * @return The return of the called function as a data string.
      */
     /// Ordinary call/create simulation; all effects are discarded by the host.
-    Bytes ethCall(EncodedMessageVariant msg, const std::optional<uint64_t>& requestedBlock = std::nullopt);
+    /// The access list only makes its addresses and slots warm, as in a transaction.
+    Bytes ethCall(EncodedMessageVariant msg, const std::optional<uint64_t>& requestedBlock = std::nullopt,
+                  const std::vector<AccessListEntry>& accessList = {});
 
     /// Compatibility for existing read callers, with zero supplied value.
     Bytes ethCall(EncodedStaticCallMessage& msg);

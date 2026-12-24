@@ -1202,7 +1202,7 @@ void State::writeSnapshotLocked(const std::string& where) {
   milestone("postcertfsync");
 }
 
-void State::loadOldSnapshot(const std::string& where) {
+size_t State::loadOldSnapshot(const std::string& where) {
   LOGDEBUG("Found old snapshots directory, attempting to load genesis state from it: " + where);
   // Open existing data only: a missing or empty directory is refused, not
   // created and accepted as an old chain without accounts.
@@ -1216,6 +1216,7 @@ void State::loadOldSnapshot(const std::string& where) {
     }
     stagedAccounts.emplace(Address(entry.key), entry.value);
   }
+  const size_t accountsRead = stagedAccounts.size();
   decltype(evmContracts_) stagedEvmContracts;
   for (const auto& entry : snapshotDb.getBatch(DBPrefix::evmContracts)) {
     if (entry.key.size() != 32) {
@@ -1290,6 +1291,7 @@ void State::loadOldSnapshot(const std::string& where) {
   vmStorageOccupancy_.swap(stagedVmStorageOccupancy);
   mempoolModel_.clear();
   loadedOldSnapshot_ = true;
+  return accountsRead;
 }
 
 void State::loadSnapshot(
@@ -1734,7 +1736,8 @@ Bytes State::ethCall(EncodedStaticCallMessage& msg, const std::optional<uint64_t
   return ethCall(call, requestedBlock);
 }
 
-Bytes State::ethCall(EncodedMessageVariant msg, const std::optional<uint64_t>& requestedBlock) {
+Bytes State::ethCall(EncodedMessageVariant msg, const std::optional<uint64_t>& requestedBlock,
+                     const std::vector<AccessListEntry>& accessList) {
   // Ordinary execution temporarily writes into the journal under the unique
   // State lock. The Simulation host always reverts before releasing this lock.
   std::unique_lock lock(this->stateMutex_);
@@ -1768,6 +1771,7 @@ Bytes State::ethCall(EncodedMessageVariant msg, const std::optional<uint64_t>& r
     const Hash randomSeed = bytes::random();
     ContractHost host(this->vm_, this->blockchain_.storage(), randomSeed, context,
                       ContractHost::ExecutionMode::Simulation, &blockApplicationFailed_);
+    context.setAccessList(accessList);
     Bytes output;
     if (auto* create = std::get_if<EncodedCreateMessage>(&msg)) {
       const Address created = host.simulate(*create);
@@ -1812,39 +1816,38 @@ int64_t State::estimateGas(EncodedMessageVariant msg, const std::optional<uint64
       ? std::max(blockContext.height, static_cast<uint64_t>(ContractActivation::lastLegacyHeight) + 1)
       : blockContext.height;
     const Address origin = std::visit([](const auto& requested) { return Address(requested.from()); }, msg);
-    ExecutionContext context = ExecutionContext::Builder{}
-      .storage(this->vmStorage_)
-      .storageOccupancy(this->vmStorageOccupancy_)
-      .accounts(this->accounts_)
-      .contracts(this->contracts_)
-      .evmContracts(this->evmContracts_)
-      .blockHash(blockContext.blockHash)
-      .blockHashHistory(blockHashHistory_)
-      .txHash(Hash())
-      .txOrigin(origin)
-      .blockCoinbase(blockContext.coinbase)
-      .txIndex(0)
-      .blockNumber(static_cast<int64_t>(executionHeight))
-      .blockTimestamp(static_cast<int64_t>(blockContext.timeMicros))
-      .blockGasLimit(COMETBFT_BLOCK_PARAM_MAX_GAS)
-      .txGasPrice(FeeProfile::price)
-      .chainId(blockchain_.opt().getChainID())
-      .build();
-
     const Hash randomSeed = bytes::random();
-    ContractHost host(
-      this->vm_,
-      this->blockchain_.storage(),
-      randomSeed,
-      context,
-      ContractHost::ExecutionMode::Simulation,
-      &blockApplicationFailed_
-    );
 
-    context.setAccessList(accessList);
-
-    // Runs the message on `budget` and returns the gas it consumed there.
-    const auto simulate = [&host, &msg](Gas& budget) -> int64_t {
+    // Runs the message on `budget`, always from the committed State, and returns
+    // the gas it consumed there. Every change is discarded.
+    const auto simulate = [&](Gas& budget) -> int64_t {
+      ExecutionContext context = ExecutionContext::Builder{}
+        .storage(this->vmStorage_)
+        .storageOccupancy(this->vmStorageOccupancy_)
+        .accounts(this->accounts_)
+        .contracts(this->contracts_)
+        .evmContracts(this->evmContracts_)
+        .blockHash(blockContext.blockHash)
+        .blockHashHistory(blockHashHistory_)
+        .txHash(Hash())
+        .txOrigin(origin)
+        .blockCoinbase(blockContext.coinbase)
+        .txIndex(0)
+        .blockNumber(static_cast<int64_t>(executionHeight))
+        .blockTimestamp(static_cast<int64_t>(blockContext.timeMicros))
+        .blockGasLimit(COMETBFT_BLOCK_PARAM_MAX_GAS)
+        .txGasPrice(FeeProfile::price)
+        .chainId(blockchain_.opt().getChainID())
+        .build();
+      ContractHost host(
+        this->vm_,
+        this->blockchain_.storage(),
+        randomSeed,
+        context,
+        ContractHost::ExecutionMode::Simulation,
+        &blockApplicationFailed_
+      );
+      context.setAccessList(accessList);
       const uint256_t initial(budget);
       std::visit([&host, &budget](const auto& requested) {
         using Message = std::remove_cvref_t<decltype(requested)>;
@@ -1860,6 +1863,7 @@ int64_t State::estimateGas(EncodedMessageVariant msg, const std::optional<uint64
       if (remaining > initial) {
         throw VMExecutionError(-32603, "Gas meter increased during estimation", Bytes());
       }
+      host.finalize(ContractHost::Outcome::DiscardSimulation);
       return static_cast<int64_t>(initial - remaining);
     };
     // Margin on the used gas, truncated: the historical 1.15 bit for bit for a
@@ -1908,8 +1912,35 @@ int64_t State::estimateGas(EncodedMessageVariant msg, const std::optional<uint64
       estimate = std::min(
         std::max(withMargin(used), static_cast<int64_t>(admission.floorGas)),
         static_cast<int64_t>(TxGas::osakaGasLimit));
+
+      // A call only gets 63/64 of the remaining gas, and a contract can ask how much
+      // is left, so work in deep calls may need a larger limit than it uses. Try the
+      // estimate, and raise it until the message succeeds. `limit` is known to work.
+      const auto succeedsWith = [&](int64_t gasLimit) -> bool {
+        try {
+          Gas attempt(uint256_t(gasLimit) - remainder);
+          simulate(attempt);
+          return true;
+        } catch (const std::bad_alloc&) {
+          throw;
+        } catch (const std::exception&) {
+          if (blockApplicationFailed_) throw;
+          return false;
+        }
+      };
+      if (estimate < static_cast<int64_t>(limit) && !succeedsWith(estimate)) {
+        int64_t tooLow = estimate;
+        int64_t enough = static_cast<int64_t>(limit);
+        // The sender pays the whole limit, so stop within 1/64 of the lowest one.
+        // Most contracts need little more, so do not start in the middle.
+        while (enough - tooLow > enough / 64) {
+          const int64_t next = std::min(tooLow + (enough - tooLow) / 2, tooLow + tooLow / 4);
+          if (succeedsWith(next)) enough = next;
+          else tooLow = next;
+        }
+        estimate = enough;
+      }
     }
-    host.finalize(ContractHost::Outcome::DiscardSimulation);
     return estimate;
   } catch (VMExecutionError& e) {
     throw;
@@ -2012,6 +2043,27 @@ void State::removeTxFromMempoolModel(const TxBlock& tx, MempoolModelIt& fromIt, 
   if (nonceMap.empty()) {
     mempoolModel_.erase(fromIt);
   }
+}
+
+void State::removeUsedNoncesFromMempoolModel(const Address& from) {
+  const auto fromIt = mempoolModel_.find(from);
+  const auto accountIt = accounts_.find(from);
+  if (fromIt == mempoolModel_.end() || accountIt == accounts_.end()) return;
+  auto& nonceMap = fromIt->second;
+  nonceMap.erase(nonceMap.begin(), nonceMap.lower_bound(accountIt->second->nonce));
+  if (nonceMap.empty()) mempoolModel_.erase(fromIt);
+}
+
+void State::forgetUnrelayedTransaction(const TxBlock& tx) {
+  std::unique_lock lock(this->stateMutex_);
+  removeTxFromMempoolModel(tx);
+}
+
+std::optional<Hash> State::getAppliedBlockHash(uint64_t height) const {
+  std::shared_lock lock(this->stateMutex_);
+  const auto& blocks = blockHashHistory_->blocks;
+  if (blocks.empty() || blocks.back().first != height) return std::nullopt;
+  return blocks.back().second;
 }
 
 bool State::validateTransactionInternal(const TxBlock& tx, bool affectsMempool, MempoolModel *mm,
@@ -2275,7 +2327,16 @@ bool State::validateTransactionInternal(const TxBlock& tx, bool affectsMempool, 
         return false;
       }
 
-      if (maxCostForNonce > accBalance - costOfAllPreviousTxs) return false;
+      if (maxCostForNonce > accBalance - costOfAllPreviousTxs) {
+        if (alreadyInMempool) {
+          if (affectsMempool) {
+            removeTxFromMempoolModel(tx, stateFromIt, stateNonceIt, stateHashIt);
+          } else {
+            *txEjectFlagPtr = true;
+          }
+        }
+        return false;
+      }
       costOfAllPreviousTxs += maxCostForNonce;
     }
   }
@@ -2508,9 +2569,9 @@ void State::processBlock(
   // Keep refusal latched unless this whole mutation/publication phase completes.
   blockApplicationFailed_ = true;
   if (blockHeight == ContractActivation::lastLegacyHeight + 1) {
-    // A height-10 RPC simulation can leave ownerless SystemContract block
+    // An RPC simulation at the last legacy height can leave ownerless SystemContract block
     // accumulators behind. Clear them once at the canonical block boundary,
-    // before any height-11 transaction can snapshot or restore that residue.
+    // before any later transaction can snapshot or restore that residue.
     getSystemContractInternal()->prepareAccountingActivationBlock();
   }
   std::optional<EventsDB::BlockWriter> blockEvents;
@@ -2564,6 +2625,11 @@ void State::processBlock(
     SafeVector<PubKey>& scValidators = systemContractPtr->getValidators();
     SafeVector<uint64_t>& scValidatorVotes = systemContractPtr->getValidatorVotes();
     uint64_t scNumSlots = systemContractPtr->getNumSlots();
+    // The validators can vote for more slots than there are candidates. Free slots
+    // are normal after the last legacy height, not a reason to refuse the block.
+    if (blockHeight > ContractActivation::lastLegacyHeight) {
+      scNumSlots = std::min<uint64_t>(scNumSlots, scValidators.size());
+    }
     if (scValidators.size() != scValidatorVotes.size() || scValidators.size() < scNumSlots) {
       throw DynamicException("SystemContract has inconsistent validator set data");
     }
@@ -2759,6 +2825,7 @@ void State::processTransaction(
   // Since we processed a transaction (that is in a finalized block, naturally), that means
   // this transaction is now gone from the mempool. Update the mempool model.
   removeTxFromMempoolModel(tx);
+  removeUsedNoncesFromMempoolModel(tx.getFrom());
   succeeded = txData.succeeded;
   gasUsed = txData.gasUsed;
 }

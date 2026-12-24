@@ -11,28 +11,83 @@ See the LICENSE.txt file in the project root for more information.
 
 #include "../utils/utils.h"
 
+namespace {
+
+// Limits for one HTTP request. A node request nests about six levels deep. The
+// batch limits are the ones of go-ethereum.
+constexpr size_t maxJsonDepth = 64;
+constexpr size_t maxBatchCalls = 1000;
+constexpr size_t maxBatchResponseBytes = 25'000'000;
+
+/// Copying or writing a JSON value uses one stack frame per level, so a deeply
+/// nested body must be refused before it becomes a value.
+bool nestsTooDeep(const std::string& body) {
+  size_t depth = 0;
+  bool inString = false;
+  for (size_t i = 0; i < body.size(); ++i) {
+    const char c = body[i];
+    if (inString) {
+      if (c == '\\') ++i; // Skip the escaped character.
+      else if (c == '"') inString = false;
+    } else if (c == '"') {
+      inString = true;
+    } else if (c == '[' || c == '{') {
+      if (++depth > maxJsonDepth) return true;
+    } else if ((c == ']' || c == '}') && depth > 0) {
+      --depth;
+    }
+  }
+  return false;
+}
+
+/// Error texts can hold bytes from the request or from a contract that are not
+/// valid UTF-8. Replace them: the default writer throws.
+std::string serialize(const json& value) {
+  return value.dump(-1, ' ', false, json::error_handler_t::replace);
+}
+
+json makeError(int code, const std::string& message) {
+  json ret;
+  ret["error"]["code"] = code;
+  ret["error"]["message"] = message;
+  return ret;
+}
+
+std::string answerBatch(const json& batch, NodeRPCInterface& rpc) {
+  if (batch.size() > maxBatchCalls) {
+    return serialize(makeError(-32600, "Batch has more than " + std::to_string(maxBatchCalls) + " calls"));
+  }
+  std::string ret = "[";
+  for (const auto& request : batch) {
+    if (ret.size() > 1) ret += ',';
+    if (ret.size() > maxBatchResponseBytes) {
+      // Answer the remaining calls without running them.
+      json error = makeError(-32003, "Batch response is too large");
+      error["jsonrpc"] = "2.0";
+      const auto id = request.find("id");
+      const bool usable = id != request.end() && (id->is_string() || id->is_number());
+      error["id"] = usable ? *id : json(nullptr);
+      ret += serialize(error);
+      continue;
+    }
+    ret += serialize(jsonrpc::call(request, rpc));
+  }
+  ret += ']';
+  return ret;
+}
+
+} // namespace
+
 std::string parseJsonRpcRequest(
   const std::string& body, NodeRPCInterface& rpc
 ) {
-  Utils::safePrint("HTTP Request: " + body);
-  json ret;
   try {
-    json request = json::parse(body);
-    if (request.is_array()) {
-      ret = json::array();
-      for (const auto& req : request) {
-        ret.emplace_back(jsonrpc::call(req, rpc));
-      }
-    } else {
-      ret = jsonrpc::call(request, rpc);
-    }
+    if (nestsTooDeep(body)) throw DynamicException("JSON nests too deep");
+    const json request = json::parse(body);
+    if (request.is_array()) return answerBatch(request, rpc);
+    return serialize(jsonrpc::call(request, rpc));
   } catch (const std::exception& e) {
-    ret["error"]["code"] = -32603;
-    ret["error"]["message"] = std::string("Internal error: ") + std::string(e.what());
+    return serialize(makeError(-32603, std::string("Internal error: ") + e.what()));
   }
-
-  Utils::safePrint("HTTP Response: " + ret.dump());
-  Utils::safePrint("Properly returning...");
-  return ret.dump();
 }
 

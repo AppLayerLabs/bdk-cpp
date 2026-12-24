@@ -60,7 +60,9 @@ void addEventToBloom(LogsBloom& bloom, const Event& event) {
   for (const auto& topic : event.getTopics()) addBloomValue(bloom, topic);
 }
 
-TxAdditionalData accountTransactionGas(const Storage& storage, const TxBlock& tx, uint64_t& cumulativeGas) {
+TxAdditionalData accountTransactionGas(
+  const Storage& storage, const TxBlock& tx, uint64_t blockHeight, uint64_t& cumulativeGas
+) {
   const auto& hash = tx.hash();
   const auto data = storage.getTxAdditionalData(hash);
   if (!data) throw DynamicException("Block transaction gas accounting is missing");
@@ -69,7 +71,10 @@ TxAdditionalData accountTransactionGas(const Storage& storage, const TxBlock& tx
       (data->executionGasUsed && *data->executionGasUsed > data->gasUsed)) {
     throw DynamicException("Block transaction gas accounting exceeds its gas limit");
   }
-  const auto budget = static_cast<uint64_t>(COMETBFT_BLOCK_PARAM_MAX_GAS);
+  // Blocks up to the last legacy height had no gas limit, so a real one can be above it.
+  const auto budget = blockHeight > static_cast<uint64_t>(ContractActivation::lastLegacyHeight)
+    ? static_cast<uint64_t>(COMETBFT_BLOCK_PARAM_MAX_GAS)
+    : std::numeric_limits<uint64_t>::max();
   if (data->gasUsed > budget - cumulativeGas) {
     throw DynamicException("Block gas accounting exceeds the block budget");
   }
@@ -79,7 +84,20 @@ TxAdditionalData accountTransactionGas(const Storage& storage, const TxBlock& tx
 
 uint64_t checkedBlockGasUsed(const Storage& storage, const FinalizedBlock& block) {
   uint64_t used = 0;
-  for (const auto& tx : block.getTxs()) accountTransactionGas(storage, *tx, used);
+  if (storage.getIndexingMode() == IndexingMode::DISABLED) {
+    // This mode stores no gas rows. After the last legacy height a transaction pays
+    // its whole declared gas, so the declared sum is the exact value. For an older
+    // block it is the upper limit of what the block used.
+    for (const auto& tx : block.getTxs()) {
+      const uint256_t gas = tx->getGasLimit();
+      if (gas > std::numeric_limits<uint64_t>::max() - used) {
+        throw DynamicException("Declared block gas exceeds uint64");
+      }
+      used += static_cast<uint64_t>(gas);
+    }
+    return used;
+  }
+  for (const auto& tx : block.getTxs()) accountTransactionGas(storage, *tx, block.getNHeight(), used);
   return used;
 }
 
@@ -582,6 +600,10 @@ Blockchain::GetTxResultType Blockchain::getTx(const Hash& tx) {
         // Base64-decode the tx string data into a Bytes
         Bytes txBytes = base64::decode_into<Bytes>(result["tx"].get<std::string>());
 
+        // CometBFT also indexes the 32-byte random item at the end of each block.
+        // It is not a transaction.
+        if (txBytes.size() == Hash{}.size()) return {};
+
         // Decode Bytes into a TxBlock
         uint64_t chainId = options_.getChainID();
         std::shared_ptr<TxBlock> txBlock = std::make_shared<TxBlock>(txBytes, chainId, false); // verifySig=false
@@ -857,6 +879,12 @@ void Blockchain::incomingBlock(
       }
     }
 
+    // The first block replayed after a snapshot arrives without its parent hash,
+    // because the driver only knows the hashes of the blocks it has delivered.
+    if (block->prevHash.empty() && block->height > 1) {
+      if (const auto parent = state_.getAppliedBlockHash(block->height - 1)) block->prevHash = parent->asBytes();
+    }
+
     // Decode without draining the mirror mempool: State can still reject the
     // block's height or history identity after this read-only preparation.
     auto fbPtr = std::make_shared<const FinalizedBlock>(
@@ -1046,21 +1074,21 @@ void Blockchain::buildBlockProposal(
       // Check cumulative tx size limit
       const size_t thisTxSize = block.txs[bestTxIndex].size();
       if (totalBytes + thisTxSize > effectiveMaxTxBytes) {
-        // Whenever we consider a single transaction that exceeds the block limit, we just stop.
-        return;
+        // Later nonces of this account cannot go in without this one. Smaller
+        // transactions of other accounts can.
+        break;
       }
       // Check the cumulative activation-bound block gas budget. Counting admitted gas here
       // (PrepareProposal) is independent of ProcessProposal, which recomputes it from scratch.
       if (!blockGasWithinBudget(COMETBFT_BLOCK_PARAM_MAX_GAS, totalGas, parsedTx.getGasLimit())) {
-        // A transaction that would push the block over its gas budget stops the proposal.
-        return;
+        // Same as above: only this account stops here.
+        break;
       }
       // Include this transaction
       txIds.push_back(bestTxIndex);
       totalBytes += thisTxSize;
     }
   }
-  // Do not add code here (see return; above).
 }
 
 void Blockchain::validateBlockProposal(const CometBlock& block, bool& accept) {
@@ -1389,11 +1417,12 @@ void Blockchain::currentCometBFTHeight(const uint64_t height, const json& lastBl
     // the old-chain migration path must not relabel it as DIRECTORY.
     LOGTRACE("State height is 0 (genesis), no latest block to load. Looking for old snapshots if possible.");
     LOGTRACE("Real State Height: " + std::to_string(state_.getHeight()));
-    std::filesystem::path oldChainSnapshot = options_.getRootPath() + std::string("/old_chain_snapshot/");
-    if (std::filesystem::exists(oldChainSnapshot) && std::filesystem::is_directory(oldChainSnapshot)) {
+    const std::filesystem::path oldChainSnapshot = options_.getRootPath() + std::string("/old_chain_snapshot");
+    // symlink_status() also sees a link whose target is missing.
+    if (std::filesystem::exists(std::filesystem::symlink_status(oldChainSnapshot))) {
       try {
         LOGINFO("Loading old chain snapshot from: " + oldChainSnapshot.string());
-        state_.loadOldSnapshot(oldChainSnapshot);
+        if (state_.loadOldSnapshot(oldChainSnapshot) == 0) throw DynamicException("it has no accounts");
         // The old-chain migration source is a directory, not a canonical
         // CometBFT generation directory. Record it explicitly.
         snapshotSelection_.source = SnapshotSelection::Source::DIRECTORY;
@@ -1401,13 +1430,30 @@ void Blockchain::currentCometBFTHeight(const uint64_t height, const json& lastBl
         snapshotSelection_.selected = true;
         LOGINFO("Successfully loaded old chain snapshot.");
       } catch (const std::exception& ex) {
-        LOGERROR("Failed to load old chain snapshot: " + std::string(ex.what()));
+        // Do not start. Without the old balances this
+        // node would build a different chain than the other nodes.
+        const std::string error = "Refusing to start: cannot load the old chain snapshot in " +
+          oldChainSnapshot.string() + ": " + ex.what() +
+          ". Copy the complete folder again, or remove it to start without the old balances.";
+        LOGERROR(error);
+        throw DynamicException(error);
       }
     }
   }
 }
 
 void Blockchain::sendTransactionResult(const uint64_t tId, const bool success, const json& response, const std::string& txHash, const Bytes& tx) {
+  if (success) return;
+  // CometBFT refused the transaction before asking the application (for example
+  // because its mempool is full), so no CheckTx will ever take it out of the model.
+  // A transaction that is already in its mempool is refused as well, but stays valid.
+  try {
+    const auto error = response.find("error");
+    if (error != response.end() && error->dump().find("tx already exists in cache") != std::string::npos) return;
+    state_.forgetUnrelayedTransaction(TxBlock(tx, options_.getChainID(), false)); // verifySig=false
+  } catch (const std::exception& ex) {
+    LOGDEBUG("ERROR: Blockchain::sendTransactionResult(): " + std::string(ex.what()));
+  }
 }
 
 void Blockchain::checkTransactionResult(const uint64_t tId, const bool success, const json& response, const std::string& txHash) {
@@ -1417,6 +1463,15 @@ void Blockchain::rpcAsyncCallResult(const uint64_t tId, const bool success, cons
 }
 
 void Blockchain::cometStateTransition(const CometState newState, const CometState oldState) {
+  if (newState != CometState::TERMINATED) return;
+  std::scoped_lock lock(consensusFailureMutex_);
+  if (consensusFailureHandler_) consensusFailureHandler_();
+}
+
+void Blockchain::setConsensusFailureHandler(std::function<void()> handler) {
+  std::scoped_lock lock(consensusFailureMutex_);
+  consensusFailureHandler_ = std::move(handler);
+  if (consensusFailureHandler_ && comet_.getState() == CometState::TERMINATED) consensusFailureHandler_();
 }
 
 // ------------------------------------------------------------------
@@ -1449,11 +1504,25 @@ std::tuple<Address, std::optional<Address>, Gas, uint256_t, Bytes> Blockchain::p
   // Presence is distinct from the explicit all-zero address.
   to = parseIfExists<Address>(txJson, "to");
 
-  gas = Gas(parseIfExists<uint64_t>(txJson, "gas").value_or(10'000'000));
+  // A simulation runs under the State lock, so nobody may ask for more gas than a
+  // block has: an endless loop would keep blocks out. Like other nodes, lower the
+  // value without an error. A value outside the gas domain is still refused later.
+  uint64_t requestedGas = parseIfExists<uint64_t>(txJson, "gas").value_or(10'000'000);
+  if (requestedGas <= TxGas::maxRepresentableGasLimit) {
+    requestedGas = std::min<uint64_t>(requestedGas, COMETBFT_BLOCK_PARAM_MAX_GAS);
+  }
+  gas = Gas(requestedGas);
 
   value = parseIfExists<uint256_t>(txJson, "value").value_or(0);
 
-  data = parseIfExists<Bytes>(txJson, "data").value_or(Bytes{});
+  // "input" is the current name of the field and "data" the old one. Clients may
+  // send either, or both with the same content.
+  const auto input = parseIfExists<Bytes>(txJson, "input");
+  const auto oldInput = parseIfExists<Bytes>(txJson, "data");
+  if (input && oldInput && *input != *oldInput) {
+    throw Error(-32602, "The fields input and data are both present and differ");
+  }
+  data = input ? *input : oldInput.value_or(Bytes{});
 
   return result;
 }
@@ -1664,7 +1733,7 @@ json Blockchain::eth_getBlockByNumber(const json& request) {
 json Blockchain::eth_getBlockTransactionCountByHash(const json& request) {
   const auto [blockHash] = parseAllParams<Hash>(request);
   const auto block = getBlock(blockHash);
-  if (block)
+  if (block && block->getNHeight() <= state_.getHeight())
     return Hex::fromBytes(Utils::uintToBytes(block->getTxs().size()), true).forRPC();
   else
     return json::value_t::null;
@@ -1674,7 +1743,7 @@ json Blockchain::eth_getBlockTransactionCountByNumber(const json& request) {
   const auto [blockTagOrNumber] = parseAllParams<BlockTagOrNumber>(request);
   const uint64_t blockNumber = blockTagOrNumber.number(getLatestHeight());
   const auto block = getBlock(blockNumber);
-  if (block)
+  if (block && block->getNHeight() <= state_.getHeight())
     return Hex::fromBytes(Utils::uintToBytes(block->getTxs().size()), true).forRPC();
   else
     return json::value_t::null;
@@ -1747,13 +1816,14 @@ static std::vector<AccessListEntry> parseAccessList(const json& request) {
 json Blockchain::eth_call(const json& request) {
   std::optional<uint64_t> requestedBlock;
   auto [from, to, gas, value, data] = parseMessage(request, &requestedBlock);
+  const auto accessList = parseAccessList(request);
   std::shared_lock publicationLock(simulationPublicationMutex_);
   if (!to) {
     EncodedCreateMessage msg(from, gas, value, data);
-    return Hex::fromBytes(state().ethCall(msg, requestedBlock), true);
+    return Hex::fromBytes(state().ethCall(msg, requestedBlock, accessList), true);
   }
   EncodedCallMessage msg(from, *to, gas, value, data);
-  return Hex::fromBytes(state().ethCall(msg, requestedBlock), true);
+  return Hex::fromBytes(state().ethCall(msg, requestedBlock, accessList), true);
 }
 
 json Blockchain::eth_estimateGas(const json& request) {
@@ -1918,6 +1988,9 @@ json Blockchain::eth_getLogs(const json& request) {
   json result = json::array();
 
   this->eventsQueryCount_.fetch_add(1, std::memory_order_relaxed);
+  // The event rows of a block are committed while its publication lock is held,
+  // and the commit fails when a query still reads the database.
+  std::shared_lock publicationLock(simulationPublicationMutex_);
   for (const auto& event : storage_.events().getEvents(filters, options_.getEventLogCap())) {
     result.push_back(event.serializeForRPC());
   }
@@ -1966,6 +2039,7 @@ json Blockchain::eth_sendRawTransaction(const json& request) {
   if (state_.validateTransaction(txBlock, false)) {
     uint64_t ticketId = comet_.sendTransaction(txBytes);
     if (ticketId == 0) {
+      state_.forgetUnrelayedTransaction(txBlock);
       throw Error(-32000, "Error relaying transaction via CometBFT");
     }
   } else {
@@ -1989,8 +2063,9 @@ json Blockchain::eth_getTransactionByHash(const json& request) {
   }
 
   // Second, check if tx is in a block
+  // (Comet can store a block before the application publishes it.)
   GetTxResultType txResult = getTx(txHash);
-  if (txResult.txBlockPtr != nullptr) {
+  if (txResult.txBlockPtr != nullptr && txResult.blockHeight <= state_.getHeight()) {
     Hash blockHash = getBlockHash(txResult.blockHeight);
     return getEIP1559TransactionJson(
       *txResult.txBlockPtr,
@@ -2009,7 +2084,7 @@ json Blockchain::eth_getTransactionByBlockHashAndIndex(const json& request) {
 
   GetTxResultType txResult = getTxByBlockHashAndIndex(blockHash, blockIndex);
 
-  if (txResult.txBlockPtr != nullptr) {
+  if (txResult.txBlockPtr != nullptr && txResult.blockHeight <= state_.getHeight()) {
     TxBlock& tx = *txResult.txBlockPtr;
     return getEIP1559TransactionJson(
       tx,
@@ -2027,7 +2102,7 @@ json Blockchain::eth_getTransactionByBlockNumberAndIndex(const json& request) {
 
   GetTxResultType txResult = getTxByBlockNumberAndIndex(blockNumber, blockIndex);
 
-  if (txResult.txBlockPtr != nullptr) {
+  if (txResult.txBlockPtr != nullptr && txResult.blockHeight <= state_.getHeight()) {
     TxBlock& tx = *txResult.txBlockPtr;
     Hash blockHash = getBlockHash(blockNumber);
     return getEIP1559TransactionJson(
@@ -2070,9 +2145,9 @@ json Blockchain::eth_getTransactionReceipt(const json& request) {
   const uint64_t txIndex = txInfo.blockIndex;
   uint64_t cumulativeGas = 0;
   for (size_t i = 0; i < txIndex; ++i) {
-    accountTransactionGas(storage_, *block->getTxs()[i], cumulativeGas);
+    accountTransactionGas(storage_, *block->getTxs()[i], block->getNHeight(), cumulativeGas);
   }
-  const auto txAddData = accountTransactionGas(storage_, *tx, cumulativeGas);
+  const auto txAddData = accountTransactionGas(storage_, *tx, block->getNHeight(), cumulativeGas);
 
   // https://ethereum.github.io/execution-apis/docs/reference/eth_getTransactionReceipt
   json ret;

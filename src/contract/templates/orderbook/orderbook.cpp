@@ -8,6 +8,8 @@
 #include "orderbook.h"
 #include "../../costs.h"
 
+#include <algorithm>
+#include <limits>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -467,9 +469,10 @@ Order* OrderBook::findMatchAskOrder(const Order& bidOrder)
   auto& bidOrderType = std::get<5>(bidOrder);
 
   switch (bidOrderType) {
-    // doesn't matter the price return the first ask order found
+    // the first ask order found, unless it is above the highest price the buyer
+    // accepts (0 = no limit; always 0 up to the last legacy height)
   case OrderType::MARKET: {
-    return const_cast<Order*>(askOrder);
+    return (bidTokenPrice == 0 || askTokenPrice <= bidTokenPrice) ? const_cast<Order*>(askOrder) : nullptr;
   }
     // we want to buy for the lowest price, but never above the bid limit:
     // a bid may only cross an ask whose price is at or below its own limit.
@@ -520,14 +523,29 @@ Order* OrderBook::findMatchBidOrder(const Order& askOrder)
   return nullptr;
 }
 
-void OrderBook::evaluateMarketBidOrder(Order&& bidOrder)
+uint256_t OrderBook::affordableAmount(const uint256_t& funds, const uint256_t& tokenPrice) const
+{
+  // tick * amount * price / precision <= funds, solved for the amount. Only
+  // divisions, so that a very high price cannot overflow.
+  const uint256_t max = std::numeric_limits<uint256_t>::max();
+  const uint256_t limit = funds >= max / this->precision_ ? max : (funds + 1) * this->precision_ - 1;
+  return limit / this->tickSize_.get() / tokenPrice;
+}
+
+void OrderBook::evaluateMarketBidOrder(Order&& bidOrder, const uint256_t& bidOwnerBalance)
 {
   Order *matchAskOrder;
   // get bid order attributes values
   const auto& bidOwner = std::get<2>(bidOrder);
   auto& bidTokenAmount = std::get<3>(bidOrder);
-  uint256_t bidTokensToBePaid = this->tokensTick(bidTokenAmount);
-  // From height 11 a round that cannot fill
+  // After the last legacy height the buyer
+  // gets the amount asked for and may spend up to their balance. Before, the
+  // amount was also the limit on the payment and the wanted amount did not
+  // limit a fill, so the subtractions below threw when the best ask was larger
+  // than the bid or its price was above 1.0.
+  const bool boundedByAmountAndBalance = this->isPostLegacyNativeFrame();
+  uint256_t bidTokensToBePaid = boundedByAmountAndBalance ? bidOwnerBalance : this->tokensTick(bidTokenAmount);
+  // After the last legacy height a round that cannot fill
   // anything ends the market bid instead of re-inserting the same ask and
   // spinning until out of gas. The unfilled remainder is dropped exactly like
   // the existing end-of-book case (a market bid never rests or escrows).
@@ -545,7 +563,9 @@ void OrderBook::evaluateMarketBidOrder(Order&& bidOrder)
     const auto askTokenAmount = std::get<3>(*matchAskOrder);
     const auto askTokenPrice = std::get<4>(*matchAskOrder);
     // compute the tokens amount and how much must be transfer (temporary variables)
-    uint256_t tokenAmount = std::min(askTokenAmount, ((bidTokensToBePaid * 10000) / askTokenPrice));
+    const uint256_t tokenAmount = boundedByAmountAndBalance
+      ? std::min({askTokenAmount, bidTokenAmount, this->affordableAmount(bidTokensToBePaid, askTokenPrice)})
+      : std::min(askTokenAmount, uint256_t((bidTokensToBePaid * 10000) / askTokenPrice));
     // No progress: nothing fills and consumeAskOrder would re-insert the same
     // ask unchanged. (A zero-amount ask is still erased as before.)
     if (stopWithoutProgress && tokenAmount == 0 && askTokenAmount > 0) break;
@@ -703,11 +723,22 @@ void OrderBook::evaluateAskOrder(Order&& askOrder)
 void OrderBook::transferToContract(const Address& assetAddress,
                                    const uint256_t& tokenAmount)
 {
+  // The book records the requested amount. A token that delivers less (one that
+  // keeps a fee) would leave the difference to be paid from other users' orders.
+  const bool measured = this->isPostLegacyNativeFrame();
+  const auto balance = [&]() -> uint256_t {
+    return this->callContractViewFunction(assetAddress, &ERC20::balanceOf, this->getContractAddress());
+  };
+  const uint256_t before = measured ? balance() : uint256_t(0);
   this->callContractFunctionChecked(assetAddress,
                              &ERC20::transferFrom,
                              this->getCaller(),
                              this->getContractAddress(),
                              tokenAmount);
+  if (!measured) return;
+  const uint256_t after = balance();
+  if (after < before || after - before != tokenAmount)
+    throw std::runtime_error("OrderBook::transferToContract: RECEIVED_AMOUNT_DIFFERS");
 }
 
 std::optional<uint256_t> OrderBook::reserveOrderID()
@@ -807,7 +838,7 @@ void OrderBook::addAskLimitOrder(const uint256_t& tokenAmount,
                                  // the order book
                                  const uint256_t& tokenPrice)
 {
-  // From height 11 a zero-priced ask is rejected
+  // After the last legacy height a zero-priced ask is rejected
   // before any call or state change; it would otherwise sit at the top of the
   // book and make every market bid divide by zero. The same holds for
   // a price at which the whole order would be paid zero after rounding.
@@ -899,13 +930,15 @@ void OrderBook::addBidMarketOrder(const uint256_t& tokenAmount,
     this->callContractViewFunction(this->addressAssetB_.get(),
                                    &ERC20::balanceOf,
                                    this->getCaller());
-  // convert tick amount
-  uint256_t tokensTick = this->tokensTick(tokenAmount);
-  // verify if tick amount is bigger than user balance
-  if (tokensTick > tokenBalance) {
+  // After the last legacy height the buyer
+  // needs some balance, not a payment of 1.0 per unit, and the price is the
+  // highest one to accept (0 = no limit). Before, the price was ignored.
+  const bool postLegacy = this->isPostLegacyNativeFrame();
+  if (postLegacy ? (tokenAmount > 0 && tokenBalance == 0) : (this->tokensTick(tokenAmount) > tokenBalance)) {
     throw std::runtime_error("OrderBook::addBidMarketOrder: INSUFFICIENT_BALANCE");
   }
-  this->evaluateMarketBidOrder(std::move(this->makeOrder(tokenAmount, 0, OrderType::MARKET, orderID)));
+  this->evaluateMarketBidOrder(
+    this->makeOrder(tokenAmount, postLegacy ? tokenPrice : uint256_t(0), OrderType::MARKET, orderID), tokenBalance);
   this->finishOrderID(orderID);
 }
 
@@ -952,7 +985,7 @@ Order OrderBook::getFirstAsk() const
 
 std::vector<Order> OrderBook::getBids() const
 {
-  // Per-order gas from height 11, charged before the copy.
+  // Per-order gas after the last legacy height, charged before the copy.
   this->chargeNativeWork(this->bids_.size(), ORDERBOOK_ORDER_ITEM_COST);
   std::vector<Order> ret;
   for (auto it = this->bids_.cbegin(); it != this->bids_.cend(); ++it) {
@@ -963,7 +996,7 @@ std::vector<Order> OrderBook::getBids() const
 
 std::vector<Order> OrderBook::getAsks() const
 {
-  // Per-order gas from height 11, charged before the copy.
+  // Per-order gas after the last legacy height, charged before the copy.
   this->chargeNativeWork(this->asks_.size(), ORDERBOOK_ORDER_ITEM_COST);
   std::vector<Order> ret;
   for (auto it = this->asks_.cbegin(); it != this->asks_.cend(); ++it) {
@@ -977,7 +1010,7 @@ std::tuple<std::vector<Order>,
            std::vector<StopOrder>>
 OrderBook::getUserOrders(const Address& user) const
 {
-  // From height 11 pay one word per scanned entry first, then (after
+  // After the last legacy height pay one word per scanned entry first, then (after
   // a paid counting pass) the remaining words of every matching entry, all
   // before any result is allocated. Heights <= 10 skip this block entirely.
   if (this->isPostLegacyNativeFrame()) {

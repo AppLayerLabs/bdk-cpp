@@ -77,6 +77,7 @@ void HTTPListener::on_accept(beast::error_code ec, tcp::socket sock) {
     this->handleAcceptError(ec);
     return;
   }
+  this->acceptErrorStreak_.store(0);
   auto session = std::make_shared<HTTPSession>(
     std::move(sock), this->docroot_, this->rpc_, this->admission_
   );
@@ -100,11 +101,12 @@ void HTTPListener::handleAcceptError(beast::error_code ec) {
     return; // Never rearm: doing so would spin forever.
   }
   this->transientAcceptErrors_.fetch_add(1);
+  this->acceptErrorStreak_.fetch_add(1);
   this->scheduleAcceptRetry();
 }
 
 void HTTPListener::scheduleAcceptRetry() {
-  const unsigned attempt = std::min<unsigned>(this->transientAcceptErrors_.load(), 5u);
+  const unsigned attempt = std::min<unsigned>(this->acceptErrorStreak_.load(), 5u);
   const auto delay = std::chrono::milliseconds(50u << attempt);
   this->retryTimer_.expires_after(delay);
   this->retryTimer_.async_wait(

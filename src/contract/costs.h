@@ -31,8 +31,20 @@ constexpr uint64_t DEXV2_PAIR_ITEM_COST = NATIVE_WORK_WORD_COST;
 constexpr uint64_t CONTRACT_LIST_ITEM_COST = 5 * NATIVE_WORK_WORD_COST;
 // getDeployedContractsForCreator reads each entry's creator word.
 constexpr uint64_t CONTRACT_LIST_SCAN_ITEM_COST = NATIVE_WORK_WORD_COST;
-// SystemContract delegate/undelegate scan validators_: a 33-byte PubKey is
-// 2 words per scanned candidate.
-constexpr uint64_t SYSTEM_VALIDATOR_SCAN_ITEM_COST = 2 * NATIVE_WORK_WORD_COST;
+// SystemContract delegate/undelegate scan validators_ in memory: one comparison
+// of a 33-byte PubKey per candidate, at the price of a warm EVM read. A storage
+// price would let a few thousand candidates that nobody votes for push every
+// delegate and undelegate over the transaction gas limit.
+constexpr uint64_t SYSTEM_VALIDATOR_SCAN_ITEM_COST = 100;
+
+// The flat native prices cover ordinary calldata. What is above these sizes pays
+// extra after the last legacy height, before it is decoded.
+// Creation keeps its arguments (names, symbols) in the state for ever: the price
+// of EVM contract code.
+constexpr uint64_t CPP_CONTRACT_CREATION_FREE_BYTES = 512;
+constexpr uint64_t CPP_CONTRACT_CREATION_BYTE_COST = 200;
+// A call copies its arguments: the price of an EVM memory copy, per 32 bytes.
+constexpr uint64_t CPP_CONTRACT_CALL_FREE_BYTES = 1'024;
+constexpr uint64_t CPP_CONTRACT_CALL_WORD_COST = 3;
 
 #endif // BDK_CONTRACT_COSTS_H

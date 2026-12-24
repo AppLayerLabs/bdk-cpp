@@ -151,7 +151,7 @@ namespace ContractFactory {
       auto decodedData = setupNewContractArgs<TContract>(callInfo, host->context().getBlockNumber());
       if constexpr (std::is_same_v<TContract, SnailTracerOptimized>) {
         // The legacy snapshot stores magnitudes without signs. Preserve old
-        // creation replay, but admit only unambiguous dimensions from height 11.
+        // creation replay, but admit only unambiguous dimensions after the last legacy height.
         if (host->context().getBlockNumber() > ContractActivation::lastLegacyHeight &&
             (std::get<0>(decodedData) <= 0 || std::get<1>(decodedData) <= 0)) {
           throw DynamicException("SnailTracerOptimized requires positive dimensions");

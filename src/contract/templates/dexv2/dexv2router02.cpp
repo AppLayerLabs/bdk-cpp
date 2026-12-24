@@ -91,7 +91,6 @@ std::pair<uint256_t, uint256_t> DEXV2Router02::_addLiquidity(
     this->factory_.get(), &DEXV2Factory::getPair, tokenA, tokenB
   );
   if (!pairAddress) {
-    Utils::safePrint("_addLiquidity: contract doesn't exist!");
     // First liquidity: the pair is absent, so both selected amounts are the
     // desired amounts. Enforce both literal minima before creating the pair or
     // moving any token/LP value, so a rejected minimum has no factory effect
@@ -105,8 +104,6 @@ std::pair<uint256_t, uint256_t> DEXV2Router02::_addLiquidity(
     pairAddress = this->callContractFunction(
       this->factory_.get(), &DEXV2Factory::createPair, tokenA, tokenB
     );
-  } else {
-    Utils::safePrint("_addLiquidity: contract exists!");
   }
   // Read reserves through the library so they are mapped to the caller's
   // tokenA/tokenB order instead of the pair's canonical token0/token1 order.

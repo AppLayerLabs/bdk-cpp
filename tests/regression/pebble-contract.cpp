@@ -861,6 +861,30 @@ TEST_CASE("Every Pebble write rolls back for created and loaded contracts",
   }
 }
 
+// No test tried it as somebody else.
+TEST_CASE("Only the owner can transfer or renounce the ownership",
+          "[regression][ownership]") {
+  using namespace pebble_contract;
+  for (const bool fromRows : {false, true}) {
+    for (const int64_t height : {kLegacy, kActive}) {
+      CAPTURE(fromRows, height);
+      World world = fromRows ? World::loaded(height, savedByUpstream()) : World::created(height);
+      for (const auto& who : {kStranger, kCreator, kAuth, kMinter}) {
+        for (const Bytes& input : {call("transferOwnership(address)", who), call("renounceOwnership()")}) {
+          CHECK_THAT(world.refused(who, input), Catch::Matchers::ContainsSubstring("caller is not the owner"));
+        }
+      }
+      CHECK(world.view<Address>("owner()") == kOwner);
+      CHECK_THAT(world.refused(kOwner, call("transferOwnership(address)", Address())),
+                 Catch::Matchers::ContainsSubstring("new owner is the zero address"));
+      world.commit(kOwner, call("transferOwnership(address)", kDave));
+      CHECK(world.view<Address>("owner()") == kDave);
+      CHECK_THAT(world.refused(kOwner, call("transferOwnership(address)", kOwner)),
+                 Catch::Matchers::ContainsSubstring("caller is not the owner"));
+    }
+  }
+}
+
 TEST_CASE("A failed child call leaves no Pebble change behind",
           "[regression][pebble-contract][rollback]") {
   using namespace pebble_contract;

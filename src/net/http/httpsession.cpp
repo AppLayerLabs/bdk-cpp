@@ -51,8 +51,8 @@ HTTPSession::~HTTPSession() {
 }
 
 void HTTPSession::armReadDeadline() {
-  // beast::tcp_stream uses a single expiry timer for both directions. While a
-  // response write is in flight, refreshing the expiry for a pipelined read
+  // beast::tcp_stream::expires_after() sets the expiry of both directions. While
+  // a response write is in flight, refreshing it for a pipelined read
   // would extend (or otherwise clobber) the write's own deadline. The write
   // already installed a finite expiry that also bounds the pending read, so
   // leave it untouched until the write completes.

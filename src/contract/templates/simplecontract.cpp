@@ -145,7 +145,7 @@ void SimpleContract::setTuple(const std::tuple<std::string, uint256_t>& argTuple
 }
 
 // The stored name (set by any caller through setName) pays per
-// returned word from height 11, before the copy.
+// returned word after the last legacy height, before the copy.
 std::string SimpleContract::getName() const {
   this->chargeReturnedBytes(this->name_.size());
   return this->name_.get();
@@ -169,7 +169,7 @@ std::string SimpleContract::getNameNonView() {
 }
 
 std::vector<std::string> SimpleContract::getNames(const uint256_t& i) const {
-  // Per-item gas on the unpaid count i from height 11, before the loop.
+  // Per-item gas on the unpaid count i after the last legacy height, before the loop.
   this->chargeNativeWork(i, stringItemWords(this->name_.get().size()) * NATIVE_WORK_WORD_COST);
   std::vector<std::string> names;
   for (uint256_t j = 0; j < i; j++) {
@@ -183,7 +183,7 @@ uint256_t SimpleContract::getNumber() const { return this->number_.get(); }
 uint256_t SimpleContract::getNumber(const uint256_t& i) const { return this->number_.get() + i; }
 
 std::vector<uint256_t> SimpleContract::getNumbers(const uint256_t& i) const {
-  // One word per item from height 11, before the loop.
+  // One word per item after the last legacy height, before the loop.
   this->chargeNativeWork(i, NATIVE_WORK_WORD_COST);
   std::vector<uint256_t> numbers;
   for (uint256_t j = 0; j < i; j++) numbers.emplace_back(this->number_.get());
@@ -197,7 +197,7 @@ std::tuple<std::string, uint256_t> SimpleContract::getNameAndNumber() const {
 
 std::tuple<std::vector<std::string>, std::vector<uint256_t>>
 SimpleContract::getNamesAndNumbers(const uint256_t& i) const {
-  // One string item plus one number word per item from height 11.
+  // One string item plus one number word per item after the last legacy height.
   this->chargeNativeWork(i, (stringItemWords(this->name_.get().size()) + 1) * NATIVE_WORK_WORD_COST);
   std::vector<std::string> names;
   std::vector<uint256_t> numbers;
@@ -211,7 +211,7 @@ SimpleContract::getNamesAndNumbers(const uint256_t& i) const {
 std::vector<std::tuple<std::string, uint256_t>>
 SimpleContract::getNamesAndNumbersInTuple(const uint256_t& i) const {
   // A (string, uint256) tuple element = element offset + string
-  // offset + number + string item words, per item from height 11.
+  // offset + number + string item words, per item after the last legacy height.
   this->chargeNativeWork(i, (stringItemWords(this->name_.get().size()) + 2) * NATIVE_WORK_WORD_COST);
   std::vector<std::tuple<std::string, uint256_t>> namesAndNumbers;
   for (uint256_t j = 0; j < i; j++) {
@@ -223,7 +223,7 @@ SimpleContract::getNamesAndNumbersInTuple(const uint256_t& i) const {
 std::vector<std::vector<std::tuple<std::string, uint256_t>>>
 SimpleContract::getNamesAndNumbersInArrayOfArrays(const uint256_t& i) const {
   // i inner arrays (offset + length words) and i * i tuple elements,
-  // charged from height 11 before the nested loops.
+  // charged after the last legacy height before the nested loops.
   this->chargeNativeWork(i, 2 * NATIVE_WORK_WORD_COST);
   this->chargeNativeWork(squaredItems(i), (stringItemWords(this->name_.get().size()) + 2) * NATIVE_WORK_WORD_COST);
   std::vector<std::vector<std::tuple<std::string, uint256_t>>> namesAndNumbers;

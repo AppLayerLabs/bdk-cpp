@@ -3,6 +3,7 @@
 
 #include <boost/any/fwd.hpp>
 
+#include "errortext.h"
 #include "executioncontext.h"
 #include "traits.h"
 #include "bytes/cast.h"
@@ -71,6 +72,10 @@ private:
       msg.gas().use(CPP_CONTRACT_CREATION_COST);
     } else [[likely]] {
       msg.gas().use(CPP_CONTRACT_CALL_COST);
+      if (const uint64_t size = msg.input().size(); size > CPP_CONTRACT_CALL_FREE_BYTES &&
+          context_.getBlockNumber() > ContractActivation::lastLegacyHeight) {
+        msg.gas().use((size - CPP_CONTRACT_CALL_FREE_BYTES + 31) / 32 * CPP_CONTRACT_CALL_WORD_COST);
+      }
     }
 
     const Address caller(msg.from());
@@ -99,13 +104,13 @@ private:
       throw;
     } catch (std::exception &e) {
       if (isActivatedOutOfGas(e)) throw;
-      std::string errorMessage = std::string("C++ Contract execution failed with reason \"") + e.what() + "\"" +
+      std::string errorMessage = std::string("C++ Contract execution failed with reason \"") + ErrorText::reason(e.what(), context_.getBlockNumber()) + "\"" +
         " with from: " + Address(msg.from()).hex(true).get();
       if constexpr(concepts::HasToField<decltype(msg)>) {
         errorMessage += " with to: " + Address(msg.to()).hex(true).get();
       }
       if constexpr(concepts::HasInputField<decltype(msg)>) {
-        errorMessage += " and input: " + Hex::fromBytes(View<Bytes>(msg.input()), true).get();
+        errorMessage += " and input: " + ErrorText::input(View<Bytes>(msg.input()), true, context_.getBlockNumber());
       }
       throw VMExecutionError({
         -32000,
@@ -167,13 +172,13 @@ private:
       throw;
     } catch (std::exception &e) {
       if (isActivatedOutOfGas(e)) throw;
-      std::string errorMessage = std::string("C++ Contract execution failed with reason \"") + e.what() + "\"" +
+      std::string errorMessage = std::string("C++ Contract execution failed with reason \"") + ErrorText::reason(e.what(), context_.getBlockNumber()) + "\"" +
         " with from: " + Address(msg.from()).hex(true).get();
       if constexpr(concepts::HasToField<decltype(msg)>) {
         errorMessage += " with to: " + Address(msg.to()).hex(true).get();
       }
       if constexpr(concepts::HasInputField<decltype(msg)>) {
-        errorMessage += " and input: " + Hex::fromBytes(View<Bytes>(msg.input())).get();
+        errorMessage += " and input: " + ErrorText::input(View<Bytes>(msg.input()), false, context_.getBlockNumber());
       }
       throw VMExecutionError({
         -32000,

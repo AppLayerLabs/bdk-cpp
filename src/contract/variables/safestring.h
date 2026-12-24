@@ -1065,7 +1065,6 @@ class SafeString : public SafeBase {
     inline void swap(SafeString& other) {
       requireMutableAccess();
       other.requireMutableAccess();
-      requireMutableAccess();
       if (this->copy_ == nullptr) this->copy_ = std::make_unique<std::string>(this->value_);
       if (other.copy_ == nullptr) other.copy_ = std::make_unique<std::string>(other.value_);
       markAsUsed(); other.markAsUsed(); this->value_.swap(other.value_);

@@ -486,7 +486,12 @@ class Logger {
 
     /// Destructor.
     ~Logger() {
-      stopWorker_ = true;
+      {
+        // The worker checks the flag and falls asleep under this mutex. Without
+        // it the notification can arrive in between and be lost.
+        std::unique_lock lock(logQueueMutex_);
+        stopWorker_ = true;
+      }
       cv_.notify_one();
       logThreadFuture_.get();
       // Flush the remaining queue

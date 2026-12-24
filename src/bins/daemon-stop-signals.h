@@ -52,6 +52,10 @@ public:
   std::stop_token token() const noexcept { return stop_.get_token(); }
   int code() const noexcept { return code_.load(); }
 
+  /// Ask for a stop from inside the process, for a failure that ends the node.
+  /// wait() then returns a negative value. Safe to call from any thread.
+  static void requestStop() noexcept { send(-1); }
+
   int wait() const noexcept {
     code_.wait(0);
     return code();

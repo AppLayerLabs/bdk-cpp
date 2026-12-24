@@ -2,6 +2,7 @@ set(CONTRACT_HEADERS
   ${CMAKE_SOURCE_DIR}/src/contract/abi.h
   ${CMAKE_SOURCE_DIR}/src/contract/contract.h
   ${CMAKE_SOURCE_DIR}/src/contract/contractstack.h
+  ${CMAKE_SOURCE_DIR}/src/contract/errortext.h
   ${CMAKE_SOURCE_DIR}/src/contract/contracthost.h
   ${CMAKE_SOURCE_DIR}/src/contract/contractfactory.h
   ${CMAKE_SOURCE_DIR}/src/contract/contractmanager.h

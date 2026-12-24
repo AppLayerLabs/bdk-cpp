@@ -248,7 +248,9 @@ template<typename... Types> class SafeTuple : public SafeBase {
     SafeTuple& operator=(SafeTuple&& other) {
       requireMutableAccess();
       other.requireMutableAccess();
-      copyAll(this->value_, this->copy_); markAsUsed(); other.markAsUsed();
+      // Moving empties the source, so its old value must be kept for a revert too.
+      copyAll(this->value_, this->copy_); copyAll(other.value_, other.copy_);
+      markAsUsed(); other.markAsUsed();
       this->value_ = std::move(other.value_); return *this;
     }
 

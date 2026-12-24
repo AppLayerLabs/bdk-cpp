@@ -1,0 +1,164 @@
+// SPDX-License-Identifier: MIT
+//
+// node_key.json, priv_validator_key.json and
+// genesis.json are replaced like config.toml: a complete new file or the old
+// one, never an empty or cut one.
+//
+// A forked child runs the configuration step with a file size limit below the
+// size of each file, so the write of the first changed file fails half way. No
+// run starts CometBFT, RPC or P2P: all of them pause at CONFIGURED.
+
+#include "libs/catch2/catch_amalgamated.hpp"
+
+#include "core/comet.h"
+
+#include "../sdktestsuite.hpp"
+
+#include <csignal>
+#include <filesystem>
+#include <fstream>
+#include <map>
+#include <optional>
+#include <sstream>
+#include <string>
+#include <vector>
+
+#include <sys/resource.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+namespace comet_files {
+
+namespace fs = std::filesystem;
+using Contents = std::map<std::string, std::string>;
+
+const std::vector<std::string> kFiles{"node_key.json", "priv_validator_key.json", "genesis.json", "config.toml"};
+constexpr rlim_t kLimit = 64;
+
+std::string read(const fs::path& path) {
+  std::ifstream in(path, std::ios::binary);
+  std::ostringstream out;
+  out << in.rdbuf();
+  return out.str();
+}
+
+struct Home {
+  const std::string root = SDKTestSuite::createTestDumpPath("cometFiles");
+  const int p2pPort = SDKTestSuite::getTestPort();
+  const int rpcPort = SDKTestSuite::getTestPort();
+
+  Options options(const std::string& nodeKey, const std::string& validatorKey, const std::string& appHash) const {
+    return SDKTestSuite::getOptionsForTest(root, false, appHash, p2pPort, rpcPort, 0, 1, {}, 0, 1000,
+                                           "1s", "0s", -1, {}, nodeKey, validatorKey);
+  }
+  fs::path config() const { return fs::path(options("a", "a", "a").getRootPath()) / "comet/config"; }
+  Contents contents() const {
+    Contents out;
+    for (const auto& name : kFiles) out[name] = read(config() / name);
+    return out;
+  }
+  bool hasStagingFile() const {
+    for (const auto& entry : fs::directory_iterator(config())) {
+      if (entry.path().extension() == ".bdk-tmp") return true;
+    }
+    return false;
+  }
+};
+
+// The error of the configuration step, or an empty string.
+std::string configure(const Options& options) {
+  CometListener listener;
+  Comet comet(&listener, "", options);
+  comet.setPauseState(CometState::CONFIGURED);
+  if (!comet.start()) return "not started";
+  const std::string error = comet.waitPauseState(20000);
+  comet.stop();
+  return error;
+}
+
+// Runs the step in a child that cannot write more than kLimit bytes to a file.
+// Exit code 0: the step failed and named `file`.
+int configureWithoutSpace(const Options& options, const std::string& file) {
+  const pid_t pid = fork();
+  REQUIRE(pid != -1);
+  if (pid == 0) {
+    signal(SIGXFSZ, SIG_IGN);
+    const rlimit limit{kLimit, kLimit};
+    if (setrlimit(RLIMIT_FSIZE, &limit) != 0) _exit(4);
+    try {
+      const std::string error = configure(options);
+      _exit(error.empty() ? 3 : (error.find(file) == std::string::npos ? 6 : 0));
+    } catch (...) {
+      _exit(7);
+    }
+  }
+  int status = 0;
+  REQUIRE(waitpid(pid, &status, 0) == pid);
+  REQUIRE(WIFEXITED(status));
+  return WEXITSTATUS(status);
+}
+
+} // namespace comet_files
+
+TEST_CASE("A failed write leaves the earlier CometBFT key and genesis files complete",
+          "[regression][comet-files]") {
+  using namespace comet_files;
+  const Home home;
+  REQUIRE(configure(home.options("NODE_OLD", "VALIDATOR_OLD", "GENESIS_OLD")).empty());
+  const Contents before = home.contents();
+  for (const auto& name : kFiles) REQUIRE(before.at(name).size() > kLimit);
+
+  struct Case { std::string file; Options options; std::string marker; };
+  const std::vector<Case> cases{
+    {"node_key.json", home.options("NODE_NEW", "VALIDATOR_OLD", "GENESIS_OLD"), "NODE_NEW"},
+    {"priv_validator_key.json", home.options("NODE_OLD", "VALIDATOR_NEW", "GENESIS_OLD"), "VALIDATOR_NEW"},
+    {"genesis.json", home.options("NODE_OLD", "VALIDATOR_OLD", "GENESIS_NEW"), "GENESIS_NEW"},
+  };
+  for (const auto& c : cases) {
+    INFO(c.file);
+    CHECK(configureWithoutSpace(c.options, c.file) == 0);
+    for (const auto& [name, content] : before) {
+      INFO(name);
+      CHECK(static_cast<bool>(read(home.config() / name) == content));
+    }
+    CHECK_FALSE(home.hasStagingFile());
+  }
+  // With space, only the changed file changes; a leftover of a killed run is removed.
+  for (const auto& c : cases) {
+    INFO(c.file);
+    REQUIRE(configure(home.options("NODE_OLD", "VALIDATOR_OLD", "GENESIS_OLD")).empty());
+    const auto permissions = fs::status(home.config() / c.file).permissions();
+    std::ofstream(home.config() / (c.file + ".bdk-tmp")) << "{\"half\":";
+    REQUIRE(configure(c.options).empty());
+    for (const auto& [name, content] : before) {
+      INFO(name);
+      const std::string now = read(home.config() / name);
+      CHECK(static_cast<bool>(now == content) == (name != c.file));
+      if (name == c.file) CHECK(now.find(c.marker) != std::string::npos);
+    }
+    CHECK(fs::status(home.config() / c.file).permissions() == permissions);
+    CHECK_FALSE(home.hasStagingFile());
+  }
+}
+
+TEST_CASE("A new CometBFT key file is private and a linked one stays a link",
+          "[regression][comet-files]") {
+  using namespace comet_files;
+  const Home home;
+  REQUIRE(configure(home.options("NODE_OLD", "VALIDATOR_OLD", "GENESIS_OLD")).empty());
+  const fs::path nodeKey = home.config() / "node_key.json";
+  const fs::path validatorKey = home.config() / "priv_validator_key.json";
+  const fs::path kept = fs::path(home.root) / "secret.json";
+
+  REQUIRE(fs::remove(nodeKey));
+  fs::rename(validatorKey, kept);
+  fs::create_symlink(fs::absolute(kept), validatorKey);
+  REQUIRE(configure(home.options("NODE_NEW", "VALIDATOR_NEW", "GENESIS_OLD")).empty());
+
+  CHECK(read(nodeKey).find("NODE_NEW") != std::string::npos);
+  CHECK(fs::status(nodeKey).permissions() == (fs::perms::owner_read | fs::perms::owner_write));
+  CHECK(fs::is_symlink(validatorKey));
+  CHECK(read(kept).find("VALIDATOR_NEW") != std::string::npos);
+  CHECK_FALSE(home.hasStagingFile());
+  CHECK_FALSE(fs::exists(kept.string() + ".bdk-tmp"));
+}

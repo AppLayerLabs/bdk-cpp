@@ -93,7 +93,7 @@ Address ERC721URIStorage::update_(const Address& to, const uint256_t& tokenId, c
 std::string ERC721URIStorage::tokenURI(const uint256_t &tokenId) const {
   this->requireMinted_(tokenId);
   auto it = this->_tokenURIs.find(tokenId);
-  // From height 11 the stored URI (sized by whoever set it) is
+  // After the last legacy height the stored URI (sized by whoever set it) is
   // paid per returned word before it is copied. The fallback below pays in
   // ERC721::tokenURI instead, so no path is charged twice.
   if (this->isPostLegacyNativeFrame()) {

@@ -28,7 +28,9 @@ void ExecutionContext::addEvent(Event event) {
 }
 
 void ExecutionContext::addEvent(View<Address> address, View<Bytes> data, std::vector<Hash> topics) {
-  this->addEvent(Event(events_.size(), txHash_, txIndex_, blockHash_, blockNumber_, Address(address), Bytes(data), std::move(topics), !topics.empty()));
+  // An EVM log without topics has no signature topic, which is what anonymous means.
+  const bool anonymous = topics.empty();
+  this->addEvent(Event(events_.size(), txHash_, txIndex_, blockHash_, blockNumber_, Address(address), Bytes(data), std::move(topics), anonymous));
 }
 
 

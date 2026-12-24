@@ -53,7 +53,7 @@ Bytes PrecompiledContractExecutor::execute(EncodedCallCodeMessage& msg) {
   return this->execute(encodedMessage);
 }
 
-bool PrecompiledContractExecutor::isPrecompiled(View<Address> address) const {
+bool PrecompiledContractExecutor::isPrecompiled(View<Address> address) {
   if (address == RANDOM_GENERATOR_ADDRESS) {
     return true;
   }

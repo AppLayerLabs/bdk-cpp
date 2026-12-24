@@ -224,7 +224,7 @@ template <typename Key, typename T> class SafeUnorderedMap : public SafeBase {
       auto& map = static_cast<SafeUnorderedMap&>(variable);
       if (boundary == SafeAliasRegistry::Boundary::Root) {
         // Root aliases are captured before dispatch binds a host to their
-        // owner. Start the first height-11 undo from current state here.
+        // owner. Start the first post-legacy undo from current state here.
         map.resetLegacyJournalAtActivation(map.registrationActiveAtHeight(height));
         Journal undo(map.copy_);
         map.retainValues(undo);
@@ -238,7 +238,7 @@ template <typename Key, typename T> class SafeUnorderedMap : public SafeBase {
 
     void resetLegacyJournalAtActivation(bool active) {
       if (resetJournalAtActivation_ && active) {
-        // Preserve the old journal through height 10, then start the first
+        // Preserve the old journal through the last legacy height, then start the first
         // post-activation mutation from the current committed map value.
         // Existing-key aliases can remain valid across this boundary; their
         // persistent registry entries must still enroll later raw writes.
@@ -340,7 +340,7 @@ template <typename Key, typename T> class SafeUnorderedMap : public SafeBase {
       if (getOwner() != nullptr || owner == nullptr)
         throw std::logic_error("Safe map owner mismatch at activation");
       // Legacy ownerless aliases and undo journals must not become the first
-      // height-11 host's rollback baseline.
+      // post-legacy host's rollback baseline.
       SafeAliasRegistry::forget(*this);
       copy_.clear();
       SafeBase::bindOwnerForActivation(owner);

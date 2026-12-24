@@ -16,11 +16,23 @@ std::string HTTPServer::getLogicalLocation() const { return instanceId_; }
 bool HTTPServer::run() {
   // Run the I/O service on the requested number of threads (4). The listener
   // and its accept loop were already armed synchronously by start().
+  // An exception that leaves a handler only drops that connection. Without the
+  // catch it would end the whole process.
+  const auto serve = [this]() {
+    while (true) {
+      try {
+        this->ioc_.run();
+        return;
+      } catch (const std::exception& e) {
+        LOGERROR(std::string("HTTP request handler failed: ") + e.what());
+      }
+    }
+  };
   std::vector<std::thread> v;
   v.reserve(4 - 1);
-  for (int i = 4 - 1; i > 0; i--) v.emplace_back([this]() { this->ioc_.run(); });
+  for (int i = 4 - 1; i > 0; i--) v.emplace_back(serve);
   LOGTRACE(std::string("HTTP server started at port: ") + std::to_string(port_));
-  this->ioc_.run();
+  serve();
 
   // If we get here, it means we got a SIGINT or SIGTERM. Block until all the threads exit
   for (std::thread& t : v) t.join();
@@ -86,12 +98,15 @@ bool HTTPServer::start() {
 
 void HTTPServer::stop() {
   this->ready_.store(false);
-  if (this->listener_) this->listener_->stop();
   if (!this->runFuture_.valid()) {
+    if (this->listener_) this->listener_->stop();
     LOGXTRACE("HTTP Server is not running");
     return;
   }
+  // Join the I/O threads first: the acceptor and its retry timer are not safe
+  // to close while one of them is using them.
   this->ioc_.stop();
   this->runFuture_.get();
+  if (this->listener_) this->listener_->stop();
   this->listener_.reset();
 }

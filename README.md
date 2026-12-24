@@ -109,6 +109,25 @@ Once deployed, you can connect any Web3 client to it (we recommend [Metamask](ht
 
 Note that, when re-deploying, if your wallet or RPC client keeps track of account nonce data, you must reset it as a network reset would set back their nonces to 0. [Here's how to do it in MetaMask, for example](https://support.metamask.io/hc/en-us/articles/360015488891-How-to-clear-your-account-activity-reset-account).
 
+## Random numbers in `eth_call` and `eth_estimateGas`
+
+A contract can ask the chain for a random number. In a block, every node uses the same seed, so all nodes get the same number.
+
+`eth_call` and `eth_estimateGas` only simulate a transaction. Each simulation uses a new random seed. So, for a contract that uses random numbers:
+
+* The same `eth_call` can return a different value each time.
+* The result is not a prediction of what the real transaction will do.
+* `eth_estimateGas` can also change when the random number decides how much work the contract does. Send the transaction with some extra gas.
+
+## Public RPC nodes
+
+The RPC server of a node accepts at most 64 connections at the same time, and it does not limit how much one client can use. Do not open it to the internet directly. Put a reverse proxy (for example nginx) in front of it, with a connection limit and a request limit per client address.
+
+Limits of one request:
+
+* A batch can hold at most 1000 calls. When the answers pass 25 MB, the remaining calls get an error.
+* `debug_traceTransaction` returns `null` for a transaction whose trace would need more than 16 MB. The transaction itself is not affected.
+
 ## Testnet defaults
 
 The deployed chain will have the following information by default. If you want something different from this, create your own `options.json` file as stated above:
