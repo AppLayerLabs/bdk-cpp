@@ -64,6 +64,8 @@ The node refuses `snapshots/0` because its certificate is missing or wrong. Repl
 
 Remove the folder only if this chain must start without the old balances. Without the folder the node starts as usual.
 
+The node cannot see every incomplete copy. When it loads the folder it writes the number of accounts to the log ("Successfully loaded old chain snapshot with ... accounts"). Compare this number on all nodes before you let the chain start.
+
 ## Do not delete CometBFT blocks by hand
 
 CometBFT keeps its own copy of the blocks in `<node folder>/comet/data/`. The node needs them to recover:

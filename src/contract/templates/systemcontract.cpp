@@ -468,8 +468,8 @@ void SystemContract::undelegate(const std::string& validatorPubKey, const uint25
   uint64_t amount64 = encodeAmount(amount);
   // To undelegate initial validators (with total delegation amount == 0), the contract
   // creator can undelegate any positive amount so this check will pass.
-  // (It is also possible to remove the initial validators if any voter account simply
-  // delegates and undelegates any positive amount).
+  // (It is also possible to remove an initial validator by delegating to it and
+  // undelegating again. The validator's own account must be the first to delegate).
   if (amount64 == 0) {
     throw DynamicException("Cannot undelegate zero tokens");
   }
@@ -594,11 +594,12 @@ void SystemContract::finishBlock(std::vector<std::pair<PubKey, uint64_t>>& valid
   // votes. If it had a slot, its removal is reported below. Keeping it would let it
   // take a slot again later, and CometBFT stops the chain when it is told to remove
   // a validator it does not have.
-  // A genesis validator that still has its zero marker and never had votes stays,
-  // because CometBFT still has it with its genesis power.
+  // An entry that already had no votes stays. It is normally a genesis validator with
+  // its zero marker, which CometBFT still has with its genesis power.
   // Known limit: a genesis validator that loses its marker or its last votes while
   // it has no slot leaves the list without a report, so CometBFT keeps it with its
-  // genesis power. To remove it, delegate enough to give it a slot, then undelegate.
+  // genesis power. To remove it, its own account must delegate enough to get a slot
+  // and then undelegate.
   if (postLegacy && changedDelegations) {
     std::map<PubKey, uint64_t> oldVotes;
     for (const auto& vv : old) oldVotes.emplace(vv.validator, vv.votes);

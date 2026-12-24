@@ -41,13 +41,13 @@ void checkJsonRPCSpec(const json& request) {
 json call(const json& request, NodeRPCInterface& rpc) noexcept {
   json ret;
   try {
+    ret["jsonrpc"] = "2.0";
+    ret["id"] = json::value_t::null;
     checkJsonRPCSpec(request);
     json result;
-    ret["jsonrpc"] = "2.0";
-  
+
     // Look the id up: operator[] on a const object with a missing key is
     // undefined. Check the type before copying the value.
-    ret["id"] = json::value_t::null;
     const auto id = request.find("id");
     if (id == request.end())
       throw Error(-32600, "id field is missing");

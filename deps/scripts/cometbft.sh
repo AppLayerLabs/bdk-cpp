@@ -19,6 +19,14 @@ verify_cometbft_source() {
   fi
 }
 
+download_cometbft() {
+  git -c init.defaultBranch=main init --quiet "${COMETBFT_ROOT}" || return
+  git -C "${COMETBFT_ROOT}" remote add origin https://github.com/applayerlabs/cometbft || return
+  git -C "${COMETBFT_ROOT}" fetch --depth 1 origin "${COMETBFT_SOURCE_COMMIT}" || return
+  git -C "${COMETBFT_ROOT}" checkout --quiet --detach FETCH_HEAD || return
+  verify_cometbft_source || return
+}
+
 fetch_cometbft() {
   echo "-- Fetching CometBFT..."
   # Like git clone, refuse to reuse a directory that has something in it.
@@ -26,11 +34,11 @@ fetch_cometbft() {
     printf 'CometBFT source directory already exists and is not empty: %s\n' "${COMETBFT_ROOT}" >&2
     return 1
   fi
-  git -c init.defaultBranch=main init --quiet "${COMETBFT_ROOT}" || return
-  git -C "${COMETBFT_ROOT}" remote add origin https://github.com/applayerlabs/cometbft || return
-  git -C "${COMETBFT_ROOT}" fetch --depth 1 origin "${COMETBFT_SOURCE_COMMIT}" || return
-  git -C "${COMETBFT_ROOT}" checkout --quiet --detach FETCH_HEAD || return
-  verify_cometbft_source || return
+  # Like git clone, remove the new directory when the download fails.
+  if ! download_cometbft; then
+    rm -rf "${COMETBFT_ROOT}"
+    return 1
+  fi
   echo "-- Fetched CometBFT"
 }
 

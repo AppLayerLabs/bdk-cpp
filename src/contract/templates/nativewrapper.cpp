@@ -57,6 +57,7 @@ void NativeWrapper::withdraw(const uint256_t &value) {
   // delivery, and the enclosing frame reverts every effect of the transaction.
   // The burn still enforces the caller's balance, and a nested
   // withdrawal that would over-burn aborts the whole transaction.
+  //
   // The method is payable in the published ABI, but attached coins would stay in
   // the wrapper for ever: nothing is minted for them and nothing returns them.
   if (this->isPostLegacyNativeFrame() && this->getValue() != 0) {

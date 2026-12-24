@@ -1422,13 +1422,14 @@ void Blockchain::currentCometBFTHeight(const uint64_t height, const json& lastBl
     if (std::filesystem::exists(std::filesystem::symlink_status(oldChainSnapshot))) {
       try {
         LOGINFO("Loading old chain snapshot from: " + oldChainSnapshot.string());
-        if (state_.loadOldSnapshot(oldChainSnapshot) == 0) throw DynamicException("it has no accounts");
+        const size_t accounts = state_.loadOldSnapshot(oldChainSnapshot);
+        if (accounts == 0) throw DynamicException("it has no accounts");
         // The old-chain migration source is a directory, not a canonical
         // CometBFT generation directory. Record it explicitly.
         snapshotSelection_.source = SnapshotSelection::Source::DIRECTORY;
         snapshotSelection_.height = state_.getHeight();
         snapshotSelection_.selected = true;
-        LOGINFO("Successfully loaded old chain snapshot.");
+        LOGINFO("Successfully loaded old chain snapshot with " + std::to_string(accounts) + " accounts.");
       } catch (const std::exception& ex) {
         // Do not start. Without the old balances this
         // node would build a different chain than the other nodes.
@@ -1449,7 +1450,10 @@ void Blockchain::sendTransactionResult(const uint64_t tId, const bool success, c
   // A transaction that is already in its mempool is refused as well, but stays valid.
   try {
     const auto error = response.find("error");
-    if (error != response.end() && error->dump().find("tx already exists in cache") != std::string::npos) return;
+    // CometBFT looks for a full mempool before it looks in its cache, so that answer
+    // does not say whether it has the transaction. The next recheck corrects the model.
+    const std::string reason = error != response.end() ? error->dump() : std::string();
+    if (reason.find("tx already exists in cache") != std::string::npos) return;
     state_.forgetUnrelayedTransaction(TxBlock(tx, options_.getChainID(), false)); // verifySig=false
   } catch (const std::exception& ex) {
     LOGDEBUG("ERROR: Blockchain::sendTransactionResult(): " + std::string(ex.what()));
@@ -1790,6 +1794,16 @@ json Blockchain::eth_blockNumber(const json& request) {
   return Hex::fromBytes(Utils::uintToBytes(blockNumber), true).forRPC();
 }
 
+// Parse a value of an access list. Every mistake in the list gives -32602.
+template <typename T>
+static T parseAccessListValue(const json& value) {
+  try {
+    return parse<T>(value);
+  } catch (const Error& error) {
+    throw Error(-32602, "Invalid access list: " + std::string(error.message()));
+  }
+}
+
 // EIP-2930 access list of an RPC transaction object. Absent or null means empty.
 static std::vector<AccessListEntry> parseAccessList(const json& request) {
   std::vector<AccessListEntry> result;
@@ -1802,11 +1816,11 @@ static std::vector<AccessListEntry> parseAccessList(const json& request) {
     if (!item.is_object() || !item.contains("address")) {
       throw Error(-32602, "Expected an access list entry with an address");
     }
-    AccessListEntry entry{parse<Address>(item["address"]), {}};
+    AccessListEntry entry{parseAccessListValue<Address>(item["address"]), {}};
     if (const auto keys = item.find("storageKeys"); keys != item.end() && !keys->is_null()) {
       if (!keys->is_array()) throw Error(-32602, "Expected an array of access list storage keys");
       entry.storageKeys.reserve(keys->size());
-      for (const json& key : *keys) entry.storageKeys.push_back(parse<Hash>(key).asBytes());
+      for (const json& key : *keys) entry.storageKeys.push_back(parseAccessListValue<Hash>(key).asBytes());
     }
     result.push_back(std::move(entry));
   }

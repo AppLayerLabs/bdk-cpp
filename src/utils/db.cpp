@@ -20,6 +20,7 @@ namespace {
     switch (mode) {
       case DB::OpenMode::CreateForWrite: return "CreateForWrite";
       case DB::OpenMode::OpenExisting: return "OpenExisting";
+      case DB::OpenMode::OpenComplete: return "OpenComplete";
       case DB::OpenMode::ReadOnly: return "ReadOnly";
     }
     return "Unknown";
@@ -89,7 +90,7 @@ DB::DB(const std::filesystem::path& path, OpenMode mode, bool compress) : path_(
       }
     }
   } else {
-    // OpenExisting and ReadOnly must never materialize the candidate path.
+    // These modes must never materialize the candidate path.
     // RocksDB::Open itself calls CreateDirIfMissing unconditionally, so the
     // existence check must happen before the handle is opened; relying on
     // create_if_missing alone would still create the directory on failure.
@@ -124,6 +125,9 @@ DB::DB(const std::filesystem::path& path, OpenMode mode, bool compress) : path_(
     }
   }
   if (compress) this->opts_.compression = rocksdb::kLZ4Compression; // Activate LZ4 compression for database entries if requested
+  // By default RocksDB drops a cut record at the end of a log without an error. That
+  // is right after a crash, but in a copied folder it hides that rows are missing.
+  if (mode == OpenMode::OpenComplete) this->opts_.wal_recovery_mode = rocksdb::WALRecoveryMode::kAbsoluteConsistency;
 
   rocksdb::Status status;
   if (mode == OpenMode::ReadOnly) {

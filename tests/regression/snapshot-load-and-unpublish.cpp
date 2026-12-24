@@ -346,9 +346,11 @@ TEST_CASE("Startup refuses every old-chain snapshot that it cannot read complete
       REQUIRE(bytes.good());
     }
   }
-  Blockchain chain(options, path);
-  CHECK_THROWS_WITH(chain.currentCometBFTHeight(0, json::object()),
-                    Catch::Matchers::ContainsSubstring(heightRefusal) && Catch::Matchers::ContainsSubstring(reason));
+  {
+    Blockchain chain(options, path);
+    CHECK_THROWS_WITH(chain.currentCometBFTHeight(0, json::object()),
+                      Catch::Matchers::ContainsSubstring(heightRefusal) && Catch::Matchers::ContainsSubstring(reason));
+  } // Close its database before the next one opens the same folder.
 
   // After the folder is repaired the same program starts with the old balances.
   fs::remove_all(folder);

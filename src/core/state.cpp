@@ -1205,8 +1205,9 @@ void State::writeSnapshotLocked(const std::string& where) {
 size_t State::loadOldSnapshot(const std::string& where) {
   LOGDEBUG("Found old snapshots directory, attempting to load genesis state from it: " + where);
   // Open existing data only: a missing or empty directory is refused, not
-  // created and accepted as an old chain without accounts.
-  DB snapshotDb(where, DB::OpenMode::OpenExisting);
+  // created and accepted as an old chain without accounts. A log file that ends
+  // in the middle of a record is refused too: the last accounts would be missing.
+  DB snapshotDb(where, DB::OpenMode::OpenComplete);
   // Legacy input has no modern completeness certificate. Decode and validate
   // all identity partitions locally before changing any live container.
   decltype(accounts_) stagedAccounts;
@@ -1928,16 +1929,17 @@ int64_t State::estimateGas(EncodedMessageVariant msg, const std::optional<uint64
           return false;
         }
       };
-      // All attempts together may use this much gas; `enough` is valid at any time.
-      int64_t searchGas = 5 * static_cast<int64_t>(TxGas::osakaGasLimit);
+      // All attempts after the first use at most about this much gas together, because
+      // a block waits for this call. `enough` is a valid answer at any time.
+      int64_t searchGas = 2 * static_cast<int64_t>(TxGas::osakaGasLimit) - estimate;
       if (estimate < static_cast<int64_t>(limit) && !succeedsWith(estimate)) {
         int64_t tooLow = estimate;
         int64_t enough = static_cast<int64_t>(limit);
         // The sender pays the whole limit, so stop within 1/64 of the lowest one.
         // Most contracts need little more, so do not start in the middle.
-        while (enough - tooLow > enough / 64 && searchGas > 0) {
+        while (enough - tooLow > enough / 64) {
           const int64_t next = std::min(tooLow + (enough - tooLow) / 2, tooLow + tooLow / 4);
-          searchGas -= next;
+          if ((searchGas -= next) < 0) break;
           if (succeedsWith(next)) enough = next;
           else tooLow = next;
         }
@@ -2732,11 +2734,11 @@ void State::processTransaction(
   }
 
   Gas gas(uint64_t(tx.getGasLimit()));
-  // Height-11 standard-gas activation: the full type-2
+  // Standard gas after the last legacy height: the full type-2
   // intrinsic (base, calldata, access list, top-level initcode words) is
   // charged exactly once. ContractHost::stage() charges the 21000 base, so only
   // the remainder is taken here. The preflight above guarantees gasLimit covers
-  // the whole intrinsic, so this charge cannot run out of gas. Heights <= 10
+  // the whole intrinsic, so this charge cannot run out of gas. Earlier heights
   // keep the historical flat 21000 charge unchanged.
   const bool chargesDeclaredGas =
     blockContext.height > static_cast<uint64_t>(ContractActivation::lastLegacyHeight);

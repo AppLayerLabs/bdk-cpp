@@ -144,7 +144,7 @@ void SimpleContract::setTuple(const std::tuple<std::string, uint256_t>& argTuple
   this->tupleChanged(std::make_tuple(get<0>(this->tuple_), get<1>(this->tuple_)));
 }
 
-// The stored name (set by any caller through setName) pays per
+// The stored name (set by the creator through setName) pays per
 // returned word after the last legacy height, before the copy.
 std::string SimpleContract::getName() const {
   this->chargeReturnedBytes(this->name_.size());

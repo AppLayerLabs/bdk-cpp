@@ -128,6 +128,15 @@ Limits of one request:
 * A batch can hold at most 1000 calls. When the answers pass 25 MB, the remaining calls get an error.
 * `debug_traceTransaction` returns `null` for a transaction whose trace would need more than 16 MB. The transaction itself is not affected.
 
+## Validator changes that stop the chain
+
+The `SystemContract` sends validator changes to CometBFT. CometBFT refuses two kinds of change, and then **every node stops**. The contract does not prevent them:
+
+* **The last validator leaves.** Never undelegate everything from the last validator that has votes, and never remove the last genesis validator. Example: on a network with one validator, first add a second one.
+* **A genesis validator is removed twice.** This is only possible for a genesis validator that got votes and lost all of them again in the first 10 blocks. CometBFT has already removed it. The contract creator must not undelegate from it after that.
+
+Any account can become a validator when it delegates to its own validator key, if there is a free slot or if it has more votes than another validator.
+
 ## Testnet defaults
 
 The deployed chain will have the following information by default. If you want something different from this, create your own `options.json` file as stated above:

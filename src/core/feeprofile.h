@@ -9,8 +9,6 @@ namespace FeeProfile {
 // Consensus profile v1: 2.5 gwei from genesis.
 // Caps constrain admission; priority metadata never changes the burned price.
 // This is deliberately independent of per-node Options and of EVM refunds.
-inline constexpr unsigned version = 1;
-inline constexpr uint64_t activationHeight = 0;
 inline const uint256_t price = 2'500'000'000ULL;
 
 struct Admission {

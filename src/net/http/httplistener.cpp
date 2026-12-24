@@ -78,14 +78,19 @@ void HTTPListener::on_accept(beast::error_code ec, tcp::socket sock) {
     return;
   }
   this->acceptErrorStreak_.store(0);
-  auto session = std::make_shared<HTTPSession>(
-    std::move(sock), this->docroot_, this->rpc_, this->admission_
-  );
-  if (session->admitted()) {
-    session->start(); // Create the http session and run it
+  try {
+    auto session = std::make_shared<HTTPSession>(
+      std::move(sock), this->docroot_, this->rpc_, this->admission_
+    );
+    if (session->admitted()) {
+      session->start(); // Create the http session and run it
+    }
+    // Over-capacity sessions are dropped here: destroying the session closes
+    // the accepted socket without ever scheduling a read on it.
+  } catch (const std::exception& e) {
+    // Drop this connection only. The next accept below must always be armed.
+    fail("HTTPListener", __func__, net::error::no_memory, e.what());
   }
-  // Over-capacity sessions are dropped here: destroying the session closes
-  // the accepted socket without ever scheduling a read on it.
   this->do_accept(); // Accept another connection
 }
 

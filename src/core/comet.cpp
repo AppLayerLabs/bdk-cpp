@@ -479,7 +479,7 @@ void WebsocketRPCConnection<T>::rpcCancelAllAsyncRequests(const std::string& err
   {
     std::scoped_lock lock(rpcAsyncSentMutex_, rpcAsyncResponseMapMutex_);
     for (const auto& kv : rpcAsyncSent_) {
-      rpcAsyncResponseMap_[kv.first] = rpcClosedResponse;
+      rpcAsyncResponseMap_.try_emplace(kv.first, rpcClosedResponse); // Keep an answer that has arrived.
     }
   }
   rpcAsyncResponseCv_.notify_one();
@@ -1842,9 +1842,11 @@ void CometImpl::doStopCometBFT(std::unique_ptr<boost::process::child>& process, 
 void replaceCometConfigFile(const std::string& path, const std::string& content) {
   std::error_code ec;
   std::filesystem::path target(path);
-  if (std::filesystem::is_symlink(target, ec)) {
-    const auto resolved = std::filesystem::canonical(target, ec);
-    if (!ec) target = resolved;
+  // canonical() cannot follow a link whose target does not exist yet.
+  for (int links = 0; links < 40 && std::filesystem::is_symlink(target, ec); ++links) {
+    const auto next = std::filesystem::read_symlink(target, ec);
+    if (ec) break;
+    target = next.is_absolute() ? next : target.parent_path() / next;
   }
   const std::string staging = target.string() + ".bdk-tmp";
   std::filesystem::remove(staging, ec);
@@ -1930,7 +1932,12 @@ void CometImpl::workerLoop() {
   } catch (const std::exception& ex) {
     setError("Exception caught in comet worker thread: " + std::string(ex.what()));
     LOGTRACE("Comet worker thread: finishing with error (calling cleanup)");
-    cleanup();
+    try {
+      cleanup();
+    } catch (const std::exception& cleanupError) {
+      // The TERMINATED state below must always be reached: the daemon waits for it.
+      LOGERROR("Comet worker thread: cleanup failed: " + std::string(cleanupError.what()));
+    }
     LOGTRACE("Comet worker thread: finished with error (cleanup done, setting TERMINATED state)");
     setState(CometState::TERMINATED); // state transition callback CANNOT reenter Comet::stop()
   }
@@ -2845,26 +2852,33 @@ void CometImpl::workerLoopInner() {
 
     // Start RPC connection
     LOGTRACE("Will connect to cometbft RPC at port: " + std::to_string(rpcPort_));
-    int rpcTries = 50; //5s
+    // CometBFT opens this port only after it has sent us every block that our state
+    // does not have yet. That can take minutes, and a time limit would make the node
+    // fail in the same way at each start. So wait as long as the process is alive.
+    // stop() and interrupt() end the wait.
     bool rpcSuccess = false;
-    while (rpcTries-- > 0 && !stop_) {
+    for (unsigned attempt = 1; !stop_; ++attempt) {
       // wait first, otherwise 1st connection attempt always fails
       std::this_thread::sleep_for(std::chrono::milliseconds(100));
       if (rpc_.rpcStartConnection(rpcPort_)) {
         rpcSuccess = true;
         break;
       }
-      LOGTRACE("Retrying RPC connection: " + std::to_string(rpcTries));
+      std::error_code ec;
+      if (!abciServer_->running() || !process_->running(ec)) break;
+      if (attempt % 100 == 0) {
+        LOGINFO("Waiting for CometBFT to finish its start. It may still be sending old blocks.");
+      }
     }
 
     // Check if quitting
     if (stop_) break;
 
-    // So, it turns out that in some kinds of failed-to-start node scenarios, the RPC port will not be available.
+    // CometBFT or our ABCI server ended before the port was open.
     // As far as we know, some of these failure modes may be recoverable with a retry.
     if (!rpcSuccess) {
       setErrorCode(CometError::RPC_TIMEOUT);
-      throw DynamicException("Can't connect to the cometbft RPC port (RPC test).");
+      throw DynamicException("Can't connect to the cometbft RPC port (RPC test): cometbft has stopped.");
     }
 
     // Test the RPC connection (and also check node health)

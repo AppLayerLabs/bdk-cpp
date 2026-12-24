@@ -1012,7 +1012,7 @@ OrderBook::getUserOrders(const Address& user) const
 {
   // After the last legacy height pay one word per scanned entry first, then (after
   // a paid counting pass) the remaining words of every matching entry, all
-  // before any result is allocated. Heights <= 10 skip this block entirely.
+  // before any result is allocated. Earlier heights skip this block entirely.
   if (this->isPostLegacyNativeFrame()) {
     this->chargeNativeWork(uint256_t(this->asks_.size()) + this->bids_.size() + this->stops_.size(),
                            ORDERBOOK_SCAN_ITEM_COST);

@@ -143,12 +143,13 @@ class DB {
      * How a database instance is allowed to open its path.
      *
      * `CreateForWrite` is the only mode that may create a filesystem entry.
-     * `OpenExisting` and `ReadOnly` never create the database directory, so
-     * discovery and snapshot loading cannot materialize a candidate path.
+     * The other modes never create the database directory, so discovery and
+     * snapshot loading cannot materialize a candidate path.
      */
     enum class OpenMode {
       CreateForWrite, ///< Create the database directory if it does not exist.
       OpenExisting,   ///< Open an existing database for writing; never create it.
+      OpenComplete,   ///< Like OpenExisting, but refuse a log file with a cut or damaged record.
       ReadOnly        ///< Open an existing database read-only; never create it.
     };
 
