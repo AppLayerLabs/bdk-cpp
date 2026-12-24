@@ -235,7 +235,7 @@ TEST_CASE("A call trace above 16 MiB is dropped and the calls still work",
   }
   SECTION("by the text of its errors") {
     count = 20;
-    const std::string text(kMiB, 'e');
+    static const std::string text(kMiB, 'e'); // The handler runs after this block has ended.
     tracer.handler().onCall = [&](EncodedCallMessage& msg) -> Bytes {
       msg.gas().use(7);
       if (msg.to() != root) throw std::runtime_error(text);
