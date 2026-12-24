@@ -79,7 +79,8 @@ struct Balances {
 };
 
 // A token that places an order in the book while one of its transfers runs.
-// balanceOf reports a large balance; transfer and transferFrom return true. A
+// balanceOf reports 2^248 plus everything that transferFrom moved, so the book
+// sees its deposits arrive; transfer and transferFrom return true. A
 // 32-byte call stores a mode that applies to the next transfer only:
 //   1  call the book with `nested`
 //   2  the same, and then report a failed transfer
@@ -105,13 +106,15 @@ Bytes callbackToken(const Bytes& nested) {
   op({0x36, 0x60, 0x20, 0x14}); jumpIf("mode");
   op({0x5f, 0x35, 0x60, 0xe0, 0x1c, 0x80});
   push(call("balanceOf(address)")); op({0x14}); jumpIf("balance");
-  push(call("transfer(address,uint256)")); op({0x14}); jumpIf("transfer");
+  op({0x80}); push(call("transfer(address,uint256)")); op({0x14}); jumpIf("transfer");
+  push(call("transferFrom(address,address,uint256)")); op({0x14, 0x15}); jumpIf("true");
+  op({0x60, 0x44, 0x35, 0x60, 0x01, 0x54, 0x01, 0x60, 0x01, 0x55});
   label("true");
   op({0x60, 0x01, 0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3});
   label("mode");
   op({0x5f, 0x35, 0x5f, 0x55, 0x00});
   label("balance");
-  op({0x60, 0x01, 0x60, 0xf8, 0x1b, 0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3});
+  op({0x60, 0x01, 0x60, 0xf8, 0x1b, 0x60, 0x01, 0x54, 0x01, 0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3});
   label("transfer");
   op({0x5f, 0x54, 0x80, 0x15}); jumpIf("true");
   op({0x5f, 0x5f, 0x55});
@@ -699,7 +702,7 @@ TEST_CASE("A market bid spends at most the buyer's balance",
 TEST_CASE("A token balance near the largest number does not overflow a market bid",
           "[regression][market-bid]") {
   using namespace zero_price_book;
-  // This token reports a balance of 2^248 for everybody.
+  // This token reports a balance of at least 2^248 for everybody.
   Market market("bookSaturate", callbackToken(Bytes()));
   market.height = kActive;
   market.place(kAlice, "addAskLimitOrder", 5, 25'000);

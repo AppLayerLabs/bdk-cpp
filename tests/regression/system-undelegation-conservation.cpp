@@ -33,9 +33,13 @@ See the LICENSE.txt file in the project root for more information.
 // positive-claim control and passes before and after.
 //
 // Networkless: no sockets, HTTP, P2P or CometBFT facilities are used.
+//
+// The blocks run at the last legacy height, where a candidate without votes stays in
+// the list. validator-list.cpp covers the rule after that height.
 
 #include "libs/catch2/catch_amalgamated.hpp"
 
+#include "contract/activation.h"
 #include "contract/contract.h"
 #include "contract/templates/systemcontract.h"
 #include "utils/db.h"
@@ -281,6 +285,7 @@ TEST_CASE("zero-marker undelegation retires the zero-power genesis validator onc
     REQUIRE_THROWS_AS(removeMarkerAgain(), DynamicException);
 
     std::vector<std::pair<PubKey, uint64_t>> deltas;
+    ContractGlobals::Scope block(Address{}, Hash{}, uint64_t(ContractActivation::lastLegacyHeight), 0);
     system.finishBlock(deltas);
 
     // The block must emit exactly one power-0 removal for the retired zero-power
@@ -337,6 +342,7 @@ TEST_CASE("positive-claim retirement leaves an untouched zero-power genesis vali
     undelegateStored(system, f.delegatorReal, f.validatorReal, f.realClaim);
 
     std::vector<std::pair<PubKey, uint64_t>> deltas;
+    ContractGlobals::Scope block(Address{}, Hash{}, uint64_t(ContractActivation::lastLegacyHeight), 0);
     system.finishBlock(deltas);
 
     const std::map<PubKey, uint64_t> emitted = deltaMap(deltas);
@@ -397,6 +403,7 @@ TEST_CASE("a discarded zero-marker undelegation does not leak a retirement into 
     CHECK_NOTHROW(undelegateStored(reloaded, f.creator, f.validatorZero, f.requestedAmount));
 
     std::vector<std::pair<PubKey, uint64_t>> deltas;
+    ContractGlobals::Scope block(Address{}, Hash{}, uint64_t(ContractActivation::lastLegacyHeight), 0);
     reloaded.finishBlock(deltas);
     const std::map<PubKey, uint64_t> emitted = deltaMap(deltas);
     REQUIRE(emitted.size() == 1);

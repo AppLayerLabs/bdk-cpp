@@ -1928,13 +1928,16 @@ int64_t State::estimateGas(EncodedMessageVariant msg, const std::optional<uint64
           return false;
         }
       };
+      // All attempts together may use this much gas; `enough` is valid at any time.
+      int64_t searchGas = 5 * static_cast<int64_t>(TxGas::osakaGasLimit);
       if (estimate < static_cast<int64_t>(limit) && !succeedsWith(estimate)) {
         int64_t tooLow = estimate;
         int64_t enough = static_cast<int64_t>(limit);
         // The sender pays the whole limit, so stop within 1/64 of the lowest one.
         // Most contracts need little more, so do not start in the middle.
-        while (enough - tooLow > enough / 64) {
+        while (enough - tooLow > enough / 64 && searchGas > 0) {
           const int64_t next = std::min(tooLow + (enough - tooLow) / 2, tooLow + tooLow / 4);
+          searchGas -= next;
           if (succeedsWith(next)) enough = next;
           else tooLow = next;
         }

@@ -54,8 +54,10 @@ class HTTPListener : public std::enable_shared_from_this<HTTPListener> {
     std::atomic<unsigned> acceptArmCount_{0};
 
     /// Number of transient accept failures observed; observation seam.
-    std::atomic<unsigned> acceptErrorStreak_{0}; ///< Transient accept errors since the last accepted connection; sets the retry delay.
     std::atomic<unsigned> transientAcceptErrors_{0};
+
+    /// Transient accept failures since the last accepted connection; sets the retry delay.
+    std::atomic<unsigned> acceptErrorStreak_{0};
 
     /// Test-only setup stage to force a failure at (0 = disabled, 1..4 = stages).
     int setupFailureStageForTest_;

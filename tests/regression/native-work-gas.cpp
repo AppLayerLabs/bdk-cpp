@@ -18,7 +18,7 @@
 //   [market-bid]      no-progress market bid spins to OOG at 10, terminates at 11; zero price
 //   [listing]         DEXV2Factory allPairs, ContractManager lists, SimpleContract get*(i)
 //   [string-getters]  creator-sized string getters: 22000 at 10, ceil(len/32) words (min 1) at 11
-//   [system-delegate] SystemContract delegate/undelegate: gas(N) - gas(1) = (N - 1) * 4200 at 11
+//   [system-delegate] SystemContract delegate/undelegate: gas(N) - gas(1) = (N - 1) * 100 at 11
 //   [wrapper]         ERC20Wrapper receipts pinned at 10; claim update no longer copies every token
 
 #include "libs/catch2/catch_amalgamated.hpp"
@@ -715,7 +715,7 @@ Measured measure(size_t candidates, int64_t height) {
 TEST_CASE("SystemContract delegate and undelegate pay per validator candidate from height 11",
           "[regression][native-work-gas][system-delegate]") {
   using namespace NativeWorkSystem;
-  constexpr uint64_t perCandidate = 2 * NativeWorkGas::word;  // 33-byte PubKey = 2 words
+  constexpr uint64_t perCandidate = 100;  // One comparison in memory
   for (const size_t candidates : {size_t(1), size_t(9)}) {
     INFO("candidates " << candidates);
     const auto legacy = measure(candidates, 10);

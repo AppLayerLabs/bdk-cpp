@@ -46,8 +46,11 @@ std::string serialize(const json& value) {
   return value.dump(-1, ' ', false, json::error_handler_t::replace);
 }
 
+/// An answer that belongs to no single call, so its id is null.
 json makeError(int code, const std::string& message) {
   json ret;
+  ret["jsonrpc"] = "2.0";
+  ret["id"] = nullptr;
   ret["error"]["code"] = code;
   ret["error"]["message"] = message;
   return ret;
@@ -63,10 +66,8 @@ std::string answerBatch(const json& batch, NodeRPCInterface& rpc) {
     if (ret.size() > maxBatchResponseBytes) {
       // Answer the remaining calls without running them.
       json error = makeError(-32003, "Batch response is too large");
-      error["jsonrpc"] = "2.0";
       const auto id = request.find("id");
-      const bool usable = id != request.end() && (id->is_string() || id->is_number());
-      error["id"] = usable ? *id : json(nullptr);
+      if (id != request.end() && (id->is_string() || id->is_number())) error["id"] = *id;
       ret += serialize(error);
       continue;
     }

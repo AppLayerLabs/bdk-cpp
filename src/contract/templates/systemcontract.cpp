@@ -590,13 +590,15 @@ void SystemContract::finishBlock(std::vector<std::pair<PubKey, uint64_t>>& valid
     ++dit;
   }
 
-  // After the last legacy height a candidate without votes leaves the list. It is
-  // not in the CometBFT set at that point: either this block takes away its last
-  // votes (and the removal is reported below) or it never got any. Keeping it would
-  // let it take a slot again later, and CometBFT stops the chain when it is told to
-  // remove a validator it does not have.
+  // After the last legacy height a candidate leaves the list when it loses its last
+  // votes. If it had a slot, its removal is reported below. Keeping it would let it
+  // take a slot again later, and CometBFT stops the chain when it is told to remove
+  // a validator it does not have.
   // A genesis validator that still has its zero marker and never had votes stays,
   // because CometBFT still has it with its genesis power.
+  // Known limit: a genesis validator that loses its marker or its last votes while
+  // it has no slot leaves the list without a report, so CometBFT keeps it with its
+  // genesis power. To remove it, delegate enough to give it a slot, then undelegate.
   if (postLegacy && changedDelegations) {
     std::map<PubKey, uint64_t> oldVotes;
     for (const auto& vv : old) oldVotes.emplace(vv.validator, vv.votes);
