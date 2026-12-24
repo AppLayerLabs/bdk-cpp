@@ -379,6 +379,18 @@ TEST_CASE("A request without an id gets an error and does not break its batch",
   CHECK(batch.at(2).at("id") == 3);
   CHECK(resultOf(batch.at(2)) == chainIdAnswer);
 
+  // A batch element that is not a request gets a complete error answer too.
+  const auto mixed = inChild([&] {
+    return parseJsonRpcRequest("[5," + request(6, "eth_chainId").dump() + "]", chain);
+  });
+  const json answers = json::parse(mixed.value_or("null"), nullptr, false);
+  REQUIRE(answers.is_array());
+  REQUIRE(answers.size() == 2);
+  CHECK(errorCode(answers.at(0)) != 0);
+  CHECK(answers.at(0).value("jsonrpc", "") == "2.0");
+  CHECK((answers.at(0).contains("id") && answers.at(0).at("id").is_null()));
+  CHECK(resultOf(answers.at(1)) == chainIdAnswer);
+
   // An explicit null is a valid id.
   json null = request(1, "eth_chainId");
   null["id"] = nullptr;

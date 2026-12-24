@@ -59,12 +59,12 @@ The node refuses `snapshots/0` because its certificate is missing or wrong. Repl
 `<node folder>/old_chain_snapshot/` holds the accounts of the old chain. The node reads it at a start from block 0. If the folder is there but damaged, incomplete or empty, the node does not start: without the old balances it would build a different chain than the other nodes.
 
 1. Stop the node.
-2. Copy the complete folder again from a good source.
+2. Copy the complete folder again from a good source. The program that wrote the source must have been stopped cleanly, because a folder that was cut while it was written is refused again.
 3. Start the node.
 
 Remove the folder only if this chain must start without the old balances. Without the folder the node starts as usual.
 
-The node cannot see every incomplete copy. When it loads the folder it writes the number of accounts to the log ("Successfully loaded old chain snapshot with ... accounts"). Compare this number on all nodes before you let the chain start.
+The node cannot see every incomplete copy. When it loads the folder it writes the number of accounts to the log ("Successfully loaded old chain snapshot with ... accounts"). Compare this number on all nodes. The chain makes its first block as soon as enough validators are online, so start the other nodes first, compare their numbers, and start the validators last. On the validators, check the number directly after the start.
 
 ## Do not delete CometBFT blocks by hand
 

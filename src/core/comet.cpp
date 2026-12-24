@@ -1583,14 +1583,10 @@ void CometImpl::cleanup() {
   // Stop the CometBFT node, if any
   //
   // NOTE: It is *probably* not necessary to sync with our ABCI callback handlers, since
-  //  the cometbft process should catch the SIGTERM we send its way and wait for its own
-  //  in-flight ABCI calls to us to finish before it exits.
-  // Things will not be smooth if SIGTERM fails (it shouldn't unless something bad is
-  //  going on) and stopCometBFT() reverts to kill -9 cometbft. But then again, processes
-  //  crashing arbitrarily has to be handled anyways, and if SIGTERM is not working, then
-  //  we already entered a failure mode -- not tryharding to fix it is acceptable.
-  // From CometBFT docs (https://docs.cometbft.com/v1.0/explanation/core/running-in-production):
-  //  "Signal handling: We catch SIGINT and SIGTERM and try to clean up nicely."
+  //  stopCometBFT() ends the cometbft process with SIGKILL (that is what
+  //  boost::process::child::terminate() sends), so it makes no more calls to us.
+  // CometBFT recovers from this at its next start, because it keeps a log of its
+  //  own steps and has to handle a crash at any point anyway.
   stopCometBFT();
 
   // Stop and destroy the ABCI net engine, if any
@@ -1795,13 +1791,13 @@ void CometImpl::doStopCometBFT(std::unique_ptr<boost::process::child>& process, 
     ii = instanceId + "|";
   }
 
-  // if process is running then we will send SIGTERM to it and if needed SIGKILL
+  // if process is running then we will send SIGKILL to it
   if (process) {
     SLOGTRACE(ii+"Terminating CometBFT process");
     // terminate the process
     pid_t pid = process->id();
     try {
-      process->terminate(); // SIGTERM (graceful termination, equivalent to terminal CTRL+C/SIGINT)
+      process->terminate(); // Boost sends SIGKILL
       SLOGTRACE(ii+"Process with PID " + std::to_string(pid) + " terminated");
       process->wait();  // Ensure the process is fully terminated
       SLOGTRACE(ii+"Process with PID " + std::to_string(pid) + " joined");
@@ -2877,6 +2873,11 @@ void CometImpl::workerLoopInner() {
     // CometBFT or our ABCI server ended before the port was open.
     // As far as we know, some of these failure modes may be recoverable with a retry.
     if (!rpcSuccess) {
+      if (!abciServer_->running()) {
+        // For example because a block that CometBFT sent again could not be applied.
+        setErrorCode(CometError::ABCI_SERVER_FAILED);
+        throw DynamicException("Can't connect to the cometbft RPC port (RPC test): our ABCI server has stopped.");
+      }
       setErrorCode(CometError::RPC_TIMEOUT);
       throw DynamicException("Can't connect to the cometbft RPC port (RPC test): cometbft has stopped.");
     }

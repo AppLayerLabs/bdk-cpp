@@ -202,8 +202,8 @@ class SystemContract : public DynamicContract {
      * Called by the node at the end of block processing to obtain the pending validator set delta.
      * After the last legacy height an update with power 0 is only made for a validator that CometBFT has:
      * one that loses its last votes or its slot, or a genesis validator whose zero marker is removed.
-     * NOTE: Do not remove the zero marker of a genesis validator that got votes and lost them again before
-     * that height. CometBFT no longer has it, and the contract cannot tell the two cases apart.
+     * NOTE: Do not remove the zero marker of a genesis validator that CometBFT removed before that height (it lost
+     * all its votes, or lost its slot and got it back without votes). The contract cannot tell the two cases apart.
      * NOTE: Unregistered function, not callable from other contracts.
      * @param validatorDeltas Validator set updates, which are validator public keys and their new voting powers (0 to remove).
      */

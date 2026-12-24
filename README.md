@@ -130,12 +130,19 @@ Limits of one request:
 
 ## Validator changes that stop the chain
 
-The `SystemContract` sends validator changes to CometBFT. CometBFT refuses two kinds of change, and then **every node stops**. The contract does not prevent them:
+The `SystemContract` sends validator changes to CometBFT. CometBFT refuses three kinds of change, and then **every node stops**. The contract does not prevent them:
 
-* **The last validator leaves.** Never undelegate everything from the last validator that has votes, and never remove the last genesis validator. Example: on a network with one validator, first add a second one.
-* **A genesis validator is removed twice.** This is only possible for a genesis validator that got votes and lost all of them again in the first 10 blocks. CometBFT has already removed it. The contract creator must not undelegate from it after that.
+* **The last validator leaves.** CometBFT must always keep at least one validator. Never undelegate everything from the last validator that has votes, and do not remove the last genesis validator while no other validator has votes. Example: on a network with one validator, first add a second one.
+* **A genesis validator is removed twice.** This is only possible for a genesis validator that CometBFT already removed in the first 10 blocks, for example because it lost its slot. Before the contract creator undelegates from a genesis validator, look for its key in the answer of the CometBFT `validators` RPC call. If the key is not there, do not undelegate. The call shows 30 validators per page, and it writes the keys in base64, not in hex.
+* **Too many votes together.** The elected validators together can have at most about 1.15 billion coins delegated to them (a limit of CometBFT).
 
-Any account can become a validator when it delegates to its own validator key, if there is a free slot or if it has more votes than another validator.
+## Who can become a validator
+
+The `SystemContract` has no list of approved validators. Any account can become a validator when it stakes coins and delegates them to its own validator key, if there is a free slot or if it has more votes than another validator.
+
+The voting power is the number of delegated coins times 1,000,000,000. A genesis validator starts with 0 votes, and until somebody delegates to it, it keeps the small power from the genesis file (usually 10). So on a new network **one account that delegates 1 coin to itself can get more than 2/3 of the voting power** and control the chain.
+
+Delegate enough coins to your own validators before any other account can get coins. After that, make sure that nobody else can collect a similar number of coins.
 
 ## Testnet defaults
 

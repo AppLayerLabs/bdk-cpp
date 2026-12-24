@@ -299,23 +299,29 @@ TEST_CASE("Coins sent to ContractManager without a creation: a call fails, a nat
   CHECK(node.balance(manager()) == managerBefore);
   // A payout by a native contract is a plain transfer that does not call the
   // receiver. After the last legacy height it
-  // fails, so the coins are not lost.
-  REQUIRE(node.apply({probe, call("spawn()"), 7}));
+  // fails, so the coins are not lost. Every call above was a block of its own,
+  // so a second node makes this payout in exactly the last legacy block or the
+  // block after it.
+  Node payer("creationValuePayout");
+  setUp(payer, active ? kLegacy : kLegacy - 1);
+  const uint256_t payerManagerBefore = payer.balance(manager());
+  REQUIRE(payer.apply({probe, call("spawn()"), 7}));
   const Bytes pay = call("pay(address,uint256)", manager(), uint256_t(3));
-  CHECK(node.apply({probe, pay}) == !active);
-  CHECK(node.balance(manager()) == managerBefore + (active ? 0 : 3));
-  CHECK(node.balance(probe) == (active ? 7 : 4));
+  REQUIRE(payer.state().getHeight() == (active ? kLegacy : kLegacy - 1));
+  CHECK(payer.apply({probe, pay}) == !active);
+  CHECK(payer.balance(manager()) == payerManagerBefore + (active ? 0 : 3));
+  CHECK(payer.balance(probe) == (active ? 7 : 4));
   if (active) {
     for (const bool estimate : {false, true}) {
-      const auto error = node.simulate(sender, {probe, pay}, estimate);
+      const auto error = payer.simulate(sender, {probe, pay}, estimate);
       CHECK_THAT(error.value_or(""), Catch::Matchers::ContainsSubstring("Value transfer to the ContractManager is not allowed"));
     }
   }
   // A payout of nothing and one to another native contract still work.
-  CHECK(node.apply({probe, call("pay(address,uint256)", manager(), uint256_t(0))}));
-  const uint256_t factoryBefore = node.balance(factory);
-  CHECK(node.apply({probe, call("pay(address,uint256)", factory, uint256_t(2))}));
-  CHECK(node.balance(factory) == factoryBefore + 2);
+  CHECK(payer.apply({probe, call("pay(address,uint256)", manager(), uint256_t(0))}));
+  const uint256_t factoryBefore = payer.balance(factory);
+  CHECK(payer.apply({probe, call("pay(address,uint256)", factory, uint256_t(2))}));
+  CHECK(payer.balance(factory) == factoryBefore + 2);
 }
 
 #endif // BUILD_TESTNET
