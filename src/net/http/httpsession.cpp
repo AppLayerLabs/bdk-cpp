@@ -11,6 +11,20 @@ See the LICENSE.txt file in the project root for more information.
 
 #include <type_traits>
 
+namespace {
+
+/// While this many bytes wait to be sent on a connection, its next request is not
+/// read. Otherwise a client that does not read its answers could make the node keep
+/// a full queue of answers of any size.
+constexpr std::size_t maxWaitingBytes = 1'000'000;
+
+/// Every item of an HTTPQueue has this second base class.
+struct AnswerSize {
+  std::size_t bytes; ///< Size of the body.
+};
+
+} // namespace
+
 HTTPAdmissionControl::HTTPAdmissionControl(std::size_t capacity)
   : capacity_(capacity == 0 ? 1 : capacity) {}
 
@@ -70,13 +84,14 @@ HTTPQueue::HTTPQueue(HTTPSession& session) : session_(session) {
 }
 
 bool HTTPQueue::full() const {
-  return this->items_.size() >= this->limit_ || this->waitingBytes_ >= maxWaitingBytes;
+  std::size_t waiting = 0;
+  for (const auto& item : this->items_) waiting += dynamic_cast<const AnswerSize&>(*item).bytes;
+  return this->items_.size() >= this->limit_ || waiting >= maxWaitingBytes;
 }
 
 bool HTTPQueue::on_write() {
   BOOST_ASSERT(!this->items_.empty());
   const bool wasFull = this->full();
-  this->waitingBytes_ -= this->items_.front()->bytes;
   this->items_.erase(this->items_.begin());
   if (!this->items_.empty()) (*this->items_.front())();
   // Reading stopped when the queue became full, so start it once, when it no longer is.
@@ -87,13 +102,11 @@ template<bool isRequest, class Body, class Fields> void HTTPQueue::operator()(
   http::message<isRequest, Body, Fields>&& msg
 ) {
   // This holds a work item
-  struct work_impl : work {
+  struct work_impl : work, AnswerSize {
     HTTPSession& session;
     http::message<isRequest, Body, Fields> msg; // This msg is internal
     work_impl(HTTPSession& session, http::message<isRequest, Body, Fields>&& msg)
-      : session(session), msg(std::move(msg)) {
-      this->bytes = static_cast<std::size_t>(this->msg.payload_size().value_or(0));
-    }
+      : AnswerSize{static_cast<std::size_t>(msg.payload_size().value_or(0))}, session(session), msg(std::move(msg)) {}
     void operator()() override {
       // An empty-body response with no Content-Length is framed by closing the
       // connection (message::need_eof() == true). The OPTIONS handler sends
@@ -123,7 +136,6 @@ template<bool isRequest, class Body, class Fields> void HTTPQueue::operator()(
 
   // Allocate and store the work, and if there was no previous work, start this one
   this->items_.push_back(boost::make_unique<work_impl>(this->session_, std::move(msg))); // This msg is from the header
-  this->waitingBytes_ += this->items_.back()->bytes;
   if (this->items_.size() == 1) (*this->items_.front())();
 }
 

@@ -66,14 +66,8 @@ class HTTPAdmissionControl {
 /// Class used for HTTP pipelining.
 class HTTPQueue {
   private:
-    /// While this many bytes wait to be sent, no further request is read. A client
-    /// that does not read its answers could otherwise make the node keep `limit_`
-    /// answers of any size.
-    static constexpr std::size_t maxWaitingBytes = 1'000'000;
-
     /// Type-erased, saved work item.
     struct work {
-      std::size_t bytes = 0;          ///< Size of the body of the response.
       virtual ~work() = default;      ///< Default destructor.
       virtual void operator()() = 0;  ///< Default call operator.
     };
@@ -81,7 +75,6 @@ class HTTPQueue {
     unsigned int limit_ = 8; ///< Maximum number of responses to queue.
     HTTPSession& session_;   ///< Reference to the HTTP session that is handling the queue.
     std::vector<std::unique_ptr<work>> items_; ///< Array of pointers to work structs.
-    std::size_t waitingBytes_ = 0;             ///< Sum of the bytes of all items.
 
   public:
     /**
@@ -91,7 +84,7 @@ class HTTPQueue {
     explicit HTTPQueue(HTTPSession& session);
 
     /**
-     * Check if one of the queue limits was hit (number of responses or their size).
+     * Check if the queue limit was hit.
      * @return `true` if queue is full, `false` otherwise.
      */
     bool full() const;
