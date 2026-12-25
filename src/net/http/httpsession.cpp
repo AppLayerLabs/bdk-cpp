@@ -69,14 +69,18 @@ HTTPQueue::HTTPQueue(HTTPSession& session) : session_(session) {
   this->items_.reserve(this->limit_);
 }
 
-bool HTTPQueue::full() const { return this->items_.size() >= this->limit_; }
+bool HTTPQueue::full() const {
+  return this->items_.size() >= this->limit_ || this->waitingBytes_ >= maxWaitingBytes;
+}
 
 bool HTTPQueue::on_write() {
   BOOST_ASSERT(!this->items_.empty());
-  bool wasFull = this->full();
+  const bool wasFull = this->full();
+  this->waitingBytes_ -= this->items_.front()->bytes;
   this->items_.erase(this->items_.begin());
   if (!this->items_.empty()) (*this->items_.front())();
-  return wasFull;
+  // Reading stopped when the queue became full, so start it once, when it no longer is.
+  return wasFull && !this->full();
 }
 
 template<bool isRequest, class Body, class Fields> void HTTPQueue::operator()(
@@ -87,7 +91,9 @@ template<bool isRequest, class Body, class Fields> void HTTPQueue::operator()(
     HTTPSession& session;
     http::message<isRequest, Body, Fields> msg; // This msg is internal
     work_impl(HTTPSession& session, http::message<isRequest, Body, Fields>&& msg)
-      : session(session), msg(std::move(msg)) {}
+      : session(session), msg(std::move(msg)) {
+      this->bytes = static_cast<std::size_t>(this->msg.payload_size().value_or(0));
+    }
     void operator()() override {
       // An empty-body response with no Content-Length is framed by closing the
       // connection (message::need_eof() == true). The OPTIONS handler sends
@@ -117,6 +123,7 @@ template<bool isRequest, class Body, class Fields> void HTTPQueue::operator()(
 
   // Allocate and store the work, and if there was no previous work, start this one
   this->items_.push_back(boost::make_unique<work_impl>(this->session_, std::move(msg))); // This msg is from the header
+  this->waitingBytes_ += this->items_.back()->bytes;
   if (this->items_.size() == 1) (*this->items_.front())();
 }
 

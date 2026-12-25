@@ -11,17 +11,23 @@ See the LICENSE.txt file in the project root for more information.
 
 #include "../utils/utils.h"
 
+#include <array>
+
 namespace {
 
 // Limits for one HTTP request. A node request nests about six levels deep. The
 // batch limits are the ones of go-ethereum.
 constexpr size_t maxJsonDepth = 64;
+constexpr size_t maxObjectKeys = 1000;
 constexpr size_t maxBatchCalls = 1000;
 constexpr size_t maxBatchResponseBytes = 25'000'000;
 
-/// Copying or writing a JSON value uses one stack frame per level, so a deeply
-/// nested body must be refused before it becomes a value.
-bool nestsTooDeep(const std::string& body) {
+/// Some bodies must be refused before they become a JSON value. Copying or writing
+/// a value uses one stack frame per level. Adding a key to an object compares it
+/// with all earlier keys of that object.
+/// @return The reason to refuse the body, or `nullptr` if it is within the limits.
+const char* reasonToRefuse(const std::string& body) {
+  std::array<size_t, maxJsonDepth + 1> keys{}; // Keys of the open object at each level.
   size_t depth = 0;
   bool inString = false;
   for (size_t i = 0; i < body.size(); ++i) {
@@ -32,12 +38,15 @@ bool nestsTooDeep(const std::string& body) {
     } else if (c == '"') {
       inString = true;
     } else if (c == '[' || c == '{') {
-      if (++depth > maxJsonDepth) return true;
+      if (++depth > maxJsonDepth) return "JSON nests too deep";
+      keys[depth] = 0;
     } else if ((c == ']' || c == '}') && depth > 0) {
       --depth;
+    } else if (c == ':' && ++keys[depth] > maxObjectKeys) {
+      return "JSON object has too many keys";
     }
   }
-  return false;
+  return nullptr;
 }
 
 /// Error texts can hold bytes from the request or from a contract that are not
@@ -57,6 +66,7 @@ json makeError(int code, const std::string& message) {
 }
 
 std::string answerBatch(const json& batch, NodeRPCInterface& rpc) {
+  if (batch.empty()) return serialize(makeError(-32600, "Batch is empty"));
   if (batch.size() > maxBatchCalls) {
     return serialize(makeError(-32600, "Batch has more than " + std::to_string(maxBatchCalls) + " calls"));
   }
@@ -83,8 +93,13 @@ std::string parseJsonRpcRequest(
   const std::string& body, NodeRPCInterface& rpc
 ) {
   try {
-    if (nestsTooDeep(body)) throw DynamicException("JSON nests too deep");
-    const json request = json::parse(body);
+    if (const char* reason = reasonToRefuse(body)) return serialize(makeError(-32600, reason));
+    json request;
+    try {
+      request = json::parse(body);
+    } catch (const json::exception& e) {
+      return serialize(makeError(-32700, std::string("Parse error: ") + e.what()));
+    }
     if (request.is_array()) return answerBatch(request, rpc);
     return serialize(jsonrpc::call(request, rpc));
   } catch (const std::exception& e) {

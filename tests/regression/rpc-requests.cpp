@@ -292,7 +292,7 @@ TEST_CASE("An error text that is not valid UTF-8 still gives a normal answer",
   }
 
   // A body that is not JSON at all: the parser quotes the bad byte in its error.
-  CHECK(errorCode(post(node.chain, "\xFF")) == -32603);
+  CHECK(errorCode(post(node.chain, "\xFF")) == -32700);
 
   // The trace of a mined transaction holds the same text.
   const Bytes raw = node.sign(badTextAt, {}, node.nonce(), 100'000);
