@@ -95,6 +95,9 @@ TEST_CASE("Block gas reporting rejects impossible individual and aggregate accou
   for (const bool individual:{false,true}) {
     DYNAMIC_SECTION("individual record invalid="<<individual) {
       Fixture env;
+      // Blocks up to the last legacy height had no gas limit, so use the next one.
+      (void)env.body({});
+      REQUIRE(env.height>static_cast<uint64_t>(ContractActivation::lastLegacyHeight));
       const auto first=env.tx(recipient,0,{},individual?100'000:20'000'000),
                  second=env.tx(recipient,1,{},individual?100'000:20'000'000);
       const auto block=env.body({first,second});

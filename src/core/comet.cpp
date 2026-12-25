@@ -2863,7 +2863,7 @@ void CometImpl::workerLoopInner() {
       std::error_code ec;
       if (!abciServer_->running() || !process_->running(ec)) break;
       if (attempt % 100 == 0) {
-        LOGINFO("Waiting for CometBFT to finish its start. It may still be sending old blocks.");
+        LOGINFO("Waiting for CometBFT to finish its start. It may still be sending old blocks, or waiting for the genesis time.");
       }
     }
 

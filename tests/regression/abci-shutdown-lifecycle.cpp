@@ -197,6 +197,16 @@ size_t thread_count() {
   return count;
 }
 
+// A joined thread can stay in /proc/self/task for a moment when the machine is busy.
+bool threads_back_to(size_t before) {
+  const auto deadline = std::chrono::steady_clock::now() + 2s;
+  while (thread_count() != before) {
+    if (std::chrono::steady_clock::now() >= deadline) return false;
+    std::this_thread::sleep_for(5ms);
+  }
+  return true;
+}
+
 int run_direct_close_child(const std::string& path) {
   ProbeHandler handler;
   boost::asio::io_context io;
@@ -546,13 +556,13 @@ int run_child(const std::string& path, int scenario) {
       stopper.join();
       if (!response_ok || handler.commit_count != 1 || !peer_eof(fd)) return 18;
       ::close(fd);
-      return server.running() || server.stop() || thread_count() != threads_before ? 19 : 0;
+      return server.running() || server.stop() || !threads_back_to(threads_before) ? 19 : 0;
     }
   }
 
   if (!server.stop()) return 20;
   if (!peer_eof(fd)) return 21;
-  if (server.running() || server.stop() || thread_count() != threads_before) return 22;
+  if (server.running() || server.stop() || !threads_back_to(threads_before)) return 22;
   ::close(fd);
   return 0;
 }

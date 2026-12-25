@@ -998,8 +998,16 @@ namespace TBlockchain {
     using namespace std::chrono_literals;
     int markerPipe[2]{};
     REQUIRE(::pipe(markerPipe) == 0);
-    const int releaseEvent = ::eventfd(0, EFD_CLOEXEC);
+    int releaseEvent = ::eventfd(0, EFD_CLOEXEC);
     REQUIRE(releaseEvent >= 0);
+    // The worker gets descriptors 60 and 61. Keep ours above them: when many files
+    // are open, one of ours can have such a number and the copies would destroy it.
+    for (int* descriptor : {&markerPipe[0], &markerPipe[1], &releaseEvent}) {
+      const int high = ::fcntl(*descriptor, F_DUPFD_CLOEXEC, 100);
+      REQUIRE(high >= 100);
+      ::close(*descriptor);
+      *descriptor = high;
+    }
     REQUIRE(::fcntl(markerPipe[0], F_SETFL, O_NONBLOCK) == 0);
 
     posix_spawn_file_actions_t actions;

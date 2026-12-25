@@ -799,15 +799,20 @@ TEST_CASE("Estimate saturates near-limit used gas for calls and creates without 
   constexpr int64_t limit = std::numeric_limits<int64_t>::max();
   for (const bool isCreate : {false, true}) {
     CAPTURE(isCreate);
-    // Used gas is about 63/64 of INT64_MAX, so the 15% margin exceeds the
-    // signed domain and must saturate at INT64_MAX exactly.
+    // The RPC method runs a request with at most the gas of one block,
+    // so this contract uses about 63/64 of that and the answer adds the 15% margin.
+    // Without the RPC limit, used gas is about 63/64 of INT64_MAX: the margin exceeds
+    // the signed domain and must saturate at INT64_MAX exactly.
     json call{{"from", signer.hex(true).get()}, {"gas", "0x7fffffffffffffff"}};
     if (isCreate) call["data"] = Hex::fromBytes(creation, true).get();
     else call["to"] = burner.hex(true).get();
     const json request{{"params", json::array({call, "latest"})}};
     std::string result;
     REQUIRE_NOTHROW(result = env.chain.eth_estimateGas(request).get<std::string>());
-    CHECK(result == "0x7fffffffffffffff");
+    constexpr uint64_t blockGas = COMETBFT_BLOCK_PARAM_MAX_GAS;
+    const uint64_t capped = std::stoull(result.substr(2), nullptr, 16);
+    CHECK(capped > blockGas);
+    CHECK(capped < blockGas + blockGas / 5);
 
     Gas gas{uint256_t(limit)};
     int64_t direct = 0;
@@ -826,8 +831,7 @@ TEST_CASE("Estimate saturates near-limit used gas for calls and creates without 
     REQUIRE_NOTHROW(result = env.chain.eth_estimateGas(lower).get<std::string>());
     REQUIRE(result.starts_with("0x"));
     const auto value = std::stoull(result.substr(2), nullptr, 16);
-    CHECK(value > quarter);
-    CHECK(value < static_cast<uint64_t>(limit));
+    CHECK(value == capped);
     CHECK(env.chain.state().getNativeNonce(signer) == nonce);
   }
   env.chain.state().saveSnapshot(after);

@@ -623,8 +623,10 @@ TEST_CASE("Event readers see a complete block across concurrent finalization and
   REQUIRE(reached.wait_for(5s) == std::future_status::ready);
 
   // The first transfer finished before the second transaction entered the gate.
-  // Its event must remain private while the rest of the block is pending.
-  CHECK(indexedLogs(fixture.chain, identity).empty());
+  // Its event must remain private while the rest of the block is pending: a log
+  // query waits for the block.
+  auto pendingLogs = std::async(std::launch::async, [&] { return indexedLogs(fixture.chain, identity); });
+  CHECK(pendingLogs.wait_for(25ms) == std::future_status::timeout);
   const auto successRequest = fixture.request(fixture.logger, Bytes{});
   const auto failureRequest = fixture.request(fixture.logger, Bytes{1});
   std::promise<void> simulationStarted;
@@ -654,6 +656,7 @@ TEST_CASE("Event readers see a complete block across concurrent finalization and
   CHECK(concurrentResults[3].first == 1);
   const auto logRows = indexedLogs(fixture.chain, identity);
   REQUIRE(logRows.size() == 2);
+  CHECK(pendingLogs.get() == logRows);
   CHECK(logRows[0].at("transactionHash") == signedTxs[0]->hash().hex(true).get());
   CHECK(logRows[1].at("transactionHash") == signedTxs[2]->hash().hex(true).get());
   const auto concurrentReceipts = receipts(fixture.chain, signedTxs);

@@ -34,6 +34,24 @@ const char* orderBookSourceText();
 
 namespace TORDERBOOK {
   std::string testDumpPath = Utils::getTestDumpPath();
+  /// Bytecode of a token for the failure tests. Slot 0 counts the transfers, slot 1
+  /// adds up the amounts given to transferFrom.
+  ///   balanceOf    -> 2^248 + slot 0 + slot 1, for every account
+  ///   transferFrom -> slot 1 += amount, returns 1
+  ///   transfer     -> first call: slot 0 = 1, returns 1; every later call returns 0
+  ///   otherwise    -> returns 0
+  /// The book refuses a token that does not report the amount it was given, so a
+  /// token without slot 1 would fail before the transfer that a test is about.
+  std::string tokenWithOneGoodTransfer() {
+    return std::string("0x6095600c60003960956000f3")
+      + "60003560e01c806370a0823114602d578063a9059cbb146074576323b872dd14605f57"
+      + "600060005260206000f3"
+      + "5b7f01" + std::string(62, '0') + "6000540160015401" + "60005260206000f3"
+      + "5b60443560015401600155600160005260206000f3"
+      + "5b600054608a576001600055600160005260206000f3"
+      + "5b600060005260206000f3";
+  }
+
   TEST_CASE("OrderBook Class", "[contract][orderbook]") {
     SECTION("Orderbook creation") {
       SDKTestSuite sdk = SDKTestSuite::createNewEnvironment(testDumpPath + "/testOrderBookCreation");
@@ -279,7 +297,8 @@ namespace TORDERBOOK {
       sdk.callFunction(bidAddr, &ERC20::approve, orderBook, uint256_t("2000000000000000000"));
       // add bid order
       sdk.callFunction(orderBook, &OrderBook::addAskLimitOrder, uint256_t("100"), uint256_t("20"));
-      sdk.callFunction(orderBook, &OrderBook::addBidMarketOrder, uint256_t("100"), uint256_t("10"));
+      // The price of a market bid is the highest one it accepts.
+      sdk.callFunction(orderBook, &OrderBook::addBidMarketOrder, uint256_t("100"), uint256_t("20"));
       // get asks and bids
       auto asks = sdk.callViewFunction(orderBook, &OrderBook::getAsks);
       auto bids = sdk.callViewFunction(orderBook, &OrderBook::getBids);
@@ -1026,19 +1045,7 @@ namespace TORDERBOOK {
       // word and is therefore rejected by the REFUND_FAILED guard. The case is
       // a real oracle: it only throws when a fill executed before the refund,
       // and the old code (which never refunds) does not throw at all.
-      //
-      // Runtime layout (131 bytes):
-      //   selector == balanceOf    -> return 2^248
-      //   selector == transferFrom -> return 1
-      //   selector == transfer     -> first call: slot0 = 1, return 1
-      //                               later call: return 0
-      //   otherwise                -> return 0
-      const std::string mockRuntime =
-        std::string("60003560e01c806370a0823114602d578063a9059cbb146062576323b872dd14605757")
-        + "600060005260206000f35b7f" + "01" + std::string(62, '0')
-        + "60005260206000f35b600160005260206000f35b6000546078576001600055600160005260206000f35b600060005260206000f3";
-      const Address failingTokenA = sdk.deployBytecode(Hex::toBytes(
-        std::string("0x6083600c60003960836000f3") + mockRuntime));
+      const Address failingTokenA = sdk.deployBytecode(Hex::toBytes(tokenWithOneGoodTransfer()));
       const Address failingBook = sdk.deployContract<OrderBook>(
         failingTokenA, std::string("FAIL_A"), uint8_t(18),
         tokenB, std::string("TKN_B"), decB);
@@ -1096,12 +1103,7 @@ namespace TORDERBOOK {
       // the next transfer and is rejected by the checked refund guard. The
       // whole cancellation must revert, leaving the exact identity and escrow
       // in place; no equivalent or unrelated order may disappear.
-      const std::string mockRuntime =
-        std::string("60003560e01c806370a0823114602d578063a9059cbb146062576323b872dd14605757")
-        + "600060005260206000f35b7f" + "01" + std::string(62, '0')
-        + "60005260206000f35b600160005260206000f35b6000546078576001600055600160005260206000f35b600060005260206000f3";
-      const Address failingTokenA = sdk.deployBytecode(Hex::toBytes(
-        std::string("0x6083600c60003960836000f3") + mockRuntime));
+      const Address failingTokenA = sdk.deployBytecode(Hex::toBytes(tokenWithOneGoodTransfer()));
       const Address failingBook = sdk.deployContract<OrderBook>(
         failingTokenA, std::string("FAIL_A"), uint8_t(18),
         tokenB, std::string("TKN_B"), decB);
@@ -1232,18 +1234,8 @@ namespace TORDERBOOK {
     // pre-escrow balance check passes, transferFrom reports success so the
     // escrow succeeds, the first transfer (the fill to the ask owner) succeeds,
     // and every later transfer (the price-improvement refund) returns zero so
-    // the checked refund guard rejects it. Runtime layout (135 bytes):
-    //   selector == balanceOf    -> return 2^248 + transfer counter in slot 0
-    //   selector == transferFrom -> return 1
-    //   selector == transfer     -> first call: slot0 = 1, return 1
-    //                               later call: return 0
-    //   otherwise                -> return 0
-    const std::string mockRuntime =
-      std::string("60003560e01c806370a0823114602d578063a9059cbb146066576323b872dd14605b57")
-      + "600060005260206000f35b7f" + "01" + std::string(62, '0')
-      + "6000540160005260206000f35b600160005260206000f35b600054607c576001600055600160005260206000f35b600060005260206000f3";
-    const Address failingTokenB = sdk.deployBytecode(Hex::toBytes(
-      std::string("0x6087600c60003960876000f3") + mockRuntime));
+    // the checked refund guard rejects it.
+    const Address failingTokenB = sdk.deployBytecode(Hex::toBytes(tokenWithOneGoodTransfer()));
     // The mock implements no decimals(); the constructor only needs the scale
     // to derive lot/tick/precision, so supply 18 for both assets.
     const Address failingBook = sdk.deployContract<OrderBook>(
@@ -1886,17 +1878,19 @@ namespace TORDERBOOK {
     mock.push1(0x00); mock.push1(0x00); mock.op(0x52);
     mock.push1(0x20); mock.push1(0x00); mock.op(0xf3);
 
-    // balanceOf(book) reports the transfer counter; every other account gets a
-    // balance large enough to pass the escrow precondition.
+    // balanceOf(book) reports the received amounts plus the transfer counter; every
+    // other account gets a balance large enough to pass the escrow precondition.
     mock.label("balance");
     mock.push1(0x04); mock.op(0x35);
     mock.push1(0x01); mock.op(0x54);
     mock.op(0x14); mock.push2("balance_book"); mock.op(0x57);
     mock.push32(std::string("01") + std::string(62, '0'));
+    mock.push1(0x03); mock.op(0x54); mock.op(0x01);
     mock.push1(0x00); mock.op(0x52);
     mock.push1(0x20); mock.push1(0x00); mock.op(0xf3);
     mock.label("balance_book");
     mock.push1(0x00); mock.op(0x54);
+    mock.push1(0x03); mock.op(0x54); mock.op(0x01);
     mock.push1(0x00); mock.op(0x52);
     mock.push1(0x20); mock.push1(0x00); mock.op(0xf3);
 
@@ -1920,7 +1914,10 @@ namespace TORDERBOOK {
     mock.push1(0x01); mock.push1(0x00); mock.op(0x52);
     mock.push1(0x20); mock.push1(0x00); mock.op(0xf3);
 
+    // The book checks that it receives the amount it asks for: slot 3 adds them up.
     mock.label("transferFrom");
+    mock.push1(0x44); mock.op(0x35); mock.push1(0x03); mock.op(0x54); mock.op(0x01);
+    mock.push1(0x03); mock.op(0x55);
     mock.push1(0x01); mock.push1(0x00); mock.op(0x52);
     mock.push1(0x20); mock.push1(0x00); mock.op(0xf3);
 
@@ -1976,17 +1973,19 @@ namespace TORDERBOOK {
     const uint256_t orderId = std::get<0>(asks[0]);
     REQUIRE(std::get<2>(asks[0]) != Address());
     // The escrow precondition is satisfied through the mock's reported balance.
-    REQUIRE(sdk.callViewFunction(maliciousToken, &ERC20::balanceOf, book) == uint256_t("0"));
+    // No transfer ran yet, so this is only the received amount.
+    const uint256_t held = sdk.callViewFunction(maliciousToken, &ERC20::balanceOf, book);
+    REQUIRE(held > 0);
 
     send(maliciousToken, encodeCallData("cancel", orderId));
 
     REQUIRE(sdk.callViewFunction(book, &OrderBook::getAsks).empty());
     // The fixed cancellation erases the identity before its single refund, so
     // the reentrant callback observes no order and exactly one transfer runs.
-    REQUIRE(sdk.callViewFunction(maliciousToken, &ERC20::balanceOf, book) == uint256_t("1"));
+    REQUIRE(sdk.callViewFunction(maliciousToken, &ERC20::balanceOf, book) == held + 1);
     // A later cancellation of the same identity is also a no-op.
     send(maliciousToken, encodeCallData("cancel", orderId));
-    REQUIRE(sdk.callViewFunction(maliciousToken, &ERC20::balanceOf, book) == uint256_t("1"));
+    REQUIRE(sdk.callViewFunction(maliciousToken, &ERC20::balanceOf, book) == held + 1);
   }
 
   namespace {
@@ -2027,17 +2026,19 @@ namespace TORDERBOOK {
       mock.push1(0x00); mock.push1(0x00); mock.op(0x52);
       mock.push1(0x20); mock.push1(0x00); mock.op(0xf3);
 
-      // balanceOf(book) reports the transfer counter; every other account gets
-      // a balance large enough to pass the escrow precondition.
+      // balanceOf(book) reports the received amounts plus the transfer counter; every
+      // other account gets a balance large enough to pass the escrow precondition.
       mock.label("balance");
       mock.push1(0x04); mock.op(0x35);
       mock.push1(0x01); mock.op(0x54);
       mock.op(0x14); mock.push2("balance_book"); mock.op(0x57);
       mock.push32(std::string("01") + std::string(62, '0'));
+      mock.push1(0x03); mock.op(0x54); mock.op(0x01);
       mock.push1(0x00); mock.op(0x52);
       mock.push1(0x20); mock.push1(0x00); mock.op(0xf3);
       mock.label("balance_book");
       mock.push1(0x00); mock.op(0x54);
+      mock.push1(0x03); mock.op(0x54); mock.op(0x01);
       mock.push1(0x00); mock.op(0x52);
       mock.push1(0x20); mock.push1(0x00); mock.op(0xf3);
 
@@ -2061,7 +2062,10 @@ namespace TORDERBOOK {
       mock.push1(0x01); mock.push1(0x00); mock.op(0x52);
       mock.push1(0x20); mock.push1(0x00); mock.op(0xf3);
 
+      // The book checks that it receives the amount it asks for: slot 3 adds them up.
       mock.label("transferFrom");
+      mock.push1(0x44); mock.op(0x35); mock.push1(0x03); mock.op(0x54); mock.op(0x01);
+      mock.push1(0x03); mock.op(0x55);
       mock.push1(0x01); mock.push1(0x00); mock.op(0x52);
       mock.push1(0x20); mock.push1(0x00); mock.op(0xf3);
 
@@ -2148,6 +2152,7 @@ namespace TORDERBOOK {
     send(mockToken, encodeCallData("add", book));
     const std::vector<Order> asks = sdk.callViewFunction(book, &OrderBook::getAsks);
     REQUIRE(asks.size() == 1);
+    const uint256_t held = sdk.callViewFunction(mockToken, &ERC20::balanceOf, book);
 
     const uint256_t funding = uint256_t("1000000000000000000");
     sdk.callFunction(tokenB, &ERC20::transfer, bidder.address, funding);
@@ -2159,7 +2164,7 @@ namespace TORDERBOOK {
     REQUIRE(sdk.callViewFunction(book, &OrderBook::getBids).empty());
     // The matched ask is consumed before the asset A transfer, so the callback
     // fired by that transfer cannot refund the escrow a second time.
-    REQUIRE(sdk.callViewFunction(mockToken, &ERC20::balanceOf, book) == uint256_t("1"));
+    REQUIRE(sdk.callViewFunction(mockToken, &ERC20::balanceOf, book) == held + 1);
   }
 
   TEST_CASE("OrderBook bid cancellation callback lifetime",
@@ -2194,15 +2199,16 @@ namespace TORDERBOOK {
     const std::vector<Order> bids = sdk.callViewFunction(book, &OrderBook::getBids);
     REQUIRE(bids.size() == 1);
     const uint256_t orderId = std::get<0>(bids[0]);
+    const uint256_t held = sdk.callViewFunction(mockToken, &ERC20::balanceOf, book);
 
     send(mockToken, encodeCallData("cancel", orderId));
 
     REQUIRE(sdk.callViewFunction(book, &OrderBook::getBids).empty());
     // The bid is erased before its refund, so the re-entrant cancellation
     // observes no order and exactly one transfer runs.
-    REQUIRE(sdk.callViewFunction(mockToken, &ERC20::balanceOf, book) == uint256_t("1"));
+    REQUIRE(sdk.callViewFunction(mockToken, &ERC20::balanceOf, book) == held + 1);
     send(mockToken, encodeCallData("cancel", orderId));
-    REQUIRE(sdk.callViewFunction(mockToken, &ERC20::balanceOf, book) == uint256_t("1"));
+    REQUIRE(sdk.callViewFunction(mockToken, &ERC20::balanceOf, book) == held + 1);
   }
 
   TEST_CASE("OrderBook rejected callback lifetime",
@@ -2765,10 +2771,6 @@ namespace TORDERBOOK {
     // counter as the balance, enough A to pass the precondition. Its first
     // transfer succeeds; every later transfer returns
     // false. Real ERC20 B is used for both payout and escrow/allowance checks.
-    const std::string mockRuntime =
-      std::string("60003560e01c806370a0823114602d578063a9059cbb146066576323b872dd14605b57")
-      + "600060005260206000f35b7f" + "01" + std::string(62, '0')
-      + "6000540160005260206000f35b600160005260206000f35b600054607c576001600055600160005260206000f35b600060005260206000f3";
     bool failFirstALeg = false;
     SECTION("A leg fails after the real B payout") { failFirstALeg = true; }
     SECTION("second fill fails after the first fill updated the book") {}
@@ -2780,8 +2782,7 @@ namespace TORDERBOOK {
     TestAccount bidderTwo = TestAccount::newRandomAccount();
     SDKTestSuite sdk = SDKTestSuite::createNewEnvironment(
       dumpPath, {seller, bidderOne, bidderTwo});
-    const Address tokenA = sdk.deployBytecode(Hex::toBytes(
-      std::string("0x6087600c60003960876000f3") + mockRuntime));
+    const Address tokenA = sdk.deployBytecode(Hex::toBytes(tokenWithOneGoodTransfer()));
     const Address tokenB = sdk.deployContract<ERC20>(
       std::string("B_Token"), std::string("TKN_B"), uint8_t(18),
       uint256_t("100000000000000000000000000"));

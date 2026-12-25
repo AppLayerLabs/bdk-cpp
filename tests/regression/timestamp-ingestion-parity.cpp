@@ -179,7 +179,7 @@ int boundary(const std::string& root,int number) {
   Chain chain(options(root,times.at(number-2),true));
   chain.comet().setPauseState(CometState::RUNNING);
   if(!chain.comet().start()) return 30;
-  const bool settled=waitUntil([&] {const auto s=chain.comet().getState();return s==CometState::RUNNING || s==CometState::TERMINATED;},22000ms);
+  const bool settled=waitUntil([&] {const auto s=chain.comet().getState();return s==CometState::RUNNING || s==CometState::TERMINATED;},number==3?10000ms:22000ms);
   const auto state=chain.comet().getState();
   const int init=chain.initializations.load();
   std::cerr<<"boundary time="<<times.at(number-2)<<" state="<<int(state)<<" init="<<init
@@ -194,10 +194,11 @@ int boundary(const std::string& root,int number) {
   const auto logged=[&](const std::string& needle) {return waitUntil([&] {
     std::ifstream in("bdk.log");std::ostringstream out;out<<in.rdbuf();return out.str().find(needle)!=std::string::npos;
   });};
-  if(!settled || (number!=4 && chain.finalized!=0)) return 31;
-  // Go accepts future genesis into InitChain then sleeps before opening RPC.
-  // The driver times out; that is not upstream rejection of oversized time.
-  if(number==3) return state==CometState::TERMINATED && init==1 &&
+  // Go accepts future genesis into InitChain then sleeps before opening RPC. The
+  // driver waits with it until the chain can start (it gave up after 5 s
+  // before), and stop() above ended the wait.
+  if(settled!=(number!=3) || (number!=4 && chain.finalized!=0)) return 31;
+  if(number==3) return state==CometState::TESTING_COMET && init==1 &&
     chain.state().getTimeMicros()==18446744074000000ULL &&
     logged("Genesis time is in the future. Sleeping until then...")?0:32;
   // Go RFC3339 parser truncates excess fractional digits, preserving the
