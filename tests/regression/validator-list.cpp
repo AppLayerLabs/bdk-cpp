@@ -9,6 +9,7 @@
 //   [slot-boundary]      slot votes of a discarded simulation do not survive the activation
 //   [validator-load]     a long list is loaded completely and in order
 //   [validator-price]    the price of the candidate scan stays payable
+//   [validator-approval] only the contract creator lets a new validator in
 //
 // CometBFT stops the chain when it cannot apply the validator updates of a block.
 // The first test gives every update list to a small model of these rules.
@@ -143,16 +144,17 @@ struct Contract {
   ExecutionContext::Contracts contracts;
   ExecutionContext::EVMContracts evmContracts;
 
-  Contract(const std::vector<std::string>& genesis, uint64_t numSlots) {
+  Contract(const std::vector<std::string>& genesis, uint64_t numSlots, const Address& creator = kCreator) {
     REQUIRE(vm != nullptr);
     contracts.emplace(kSystem, std::make_unique<SystemContract>(
-      genesis, numSlots, kMaxSlots, kSystem, kCreator, uint64_t(1)));
+      genesis, numSlots, kMaxSlots, kSystem, creator, uint64_t(1)));
     auto native = NonNullUniquePtr<Account>(uint256_t(0), uint64_t(1));
     native->contractType = ContractType::CPP;
     accounts.emplace(kSystem, std::move(native));
-    accounts.emplace(kCreator, NonNullUniquePtr<Account>(uint256_t(0), uint64_t(0)));
+    const uint256_t balance("1000000000000000000000000");
+    accounts.emplace(kCreator, NonNullUniquePtr<Account>(balance, uint64_t(0)));
     for (const auto& person : people()) {
-      accounts.emplace(person.address, NonNullUniquePtr<Account>(uint256_t("1000000000000000000000000"), uint64_t(0)));
+      accounts.emplace(person.address, NonNullUniquePtr<Account>(balance, uint64_t(0)));
     }
   }
 
@@ -187,6 +189,12 @@ struct Contract {
     const auto result = send(from, data, height, value);
     INFO(result.error);
     REQUIRE(result.error.empty());
+  }
+
+  // Stakes the votes and gives them to the key. Returns why the contract refuses it.
+  std::string vote(const Address& from, const std::string& hex, uint64_t votes, int64_t height) {
+    ok(from, call("stake()"), height, uint256_t(votes) * kVote);
+    return send(from, delegateCall(hex, votes), height).error;
   }
 
   // What the node does after the transactions of a block.
@@ -232,9 +240,16 @@ struct Network {
     for (const auto& person : genesis) comet.power.emplace(person.key, kGenesisPower);
   }
 
+  // A newcomer needs the vote of the contract creator first. The creator takes it
+  // back in the same block, so only the votes of the validator itself remain.
   void vote(const Person& who, uint64_t votes) {
-    contract.ok(who.address, call("stake()"), height, uint256_t(votes) * kVote);
+    const std::string refusal = contract.vote(who.address, who.hex, votes, height);
+    if (refusal.empty()) return;
+    INFO(refusal);
+    REQUIRE(refusal.find("Validator not approved by the contract creator") != std::string::npos);
+    REQUIRE(contract.vote(kCreator, who.hex, 1, height).empty());
     contract.ok(who.address, delegateCall(who.hex, votes), height);
+    contract.ok(kCreator, undelegateCall(who.hex, 1), height);
   }
 
   void unvote(const Person& who, uint64_t votes) {
@@ -501,8 +516,10 @@ TEST_CASE("The chain goes on when the validators vote for more slots than there 
   using namespace validator_list;
   const Person first = personOf(0x0c2001);
   const Person second = personOf(0x0c2002);
+  const TestAccount ownerAccount = SDKTestSuite::chainOwnerAccount();
+  const Person owner{ownerAccount.privKey, Secp256k1::toPub(ownerAccount.privKey), ownerAccount.address, {}};
   Node node("validatorSlots", first);
-  for (const auto& person : {first, second}) {
+  for (const auto& person : {first, second, owner}) {
     node.state().setBalance(person.address, uint256_t("1000000000000000000000"));
   }
   const auto accepted = [&node](std::vector<Bytes> txs) {
@@ -523,8 +540,9 @@ TEST_CASE("The chain goes on when the validators vote for more slots than there 
   CHECK(node.updates[0].publicKey == first.key.asBytes());
   CHECK(node.updates[0].power == 5);
 
-  // A second candidate takes one of the two free slots.
-  accepted({node.sign(second, call("stake()"), uint256_t(7) * kVote), node.sign(second, delegateCall(second.hex, 7))});
+  // A second candidate takes one of the two free slots. The chain owner approves it with one vote.
+  accepted({node.sign(owner, call("stake()"), kVote), node.sign(owner, delegateCall(second.hex, 1)),
+            node.sign(second, call("stake()"), uint256_t(6) * kVote), node.sign(second, delegateCall(second.hex, 6))});
   REQUIRE(node.updates.size() == 1);
   CHECK(node.updates[0].publicKey == second.key.asBytes());
   CHECK(node.updates[0].power == 7);
@@ -723,5 +741,122 @@ TEST_CASE("Thousands of candidates without votes do not make delegations unpayab
     const auto undelegated = contract.send(voter.address, undelegateCall(voter.hex, 3), kActive, 0, limit);
     INFO("undelegate, gas " << undelegated.gas << " " << undelegated.error);
     CHECK(undelegated.error.empty());
+  }
+}
+
+TEST_CASE("Only the contract creator lets a new validator in after the last legacy height",
+          "[validator-approval]") {
+  using namespace validator_list;
+  const auto& all = people();
+  const Person& newcomer = all[5];
+  const Person& user = all[6];
+  const auto notApproved = Catch::Matchers::ContainsSubstring("Validator not approved by the contract creator");
+  const auto notRegistered = Catch::Matchers::ContainsSubstring("Unregistered validator");
+  const std::string accepted;
+  // Three genesis validators and four slots would be cut to three slots, so vote for the fourth.
+  Contract contract(pick({0, 1, 2}));
+  for (size_t i = 0; i < 3; ++i) contract.ok(all[i].address, slotsCall(all[i].hex, 4), kActive);
+  CHECK(contract.finish(kActive).empty());
+  REQUIRE(contract.system().getNumSlots() == 4);
+  constexpr int64_t height = kActive + 1;
+
+  SECTION("a stranger is refused and changes nothing") {
+    CHECK_THAT(contract.vote(newcomer.address, newcomer.hex, 100, height), notApproved);
+    CHECK_THAT(contract.vote(user.address, newcomer.hex, 100, height), notRegistered);
+    CHECK(contract.finish(height).empty());
+    CHECK(contract.system().getValidators().size() == 3);
+    // The stake is still there and can go to a validator that is registered.
+    CHECK(contract.vote(all[0].address, all[0].hex, 1, height) == accepted);
+    CHECK(contract.send(newcomer.address, delegateCall(all[0].hex, 100), height).error == accepted);
+    CHECK(contract.finish(height) == only(all[0], 101));
+  }
+
+  SECTION("a vote of the creator approves the key") {
+    CHECK(contract.vote(kCreator, newcomer.hex, 1, height) == accepted);
+    // Other users wait until the validator has delegated to itself.
+    CHECK_THAT(contract.vote(user.address, newcomer.hex, 3, height), notRegistered);
+    CHECK(contract.vote(newcomer.address, newcomer.hex, 5, height) == accepted);
+    CHECK(contract.send(user.address, delegateCall(newcomer.hex, 3), height).error == accepted);
+    CHECK(contract.finish(height) == only(newcomer, 9));
+  }
+
+  SECTION("the approval alone gives the key a free slot") {
+    CHECK(contract.vote(kCreator, newcomer.hex, 1, height) == accepted);
+    CHECK(contract.finish(height) == only(newcomer, 1));
+    contract.ok(kCreator, undelegateCall(newcomer.hex, 1), height + 1);
+    CHECK(contract.finish(height + 1) == only(newcomer, 0));
+    CHECK(contract.system().getValidators().size() == 3);
+  }
+
+  SECTION("without the vote of the creator the approval is gone") {
+    CHECK(contract.vote(kCreator, newcomer.hex, 1, height) == accepted);
+    contract.ok(kCreator, undelegateCall(newcomer.hex, 1), height);
+    CHECK_THAT(contract.vote(newcomer.address, newcomer.hex, 5, height), notApproved);
+    // A validator that has votes of its own does not need the approval any more.
+    CHECK(contract.send(kCreator, delegateCall(newcomer.hex, 1), height).error == accepted);
+    CHECK(contract.send(newcomer.address, delegateCall(newcomer.hex, 2), height).error == accepted);
+    contract.ok(kCreator, undelegateCall(newcomer.hex, 1), height);
+    CHECK(contract.send(newcomer.address, delegateCall(newcomer.hex, 3), height).error == accepted);
+    CHECK(contract.vote(user.address, newcomer.hex, 4, height) == accepted);
+    CHECK(contract.finish(height) == only(newcomer, 9));
+    // After it took all its votes back it is a stranger again.
+    contract.ok(newcomer.address, undelegateCall(newcomer.hex, 5), height + 1);
+    CHECK_THAT(contract.send(newcomer.address, delegateCall(newcomer.hex, 5), height + 1).error, notApproved);
+    CHECK_THAT(contract.vote(user.address, newcomer.hex, 1, height + 1), notRegistered);
+  }
+
+  SECTION("a genesis validator is approved until the creator removes its marker") {
+    CHECK(contract.vote(all[0].address, all[0].hex, 5, height) == accepted);
+    contract.ok(kCreator, undelegateCall(all[1].hex, 1), height);
+    CHECK_THAT(contract.vote(all[1].address, all[1].hex, 5, height), notApproved);
+    CHECK(contract.vote(kCreator, all[2].hex, 2, height) == accepted);
+    CHECK(contract.vote(all[2].address, all[2].hex, 5, height) == accepted);
+    Updates expected{{all[0].key, 5}, {all[1].key, 0}, {all[2].key, 7}};
+    CHECK(contract.finish(height) == expected);
+  }
+
+  SECTION("the creator can be a validator itself") {
+    Contract own(hexKeys(pick({0})), 1, all[4].address);
+    CHECK(own.vote(all[4].address, all[4].hex, 5, height) == accepted);
+    CHECK_THAT(own.vote(all[3].address, all[3].hex, 5, height), notApproved);
+    CHECK(own.finish(height) == only(all[4], 5));
+  }
+
+  SECTION("the creator cannot vote for a key that nobody can have") {
+    const std::string noPoint = Hex::fromBytes(numberedKey(1)).get();
+    CHECK_THAT(contract.vote(kCreator, noPoint, 1, height), Catch::Matchers::ContainsSubstring("Invalid PubKey"));
+    CHECK(contract.finish(height).empty());
+  }
+
+  SECTION("a simulated approval is not an approval") {
+    contract.ok(kCreator, call("stake()"), height, uint256_t(kVote));
+    REQUIRE(contract.send(kCreator, delegateCall(newcomer.hex, 1), height, 0, 1'000'000, true).error == accepted);
+    CHECK_THAT(contract.vote(newcomer.address, newcomer.hex, 5, height), notApproved);
+    CHECK(contract.finish(height).empty());
+  }
+
+  SECTION("the approval is still there after a restart") {
+    CHECK(contract.vote(kCreator, newcomer.hex, 1, height) == accepted);
+    contract.finish(height);
+    DB saved(SDKTestSuite::createTestDumpPath("validatorApproval"));
+    REQUIRE(saved.putBatch(contract.system().dump()));
+    contract.contracts.at(kSystem) = std::make_unique<SystemContract>(kSystem, saved);
+    CHECK_THAT(contract.vote(user.address, user.hex, 5, height + 1), notApproved);
+    CHECK(contract.vote(newcomer.address, newcomer.hex, 5, height + 1) == accepted);
+    CHECK(contract.finish(height + 1) == only(newcomer, 6));
+  }
+
+  SECTION("up to the last legacy height nothing changes") {
+    Contract old(pick({0, 1, 2}));
+    CHECK_THAT(old.vote(kCreator, newcomer.hex, 1, kLegacy), notRegistered);
+    CHECK(old.vote(newcomer.address, newcomer.hex, 5, kLegacy) == accepted);
+    old.finish(kLegacy);
+    // A validator from that time stays registered.
+    {
+      ContractGlobals::Scope block(Address{}, Hash{}, static_cast<uint64_t>(kActive), 0);
+      old.system().prepareAccountingActivationBlock();
+    }
+    CHECK(old.vote(newcomer.address, newcomer.hex, 2, kActive) == accepted);
+    CHECK_THAT(old.vote(user.address, user.hex, 2, kActive), notApproved);
   }
 }

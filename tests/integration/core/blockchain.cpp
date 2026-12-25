@@ -1658,11 +1658,38 @@ namespace TBlockchain {
       std::this_thread::sleep_for(std::chrono::milliseconds(3000)); // this should be more than enough
       GLOGDEBUG("TEST: Start first delegations");
 
+      // Nodes #4 and #5 are not genesis validators, so the chain owner (who created the SystemContract)
+      // must approve their keys with a delegation before they can delegate to themselves.
+      const uint256_t oneVote("1000000000");
+      const TestAccount chainOwner = SDKTestSuite::chainOwnerAccount();
+      // Sends one transaction of the chain owner and waits until all nodes have executed it.
+      const auto ownerTx = [&](const auto& send) {
+        const uint64_t nonce = blockchains[0]->state().getNativeNonce(chainOwner.address);
+        send();
+        for (int i = 0; i < numNodes; ++i) {
+          for (int tries = 0; tries < 600 && blockchains[i]->state().getNativeNonce(chainOwner.address) <= nonce; ++tries) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+          }
+          REQUIRE(blockchains[i]->state().getNativeNonce(chainOwner.address) == nonce + 1);
+        }
+      };
+      const auto approveNode = [&](int node) {
+        GLOGDEBUG("TEST: The chain owner approves node " + std::to_string(node));
+        ownerTx([&] {
+          blockchainCallCpp(*blockchains[0], chainOwner, systemContractAddr, oneVote, &SystemContract::stake);
+        });
+        ownerTx([&] {
+          blockchainCallCpp(*blockchains[0], chainOwner, systemContractAddr, 0, &SystemContract::delegate,
+                            Hex::fromBytes(nodeAccs[node].pubKey).get(), oneVote);
+        });
+      };
+
       // Nodes #0 .. #4 delegate 5, 4, 3, 2, 1 for themselves, respectively
       // This results in nodes #0, #1, #2, #3 elected, since there are 4 validator slots (set on genesis)
       // These are the same 4 validator keys that were set on genesis
       // Node #4 only gets 1 vote (from self) so it loses the election to the other 4 nodes
       for (int i = 0; i < 5; ++i) {
+        if (i == 4) approveNode(4);
         blockchainCallCpp(
           *blockchains[0], // use node 0 to call (could be any node)
           nodeAccs[i], // node i is delegating
@@ -1701,6 +1728,7 @@ namespace TBlockchain {
       }
 
       // Delegates 10 tokens for node #5
+      approveNode(5);
       GLOGDEBUG("TEST: Delegating to node 5, should push node 3 out and be (5, 0, 1, 2)");
       blockchainCallCpp(
         *blockchains[0], // use node 0 to call (could be any node)
@@ -1708,7 +1736,7 @@ namespace TBlockchain {
         systemContractAddr, // to: SystemContract
         0, // delegate does not send native tokens
         &SystemContract::delegate, // calls SystemContract::delegate() to stake tokens on specific validator
-        Hex::fromBytes(nodeAccs[5].pubKey).get(), // self delegation (node is "registering" itself -- first delegation must be from/to self)
+        Hex::fromBytes(nodeAccs[5].pubKey).get(), // self delegation (node is "registering" itself; the chain owner approved it before)
         uint256_t("1000000000000000000") * 10 // node 5 delegates 10 eth to itself
       );
 

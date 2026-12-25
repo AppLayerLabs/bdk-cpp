@@ -175,8 +175,8 @@ class SystemContract : public DynamicContract {
     void unstake(const uint256_t& amount);
 
     /**
-     * An user votes for a validator.
-     * The tx sender (caller) is the user that is delegating tokens to a validator key.
+     * An user votes for a validator. The tx sender (caller) is that user. After the last legacy height
+     * a new validator can delegate to its own key only after the contract creator delegated to that key.
      * @param validatorPubKey 33-byte Secp256k1 validador public key to vote, in hex (66 hex char string).
      * @param amount Amount of staked tokens to delegate to the validator key.
      */

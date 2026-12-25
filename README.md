@@ -138,11 +138,22 @@ The `SystemContract` sends validator changes to CometBFT. CometBFT refuses three
 
 ## Who can become a validator
 
-The `SystemContract` has no list of approved validators. Any account can become a validator when it stakes coins and delegates them to its own validator key, if there is a free slot or if it has more votes than another validator.
+The **contract creator** of the `SystemContract` decides who can become a validator. This is the account in `chainOwner` in `options.json`. After block 10, a new validator joins in two steps:
 
-The voting power is the number of delegated coins times 1,000,000,000. A genesis validator starts with 0 votes, and until somebody delegates to it, it keeps the small power from the genesis file (usually 10). So on a new network **one account that delegates 1 coin to itself can get more than 2/3 of the voting power** and control the chain.
+1. The contract creator stakes coins and delegates to the validator key of the new node. A very small amount is enough. This approves the key.
+2. The account of the new node stakes coins and delegates to its own validator key.
 
-Delegate enough coins to your own validators before any other account can get coins. After that, make sure that nobody else can collect a similar number of coins.
+Example: the new node B has its own validator key. If B delegates to itself first, the transaction fails with "Validator not approved by the contract creator". After the contract creator delegated 0.000000001 coins to the key of B, the same transaction works.
+
+Good to know:
+
+* The approval is already a vote. If there is a free slot, or a validator with fewer votes, the new node becomes a validator at once. Start the node before you approve it.
+* The validators from the genesis file are approved from the start.
+* Other accounts can delegate to a validator after it delegated to itself.
+* When the contract creator undelegates from a key, the approval is gone. A validator that already delegated to itself stays a validator. The contract creator cannot remove it.
+* **In the first 10 blocks there is no such check.** Any account that has coins can become a validator. Do not send coins to other people before block 11.
+
+The voting power is the number of delegated coins times 1,000,000,000. A genesis validator starts with 0 votes, and until somebody delegates to it, it keeps the small power from the genesis file (usually 10). So **the first validator that gets 1 coin can have more than 2/3 of the voting power**, and then it controls the chain. Delegate enough coins to your own validators before you approve somebody else. After that, make sure that no approved validator can collect too many votes.
 
 ## Testnet defaults
 

@@ -423,8 +423,24 @@ void SystemContract::delegate(const std::string& validatorPubKey, const uint256_
   ) {
     // It is only possible to delegate to a validator key if that validator key has a delegation to itself already.
     // Since the validator does not currently have a delegation to itself, this delegation must be from self, that is, caller must be vAddr.
-    if (vAddr != caller) {
+    // After the last legacy height the contract creator decides who can become a
+    // validator: a delegation from the creator approves the key,
+    // and only then can the validator delegate to itself. The zero marker of a
+    // genesis validator is such a delegation.
+    const Address& creator = this->getContractCreator();
+    if (this->isPostLegacyNativeFrame() && caller == creator) {
+      // No account belongs to a key that is not a point of the curve, so only the
+      // creator could delegate to one. Such a validator can never sign.
+      if (Secp256k1::toUPub(validator) == UPubKey()) {
+        throw DynamicException("Invalid PubKey");
+      }
+    } else if (vAddr != caller) {
       throw DynamicException("Unregistered validator");
+    } else if (this->isPostLegacyNativeFrame()) {
+      const auto approvals = delegations.find(creator);
+      if (approvals == delegations.cend() || approvals->second.find(validator) == approvals->second.cend()) {
+        throw DynamicException("Validator not approved by the contract creator");
+      }
     }
   }
   // Validate the cumulative per-user delegation claim and the aggregate vote delta
@@ -469,7 +485,8 @@ void SystemContract::undelegate(const std::string& validatorPubKey, const uint25
   // To undelegate initial validators (with total delegation amount == 0), the contract
   // creator can undelegate any positive amount so this check will pass.
   // (It is also possible to remove an initial validator by delegating to it and
-  // undelegating again. The validator's own account must be the first to delegate).
+  // undelegating again. The validator's own account must be the first to delegate;
+  // after the last legacy height the contract creator can also be the first).
   if (amount64 == 0) {
     throw DynamicException("Cannot undelegate zero tokens");
   }
@@ -598,8 +615,8 @@ void SystemContract::finishBlock(std::vector<std::pair<PubKey, uint64_t>>& valid
   // its zero marker, which CometBFT still has with its genesis power.
   // Known limit: a genesis validator that loses its marker or its last votes while
   // it has no slot leaves the list without a report, so CometBFT keeps it with its
-  // genesis power. To remove it, its own account must delegate enough to get a slot
-  // and then undelegate.
+  // genesis power. To remove it, the contract creator must delegate enough to it to
+  // get it a slot, and undelegate in a later block.
   if (postLegacy && changedDelegations) {
     std::map<PubKey, uint64_t> oldVotes;
     for (const auto& vv : old) oldVotes.emplace(vv.validator, vv.votes);
