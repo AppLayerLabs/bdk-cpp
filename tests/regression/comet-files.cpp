@@ -212,3 +212,26 @@ TEST_CASE("A link to a key file that does not exist yet stays a link",
   }
   CHECK_FALSE(home.hasStagingFile());
 }
+
+// The child above logs. A child has no log thread, so it must never need the lock of the log
+// queue: the log thread of the test program may have held it when the child was made.
+TEST_CASE("A forked child of the test program never waits for its log",
+          "[regression][fork-logging]") {
+  int stuck = 0;
+  for (int i = 0; i < 200 && stuck == 0; ++i) {
+    // Keep the log thread busy during the fork: it takes the lock once for each line.
+    for (int line = 0; line < 200; ++line) GLOGDEBUG("A line before a fork");
+    const pid_t pid = fork();
+    REQUIRE(pid != -1);
+    if (pid == 0) {
+      signal(SIGALRM, SIG_DFL);
+      alarm(20);
+      GLOGDEBUG("A line of a child");
+      _exit(0);
+    }
+    int status = 0;
+    REQUIRE(waitpid(pid, &status, 0) == pid);
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) ++stuck;
+  }
+  CHECK(stuck == 0);
+}

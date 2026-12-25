@@ -19,6 +19,8 @@ See the LICENSE.txt file in the project root for more information.
 #include <chrono>
 #include <thread>
 
+#include <pthread.h> // pthread_atfork
+
 // ----------------------------------------------------------------------
 // Initialize static listen port generator parameters
 // ----------------------------------------------------------------------
@@ -107,6 +109,11 @@ int main(int argc, char* argv[]) {
   ProcessOptions opt = parseCommandLineArgs(bdkArgs.size(), bdkArgs.data(), BDKTool::UNIT_TEST_SUITE);
   if (opt.logLevel == "") opt.logLevel = "DEBUG";
   if (!applyProcessOptions(opt)) return 1;
+
+  // A child made with fork() has no log thread. If that thread held the lock of the log queue
+  // at that moment, the child would wait for it forever as soon as it logs something. So a
+  // child logs nothing. Programs started with exec() set their own log level.
+  if (pthread_atfork(nullptr, nullptr, [] { Logger::setLogLevel(LogType::NONE); }) != 0) return 1;
 
   // Check cometbft engine
   Comet::checkCometBFT();

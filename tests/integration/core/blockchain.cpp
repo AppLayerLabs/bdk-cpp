@@ -1858,6 +1858,23 @@ namespace TBlockchain {
         REQUIRE(PubKey(validatorSet[4].publicKey) == nodeAccs[4].pubKey);
       }
 
+      // Start right after a block, on all nodes: the next one is half a second away (timeout_commit).
+      // A block that is already on its way could take only some of the transactions below, and
+      // CometBFT reads nothing from the other nodes while it waits for a locked incomingBlock().
+      GLOGDEBUG("TEST: Waiting until all nodes have just finished the same block");
+      const uint64_t heightBeforeLock = blockchains[0]->state().getHeight();
+      const auto newBlockDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+      while (true) {
+        const uint64_t height = blockchains[0]->state().getHeight();
+        if (height > heightBeforeLock && std::ranges::all_of(blockchains, [height](const auto& chain) {
+          return chain->state().getHeight() == height;
+        })) {
+          break;
+        }
+        REQUIRE(std::chrono::steady_clock::now() < newBlockDeadline);
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+      }
+
       // for the next test, we need to lock block finalization (incomingBlock() on the entire network, which will essentially stall
       // block proposal and thus mempool tx selection for blocks). we need this because we need all CPP calls below to go in the same block.
       GLOGDEBUG("TEST: Locking block processing across entire network");
@@ -1884,56 +1901,30 @@ namespace TBlockchain {
 
       // set decrease numslot votes: 1, 1, 2, 3, 4 by sending 5 voteSlots txs
       GLOGDEBUG("TEST: Elected validators will vote for numslots decrease: 1,1,2,3,4 (doesn't matter which validator votes what)");
-      blockchainCallCpp(
-        *blockchains[0], // use node 0 to call (could be any node)
-        nodeAccs[0],
-        systemContractAddr, // to: SystemContract
-        0,
-        &SystemContract::voteSlots,
-        Hex::fromBytes(nodeAccs[0].pubKey).get(), // caller key
-        1UL
-      );
-      blockchainCallCpp(
-        *blockchains[0], // use node 0 to call (could be any node)
-        nodeAccs[2],
-        systemContractAddr, // to: SystemContract
-        0,
-        &SystemContract::voteSlots,
-        Hex::fromBytes(nodeAccs[2].pubKey).get(), // caller key
-        1UL
-      );
-      blockchainCallCpp(
-        *blockchains[0], // use node 0 to call (could be any node)
-        nodeAccs[3],
-        systemContractAddr, // to: SystemContract
-        0,
-        &SystemContract::voteSlots,
-        Hex::fromBytes(nodeAccs[3].pubKey).get(), // caller key
-        2UL
-      );
-      blockchainCallCpp(
-        *blockchains[0], // use node 0 to call (could be any node)
-        nodeAccs[4],
-        systemContractAddr, // to: SystemContract
-        0,
-        &SystemContract::voteSlots,
-        Hex::fromBytes(nodeAccs[4].pubKey).get(), // caller key
-        3UL
-      );
-      blockchainCallCpp(
-        *blockchains[0], // use node 0 to call (could be any node)
-        nodeAccs[5],
-        systemContractAddr, // to: SystemContract
-        0,
-        &SystemContract::voteSlots,
-        Hex::fromBytes(nodeAccs[5].pubKey).get(), // caller key
-        4UL
-      );
+      // Every node gets every vote directly, so no node needs the others to receive it.
+      const auto voteSlots = [&](int voter, uint64_t slots) {
+        for (auto& chain : blockchains) {
+          blockchainCallCpp(
+            *chain,
+            nodeAccs[voter],
+            systemContractAddr, // to: SystemContract
+            0,
+            &SystemContract::voteSlots,
+            Hex::fromBytes(nodeAccs[voter].pubKey).get(), // caller key
+            slots
+          );
+        }
+      };
+      voteSlots(0, 1);
+      voteSlots(2, 1);
+      voteSlots(3, 2);
+      voteSlots(4, 3);
+      voteSlots(5, 4);
 
       // wait a little bit to ensure all 5 voteSlots txs above can enter all mempools
       GLOGDEBUG("TEST: Waiting for all 5 txs to enter mempools across the entire network");
-      int decvoteTxsTimeout = 11;
-      while (--decvoteTxsTimeout > 0) { // 10 iterations = 10s
+      int decvoteTxsTimeout = 31;
+      while (--decvoteTxsTimeout > 0) { // 30 iterations = 30s
         int ok = 0;
         for (int i = 0; i < numNodes; ++i) {
           if (blockchains[i]->getNumUnconfirmedTxs() >= 5) {

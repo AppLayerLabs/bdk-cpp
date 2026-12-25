@@ -1811,12 +1811,13 @@ namespace TComet {
       CometListener cometListener;
       Comet comet(&cometListener, "", options);
 
-      // Expected test behavior (if tasks take a minimally-reasonable time to complete):
-      // < 5s: child process has cometbft inspect server running
-      // at 5s: parent process sees RPC port to cometbft inspect is open
-      // at 10s: child process terminates itself, making setpriv-wrapped cometbft inspect
-      //         terminate itself soon after.
-      // at 15s: parent process sees RPC port to cometbft inspect is closed
+      // Expected test behavior:
+      // 1. the child process starts cometbft inspect, and its RPC port opens
+      // 2. 10s later the child process ends itself, which makes the setpriv-wrapped cometbft
+      //    inspect end itself soon after
+      // 3. the RPC port is closed
+      // The parent process waits up to a minute for each step: a busy computer can need
+      // much longer than usual to start cometbft.
 
       // Spawn a disposable child process of the tester with a different PID that will actually call
       // comet.start(), and then the parent tester process will kill that process, which should kill
@@ -1848,7 +1849,7 @@ namespace TComet {
         comet.setPauseState(CometState::INSPECT_RUNNING);
         // Only start the driver in the child process
         comet.start();
-        comet.waitPauseState(10000);
+        if (!comet.waitPauseState(60000).empty()) _exit(1);
         std::cout << "CometSetprivTest: Child process reached CometState::INSPECT_RUNNING" << std::endl;
         std::this_thread::sleep_for(std::chrono::seconds(10));
         std::cout << "CometSetprivTest: Child process forcefully terminating itself" << std::endl;
@@ -1861,44 +1862,40 @@ namespace TComet {
       }
 
       // Everything from here on runs in the parent tester process only
-      GLOGDEBUG("TEST: Waiting 5s to test RPC port of child with PID = " + std::to_string(pid));
 
-      // Give the child time to run prctrl() and then actually start cometbft inspect
-      std::this_thread::sleep_for(std::chrono::seconds(5));
+      // Waits until a connection to the cometbft inspect RPC port succeeds (or fails).
+      const auto waitForPort = [rpc_port](bool open) {
+        const boost::asio::ip::tcp::endpoint endpoint(boost::asio::ip::make_address("127.0.0.1"), rpc_port);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+        while (true) {
+          boost::asio::io_context io_context;
+          boost::asio::ip::tcp::socket socket(io_context);
+          boost::system::error_code error;
+          socket.connect(endpoint, error);
+          if (!error.failed() == open) return true;
+          if (std::chrono::steady_clock::now() >= deadline) return false;
+          std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+      };
 
-      // try to connect to the cometbft inspect RPC port. this should succeed, meaning that
-      // starting cometbft inspect actually worked in the first place.
-      GLOGDEBUG("TEST: Testing RPC port (must be open)");
-      try {
-        boost::asio::io_context io_context;
-        boost::asio::ip::tcp::socket socket(io_context);
-        boost::asio::ip::tcp::endpoint endpoint(boost::asio::ip::make_address("127.0.0.1"), rpc_port);
-        socket.connect(endpoint);
-        GLOGDEBUG("TEST: cometbft inspect RPC port is open as expected: " + std::to_string(rpc_port));
-        socket.close();
-      } catch (const std::exception& e) {
-        FAIL("TEST: ERROR, failed to connect to RPC port when it should be open: " + std::to_string(rpc_port) + ": " + std::string(e.what()));
-      }
+      // The port must open, meaning that starting cometbft inspect actually worked in the first place.
+      GLOGDEBUG("TEST: Waiting for RPC port of child with PID = " + std::to_string(pid) + " to open: " + std::to_string(rpc_port));
+      const bool opened = waitForPort(true);
+      if (!opened) kill(pid, SIGKILL);
 
-      // Give the child time to decide to terminate on its own, and time for
-      // the setpriv wrapper to detect that its parent process has died, so
-      // it sends SIGTERM to cometbft inspect, which then closes the RPC port.
-      GLOGDEBUG("TEST: Waiting another 10s to test RPC port of child with PID = " + std::to_string(pid));
-      std::this_thread::sleep_for(std::chrono::seconds(10));
+      // The child decides to end on its own.
+      GLOGDEBUG("TEST: Waiting for child to end");
+      int status = 0;
+      REQUIRE(waitpid(pid, &status, 0) == pid);
+      REQUIRE(opened);
+      REQUIRE(WIFEXITED(status));
+      REQUIRE(WEXITSTATUS(status) == 0);
 
-      // try to connect to the cometbft inspect RPC port. this should fail,
-      // which is enough for us to conclude that the cometbft inspect process is dead.
-      GLOGDEBUG("TEST: Testing RPC port (must be closed)");
-      try {
-        boost::asio::io_context io_context;
-        boost::asio::ip::tcp::socket socket(io_context);
-        boost::asio::ip::tcp::endpoint endpoint(boost::asio::ip::make_address("127.0.0.1"), rpc_port);
-        socket.connect(endpoint);
-        FAIL("TEST: ERROR: connection to cometbft inspect RPC port succeeded, but port should be closed: " + std::to_string(rpc_port));
-        socket.close();
-      } catch (const std::exception& e) {
-        GLOGDEBUG("TEST: SUCCESS, failed to connect to cometbft inspect RPC port, which was expected: " + std::string(e.what()));
-      }
+      // The setpriv wrapper detects that its parent process has died and sends SIGTERM to cometbft
+      // inspect, which then closes the RPC port. A closed port is enough for us to conclude that the
+      // cometbft inspect process is dead.
+      GLOGDEBUG("TEST: Waiting for RPC port to close");
+      REQUIRE(waitForPort(false));
     }
   }
 
