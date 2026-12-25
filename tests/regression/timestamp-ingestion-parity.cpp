@@ -179,7 +179,10 @@ int boundary(const std::string& root,int number) {
   Chain chain(options(root,times.at(number-2),true));
   chain.comet().setPauseState(CometState::RUNNING);
   if(!chain.comet().start()) return 30;
-  const bool settled=waitUntil([&] {const auto s=chain.comet().getState();return s==CometState::RUNNING || s==CometState::TERMINATED;},number==3?10000ms:22000ms);
+  const auto ended=[&] {const auto s=chain.comet().getState();return s==CometState::RUNNING || s==CometState::TERMINATED;};
+  // The future genesis (3) must still wait 7 s after CometBFT has it. A slow computer needs longer to get there.
+  if(number==3) waitUntil([&] {return ended() || (chain.initializations.load()==1 && chain.comet().getState()==CometState::TESTING_COMET);},22000ms);
+  const bool settled=waitUntil(ended,number==3?7000ms:22000ms);
   const auto state=chain.comet().getState();
   const int init=chain.initializations.load();
   std::cerr<<"boundary time="<<times.at(number-2)<<" state="<<int(state)<<" init="<<init

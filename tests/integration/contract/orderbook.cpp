@@ -1077,7 +1077,23 @@ namespace TORDERBOOK {
 
       // The 40-unit bid matches, then the 60-unit remainder refund fails. The
       // mock only fails a transfer after the fill transfer already succeeded,
-      // so the throw can only come from the post-fill refund guard.
+      // so the throw can only come from the post-fill refund guard. The same call
+      // as eth_call shows the reason, which a failed transaction does not.
+      Bytes marketAsk;
+      Utils::appendBytes(marketAsk, UintConv::uint32ToBytes(
+        ABI::FunctorEncoder::encode<uint256_t, uint256_t>("addAskMarketOrder").value));
+      Utils::appendBytes(marketAsk, ABI::Encoder::encodeData<uint256_t, uint256_t>(
+        uint256_t("100"), uint256_t("0")));
+      std::string reason;
+      try {
+        Gas gas(5'000'000);
+        EncodedCallMessage simulated(askOwner.address, failingBook, gas, uint256_t(0), marketAsk);
+        sdk.getState().ethCall(EncodedMessageVariant{simulated}, std::nullopt);
+      } catch (const VMExecutionError& failure) {
+        reason = std::string(failure.message()) + std::string(failure.data().begin(), failure.data().end());
+      }
+      INFO(reason);
+      REQUIRE(reason.find("REFUND_FAILED") != std::string::npos);
       REQUIRE_THROWS(sdk.callFunction(failingBook, askOwner,
                                       &OrderBook::addAskMarketOrder,
                                       uint256_t("100"), uint256_t("0")));

@@ -463,13 +463,14 @@ TEST_CASE("No block removes a validator that CometBFT does not have",
     CHECK(net.comet.power.size() == 3);
   }
 
-  SECTION("a long mix of votes, slot numbers and removed markers") {
+  SECTION("a long mix of votes, votes of the creator, slot numbers and removed markers") {
     Network net({0, 2, 4, 6});
     // Validator 0 keeps many votes, so the set is never empty.
     net.vote(all[0], 1'000);
     net.block();
     std::map<size_t, uint64_t> claims;
-    std::set<size_t> markers{2, 4, 6};
+    std::map<size_t, uint64_t> creatorClaims;
+    std::set<size_t> markers{2, 4, 6}; // Zero votes of the creator from the genesis.
     uint64_t seed = 1;
     const auto random = [&seed](uint64_t limit) {
       seed = seed * 6'364'136'223'846'793'005ULL + 1'442'695'040'888'963'407ULL;
@@ -479,7 +480,7 @@ TEST_CASE("No block removes a validator that CometBFT does not have",
       const uint64_t operations = 1 + random(3);
       for (uint64_t n = 0; n < operations; ++n) {
         const size_t who = 1 + random(7);
-        const uint64_t kind = random(12);
+        const uint64_t kind = random(16);
         if (kind < 5) {
           const uint64_t votes = 1 + random(4);
           net.vote(all[who], votes);
@@ -494,8 +495,17 @@ TEST_CASE("No block removes a validator that CometBFT does not have",
             REQUIRE(person != all.end());
             net.voteSlots(*person, slots);
           }
-        } else if (markers.erase(who) != 0) {
-          net.removeMarker(all[who]);
+        } else if (kind == 11) {
+          if (markers.erase(who) != 0) net.removeMarker(all[who]);
+        } else if (kind < 14) {
+          // The creator votes for a stranger, a validator or a zero marker.
+          const uint64_t votes = 1 + random(4);
+          REQUIRE(net.contract.vote(kCreator, all[who].hex, votes, net.height).empty());
+          creatorClaims[who] += votes;
+          markers.erase(who);
+        } else {
+          if (creatorClaims[who] > 0) net.contract.ok(kCreator, undelegateCall(all[who].hex, creatorClaims[who]), net.height);
+          creatorClaims[who] = 0;
         }
       }
       net.block();

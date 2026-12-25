@@ -1850,7 +1850,7 @@ namespace TBlockchain {
         uint64_t validatorSetHeight = 0;
         blockchains[i]->state().getValidatorSet(validatorSet, validatorSetHeight);
         REQUIRE(validatorSet.size() == 5); // same number of slots and we still have at least 5 validators to fill in these 5 slots
-        // (if node 4 had also fully undelegated, we'd see only 4 validators elected for the 5 slots)
+        // (if node 4 had also fully undelegated and the chain owner had taken its vote back, we'd see only 4 validators)
         REQUIRE(PubKey(validatorSet[0].publicKey) == nodeAccs[5].pubKey);
         REQUIRE(PubKey(validatorSet[1].publicKey) == nodeAccs[0].pubKey);
         REQUIRE(PubKey(validatorSet[2].publicKey) == nodeAccs[2].pubKey);

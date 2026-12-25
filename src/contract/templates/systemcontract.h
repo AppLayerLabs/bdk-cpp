@@ -176,7 +176,7 @@ class SystemContract : public DynamicContract {
 
     /**
      * An user votes for a validator. The tx sender (caller) is that user. After the last legacy height
-     * a new validator can delegate to its own key only after the contract creator delegated to that key.
+     * a new validator can delegate to its own key only while the contract creator has a delegation to it.
      * @param validatorPubKey 33-byte Secp256k1 validador public key to vote, in hex (66 hex char string).
      * @param amount Amount of staked tokens to delegate to the validator key.
      */
