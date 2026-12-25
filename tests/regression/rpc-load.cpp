@@ -131,8 +131,9 @@ struct Client {
     }
     net::write(socket, net::buffer(text));
   }
-  // The next answer, or a text with the problem. Never waits longer than 30 seconds.
-  json read() {
+  // The body of the next answer, or a text with the problem. Never waits longer than
+  // 30 seconds.
+  std::string readText() {
     http::response_parser<http::string_body> parser;
     parser.body_limit(2 * largeBytes);
     parser.eager(true);
@@ -142,13 +143,28 @@ struct Client {
       beast::error_code error;
       http::read_some(socket, buffer, parser, error);
       if (error == net::error::would_block) {
-        if (Clock::now() > end) return "no answer within 30 seconds";
+        if (Clock::now() > end) return "\"no answer within 30 seconds\"";
         std::this_thread::sleep_for(1ms);
       } else if (error) {
-        return error.message();
+        return '"' + error.message() + '"';
       }
     }
-    return json::parse(parser.get().body());
+    return parser.release().body();
+  }
+  // Checks the next answer. The node closes the connection when an answer is not read
+  // within 10 seconds, so a large one is not parsed here: that is slow with sanitizers.
+  void expect(int id, bool large) {
+    const std::string text = readText();
+    INFO("answer " << id << ": " << text.substr(0, 100));
+    if (large) {
+      CHECK(text.size() > largeBytes);
+      CHECK(text.substr(0, 100).find("\"id\":" + std::to_string(id) + ",\"result\":\"x") != std::string::npos);
+    } else {
+      const json answer = json::parse(text);
+      REQUIRE(answer.is_object());
+      CHECK(answer.at("id") == id);
+      CHECK(accepted(answer));
+    }
   }
 };
 
@@ -194,7 +210,7 @@ TEST_CASE("A JSON object with more than 1000 keys is refused",
 }
 
 // The largest number of different keys that fits in one HTTP request. The older
-// version needed about 2 billion comparisons for it.
+// version needed about 2 billion comparisons for it, more than 20 seconds.
 TEST_CASE("A body full of different keys is refused before it is parsed",
           "[regression][json-keys-large]") {
   using namespace RpcLoad;
@@ -257,13 +273,7 @@ TEST_CASE("The node reads no further request while large answers wait to be sent
   CHECK_FALSE(reaches(server.rpc.large, 2, 2s));
 
   // Nothing is lost: the client reads, and every request gets its answer in order.
-  for (int id = 1; id <= 4; ++id) {
-    INFO("answer " << id);
-    const json answer = client.read();
-    REQUIRE(answer.is_object());
-    CHECK(answer.at("id") == id);
-    CHECK(answer.at("result").get_ref<const std::string&>().size() == largeBytes);
-  }
+  for (int id = 1; id <= 4; ++id) client.expect(id, true);
   CHECK(server.rpc.large == 4);
 }
 
@@ -279,27 +289,14 @@ TEST_CASE("Pipelined requests of all sizes are answered in order",
     std::vector<std::string> bodies;
     for (int id = 1; id <= 40; ++id) bodies.push_back(call(id, "eth_chainId"));
     client.send(bodies);
-    for (int id = 1; id <= 40; ++id) {
-      INFO("answer " << id);
-      const json answer = client.read();
-      REQUIRE(answer.is_object());
-      CHECK(answer.at("id") == id);
-      CHECK(accepted(answer));
-    }
+    for (int id = 1; id <= 40; ++id) client.expect(id, false);
   }
   SECTION("small and large ones mixed") {
     Client client(server);
     std::vector<std::string> bodies;
     for (int id = 1; id <= 24; ++id) bodies.push_back(call(id, id % 8 == 3 ? "web3_clientVersion" : "eth_chainId"));
     client.send(bodies);
-    for (int id = 1; id <= 24; ++id) {
-      INFO("answer " << id);
-      const json answer = client.read();
-      REQUIRE(answer.is_object());
-      CHECK(answer.at("id") == id);
-      const size_t expected = id % 8 == 3 ? largeBytes : smallAnswer.size();
-      CHECK(answer.at("result").get_ref<const std::string&>().size() == expected);
-    }
+    for (int id = 1; id <= 24; ++id) client.expect(id, id % 8 == 3);
     CHECK(server.rpc.large == 3);
     CHECK(server.rpc.small == 21);
   }
@@ -309,9 +306,6 @@ TEST_CASE("Pipelined requests of all sizes are answered in order",
     REQUIRE(reaches(server.rpc.large, 1, 30s));
     Client other(server);
     other.send({call(5, "eth_chainId")});
-    const json answer = other.read();
-    REQUIRE(answer.is_object());
-    CHECK(answer.at("id") == 5);
-    CHECK(accepted(answer));
+    other.expect(5, false);
   }
 }

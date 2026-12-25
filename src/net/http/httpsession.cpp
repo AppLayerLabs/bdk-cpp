@@ -18,7 +18,8 @@ namespace {
 /// a full queue of answers of any size.
 constexpr std::size_t maxWaitingBytes = 1'000'000;
 
-/// Every item of an HTTPQueue has this second base class.
+/// Every item of an HTTPQueue has this second base class. The size is not in
+/// HTTPQueue::work only to leave the header, which most files include, unchanged.
 struct AnswerSize {
   std::size_t bytes; ///< Size of the body.
 };
