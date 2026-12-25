@@ -129,7 +129,7 @@ Limits of one request:
 * One JSON object can hold at most 1000 keys, and the JSON can nest at most 64 levels deep.
 * `debug_traceTransaction` returns `null` for a transaction whose trace would need more than 16 MB. The transaction itself is not affected.
 
-A client can send several requests on one connection without waiting. While 1 MB or more of answers wait to be sent, the node does not read the next request of that connection. It continues when the client reads the answers.
+A client can send several requests on one connection without waiting. While 1 MB or more of answers wait to be sent, the node does not read the next request of that connection. It continues when the client reads the answers. If a client does not take an answer within 10 seconds, the node closes the connection.
 
 ## Validator changes that stop the chain
 

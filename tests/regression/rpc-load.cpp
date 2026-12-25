@@ -23,9 +23,6 @@ See the LICENSE.txt file in the project root for more information.
 #include <thread>
 #include <vector>
 
-#include <sys/socket.h>
-#include <sys/time.h>
-
 namespace RpcLoad {
 
 using namespace std::chrono_literals;
@@ -107,15 +104,14 @@ struct Server {
 
   static unsigned short freePort() {
     net::io_context context;
-    tcp::acceptor acceptor(context, tcp::endpoint(net::ip::make_address("127.0.0.1"), 0));
+    tcp::acceptor acceptor(context, tcp::endpoint(tcp::v4(), 0));
     return acceptor.local_endpoint().port();
   }
   Server() : port(freePort()), http(port, rpc, "rpc-load") { REQUIRE(http.start()); }
   ~Server() { http.stop(); }
 };
 
-// A client that sends requests at once and reads the answers later. Every read ends
-// with an error after 30 seconds without data.
+// A client that sends requests at once and reads the answers later.
 struct Client {
   net::io_context context;
   tcp::socket socket{context};
@@ -125,8 +121,6 @@ struct Client {
     socket.open(tcp::v4());
     // Fixed, so that the system does not make it large enough for a whole answer.
     socket.set_option(net::socket_base::receive_buffer_size(1024 * 1024));
-    const timeval limit{30, 0};
-    REQUIRE(::setsockopt(socket.native_handle(), SOL_SOCKET, SO_RCVTIMEO, &limit, sizeof(limit)) == 0);
     socket.connect(tcp::endpoint(net::ip::make_address("127.0.0.1"), server.port));
   }
   void send(const std::vector<std::string>& bodies) {
@@ -137,12 +131,23 @@ struct Client {
     }
     net::write(socket, net::buffer(text));
   }
+  // The next answer, or a text with the problem. Never waits longer than 30 seconds.
   json read() {
     http::response_parser<http::string_body> parser;
     parser.body_limit(2 * largeBytes);
-    beast::error_code error;
-    http::read(socket, buffer, parser, error);
-    if (error) return error.message();
+    parser.eager(true);
+    socket.non_blocking(true);
+    const auto end = Clock::now() + 30s;
+    while (!parser.is_done()) {
+      beast::error_code error;
+      http::read_some(socket, buffer, parser, error);
+      if (error == net::error::would_block) {
+        if (Clock::now() > end) return "no answer within 30 seconds";
+        std::this_thread::sleep_for(1ms);
+      } else if (error) {
+        return error.message();
+      }
+    }
     return json::parse(parser.get().body());
   }
 };
