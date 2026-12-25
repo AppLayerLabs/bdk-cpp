@@ -21,6 +21,7 @@
 #include <optional>
 #include <sstream>
 #include <string>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -47,6 +48,16 @@ struct Home {
   const std::string root = SDKTestSuite::createTestDumpPath("cometFiles");
   const int p2pPort = SDKTestSuite::getTestPort();
   const int rpcPort = SDKTestSuite::getTestPort();
+
+  // The saved result folder of a test run must not contain links.
+  ~Home() {
+    std::error_code error;
+    std::vector<fs::path> links;
+    for (fs::recursive_directory_iterator it(root, error), end; !error && it != end; it.increment(error)) {
+      if (fs::is_symlink(it->symlink_status(error))) links.push_back(it->path());
+    }
+    for (const auto& link : links) fs::remove(link, error);
+  }
 
   Options options(const std::string& nodeKey, const std::string& validatorKey, const std::string& appHash) const {
     return SDKTestSuite::getOptionsForTest(root, false, appHash, p2pPort, rpcPort, 0, 1, {}, 0, 1000,

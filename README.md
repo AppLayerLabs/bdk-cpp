@@ -153,14 +153,14 @@ Good to know:
 * The validators from the genesis file are approved from the start.
 * Other accounts can delegate to a validator after it delegated to itself.
 * When the contract creator undelegates everything from a key, the approval is gone. A validator that already delegated to itself stays a validator. The contract creator cannot remove it.
-* `chainOwner` must be the same on every node. A node reads it only at its first start, so it cannot be changed later. Keep its private key safe: without it no new validator can join.
+* `chainOwner` must be the same on every node. Never change it later: the changed node can get other results than the other nodes, and then it no longer follows the chain. The right to approve stays with the first account. Keep its private key safe: without it no new validator can join.
 * **In the first 10 blocks there is no such check.** Any account that has coins can become a validator then, and it can stay one without an approval. If the chain starts with the balances of an old chain, many accounts have coins from the first block.
 
 So start a new network like this:
 
-1. Keep the RPC and P2P ports closed to other people until block 11, and send no coins to them.
-2. In that time, delegate coins to all your own validators, at about the same time. If only one of them has votes and it stops, the whole chain stops.
-3. After block 10, look at the answer of the CometBFT `validators` RPC call. Open the network only if it shows no unknown validator.
+1. Close the P2P port and both RPC ports (BDK and CometBFT) to other people until step 3 is done, and send no coins to them.
+2. Wait for block 11. The first 10 blocks take only some seconds, and in them only the account of a validator itself can be the first to delegate to it. Then delegate coins from the contract creator to all your own validators, at about the same time. If only one of them has votes and it stops, the whole chain stops.
+3. Wait for two more blocks. Then look at the answer of the CometBFT `validators` RPC call and, with `eth_getBlockByNumber`, at the transactions in blocks 1 to 10. Open the network only if you know every validator and every transaction. The call does not show an account that delegated to itself in the first 10 blocks but has no slot yet.
 
 The voting power is the number of delegated coins times 1,000,000,000. A genesis validator starts with 0 votes, and until somebody delegates to it, it normally keeps the small power from the genesis file (usually 10). So **the first validator that gets 1 coin can have more than 2/3 of the voting power**, and then it controls the chain. Delegate enough coins to your own validators before you approve somebody else, and make sure that no approved validator can collect too many votes.
 

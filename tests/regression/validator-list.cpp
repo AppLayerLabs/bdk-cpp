@@ -464,6 +464,9 @@ TEST_CASE("No block removes a validator that CometBFT does not have",
   }
 
   SECTION("a long mix of votes, votes of the creator, slot numbers and removed markers") {
+    size_t removedMarkers = 0;
+    for (const uint64_t start : {uint64_t(1), uint64_t(10), uint64_t(13)}) {
+    CAPTURE(start);
     Network net({0, 2, 4, 6});
     // Validator 0 keeps many votes, so the set is never empty.
     net.vote(all[0], 1'000);
@@ -471,7 +474,7 @@ TEST_CASE("No block removes a validator that CometBFT does not have",
     std::map<size_t, uint64_t> claims;
     std::map<size_t, uint64_t> creatorClaims;
     std::set<size_t> markers{2, 4, 6}; // Zero votes of the creator from the genesis.
-    uint64_t seed = 1;
+    uint64_t seed = start;
     const auto random = [&seed](uint64_t limit) {
       seed = seed * 6'364'136'223'846'793'005ULL + 1'442'695'040'888'963'407ULL;
       return (seed >> 33) % limit;
@@ -496,7 +499,10 @@ TEST_CASE("No block removes a validator that CometBFT does not have",
             net.voteSlots(*person, slots);
           }
         } else if (kind == 11) {
-          if (markers.erase(who) != 0) net.removeMarker(all[who]);
+          if (markers.erase(who) != 0) {
+            net.removeMarker(all[who]);
+            ++removedMarkers;
+          }
         } else if (kind < 14) {
           // The creator votes for a stranger, a validator or a zero marker.
           const uint64_t votes = 1 + random(4);
@@ -510,6 +516,8 @@ TEST_CASE("No block removes a validator that CometBFT does not have",
       }
       net.block();
     }
+    }
+    CHECK(removedMarkers > 0); // Otherwise the mix does not test the removal.
   }
 
   SECTION("up to the last legacy height the updates are unchanged") {

@@ -21,7 +21,9 @@
 #include <future>
 #include <iterator>
 #include <string>
+#include <thread>
 #include <utility>
+#include <vector>
 
 // tests/CMakeLists.txt generates this snapshot translation unit at configure
 // time from the checked-out OrderBook sources. Consuming the snapshot keeps
@@ -50,6 +52,45 @@ namespace TORDERBOOK {
       + "5b60443560015401600155600160005260206000f3"
       + "5b600054608a576001600055600160005260206000f3"
       + "5b600060005260206000f3";
+  }
+
+  /// Sends the transactions so that all of them go into the same block. Without this,
+  /// a busy computer can put them into two blocks.
+  std::vector<SDKTestSuite::AdvanceChainTxResult> sendInOneBlock(
+    SDKTestSuite& sdk, const std::vector<TxBlock>& txs
+  ) {
+    const auto waitFor = [](const auto& condition) {
+      const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+      while (!condition()) {
+        if (std::chrono::steady_clock::now() >= deadline) return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+      }
+      return true;
+    };
+    std::future<std::vector<SDKTestSuite::AdvanceChainTxResult>> results;
+    struct Unlock {
+      SDKTestSuite& sdk;
+      ~Unlock() { sdk.unlockBlockProcessing(); }
+    } unlock{sdk}; // Runs before the destructor of the future, which waits.
+    sdk.lockBlockProcessing();
+    // CometBFT has saved the next block and waits until the node executes it. Its
+    // transactions are fixed, so new ones can only go into the block after it.
+    REQUIRE(waitFor([&sdk] {
+      json status;
+      return sdk.comet().rpcSyncCall("status", json::object(), status) && status.contains("result") &&
+        std::stoull(status["result"]["sync_info"]["latest_block_height"].get<std::string>()) ==
+          sdk.getState().getHeight() + 1;
+    }));
+    results = std::async(std::launch::async, [&sdk, &txs] {
+      return sdk.advanceChainWithStatus(std::vector<TxBlock>(txs), 60'000);
+    });
+    // A result that is ready this early is an exception; get() below shows it.
+    REQUIRE(waitFor([&] {
+      return results.wait_for(std::chrono::seconds(0)) == std::future_status::ready ||
+        sdk.getNumUnconfirmedTxs() >= static_cast<int>(txs.size());
+    }));
+    sdk.unlockBlockProcessing();
+    return results.get();
   }
 
   TEST_CASE("OrderBook Class", "[contract][orderbook]") {
@@ -3169,10 +3210,9 @@ namespace TORDERBOOK {
     const uint256_t laterBUnescrowed = sdk.callViewFunction(
       tokenB, &ERC20::balanceOf, later.address);
 
-    // Dispatch two distinct signed bids in one batch and verify they really
-    // received the same finalized block and timestamp. If Comet splits them,
-    // this case fails as a fixture failure; it does not infer an ID tie from
-    // similar wall-clock times in adjacent blocks.
+    // Dispatch two distinct signed bids for one block and verify they really
+    // received the same finalized block and timestamp; it does not infer an ID
+    // tie from similar wall-clock times in adjacent blocks.
     const auto bidData = encodeCallData("addBidLimitOrder",
                                         uint256_t("60"), uint256_t("10"));
     TxBlock firstBid(book, first.address, bidData, sdk.getOptions().getChainID(),
@@ -3183,7 +3223,7 @@ namespace TORDERBOOK {
                       sdk.getNativeNonce(second.address), uint256_t(0),
                       uint256_t(0), FeeProfile::price,
                       uint256_t(9000000), second.privKey);
-    const auto pair = sdk.advanceChainWithStatus({firstBid, secondBid});
+    const auto pair = sendInOneBlock(sdk, {firstBid, secondBid});
     REQUIRE(pair.size() == 2);
     REQUIRE(pair[0].status == SDKTestSuite::AdvanceChainTxStatus::IncludedSucceeded);
     REQUIRE(pair[1].status == SDKTestSuite::AdvanceChainTxStatus::IncludedSucceeded);
@@ -3341,7 +3381,7 @@ namespace TORDERBOOK {
                       sdk.getNativeNonce(second.address), uint256_t(0),
                       uint256_t(0), FeeProfile::price,
                       uint256_t(9000000), second.privKey);
-    const auto pair = sdk.advanceChainWithStatus({firstAsk, secondAsk});
+    const auto pair = sendInOneBlock(sdk, {firstAsk, secondAsk});
     REQUIRE(pair.size() == 2);
     REQUIRE(pair[0].status == SDKTestSuite::AdvanceChainTxStatus::IncludedSucceeded);
     REQUIRE(pair[1].status == SDKTestSuite::AdvanceChainTxStatus::IncludedSucceeded);
