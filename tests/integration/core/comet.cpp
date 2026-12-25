@@ -1887,6 +1887,7 @@ namespace TComet {
       GLOGDEBUG("TEST: Waiting for child to end");
       int status = 0;
       REQUIRE(waitpid(pid, &status, 0) == pid);
+      CAPTURE(status); // 9: it was still running, 256: it could not start cometbft inspect
       REQUIRE(opened);
       REQUIRE(WIFEXITED(status));
       REQUIRE(WEXITSTATUS(status) == 0);
@@ -3832,6 +3833,7 @@ TEST_CASE(
     pid_t pid = fork();
     REQUIRE(pid != -1);
     if (pid == 0) {
+      alarm(120); // A child that hangs must not stop the whole test run.
       if (injectCloseFailure) {
         if (setenv("BDK_TEST_ONLY_COMET_CONFIG_CLOSE_FAILURE", "1", 1) != 0) _exit(8);
       } else {

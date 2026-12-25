@@ -94,6 +94,7 @@ int configureWithoutSpace(const Options& options, const std::string& file) {
   const pid_t pid = fork();
   REQUIRE(pid != -1);
   if (pid == 0) {
+    alarm(120); // A child that hangs must not stop the whole test run.
     signal(SIGXFSZ, SIG_IGN);
     const rlimit limit{kLimit, kLimit};
     if (setrlimit(RLIMIT_FSIZE, &limit) != 0) _exit(4);
@@ -217,6 +218,7 @@ TEST_CASE("A link to a key file that does not exist yet stays a link",
 // queue: the log thread of the test program may have held it when the child was made.
 TEST_CASE("A forked child of the test program never waits for its log",
           "[regression][fork-logging]") {
+  REQUIRE(Logger::getLogLevel() <= LogType::DEBUG); // The lines below must reach the log thread.
   int stuck = 0;
   for (int i = 0; i < 200 && stuck == 0; ++i) {
     // Keep the log thread busy during the fork: it takes the lock once for each line.
