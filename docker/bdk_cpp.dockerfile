@@ -14,16 +14,20 @@ RUN apt-get update && apt-get upgrade -y
 # Install Docker-specific dependencies
 RUN apt-get -y install nano vim unison curl jq unzip wget
 RUN apt-get install -y python3 python3-pip python3-venv
+RUN apt-get install -y build-essential ca-certificates cmake doxygen git golang \
+    liblz4-dev mold ninja-build perl zlib1g-dev
 
 # Create venv and install gcovr (for SonarQube)
 # Locked at 5.0 due to https://github.com/gcovr/gcovr/issues/583#issuecomment-1079974142
 RUN pip install gcovr==5.0 --break-system-packages
 
-# Copy the deps script to the container
-COPY scripts/deps.sh /
-
-# Install dependencies
-RUN bash ./deps.sh --install
+# Keep the image-built prefix outside the checkout bind mount.
+COPY deps/deps.sh /opt/bdk-deps/deps.sh
+COPY deps/scripts/ /opt/bdk-deps/scripts/
+RUN mkdir -p /opt/bdk-deps/src /opt/bdk-deps/target && \
+    for phase in fetch config build install; do \
+        bash -e /opt/bdk-deps/deps.sh "$phase" all || exit; \
+    done
 
 # Create a directory for sonarcloud
 RUN mkdir /root/.sonar

@@ -79,6 +79,13 @@ template <int Size> class SafeUint_t : public SafeBase {
     /// Copy constructor. Only copies the CURRENT value.
     SafeUint_t(const SafeUint_t<Size>& other) : SafeBase(nullptr), value_(other.value_), copy_(other.value_) {}
 
+    // Detached arithmetic results historically accept this call while staying
+    // local. Preserve that public behavior; owned fields use strict admission.
+    void enableRegister() {
+      if (getOwner() == nullptr) enableLegacyOwnerlessRegistration();
+      else SafeBase::enableRegister();
+    }
+
     /// Getter for the temporary value.
     inline const uint_t& get() const { return this->value_; }
 
@@ -156,31 +163,29 @@ template <int Size> class SafeUint_t : public SafeBase {
      * @param other The integer to multiply.
      * @throw std::overflow_error if an overflow happens.
      * @throw std::underflow_error if an underflow happens.
-     * @throw std::domain_error if the other value is zero.
      * @return A new SafeUint_t with the result of the multiplication.
      */
     inline SafeUint_t<Size> operator*(const SafeUint_t<Size>& other) const {
-      if (other.value_ == 0 || this->value_ == 0) throw std::domain_error("Multiplication by zero");
+      if (this->value_ == 0 || other.value_ == 0) return SafeUint_t<Size>(uint_t(0));
       if (this->value_ > std::numeric_limits<uint_t>::max() / other.value_) {
         throw std::overflow_error("Overflow in multiplication operation.");
       }
       return SafeUint_t<Size>(this->value_ * other.value_);
     }
     inline SafeUint_t<Size> operator*(const uint_t& other) const {
-      if (other == 0 || this->value_ == 0) throw std::domain_error("Multiplication by zero");
+      if (this->value_ == 0 || other == 0) return SafeUint_t<Size>(uint_t(0));
       if (this->value_ > std::numeric_limits<uint_t>::max() / other) {
         throw std::overflow_error("Overflow in multiplication operation.");
       }
       return SafeUint_t<Size>(this->value_ * other);
     }
     inline SafeUint_t<Size> operator*(const int& other) const {
-      if (other == 0 || this->value_ == 0) throw std::domain_error("Multiplication by zero");
+      if (this->value_ == 0 || other == 0) return SafeUint_t<Size>(uint_t(0));
       if (other < 0) {
         throw std::underflow_error("Underflow in multiplication operation.");
-      } else {
-        if (this->value_ > std::numeric_limits<uint_t>::max() / other) {
-          throw std::overflow_error("Overflow in multiplication operation.");
-        }
+      }
+      if (this->value_ > std::numeric_limits<uint_t>::max() / other) {
+        throw std::overflow_error("Overflow in multiplication operation.");
       }
       return SafeUint_t<Size>(this->value_ * other);
     }
@@ -194,11 +199,11 @@ template <int Size> class SafeUint_t : public SafeBase {
      * @return A new SafeUint_t with the result of the division.
      */
     inline SafeUint_t<Size> operator/(const SafeUint_t<Size>& other) const {
-      if (this->value_ == 0 || other.value_ == 0) throw std::domain_error("Division by zero");
+      if (other.value_ == 0) throw std::domain_error("Division by zero");
       return SafeUint_t<Size>(this->value_ / other.value_);
     }
     inline SafeUint_t<Size> operator/(const uint_t& other) const {
-      if (this->value_ == 0 || other == 0) throw std::domain_error("Division by zero");
+      if (other == 0) throw std::domain_error("Division by zero");
       return SafeUint_t<Size>(this->value_ / other);
     }
     inline SafeUint_t<Size> operator/(const int& other) const {
@@ -217,16 +222,18 @@ template <int Size> class SafeUint_t : public SafeBase {
      * @return A new SafeUint_t with the result of the modulus.
      */
     inline SafeUint_t<Size> operator%(const SafeUint_t<Size>& other) const {
-      if (this->value_ == 0 || other.value_ == 0) throw std::domain_error("Modulus by zero");
+      if (other.value_ == 0) throw std::domain_error("Modulus by zero");
       return SafeUint_t<Size>(this->value_ % other.value_);
     }
     inline SafeUint_t<Size> operator%(const uint_t& other) const {
-      if (this->value_ == 0 || other == 0) throw std::domain_error("Modulus by zero");
+      if (other == 0) throw std::domain_error("Modulus by zero");
       return SafeUint_t<Size>(this->value_ % other);
     }
     inline SafeUint_t<Size> operator%(const int& other) const {
-      if (this->value_ == 0 || other == 0) throw std::domain_error("Modulus by zero");
-      return SafeUint_t<Size>(this->value_ % static_cast<uint_t>(other));
+      if (other == 0) throw std::domain_error("Modulus by zero");
+      // A negative modulus would require an unsigned conversion of the divisor.
+      if (other < 0) throw std::domain_error("Modulus by a negative number");
+      return SafeUint_t<Size>(this->value_ % other);
     }
     ///@}
 
@@ -423,6 +430,7 @@ template <int Size> class SafeUint_t : public SafeBase {
      * @param other The integer to assign.
      * @return A reference to this SafeUint_t.
      * @throw std::domain_error if a negative value is assigned.
+     * @throw std::overflow_error if a nonnegative value does not fit the uint_t width.
      */
     inline SafeUint_t<Size>& operator=(const SafeUint_t<Size>& other) {
       markAsUsed(); this->value_ = other.value_; return *this;
@@ -432,6 +440,11 @@ template <int Size> class SafeUint_t : public SafeBase {
     }
     inline SafeUint_t<Size>& operator=(const int& other) {
       if (other < 0) throw std::domain_error("Cannot assign negative value to SafeUint_t");
+      // A nonnegative int can still exceed a narrow uint_t. Reject before any
+      // enrollment or mutation so current and prior values stay intact.
+      if (boost::multiprecision::cpp_int(other) > boost::multiprecision::cpp_int(std::numeric_limits<uint_t>::max())) {
+        throw std::overflow_error("Cannot assign out-of-range value to SafeUint_t");
+      }
       markAsUsed(); this->value_ = static_cast<uint_t>(other); return *this;
     }
     ///@}
@@ -503,32 +516,36 @@ template <int Size> class SafeUint_t : public SafeBase {
      * Multiplication assignment operator.
      * @param other The integer to multiply.
      * @return A reference to this SafeUint_t.
-     * @throw std::domain_error if the other value is zero.
      * @throw std::overflow_error if an overflow happens.
      * @throw std::underflow_error if an underflow happens (for signed values).
      */
     inline SafeUint_t<Size>& operator*=(const SafeUint_t<Size>& other) {
-      if (other.value_ == 0 || this->value_ == 0) throw std::domain_error("Multiplication assignment by zero");
+      if (this->value_ == 0 || other.value_ == 0) {
+        markAsUsed(); this->value_ = uint_t(0); return *this;
+      }
       if (this->value_ > std::numeric_limits<uint_t>::max() / other.value_) {
         throw std::overflow_error("Overflow in multiplication assignment operation.");
       }
       markAsUsed(); this->value_ *= other.value_; return *this;
     }
     inline SafeUint_t<Size>& operator*=(const uint_t& other) {
-      if (other == 0 || this->value_ == 0) throw std::domain_error("Multiplication assignment by zero");
+      if (this->value_ == 0 || other == 0) {
+        markAsUsed(); this->value_ = uint_t(0); return *this;
+      }
       if (this->value_ > std::numeric_limits<uint_t>::max() / other) {
         throw std::overflow_error("Overflow in multiplication assignment operation.");
       }
       markAsUsed(); this->value_ *= other; return *this;
     }
     inline SafeUint_t<Size>& operator*=(const int& other) {
-      if (other == 0 || this->value_ == 0) throw std::domain_error("Multiplication assignment by zero");
+      if (this->value_ == 0 || other == 0) {
+        markAsUsed(); this->value_ = uint_t(0); return *this;
+      }
       if (other < 0) {
         throw std::underflow_error("Underflow in multiplication assignment operation.");
-      } else {
-        if (this->value_ > std::numeric_limits<uint_t>::max() / other) {
-          throw std::overflow_error("Overflow in multiplication assignment operation.");
-        }
+      }
+      if (this->value_ > std::numeric_limits<uint_t>::max() / other) {
+        throw std::overflow_error("Overflow in multiplication assignment operation.");
       }
       markAsUsed(); this->value_ *= other; return *this;
     }
@@ -542,11 +559,11 @@ template <int Size> class SafeUint_t : public SafeBase {
      * @throw std::domain_error if the other value is zero or a negative number.
      */
     inline SafeUint_t<Size>& operator/=(const SafeUint_t<Size>& other) {
-      if (this->value_ == 0 || other.value_ == 0) throw std::domain_error("Division assignment by zero");
+      if (other.value_ == 0) throw std::domain_error("Division assignment by zero");
       markAsUsed(); this->value_ /= other.value_; return *this;
     }
     inline SafeUint_t<Size>& operator/=(const uint_t& other) {
-      if (this->value_ == 0 || other == 0) throw std::domain_error("Division assignment by zero");
+      if (other == 0) throw std::domain_error("Division assignment by zero");
       markAsUsed(); this->value_ /= other; return *this;
     }
     inline SafeUint_t<Size>& operator/=(const int& other) {
@@ -565,15 +582,17 @@ template <int Size> class SafeUint_t : public SafeBase {
      * @throw std::domain_error if the other value is zero.
      */
     inline SafeUint_t<Size>& operator%=(const SafeUint_t<Size>& other) {
-      if (this->value_ == 0 || other.value_ == 0) throw std::domain_error("Modulus assignment by zero");
+      if (other.value_ == 0) throw std::domain_error("Modulus assignment by zero");
       markAsUsed(); this->value_ %= other.value_; return *this;
     }
     inline SafeUint_t<Size>& operator%=(const uint_t& other) {
-      if (this->value_ == 0 || other == 0) throw std::domain_error("Modulus assignment by zero");
+      if (other == 0) throw std::domain_error("Modulus assignment by zero");
       markAsUsed(); this->value_ %= other; return *this;
     }
     inline SafeUint_t<Size>& operator%=(const int& other) {
-      if (this->value_ == 0 || other == 0) throw std::domain_error("Modulus assignment by zero");
+      if (other == 0) throw std::domain_error("Modulus assignment by zero");
+      // A negative modulus would require an unsigned conversion of the divisor.
+      if (other < 0) throw std::domain_error("Modulus assignment by a negative number");
       markAsUsed(); this->value_ %= other; return *this;
     }
     ///@}
@@ -700,10 +719,13 @@ template <int Size> class SafeUint_t : public SafeBase {
     }
 
     /// Commit the value.
-    inline void commit() override { this->copy_ = this->value_; this->registered_ = false; }
+  private:
+    void applyCommit() noexcept override { this->copy_ = this->value_; this->registered_ = false; }
 
+  public:
     /// Revert the value.
     inline void revert() override {
+      this->requireMutableAccess();
       this->value_ = this->copy_;
       this->registered_ = false;
     }

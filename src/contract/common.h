@@ -9,10 +9,6 @@ Address generateContractAddress(uint64_t nonce, View<Address> address);
 
 Address generateContractAddress(View<Address> from, View<Hash> salt, View<Bytes> code);
 
-#ifdef BUILD_TESTNET
-Address deprecatedGenerateContractAddress(uint64_t nonce, View<Address> address);
-#endif
-
 constexpr uint256_t messageValueOrZero(const auto& msg) {
   if constexpr (concepts::HasValueField<decltype(msg)>) {
     return msg.value();
@@ -22,7 +18,8 @@ constexpr uint256_t messageValueOrZero(const auto& msg) {
 }
 
 constexpr View<Address> messageCodeAddress(const auto& msg) {
-  if constexpr (concepts::DelegateCallMessage<std::remove_cvref_t<decltype(msg)>>) {
+  if constexpr (concepts::DelegateCallMessage<std::remove_cvref_t<decltype(msg)>>
+             || concepts::CallCodeMessage<std::remove_cvref_t<decltype(msg)>>) {
 
     return msg.codeAddress();
   } else {
@@ -39,7 +36,9 @@ constexpr Address messageRecipientOrDefault(const auto& msg) {
 }
 
 constexpr Hash messageSaltOrDefault(const auto& msg) {
-  if constexpr (concepts::SaltMessage<decltype(msg)>) {
+  // Classify the message type, not the const observation reference: Message
+  // requires mutable gas access, so SaltMessage<const M&> is always false.
+  if constexpr (concepts::SaltMessage<std::remove_cvref_t<decltype(msg)>>) {
     return Hash(msg.salt());
   } else {
     return Hash{};

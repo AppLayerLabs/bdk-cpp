@@ -78,6 +78,7 @@ template <typename T, unsigned N> class SafeArray : public SafeBase {
      * @throws std::out_of_range if pos is bigger than the array's size.
      */
     inline T& at(std::size_t pos) {
+      requireMutableAccess();
       T& ret = this->value_.at(pos);
       if (this->copy_ == nullptr) {
         if (this->undo_ == nullptr) this->undo_ = std::make_unique<std::stack<UndoOp, std::vector<UndoOp>>>();
@@ -95,6 +96,7 @@ template <typename T, unsigned N> class SafeArray : public SafeBase {
      * @return The element at the given index.
      */
     inline T& operator[](std::size_t pos) {
+      requireMutableAccess();
       if (this->copy_ == nullptr) {
         if (this->undo_ == nullptr) this->undo_ = std::make_unique<std::stack<UndoOp, std::vector<UndoOp>>>();
         this->undo_->emplace(std::make_tuple(ArrayOp::OPERATOR_BRACKETS, pos, this->value_[pos]));
@@ -107,6 +109,7 @@ template <typename T, unsigned N> class SafeArray : public SafeBase {
     ///@{
     /** Access the first element of the array. */
     inline T& front() {
+      requireMutableAccess();
       if (this->copy_ == nullptr) {
         if (this->undo_ == nullptr) this->undo_ = std::make_unique<std::stack<UndoOp, std::vector<UndoOp>>>();
         this->undo_->emplace(std::make_tuple(ArrayOp::FRONT, 0, this->value_.at(0)));
@@ -119,6 +122,7 @@ template <typename T, unsigned N> class SafeArray : public SafeBase {
     ///@{
     /** Access the last element of the array. */
     inline T& back() {
+      requireMutableAccess();
       if (this->copy_ == nullptr) {
         if (this->undo_ == nullptr) this->undo_ = std::make_unique<std::stack<UndoOp, std::vector<UndoOp>>>();
         this->undo_->emplace(std::make_tuple(ArrayOp::BACK, N-1, this->value_.at(N-1)));
@@ -171,10 +175,13 @@ template <typename T, unsigned N> class SafeArray : public SafeBase {
     ///@}
 
     /// Commit the value.
-    void commit() override { this->copy_ = nullptr; this->undo_ = nullptr; this->registered_ = false; }
+  private:
+    void applyCommit() noexcept override { this->copy_ = nullptr; this->undo_ = nullptr; this->registered_ = false; }
 
+  public:
     /// Revert the value.
     void revert() override {
+      this->requireMutableAccess();
       if (this->copy_ != nullptr) this->value_ = *this->copy_;
       if (this->undo_ != nullptr && !this->undo_->empty()) this->processUndoStack();
       this->copy_ = nullptr; this->undo_ = nullptr; this->registered_ = false;

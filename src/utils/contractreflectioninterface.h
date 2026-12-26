@@ -9,6 +9,8 @@ See the LICENSE.txt file in the project root for more information.
 #define CONTRACTREFLECTIONINTERFACE_H
 
 #include "contract/abi.h" // string, libs/json.hpp -> boost/unordered/unordered_flat_map.hpp
+#include <map>
+#include <type_traits>
 
 /**
  * Namespace for the reflection interface used for registering contract classes.
@@ -126,6 +128,57 @@ namespace ContractReflectionInterface {
   extern boost::unordered_flat_map<std::string, std::unordered_multimap<std::string, ABI::MethodDescription>> methodDescsMap;
   extern boost::unordered_flat_map<std::string, std::unordered_multimap<std::string, ABI::EventDescription>> eventDescsMap;
   extern boost::unordered_flat_map<UniqueFunctionPointerIdentifier, std::string, UniqueFunctionPointerIdentifier::Hash> pointerNamesMap;
+
+  namespace DescriptorDetail {
+    // Descriptor ownership is explicit: a further derived type must declare
+    // its own base list instead of accidentally inheriting an ancestor's list.
+    template<typename Contract, typename F> void forEachBase(F&& visit) {
+      if constexpr (requires { typename Contract::DescriptorOwner; typename Contract::InheritedContracts; }) {
+        if constexpr (std::is_same_v<Contract, typename Contract::DescriptorOwner>) {
+          []<typename... Bases>(std::tuple<Bases...>*, auto& callback) {
+            static_assert((std::is_base_of_v<Bases, Contract> && ...), "Descriptor base must be a C++ base");
+            static_assert((!std::is_same_v<Bases, Contract> && ...), "Descriptor base cannot be its owner");
+            (callback.template operator()<Bases>(), ...);
+          }(static_cast<typename Contract::InheritedContracts*>(nullptr), visit);
+        }
+      }
+    }
+
+    template<typename Arguments>
+    std::string signature(const std::string& name, const Arguments& arguments) {
+      std::string result = name + "(";
+      bool first = true;
+      for (const auto& argument : arguments) {
+        if (!first) result += ",";
+        first = false;
+        result += std::get<0>(argument);
+      }
+      return result + ")";
+    }
+
+    inline void merge(std::map<std::string, ABI::MethodDescription>& result, const ABI::MethodDescription& desc) {
+      const auto key = signature(desc.name, desc.inputs);
+      const auto [it, inserted] = result.emplace(key, desc);
+      if (!inserted && (it->second.inputs != desc.inputs || it->second.outputs != desc.outputs ||
+          it->second.stateMutability != desc.stateMutability || it->second.type != desc.type))
+        throw DynamicException("Conflicting native method descriptor: " + key);
+    }
+
+    inline void merge(std::map<std::string, ABI::EventDescription>& result, const ABI::EventDescription& desc) {
+      const auto key = signature(desc.name, desc.args);
+      const auto [it, inserted] = result.emplace(key, desc);
+      if (!inserted && (it->second.args != desc.args || it->second.anonymous != desc.anonymous))
+        throw DynamicException("Conflicting native event descriptor: " + key);
+    }
+
+    template<typename Description>
+    std::vector<Description> ordered(std::map<std::string, Description> descriptions) {
+      std::vector<Description> result;
+      result.reserve(descriptions.size());
+      for (auto& [signature, desc] : descriptions) result.push_back(std::move(desc));
+      return result;
+    }
+  }
 
   /**
    * Helper struct to extract arguments from a function pointer.
@@ -483,11 +536,14 @@ namespace ContractReflectionInterface {
     if (!isContractFunctionsRegistered<Contract>()) throw DynamicException(
       "Contract " + Utils::getRealTypeName<Contract>() + " not registered"
     );
-    std::vector<ABI::MethodDescription> descriptions;
-    for (const auto& [name, desc] : methodDescsMap[Utils::getRealTypeName<Contract>()]) {
-      descriptions.push_back(desc);
-    }
-    return descriptions;
+    std::map<std::string, ABI::MethodDescription> descriptions;
+    if (const auto local = methodDescsMap.find(Utils::getRealTypeName<Contract>()); local != methodDescsMap.end())
+      for (const auto& [name, desc] : local->second) DescriptorDetail::merge(descriptions, desc);
+    DescriptorDetail::forEachBase<Contract>([&]<typename Base>() {
+      Base::registerContract();
+      for (const auto& desc : getFunctionsDataStructure<Base>()) DescriptorDetail::merge(descriptions, desc);
+    });
+    return DescriptorDetail::ordered(std::move(descriptions));
   }
 
   /**
@@ -497,14 +553,17 @@ namespace ContractReflectionInterface {
    */
   template <typename Contract>
   std::vector<ABI::EventDescription> inline getEventsDataStructure() {
-    if (!isContractFunctionsRegistered<Contract>()) throw DynamicException(
+    if (!isContractFunctionsRegistered<Contract>() && !isContractEventsRegistered<Contract>()) throw DynamicException(
       "Contract " + Utils::getRealTypeName<Contract>() + " not registered"
     );
-    std::vector<ABI::EventDescription> descriptions;
-    for (const auto& [name, desc] : eventDescsMap[Utils::getRealTypeName<Contract>()]) {
-      descriptions.push_back(desc);
-    }
-    return descriptions;
+    std::map<std::string, ABI::EventDescription> descriptions;
+    if (const auto local = eventDescsMap.find(Utils::getRealTypeName<Contract>()); local != eventDescsMap.end())
+      for (const auto& [name, desc] : local->second) DescriptorDetail::merge(descriptions, desc);
+    DescriptorDetail::forEachBase<Contract>([&]<typename Base>() {
+      Base::registerContract();
+      for (const auto& desc : getEventsDataStructure<Base>()) DescriptorDetail::merge(descriptions, desc);
+    });
+    return DescriptorDetail::ordered(std::move(descriptions));
   }
 
   ///@{
@@ -563,11 +622,15 @@ namespace ContractReflectionInterface {
    */
   template <typename TContract, typename R, typename... Args>
   std::string inline getFunctionName(R(TContract::*func)(const Args&...)) {
-    return pointerNamesMap[UniqueFunctionPointerIdentifier(func)];
+    auto it = pointerNamesMap.find(UniqueFunctionPointerIdentifier(func));
+    if (it == pointerNamesMap.end()) throw DynamicException("Function not registered");
+    return it->second;
   }
   template <typename TContract, typename R, typename... Args>
   std::string inline getFunctionName(R(TContract::*func)(const Args&...) const) {
-    return pointerNamesMap[UniqueFunctionPointerIdentifier(func)];
+    auto it = pointerNamesMap.find(UniqueFunctionPointerIdentifier(func));
+    if (it == pointerNamesMap.end()) throw DynamicException("Function not registered");
+    return it->second;
   }
   ///@}
 } // namespace ContractReflectionInterface

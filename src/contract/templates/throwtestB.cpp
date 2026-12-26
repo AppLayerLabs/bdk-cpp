@@ -6,6 +6,7 @@ See the LICENSE.txt file in the project root for more information.
 */
 
 #include "throwtestB.h"
+#include "../activation.h"
 
 ThrowTestB::ThrowTestB(
   const Address& address, const Address& creator, const uint64_t& chainId
@@ -15,11 +16,11 @@ ThrowTestB::ThrowTestB(
   this->num_.enableRegister();
 }
 
-ThrowTestB::ThrowTestB(const Address& address, const DB& db) : DynamicContract(address, db) {
+ThrowTestB::ThrowTestB(const Address& address, const DB& db) : DynamicContract(address, db), num_(this) {
   this->num_ = UintConv::bytesToUint8(db.get(std::string("num_"), this->getDBPrefix()));
   this->num_.commit();
   registerContractFunctions();
-  this->num_.enableRegister();
+  this->num_.enableRegisterFromHeight(ContractActivation::lastLegacyHeight + 1, true);
 }
 
 ThrowTestB::~ThrowTestB() { return; }

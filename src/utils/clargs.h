@@ -10,7 +10,9 @@ See the LICENSE.txt file in the project root for more information.
 
 #include <boost/program_options.hpp> // includes string internally (and probably algorithm somewhere due to std::transform)
 
-#include "../net/p2p/managernormal.h"
+#include <iostream>
+
+#include "logger.h"
 
 /// List of BDK programs that the argument parser is aware of.
 enum class BDKTool { FULL_NODE, DISCOVERY_NODE, UNIT_TEST_SUITE };
@@ -25,7 +27,7 @@ struct ProcessOptions {
   std::string logLevel;    ///< Desired log level name
   int logLineLimit = -1;   ///< Desired log line count limit for the rotating logger log file
   int logFileLimit = -1;   ///< Desired log file hard limit (erases older log files past this count)
-  int netThreads = -1;     ///< Desired IO thread count for P2P message processing
+  std::string rootPath;    ///< Desired value for the rootPath BDK option
 };
 
 /**

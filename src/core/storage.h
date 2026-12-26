@@ -9,36 +9,48 @@ See the LICENSE.txt file in the project root for more information.
 #define STORAGE_H
 
 #include "../utils/db.h"
-#include "../utils/eventsdb.h"
 #include "../utils/randomgen.h" // utils.h
 #include "../utils/safehash.h" // tx.h -> ecdsa.h -> utils.h -> bytes/join.h, strings.h -> libs/zpp_bits.h
 #include "../utils/options.h"
+#include "../utils/eventsdb.h"
 
 #include "../contract/calltracer.h"
 #include "../contract/event.h"
 
+class Blockchain;
+
 /**
- * Abstraction of the blockchain history.
- * Used to store blocks in memory and on disk, and helps the State process
- * new blocks, transactions and RPC queries.
+ * Interface to the DB instances of a BDK node.
  */
 class Storage : public Log::LogicalLocationProvider {
-  // TODO: possibly replace `std::shared_ptr<const Block>` with a better solution.
+
+  /*
+  * NOTE: Each Blockchain instance can have one or more file-backed DBs, which
+  * will all be managed by storage_ (Storage class) to implement internal
+  * features as needed. However, these should not store:
+  * (i) any data that the consensus engine (cometbft) already stores and
+  * that we have no reason to duplicate, such as blocks (OK to cache in RAM),
+  * (ii) State (consistent contract checkpoints/snapshots at some execution
+  * height) as those should be serialized/deserialized from/to their own
+  * file-backed data structures (we are using the dump-to-fresh-DB system)
+  * (iii) the list of contract types/templates that exist, since that pertains
+  * to the binary itself, and should be built statically in RAM on startup (const)
+  * (it is OK-ish to store in Storage the range of block heights for which a
+  * template is or isn't available, while keeping in mind that these are really
+  * consensus parameters, that is, changing these means the protocol is forked).
+  * What we are going to store in the node db:
+  * - Activation block height for contract templates (if absent, the contract
+  * template is not yet enabled) -- this should be directly modifiable by node
+  * operators when enabling new contracts (these are soft forks).
+  * - Events (we will keep these in the BDK to retain control and speed it up)
+  * - Any State metadata we may need (e.g. name of latest state snapshot file
+  * that was saved, and the last executed, locally seen, final block height).
+  */
+
   private:
-    std::atomic<std::shared_ptr<const FinalizedBlock>> latest_; ///< Pointer to the latest block in the blockchain.
-    DB blocksDb_;  ///< Database object that contains all the blockchain blocks
+    Blockchain& blockchain_; ///< Our parent object through which we reach the other components
+    DB blocksDb_; ///< DB for general-purpose usage (doesn't actually hold blocks)
     EventsDB eventsDb_; ///< DB exclusive to events
-    const Options& options_;  ///< Reference to the options singleton.
-    const std::string instanceIdStr_; ///< Identifier for logging
-
-    void initializeBlockchain(); ///< Initialize the blockchain.
-
-    /**
-     * Get a transaction from a block based on a given transaction index.
-     * @param blockData The raw block string.
-     * @param txIndex The index of the transaction to get.
-     */
-    TxBlock getTxFromBlockWithIndex(View<Bytes> blockData, uint64_t txIndex) const;
 
   public:
     /**
@@ -47,86 +59,17 @@ class Storage : public Log::LogicalLocationProvider {
      * @param instanceIdStr Instance ID string to use for logging.
      * @param options Reference to the options singleton.
      */
-    Storage(std::string instanceIdStr, const Options& options);
+    Storage(Blockchain& blockchain); //, std::string instanceIdStr, const Options& options);
 
-    /// Log instance (provided in ctor).
-    std::string getLogicalLocation() const override { return instanceIdStr_; }
+    ~Storage() = default; ///< Destructor.
 
-    /// Wrapper for `pushBackInternal()`. Use this as it properly locks `chainLock_`.
-    void pushBlock(FinalizedBlock block);
+    std::string getLogicalLocation() const override; ///< Log helper.
 
     /**
-     * Check if a block exists anywhere in storage (memory/chain, then cache, then database).
-     * Locks `chainLock_` and `cacheLock_`, to be used by external actors.
-     * @param hash The block hash to search.
-     * @return `true` if the block exists, `false` otherwise.
+     * Get the indexing mode of the storage.
+     * @returns The indexing mode of the storage.
      */
-    bool blockExists(const Hash& hash) const;
-
-    /**
-     * Overload of blockExists() that works with block height instead of hash.
-     * @param height The block height to search.
-     * @return `true` if the block exists, `false` otherwise.
-     */
-    bool blockExists(uint64_t height) const;
-
-    /**
-     * Get a block from the chain using a given hash.
-     * @param hash The block hash to get.
-     * @return A pointer to the found block, or `nullptr` if block is not found.
-     */
-    std::shared_ptr<const FinalizedBlock> getBlock(const Hash& hash) const;
-
-    /**
-     * Get a block from the chain using a given height.
-     * @param height The block height to get.
-     * @return A pointer to the found block, or `nullptr` if block is not found.
-     */
-    std::shared_ptr<const FinalizedBlock> getBlock(uint64_t height) const;
-
-    /**
-     * Check if a transaction exists anywhere in storage (memory/chain, then cache, then database).
-     * @param tx The transaction to check.
-     * @return Bool telling if the transaction exists.
-     */
-    bool txExists(const Hash& tx) const;
-
-    /**
-     * Get a transaction from the chain using a given hash.
-     * @param tx The transaction hash to get.
-     * @return A tuple with the found transaction, block hash, index and height.
-     * @throw DynamicException on hash mismatch.
-     */
-    std::tuple<
-      const std::shared_ptr<const TxBlock>, const Hash, const uint64_t, const uint64_t
-    > getTx(const Hash& tx) const;
-
-    /**
-     * Get a transaction from a block with a specific index.
-     * @param blockHash The block hash
-     * @param blockIndex the index within the block
-     * @return A tuple with the found transaction, block hash, index and height.
-     * @throw DynamicException on hash mismatch.
-     */
-    std::tuple<
-      const std::shared_ptr<const TxBlock>, const Hash, const uint64_t, const uint64_t
-    > getTxByBlockHashAndIndex(const Hash& blockHash, const uint64_t blockIndex) const;
-
-    /**
-     * Get a transaction from a block with a specific index.
-     * @param blockHeight The block height
-     * @param blockIndex The index within the block.
-     * @return A tuple with the found transaction, block hash, index and height.
-     */
-    std::tuple<
-      const std::shared_ptr<const TxBlock>, const Hash, const uint64_t, const uint64_t
-    > getTxByBlockNumberAndIndex(uint64_t blockHeight, uint64_t blockIndex) const;
-
-    /// Get the most recently added block from the chain.
-    std::shared_ptr<const FinalizedBlock> latest() const;
-
-    /// Get the number of blocks currently in the chain (nHeight of latest block + 1).
-    uint64_t currentChainSize() const;
+    IndexingMode getIndexingMode() const;
 
     /**
      * Stores additional transaction data
@@ -141,40 +84,24 @@ class Storage : public Log::LogicalLocationProvider {
      */
     std::optional<TxAdditionalData> getTxAdditionalData(const Hash& txHash) const;
 
-    /**
-     * Store a transaction call trace.
-     * @param txHash The transaction hash.
-     * @param callTrace The call trace of the transaction.
-     */
-    void putCallTrace(const Hash& txHash, const trace::Call& callTrace);
+    struct TraceBlock {
+      uint64_t height;
+      Hash hash;
+    };
+
+    /// Persist the trace and, for included transactions, its block identity.
+    void putCallTrace(const Hash& txHash, const trace::Call& callTrace,
+                      std::optional<TraceBlock> block = std::nullopt);
+
+    void eraseCallTrace(const Hash& txHash);
 
     /**
      * Retrieve the stored call trace of the target transaction.
-     * @param txHash The target transaction hash.
-     * @return The transation call trace if existent, or an empty optional otherwise.
+     * RPC supplies the current applied height to enforce block publication for
+     * traces with a block identity. Legacy traces have no separate identity.
      */
-    std::optional<trace::Call> getCallTrace(const Hash& txHash) const;
-
-    
-    /**
-     * Reindex transactions to the DB
-     * if the transaction is not already indexed.
-     */
-    void reindexTransactions(const FinalizedBlock& block, DBBatch& batch);
-    
-    void dumpToDisk(DBBatch& batch);
-
-    EventsDB& events() { return eventsDb_; }
-
-    const EventsDB& events() const { return eventsDb_; }
-
-    std::vector<Event> getEventsLegacy(const DB& legacyEventsDB, uint64_t fromBlock, uint64_t toBlock, const Address& address, const std::vector<Hash>& topics) const;
-
-    /**
-     * Get the indexing mode of the storage.
-     * @returns The indexing mode of the storage.
-     */
-    inline IndexingMode getIndexingMode() const { return options_.getIndexingMode(); }
+    std::optional<trace::Call> getCallTrace(const Hash& txHash,
+                                            std::optional<uint64_t> appliedHeight = std::nullopt) const;
 
     /**
      * Helper function for checking if an event has certain topics.
@@ -185,12 +112,20 @@ class Storage : public Log::LogicalLocationProvider {
     static bool topicsMatch(const Event& event, const std::vector<Hash>& topics);
 
     /**
-     * Helper function for storing a block in the database.
-     * @param db Reference to the database.
-     * @param block The block to store.
-     * @param indexingEnabled Whether the node has indexing enabled or not.
+     * Store validator updates.
+     * By saving all validator updates, we can reconstruct the full history of validator sets if required.
+     * This full validator update history is not saved in snapshots.
+     * Validator updates are sequences of 41 bytes, where the first 33 bytes are the
+     * validator's PubKey, and the following 8 bytes are the int64_t vote count.
+     * @param height Block height at which the validator updates have been requested.
+     * @param validatorUpdates Pre-encoded validator updates to store.
      */
-    static void storeBlock(DB& db, const FinalizedBlock& block, bool indexingEnabled);
+    void putValidatorUpdates(uint64_t height, Bytes validatorUpdates);
+
+
+    EventsDB& events() { return eventsDb_; }
+
+    const EventsDB& events() const { return eventsDb_; }
 };
 
 #endif  // STORAGE_H

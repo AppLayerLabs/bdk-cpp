@@ -3,6 +3,7 @@
 
 #include <boost/any/fwd.hpp>
 
+#include "errortext.h"
 #include "executioncontext.h"
 #include "traits.h"
 #include "bytes/cast.h"
@@ -19,6 +20,7 @@ public:
 
   template<concepts::Message M>
   auto execute(M&& msg) -> traits::MessageResult<M> {
+    if constexpr (concepts::CreateMessage<M>) context_.requireMutable();
     if constexpr (concepts::DelegateCallMessage<M>) {
       throw DynamicException("Delegate call not supported for C++ contracts");
     }    
@@ -40,22 +42,27 @@ private:
     msg.gas().use(CPP_CONTRACT_CALL_COST);
     auto& contract = getContractAs<traits::MessageContract<decltype(msg)>>(msg.to());
 
-    transactional::Group guard = {
-      transactional::checkpoint(contract.caller_),
-      transactional::checkpoint(contract.value_)
-    };
-
     const Address caller(msg.from());
     const uint256_t value = messageValueOrZero(msg);
+    const auto packedMethod = msg.method();
 
-    contract.caller_ = caller;
-    contract.value_ = value;
+    // Bind the packed member invocation to this exact target instance's own
+    // registration authority before any method body (or host-dependent
+    // operation) can run. Unregistered, ambiguous, value-incompatible and
+    // static/read-only-incompatible methods are rejected here.
+    contract.requirePackedCallAdmission(
+      packedMethod, value,
+      concepts::StaticCallMessage<decltype(msg)> || context_.isReadOnly());
+
+    BaseContract::NativeExecutionFrame frame(contract, &host_, caller, value);
 
     return std::apply([&] (auto&&... args) {
       if constexpr (concepts::StaticCallMessage<decltype(msg)>) {
-        return std::invoke(msg.method(), contract, std::forward<decltype(args)>(args)...);
+        return contract.withHost(&host_, [&]() -> decltype(auto) {
+          return std::invoke(packedMethod, contract, std::forward<decltype(args)>(args)...);
+        });
       } else {
-        return contract.callContractFunction(&host_, msg.method(), std::forward<decltype(args)>(args)...);
+        return contract.callContractFunction(&host_, packedMethod, std::forward<decltype(args)>(args)...);
       }
     }, std::forward<decltype(msg)>(msg).args());
   }
@@ -65,47 +72,45 @@ private:
       msg.gas().use(CPP_CONTRACT_CREATION_COST);
     } else [[likely]] {
       msg.gas().use(CPP_CONTRACT_CALL_COST);
+      if (const uint64_t size = msg.input().size(); size > CPP_CONTRACT_CALL_FREE_BYTES &&
+          context_.getBlockNumber() > ContractActivation::lastLegacyHeight) {
+        msg.gas().use((size - CPP_CONTRACT_CALL_FREE_BYTES + 31) / 32 * CPP_CONTRACT_CALL_WORD_COST);
+      }
     }
+
+    const Address caller(msg.from());
+    const uint256_t value = messageValueOrZero(msg);
 
     const evmc_message evmcMsg{
       .kind = EVMC_CALL,
-      .flags = (concepts::StaticCallMessage<decltype(msg)> ? EVMC_STATIC : evmc_flags(0)),
-      .depth = 0,
+      .flags = context_.isReadOnly() ? EVMC_STATIC : evmc_flags(0),
+      .depth = context_.messageFrameDepth(),
       .gas = int64_t(msg.gas()),
       .recipient = bytes::cast<evmc_address>(msg.to()),
       .sender = bytes::cast<evmc_address>(msg.from()),
       .input_data = msg.input().data(),
       .input_size = msg.input().size(),
-      .value = evmc_uint256be{},
-      .create2_salt = evmc_bytes32{},
+      .value = EVMCConv::uint256ToEvmcUint256(value),
       .code_address = bytes::cast<evmc_address>(msg.to())
     };
 
     auto& contract = context_.getContract(msg.to());
 
-    transactional::Group guard = {
-      transactional::checkpoint(contract.caller_),
-      transactional::checkpoint(contract.value_)
-    };
-
-    Address caller(msg.from());
-    uint256_t value = messageValueOrZero(msg);
-
-    contract.caller_ = caller;
-    contract.value_ = value;
+    BaseContract::NativeExecutionFrame frame(contract, &host_, caller, value);
     try {
       return contract.evmEthCall(evmcMsg, &host_);
     } catch (VMExecutionError &e) {
       // Just rethrow the error, it will be handled by the caller
       throw;
     } catch (std::exception &e) {
-      std::string errorMessage = std::string("C++ Contract execution failed with reason \"") + e.what() + "\"" +
+      if (isActivatedOutOfGas(e)) throw;
+      std::string errorMessage = std::string("C++ Contract execution failed with reason \"") + ErrorText::reason(e.what(), context_.getBlockNumber()) + "\"" +
         " with from: " + Address(msg.from()).hex(true).get();
       if constexpr(concepts::HasToField<decltype(msg)>) {
         errorMessage += " with to: " + Address(msg.to()).hex(true).get();
       }
       if constexpr(concepts::HasInputField<decltype(msg)>) {
-        errorMessage += " and input: " + Hex::fromBytes(View<Bytes>(msg.input()), true).get();
+        errorMessage += " and input: " + ErrorText::input(View<Bytes>(msg.input()), true, context_.getBlockNumber());
       }
       throw VMExecutionError({
         -32000,
@@ -135,55 +140,45 @@ private:
     }, msg.args());
 
     const Address& to = ProtocolContractAddresses.at("ContractManager");
+    const int32_t sharedDepth = context_.messageFrameDepth();
 
     const evmc_message evmcMsg{
       .kind = EVMC_CREATE,
       .flags = 0,
-      .depth = 1,
+      .depth = sharedDepth == 0 ? 1 : sharedDepth,
       .gas = int64_t(msg.gas()),
       .recipient = bytes::cast<evmc_address>(to),
       .sender = bytes::cast<evmc_address>(msg.from()),
       .input_data = fullData.data(),
       .input_size = fullData.size(),
       .value = EVMCConv::uint256ToEvmcUint256(msg.value()),
-      .create2_salt{},
       .code_address = bytes::cast<evmc_address>(to)
     };
 
     auto& contract = context_.getContract(to);
 
-    transactional::Group guard = {
-      transactional::checkpoint(contract.caller_),
-      transactional::checkpoint(contract.value_)
-    };
+    const Address caller(msg.from());
+    const uint256_t value = 0;
 
-    Address caller(msg.from());
-    uint256_t value = 0;
-
-    contract.caller_ = caller;
-    contract.value_ = value;
+    BaseContract::NativeExecutionFrame frame(contract, &host_, caller, value);
 
     auto account = context_.getAccount(msg.from());
-#ifdef BUILD_TESTNET
-    const Address contractAddress = (this->context_.getBlockNumber() > TESTNET_ADDRESSGEN_FORK_HEIGHT)
-      ? generateContractAddress(account.getNonce(), msg.from())
-      : deprecatedGenerateContractAddress(account.getNonce(), msg.from());
-#else
     const Address contractAddress = generateContractAddress(account.getNonce(), msg.from());
-#endif
+
     try {
       auto returnBytes = contract.evmEthCall(evmcMsg, &host_);
     } catch (VMExecutionError &e) {
       // Just rethrow the error, it will be handled by the caller
       throw;
     } catch (std::exception &e) {
-      std::string errorMessage = std::string("C++ Contract execution failed with reason \"") + e.what() + "\"" +
+      if (isActivatedOutOfGas(e)) throw;
+      std::string errorMessage = std::string("C++ Contract execution failed with reason \"") + ErrorText::reason(e.what(), context_.getBlockNumber()) + "\"" +
         " with from: " + Address(msg.from()).hex(true).get();
       if constexpr(concepts::HasToField<decltype(msg)>) {
         errorMessage += " with to: " + Address(msg.to()).hex(true).get();
       }
       if constexpr(concepts::HasInputField<decltype(msg)>) {
-        errorMessage += " and input: " + Hex::fromBytes(View<Bytes>(msg.input())).get();
+        errorMessage += " and input: " + ErrorText::input(View<Bytes>(msg.input()), false, context_.getBlockNumber());
       }
       throw VMExecutionError({
         -32000,
@@ -191,21 +186,21 @@ private:
         (e.what() ? ABI::Encoder::encodeError(e.what()) : Bytes())
       });
     }
-    if (account.getContractType() != ContractType::NOT_A_CONTRACT) {
-      account.setNonce(account.getNonce() + 1);
-    }
-
+    // ContractManager owns the internal creator nonce for both adapters.
     return contractAddress;
   }
 
-  template<typename C>
-  C& getContractAs(View<Address> address) {
+  // From the first height after activation native code that runs out of gas is
+  // reported as out of gas, exactly like EVM code.
+  // Earlier heights keep the wrapped execution error.
+  bool isActivatedOutOfGas(const std::exception& e) const noexcept {
+    return context_.getBlockNumber() > ContractActivation::lastLegacyHeight &&
+           dynamic_cast<const OutOfGas*>(&e) != nullptr;
+  }
+
+  template<typename C> C& getContractAs(View<Address> address) {
     C* ptr = dynamic_cast<C*>(&context_.getContract(address));
-
-    if (ptr == nullptr) {
-      throw DynamicException("Wrong contract type"); // TODO: add more info
-    }
-
+    if (ptr == nullptr) throw DynamicException("Wrong contract type"); // TODO: add more info
     return *ptr;
   }
 

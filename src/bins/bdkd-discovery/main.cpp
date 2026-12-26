@@ -5,73 +5,85 @@ This software is distributed under the MIT License.
 See the LICENSE.txt file in the project root for more information.
 */
 
-#include <csignal>
-#include <condition_variable>
+#include "src/bins/daemon-stop-signals.h"
+#include "src/core/blockchain.h"
+#include "src/utils/clargs.h"
+
+#include <cstdlib>
 #include <iostream>
 
-#include "src/net/p2p/managerdiscovery.h"
-
-#include "src/utils/clargs.h"
-#include "src/utils/options.h"
-
-std::condition_variable cv;
-std::mutex cv_m;
-int signalCaught = 0;
-
-void signalHandler(int signum) {
-  {
-    std::unique_lock<std::mutex> lk(cv_m);
-    Utils::safePrint("Signal caught: " + Utils::getSignalName(signum));
-    signalCaught = signum;
-  }
-  cv.notify_one();
-}
-
-/// Executable with a discovery node for the given Options default chain.
-int main(int argc, char* argv[]) {
+int main(int argc, char* argv[]) try {
+  bdk::DaemonStopSignals signals;
+  const auto signalExit = [&signals] {
+    const int received = signals.code();
+    return received > 0 ? received : EXIT_FAILURE;
+  };
   Log::logToCout = true;
-  Utils::safePrint("bdkd-discovery: Blockchain Development Kit discovery node daemon");
-  std::signal(SIGINT, signalHandler);
-  std::signal(SIGHUP, signalHandler);
+  SLOGINFOP("bdkd-discovery: Blockchain Development Kit discovery node daemon");
 
   // Parse command-line options
   ProcessOptions opt = parseCommandLineArgs(argc, argv, BDKTool::DISCOVERY_NODE);
 
-  // Select a default log level for this program if none is specified
+  // Set defaults for this program in case the option is not specified
   if (opt.logLevel == "") opt.logLevel = "INFO";
+  if (opt.rootPath == "") opt.rootPath = "discoveryNode";
 
   // Apply selected process options
   if (!applyProcessOptions(opt)) return 1;
+  if (signals.code() != 0) return signalExit();
 
-  // Start the discovery node
-  Utils::safePrint("Main thread starting node...");
-  // Local binary path + /blockchain
-  std::string blockchainPath = std::filesystem::current_path().string() + std::string("/discoveryNode");
-  const auto options = Options::fromFile(blockchainPath);
-  auto p2p = std::make_unique<P2P::ManagerDiscovery>(options.getP2PIp(), options);
-  p2p->start();
-  std::this_thread::sleep_for(std::chrono::milliseconds(100));
-  p2p->startDiscovery();
-
-  // Main thread waits for a non-zero signal code to be raised and caught
-  Utils::safePrint("Main thread waiting for interrupt signal...");
-  int exitCode = 0;
-  {
-    std::unique_lock<std::mutex> lk(cv_m);
-    cv.wait(lk, [] { return signalCaught != 0; });
-    exitCode = signalCaught;
+  try {
+    Comet::checkCometBFT();
+  } catch (const std::exception& error) {
+    std::cerr << "CometBFT precheck failed. " << error.what() << '\n';
+    return signalExit();
   }
-  Utils::safePrint("Main thread stopping due to interrupt signal [" + Utils::getSignalName(exitCode) + "], shutting down node...");
+  if (signals.code() != 0) return signalExit();
+
+  std::unique_ptr<Blockchain> blockchain;
+  try {
+    const auto blockchainPath = std::filesystem::current_path().string() + "/" + opt.rootPath;
+    SLOGINFOP("Main thread creating blockchain");
+    SLOGINFOP("RootPath: " + blockchainPath);
+    blockchain = std::make_unique<Blockchain>(blockchainPath, "", true); // Force CometBFT option p2p.seed_mode = true
+  } catch (const std::exception& error) {
+    std::cerr << "Blockchain construction failed. " << error.what() << '\n';
+    return signalExit();
+  }
+  if (signals.code() != 0) return signalExit();
+
+  // Start Blockchain
+  try {
+    SLOGINFOP("Starting blockchain...");
+    blockchain->start(signals.token());
+  } catch (const std::exception& error) {
+    std::cerr << "Blockchain start failed. " << error.what() << '\n';
+    blockchain.reset();
+    return signalExit();
+  }
+
+  // Without its consensus driver the node cannot apply blocks any more. Stop with
+  // an error code, so that a service manager can restart it.
+  blockchain->setConsensusFailureHandler([] { bdk::DaemonStopSignals::requestStop(); });
+
+  SLOGINFOP("Main thread waiting for interrupt signal...");
+  const int received = signals.wait();
+  if (received > 0) {
+    SLOGINFOP("Main thread stopping due to interrupt signal: " + Utils::getSignalName(received));
+  } else {
+    SLOGERRORP("Main thread stopping because the consensus driver failed.");
+  }
 
   // Shut down the node
-  SLOGINFO("Received signal " + std::to_string(exitCode));
-  Utils::safePrint("Main thread stopping node...");
-  p2p->stopDiscovery();
-  Utils::safePrint("Main thread shutting down...");
-  p2p.reset();
+  SLOGINFOP("Main thread stopping blockchain...");
+  blockchain->stop();
+  SLOGINFOP("Main thread shutting down...");
+  blockchain.reset(); // Destroy the blockchain object, calling the destructor of every module and dumping to DB.
 
-  // Return the signal code
-  Utils::safePrint("Main thread exiting with code " + std::to_string(exitCode) + ".");
+  const int exitCode = signalExit();
+  SLOGINFOP("Main thread exiting with code " + std::to_string(exitCode) + ".");
   return exitCode;
+} catch (const std::exception& error) {
+  std::cerr << "Daemon failed. " << error.what() << '\n';
+  return EXIT_FAILURE;
 }
-

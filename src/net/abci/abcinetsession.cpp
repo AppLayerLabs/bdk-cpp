@@ -4,15 +4,22 @@
 #include "abcinetsession.h"
 
 #include "../../utils/logger.h"
+#include <chrono>
+#include <algorithm>
 
-// ABCI connections are trusted, but enforce a reasonable limit
-#define COMET_ABCI_MAX_MESSAGE_SIZE 1000000000
+// Inbound frames of every request type are capped
+// at 256 MiB, including InitChain and state-sync/snapshot requests. The pinned
+// Comet 100 MiB proposal fits; declarations alone must not reserve their body.
+static constexpr size_t COMET_ABCI_MAX_MESSAGE_SIZE = 256ull * 1024 * 1024;
+static constexpr auto COMET_ABCI_FRAME_TIMEOUT = std::chrono::seconds(30);
 
 ABCINetSession::ABCINetSession(ABCIHandler *handler, boost::asio::local::stream_protocol::socket socket, std::shared_ptr<ABCINetServer> server)
-  : handler_(handler),
+  : server_(std::move(server)),
+    handler_(handler),
     socket_(std::move(socket)),
     strand_(socket_.get_executor()),
-    server_(server)
+    closeTimer_(strand_),
+    frameTimer_(strand_)
 {
 }
 
@@ -43,22 +50,85 @@ void ABCINetSession::close() {
 
   boost::asio::post(
     strand_,
-    std::bind(&ABCINetSession::do_close, shared_from_this())
+    [self = shared_from_this()] { self->do_close(); }
   );
 }
 
-void ABCINetSession::do_close() {
-  if (closing_) {
-    return;
+void ABCINetSession::failAndClose(const std::string& reason) {
+  server_->failed(reason);
+  do_close(true);
+}
+
+void ABCINetSession::rejectPeer(const std::string& reason) {
+  // A transport/protocol fault identifies this session only. Comet supervises
+  // its real child independently; unrelated local peers carry no authority.
+  LOGTRACE("Closing ABCI peer: " + reason);
+  do_close(true);
+}
+
+bool ABCINetSession::beginFrame() {
+  if (!server_->tryAcquireFrame()) {
+    do_close(true);
+    return false;
   }
+  frameInFlight_ = true;
+  const auto generation = ++frameGeneration_;
+  try {
+    frameTimer_.expires_after(COMET_ABCI_FRAME_TIMEOUT);
+    frameTimer_.async_wait(boost::asio::bind_executor(strand_,
+      [self = shared_from_this(), generation](boost::system::error_code ec) {
+        if (!ec && self->frameInFlight_ && self->frameGeneration_ == generation) {
+          self->do_close(true);
+        }
+      }));
+  } catch (...) {
+    do_close(true);
+    throw;
+  }
+  return true;
+}
+
+void ABCINetSession::endFrame() {
+  if (!frameInFlight_) return;
+  frameInFlight_ = false;
+  server_->releaseFrame();
+  boost::system::error_code ec;
+  frameTimer_.cancel(ec);
+}
+
+void ABCINetSession::do_close(bool force) {
   if (closed_) {
     return;
   }
+  if (responseInFlight_ && !force) {
+    if (!closeDeadlineArmed_) {
+      closeDeadlineArmed_ = true;
+      closeTimer_.expires_after(std::chrono::seconds(2));
+      closeTimer_.async_wait(boost::asio::bind_executor(strand_,
+        [self = shared_from_this()](boost::system::error_code ec) {
+          if (!ec) {
+            SLOGERROR("Timed out draining ABCI response during shutdown");
+            self->do_close(true);
+          }
+        }));
+    }
+    return;
+  }
+
+  closing_ = true;
+  closed_ = true;
+  endFrame();
 
   boost::system::error_code ec;
+  closeTimer_.cancel(ec);
   socket_.cancel(ec);
   if (ec) {
     LOGTRACE("Failed to cancel socket operations: " + ec.message());
+  }
+
+  socket_.shutdown(boost::asio::socket_base::shutdown_both, ec);
+  if (ec && ec != boost::asio::error::not_connected) {
+    LOGTRACE("Failed to shut down socket: " + ec.message());
   }
 
   socket_.close(ec);
@@ -67,7 +137,9 @@ void ABCINetSession::do_close() {
   }
 
   LOGXTRACE("Closed socket");
-  closed_ = true;
+  // Every caller runs with an operation-owned shared_ptr on strand_. Do not
+  // clear buffers here: cancellation callbacks may still refer to them.
+  server_->sessionClosed(this);
 }
 
 void ABCINetSession::start_read_varint() {
@@ -76,6 +148,9 @@ void ABCINetSession::start_read_varint() {
   }
   varint_value_ = 0;
   varint_shift_ = 0;
+  // No response write is outstanding when the next frame begins. Avoid
+  // retaining a large completed request/response on an otherwise idle socket.
+  std::vector<uint8_t>().swap(databuf_);
 
   boost::asio::post(
     strand_,
@@ -102,17 +177,24 @@ void ABCINetSession::handle_read_varint_byte(boost::system::error_code ec, std::
     return;
   }
   if (ec) {
-    server_->failed("Error reading varint byte: " + ec.message());
+    rejectPeer("Error reading varint byte: " + ec.message());
     return;
   }
 
+  if (!frameInFlight_ && !beginFrame()) return;
+  // The tenth uint64 varint byte has only one value bit. Reject overflow
+  // before shifting so high bits cannot alias a small accepted frame length.
+  if (varint_shift_ == 63 && varint_byte_ > 1) {
+    rejectPeer("Varint overflows uint64");
+    return;
+  }
   varint_value_ |= ((uint64_t)(varint_byte_ & 0x7F)) << varint_shift_;
   if (!(varint_byte_ & 0x80)) {
     handle_read_message_length(true, varint_value_);
   } else {
     varint_shift_ += 7;
     if (varint_shift_ >= 64) {
-      server_->failed("Varint too long");
+      rejectPeer("Varint too long");
       return;
     }
     start_read_varint_byte();
@@ -124,30 +206,38 @@ void ABCINetSession::handle_read_message_length(bool success, uint64_t msg_len) 
     return;
   }
   if (!success) {
-    server_->failed("Error reading message length (failed)");
+    rejectPeer("Error reading message length (failed)");
     return;
   } else if (msg_len == 0) {
-    server_->failed("Error reading message length (len==0)");
+    rejectPeer("Error reading message length (len==0)");
     return;
   } else if (msg_len > COMET_ABCI_MAX_MESSAGE_SIZE) {
-    server_->failed("Error reading message length (too large; len==" + std::to_string(msg_len) + ")");
+    // Resource refusals retire only this session, without poisoning healthy
+    // peers or allocating any declared body bytes.
+    do_close(true);
     return;
-  }
-
-  if (databuf_.size() < msg_len) {
-    databuf_.resize(msg_len);
   }
 
   databuf_message_size_ = msg_len;
+  read_message_chunk();
+}
 
-  boost::asio::async_read(
-    socket_,
-    boost::asio::buffer(databuf_, databuf_message_size_),
-    boost::asio::bind_executor(
-      strand_,
-      std::bind(&ABCINetSession::handle_read_message, shared_from_this(), std::placeholders::_1, std::placeholders::_2)
-    )
-  );
+void ABCINetSession::read_message_chunk() {
+  if (closing_) return;
+  const size_t remaining = databuf_message_size_ - databuf_.size();
+  try {
+    if (!readChunk_) readChunk_ = std::make_unique<std::array<uint8_t, 64 * 1024>>();
+    socket_.async_read_some(
+      boost::asio::buffer(readChunk_->data(), std::min(remaining, readChunk_->size())),
+      boost::asio::bind_executor(
+        strand_,
+        std::bind(&ABCINetSession::handle_read_message, shared_from_this(), std::placeholders::_1, std::placeholders::_2)
+      )
+    );
+  } catch (...) {
+    do_close(true);
+    throw;
+  }
 }
 
 void ABCINetSession::handle_read_message(boost::system::error_code ec, std::size_t length) {
@@ -155,16 +245,40 @@ void ABCINetSession::handle_read_message(boost::system::error_code ec, std::size
     return;
   }
   if (ec) {
-    server_->failed("Error reading message data: " + ec.message());
+    rejectPeer("Error reading message data: " + ec.message());
     return;
   }
-  process_request();
+  try {
+    const size_t received = databuf_.size() + length;
+    // Geometric growth avoids quadratic copies, never exceeds the frame cap,
+    // and follows received bytes (at most 2x actual data plus fixed scratch).
+    if (received > databuf_.capacity()) {
+      databuf_.reserve(std::min(COMET_ABCI_MAX_MESSAGE_SIZE,
+        std::max(received, databuf_.capacity() * 2)));
+    }
+    databuf_.insert(databuf_.end(), readChunk_->begin(), readChunk_->begin() + length);
+    if (databuf_.size() < databuf_message_size_) {
+      read_message_chunk();
+      return;
+    }
+    readChunk_.reset();
+    endFrame();
+    process_request();
+  } catch (...) {
+    // The worker boundary retains the existing exception/failure policy.
+    // Retire this session first, so unwinding cannot strand its ownership.
+    do_close(true);
+    throw;
+  }
 }
 
 void ABCINetSession::do_write_message() {
-  if (closing_) {
-    return;
-  }
+  // A request whose handler started before close() must have one chance to
+  // deliver its response, especially after a successful Commit callback.
+  responseInFlight_ = true;
+  // A terminal error response also needs a deadline even if the owner has
+  // not called stop(). A peer may have stopped consuming earlier responses.
+  if (closing_) do_close();
   varint_buffer_.clear();
   uint64_t value = databuf_message_size_;
   while (true) {
@@ -190,11 +304,10 @@ void ABCINetSession::do_write_message() {
 }
 
 void ABCINetSession::handle_write_varint(boost::system::error_code ec, std::size_t length) {
-  if (closing_) {
-    return;
-  }
   if (ec) {
-    server_->failed("Error writing varint: " + ec.message());
+    responseInFlight_ = false;
+    if (closing_) do_close();
+    else rejectPeer("Error writing varint: " + ec.message());
     return;
   }
 
@@ -209,11 +322,15 @@ void ABCINetSession::handle_write_varint(boost::system::error_code ec, std::size
 }
 
 void ABCINetSession::handle_write_message(boost::system::error_code ec, std::size_t length) {
-  if (closing_) {
+  responseInFlight_ = false;
+  if (ec) {
+    if (closing_) do_close();
+    else rejectPeer("Error writing response: " + ec.message());
     return;
   }
-  if (ec) {
-    server_->failed("Error writing response: " + ec.message());
+
+  if (closing_) {
+    do_close();
     return;
   }
 
@@ -224,9 +341,12 @@ void ABCINetSession::handle_write_message(boost::system::error_code ec, std::siz
 }
 
 void ABCINetSession::process_request() {
+  if (closing_) {
+    return;
+  }
   tendermint::abci::Request request;
   if (!request.ParseFromArray(databuf_.data(), databuf_message_size_)) {
-    server_->failed("Failed to parse request");
+    rejectPeer("Failed to parse request");
     return;
   }
 
@@ -305,7 +425,19 @@ void ABCINetSession::process_request() {
       LOGXTRACE("Commit");
       const auto &commit_req = request.commit();
       auto *commit_resp = response.mutable_commit();
-      handler_->commit(commit_req, commit_resp);
+      try {
+        handler_->commit(commit_req, commit_resp);
+      } catch (const std::exception& ex) {
+        server_->failed("ABCI Commit callback failed: " + std::string(ex.what()));
+        closing_ = true;
+        // Changing the response oneof removes the provisional Commit success.
+        // Keep exception details in server diagnostics, not on the wire.
+        response.mutable_exception()->set_error("ABCI Commit failed");
+      } catch (...) {
+        server_->failed("ABCI Commit callback failed: nonstandard exception");
+        closing_ = true;
+        response.mutable_exception()->set_error("ABCI Commit failed");
+      }
       break;
     }
     case tendermint::abci::Request::kExtendVote:
@@ -367,7 +499,9 @@ void ABCINetSession::process_request() {
     default:
     {
       LOGXTRACE("Unknown Request Type (ERROR)");
-      server_->failed("Received an unknown request type");
+      // Deliver the existing exception response, then retire instead of
+      // starting another request on this terminal connection.
+      closing_ = true;
       auto *exception_resp = response.mutable_exception();
       exception_resp->set_error("Unknown request type");
       break;
@@ -380,7 +514,7 @@ void ABCINetSession::process_request() {
   }
 
   if (!response.SerializeToArray(databuf_.data(), response_size)) {
-    server_->failed("Failed to serialize response");
+    failAndClose("Failed to serialize response");
     return;
   }
 

@@ -52,6 +52,68 @@ template <int Size> class SafeInt_t : public SafeBase {
     int_t value_; ///< Current ("original") value.
     int_t copy_; ///< Previous ("temporary") value.
 
+    /**
+     * Checked multiplication helper.
+     * Returns the exact product, or throws when the mathematical product does
+     * not fit in int_t. Zero is always a valid product and returns literal zero.
+     * The guards are sign-aware and never evaluate min / -1 (or any other
+     * undefined native intermediate).
+     * @param lhs The left-hand operand.
+     * @param rhs The right-hand operand.
+     * @throw std::overflow_error if the product is above the maximum.
+     * @throw std::underflow_error if the product is below the minimum.
+     * @return The exact product.
+     */
+    inline static int_t checkedMultiply(const int_t& lhs, const int_t& rhs) {
+      if (lhs == 0 || rhs == 0) return int_t(0);
+      if (rhs > 0) {
+        if (lhs > std::numeric_limits<int_t>::max() / rhs) {
+          throw std::overflow_error("Overflow in multiplication operation.");
+        }
+        if (lhs < std::numeric_limits<int_t>::min() / rhs) {
+          throw std::underflow_error("Underflow in multiplication operation.");
+        }
+      } else if (rhs == -1) {
+        // Negating is the only possible overflow for a -1 factor, and it only
+        // happens when the negated value is below the minimum. Comparing
+        // against -max (instead of testing lhs == min) is correct for both
+        // range shapes: asymmetric native types have -max == min + 1, while
+        // Boost's signed-magnitude types have -max == min, where min * -1 is
+        // representable. This also never evaluates native min / -1.
+        if (lhs < -std::numeric_limits<int_t>::max()) {
+          throw std::overflow_error("Overflow in multiplication operation.");
+        }
+      } else {
+        // rhs < -1: dividing by a negative value flips both inequalities.
+        if (lhs < std::numeric_limits<int_t>::max() / rhs) {
+          throw std::overflow_error("Overflow in multiplication operation.");
+        }
+        if (lhs > std::numeric_limits<int_t>::min() / rhs) {
+          throw std::underflow_error("Underflow in multiplication operation.");
+        }
+      }
+      return lhs * rhs;
+    }
+
+    /**
+     * Checked modulus helper.
+     * Returns the exact truncation-toward-zero remainder. The divisor-zero
+     * rejection stays at each call site so its existing messages and the
+     * before-mutation ordering are preserved. The only native trap left is
+     * min % -1, whose mathematical remainder is exactly zero; answering it
+     * here avoids evaluating the undefined native quotient and gives the same
+     * defined result for native and signed-magnitude Boost widths.
+     * @param lhs The dividend.
+     * @param rhs The divisor.
+     * @throw std::domain_error if the divisor is zero.
+     * @return The exact remainder.
+     */
+    inline static int_t checkedModulo(const int_t& lhs, const int_t& rhs) {
+      if (rhs == 0) throw std::domain_error("Modulus by zero");
+      if (rhs == -1) return int_t(0);
+      return lhs % rhs;
+    }
+
   public:
     static_assert(Size >= 8 && Size <= 256 && Size % 8 == 0, "Size must be between 8 and 256 and a multiple of 8.");
 
@@ -70,6 +132,13 @@ template <int Size> class SafeInt_t : public SafeBase {
 
     /// Copy constructor. Only copies the CURRENT value.
     SafeInt_t(const SafeInt_t<Size>& other) : SafeBase(nullptr), value_(other.value_), copy_(other.value_) {}
+
+    // Detached arithmetic results historically accept this call while staying
+    // local. Preserve that public behavior; owned fields use strict admission.
+    void enableRegister() {
+      if (getOwner() == nullptr) enableLegacyOwnerlessRegistration();
+      else SafeBase::enableRegister();
+    }
 
     /// Getter for the value.
     inline const int_t& get() const { return this->value_; }
@@ -136,32 +205,13 @@ template <int Size> class SafeInt_t : public SafeBase {
      * @param other The integer to multiply.
      * @throw std::overflow_error if an overflow happens.
      * @throw std::underflow_error if an underflow happens.
-     * @throw std::domain_error if multiplying by 0.
      * @return A new SafeInt_t with the result of the multiplication.
      */
     inline SafeInt_t<Size> operator*(const int_t& other) const {
-      if (this->value_ == 0 || other == 0) {
-        throw std::domain_error("Multiplication by zero.");
-      }
-      if (this->value_ > std::numeric_limits<int_t>::max() / other) {
-        throw std::overflow_error("Overflow in multiplication operation.");
-      }
-      if (this->value_ < std::numeric_limits<int_t>::min() / other) {
-        throw std::underflow_error("Underflow in multiplication operation.");
-      }
-      return SafeInt_t<Size>(this->value_ * other);
+      return SafeInt_t<Size>(checkedMultiply(this->value_, other));
     }
     inline SafeInt_t<Size> operator*(const SafeInt_t<Size>& other) const {
-      if (this->value_ == 0 || other.get() == 0) {
-        throw std::domain_error("Multiplication by zero.");
-      }
-      if (this->value_ > std::numeric_limits<int_t>::max() / other.get()) {
-        throw std::overflow_error("Overflow in multiplication operation.");
-      }
-      if (this->value_ < std::numeric_limits<int_t>::min() / other.get()) {
-        throw std::underflow_error("Underflow in multiplication operation.");
-      }
-      return SafeInt_t<Size>(this->value_ * other.get());
+      return SafeInt_t<Size>(checkedMultiply(this->value_, other.get()));
     }
     ///@}
 
@@ -200,11 +250,11 @@ template <int Size> class SafeInt_t : public SafeBase {
      */
     inline SafeInt_t<Size> operator%(const int_t& other) const {
       if (other == 0) throw std::domain_error("Modulus by zero");
-      return SafeInt_t<Size>(this->value_ % other);
+      return SafeInt_t<Size>(checkedModulo(this->value_, other));
     }
     inline SafeInt_t<Size> operator%(const SafeInt_t<Size>& other) const {
       if (other.get() == 0) throw std::domain_error("Modulus by zero");
-      return SafeInt_t<Size>(this->value_ % other.get());
+      return SafeInt_t<Size>(checkedModulo(this->value_, other.get()));
     }
     ///@}
 
@@ -410,30 +460,16 @@ template <int Size> class SafeInt_t : public SafeBase {
      * Multiplication assignment operator.
      * @param other The integer to multiply.
      * @return A reference to this SafeInt_t.
+     * @throw std::overflow_error if an overflow happens.
+     * @throw std::underflow_error if an underflow happens.
      */
     inline SafeInt_t<Size>& operator*=(const int_t& other) {
-      if (this->value_ == 0 || other == 0) {
-        throw std::domain_error("Multiplication by zero.");
-      }
-      if (this->value_ > std::numeric_limits<int_t>::max() / other) {
-        throw std::overflow_error("Overflow in multiplication assignment operation.");
-      }
-      if (this->value_ < std::numeric_limits<int_t>::min() / other) {
-        throw std::underflow_error("Underflow in multiplication assignment operation.");
-      }
-      markAsUsed(); this->value_ *= other; return *this;
+      const int_t result = checkedMultiply(this->value_, other);
+      markAsUsed(); this->value_ = result; return *this;
     }
     inline SafeInt_t<Size>& operator*=(const SafeInt_t<Size>& other) {
-      if (this->value_ == 0 || other.get() == 0) {
-        throw std::domain_error("Multiplication by zero.");
-      }
-      if (this->value_ > std::numeric_limits<int_t>::max() / other.get()) {
-        throw std::overflow_error("Overflow in multiplication assignment operation.");
-      }
-      if (this->value_ < std::numeric_limits<int_t>::min() / other.get()) {
-        throw std::underflow_error("Underflow in multiplication assignment operation.");
-      }
-      markAsUsed(); this->value_ *= other.get(); return *this;
+      const int_t result = checkedMultiply(this->value_, other.get());
+      markAsUsed(); this->value_ = result; return *this;
     }
     ///@}
 
@@ -469,11 +505,13 @@ template <int Size> class SafeInt_t : public SafeBase {
      */
     inline SafeInt_t<Size>& operator%=(const int_t& other) {
       if (other == 0) throw std::domain_error("Modulus assignment by zero.");
-      markAsUsed(); this->value_ %= other; return *this;
+      const int_t result = checkedModulo(this->value_, other);
+      markAsUsed(); this->value_ = result; return *this;
     }
     inline SafeInt_t<Size>& operator%=(const SafeInt_t<Size>& other) {
       if (other.get() == 0) throw std::domain_error("Modulus assignment by zero.");
-      markAsUsed(); this->value_ %= other.get(); return *this;
+      const int_t result = checkedModulo(this->value_, other.get());
+      markAsUsed(); this->value_ = result; return *this;
     }
     ///@}
 
@@ -582,10 +620,13 @@ template <int Size> class SafeInt_t : public SafeBase {
     }
 
     /// Commit the value.
-    inline void commit() override { this->copy_ = this->value_; this->registered_ = false; }
+  private:
+    void applyCommit() noexcept override { this->copy_ = this->value_; this->registered_ = false; }
 
+  public:
     /// Revert the value.
     inline void revert() override {
+      this->requireMutableAccess();
       this->value_ = this->copy_;
       this->registered_ = false;
     }

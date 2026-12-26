@@ -54,6 +54,7 @@ class SafeString : public SafeBase {
      * @return The new value.
      */
     inline SafeString& assign(const std::string& str) {
+      requireMutableAccess();
       if (this->copy_ == nullptr) this->copy_ = std::make_unique<std::string>(this->value_);
       markAsUsed(); this->value_.assign(str); return *this;
     }
@@ -64,6 +65,7 @@ class SafeString : public SafeBase {
      * @return The new value.
      */
     inline SafeString& assign(std::string&& str) {
+      requireMutableAccess();
       if (this->copy_ == nullptr) this->copy_ = std::make_unique<std::string>(this->value_);
       markAsUsed(); this->value_.assign(std::move(str)); return *this;
     }
@@ -74,6 +76,7 @@ class SafeString : public SafeBase {
      * @return The new value.
      */
     inline SafeString& assign(const SafeString& str) {
+      requireMutableAccess();
       if (this->copy_ == nullptr) this->copy_ = std::make_unique<std::string>(this->value_);
       markAsUsed(); this->value_.assign(str.get()); return *this;
     }
@@ -88,6 +91,7 @@ class SafeString : public SafeBase {
      * @return The new value.
      */
     inline SafeString& assign(const std::string& str, size_t pos, size_t count = std::string::npos) {
+      requireMutableAccess();
       if (this->copy_ == nullptr) this->copy_ = std::make_unique<std::string>(this->value_);
       markAsUsed(); this->value_.assign(str, pos, count); return *this;
     }
@@ -102,6 +106,7 @@ class SafeString : public SafeBase {
      * @return The new value.
      */
     inline SafeString& assign(const SafeString& str, size_t pos, size_t count = std::string::npos) {
+      requireMutableAccess();
       if (this->copy_ == nullptr) this->copy_ = std::make_unique<std::string>(this->value_);
       markAsUsed(); this->value_.assign(str.get(), pos, count); return *this;
     }
@@ -113,6 +118,7 @@ class SafeString : public SafeBase {
      * @return The new value.
      */
     inline SafeString& assign(size_t count, char ch) {
+      requireMutableAccess();
       if (this->copy_ == nullptr) this->copy_ = std::make_unique<std::string>(this->value_);
       markAsUsed(); this->value_.assign(count, ch); return *this;
     }
@@ -124,6 +130,7 @@ class SafeString : public SafeBase {
      * @return The new value.
      */
     inline SafeString& assign(const char* s, size_t count) {
+      requireMutableAccess();
       if (this->copy_ == nullptr) this->copy_ = std::make_unique<std::string>(this->value_);
       markAsUsed(); this->value_.assign(s, count); return *this;
     }
@@ -134,6 +141,7 @@ class SafeString : public SafeBase {
      * @return The new value.
      */
     inline SafeString& assign(const char* s) {
+      requireMutableAccess();
       if (this->copy_ == nullptr) this->copy_ = std::make_unique<std::string>(this->value_);
       markAsUsed(); this->value_.assign(s); return *this;
     }
@@ -146,6 +154,7 @@ class SafeString : public SafeBase {
      * @return The new value.
      */
     template <class InputIt> inline SafeString& assign(InputIt first, InputIt last) {
+      requireMutableAccess();
       if (this->copy_ == nullptr) this->copy_ = std::make_unique<std::string>(this->value_);
       markAsUsed(); this->value_.assign(first, last); return *this;
     }
@@ -156,6 +165,7 @@ class SafeString : public SafeBase {
      * @return The new value.
      */
     inline SafeString& assign(std::initializer_list<char> ilist) {
+      requireMutableAccess();
       if (this->copy_ == nullptr) this->copy_ = std::make_unique<std::string>(this->value_);
       markAsUsed(); this->value_.assign(ilist); return *this;
     }
@@ -169,6 +179,7 @@ class SafeString : public SafeBase {
      */
     inline char& at(size_t pos) {
       char& ret = this->value_.at(pos);
+      requireMutableAccess();
       if (this->copy_ == nullptr) this->copy_ = std::make_unique<std::string>(this->value_);
       markAsUsed(); return ret;
     }
@@ -178,6 +189,7 @@ class SafeString : public SafeBase {
     ///@{
     /** Get the first character from the string. */
     inline char& front() {
+      requireMutableAccess();
       if (this->copy_ == nullptr) this->copy_ = std::make_unique<std::string>(this->value_);
       markAsUsed(); return this->value_.front();
     }
@@ -187,6 +199,7 @@ class SafeString : public SafeBase {
     ///@{
     /** Get the last character from the string. */
     inline char& back() {
+      requireMutableAccess();
       if (this->copy_ == nullptr) this->copy_ = std::make_unique<std::string>(this->value_);
       markAsUsed(); return this->value_.back();
     }
@@ -202,6 +215,7 @@ class SafeString : public SafeBase {
     ///@{
     /** Get an iterator to the start of the string. */
     inline std::string::iterator begin() {
+      requireMutableAccess();
       if (this->copy_ == nullptr) this->copy_ = std::make_unique<std::string>(this->value_);
       markAsUsed(); return this->value_.begin();
     }
@@ -211,6 +225,7 @@ class SafeString : public SafeBase {
     ///@{
     /** Get an iterator to the end of the string. */
     inline std::string::iterator end() {
+      requireMutableAccess();
       if (this->copy_ == nullptr) this->copy_ = std::make_unique<std::string>(this->value_);
       markAsUsed(); return this->value_.end();
     }
@@ -220,6 +235,7 @@ class SafeString : public SafeBase {
     ///@{
     /** Get a reverse iterator to the start of a string. */
     inline std::string::reverse_iterator rbegin() {
+      requireMutableAccess();
       if (this->copy_ == nullptr) this->copy_ = std::make_unique<std::string>(this->value_);
       markAsUsed(); return this->value_.rbegin();
     }
@@ -229,6 +245,7 @@ class SafeString : public SafeBase {
     ///@{
     /** Get a reverse iterator to the end of a string. */
     inline std::string::reverse_iterator rend() {
+      requireMutableAccess();
       if (this->copy_ == nullptr) this->copy_ = std::make_unique<std::string>(this->value_);
       markAsUsed(); return this->value_.rend();
     }
@@ -255,6 +272,7 @@ class SafeString : public SafeBase {
      * @param newcap The new string capacity.
      */
     inline void reserve(size_t newcap) {
+      requireMutableAccess();
       if (this->copy_ == nullptr) {
         this->copy_ = std::make_unique<std::string>(this->value_);
         this->copy_->reserve(this->value_.capacity());
@@ -267,6 +285,7 @@ class SafeString : public SafeBase {
 
     /// Shrink the string to remove unused capacity.
     inline void shrink_to_fit() {
+      requireMutableAccess();
       if (this->copy_ == nullptr) {
         this->copy_ = std::make_unique<std::string>(this->value_);
         this->copy_->reserve(this->value_.capacity());
@@ -276,6 +295,7 @@ class SafeString : public SafeBase {
 
     /// Clear the contents of the string.
     inline void clear() {
+      requireMutableAccess();
       if (this->copy_ == nullptr) this->copy_ = std::make_unique<std::string>(this->value_);
       markAsUsed(); this->value_.clear();
     }
@@ -288,6 +308,7 @@ class SafeString : public SafeBase {
      * @return The new value.
      */
     inline SafeString& insert(size_t index, size_t count, char ch) {
+      requireMutableAccess();
       if (this->copy_ == nullptr) this->copy_ = std::make_unique<std::string>(this->value_);
       markAsUsed(); this->value_.insert(index, count, ch); return *this;
     }
@@ -299,6 +320,7 @@ class SafeString : public SafeBase {
      * @return The new value.
      */
     inline SafeString& insert(size_t index, const char* s) {
+      requireMutableAccess();
       if (this->copy_ == nullptr) this->copy_ = std::make_unique<std::string>(this->value_);
       markAsUsed(); this->value_.insert(index, s); return *this;
     }
@@ -311,6 +333,7 @@ class SafeString : public SafeBase {
      * @return The new value.
      */
     inline SafeString& insert(size_t index, const char* s, size_t count) {
+      requireMutableAccess();
       if (this->copy_ == nullptr) this->copy_ = std::make_unique<std::string>(this->value_);
       markAsUsed(); this->value_.insert(index, s, count); return *this;
     }
@@ -322,6 +345,7 @@ class SafeString : public SafeBase {
      * @return The new value.
      */
     inline SafeString& insert(size_t index, const SafeString& str) {
+      requireMutableAccess();
       if (this->copy_ == nullptr) this->copy_ = std::make_unique<std::string>(this->value_);
       markAsUsed(); this->value_.insert(index, str.get()); return *this;
     }
@@ -333,6 +357,7 @@ class SafeString : public SafeBase {
      * @return The new value.
      */
     inline SafeString& insert(size_t index, const std::string& str) {
+      requireMutableAccess();
       if (this->copy_ == nullptr) this->copy_ = std::make_unique<std::string>(this->value_);
       markAsUsed(); this->value_.insert(index, str); return *this;
     }
@@ -348,6 +373,7 @@ class SafeString : public SafeBase {
     inline SafeString& insert(
       size_t index, const SafeString& str, size_t index_str, size_t count = std::string::npos
     ) {
+      requireMutableAccess();
       if (this->copy_ == nullptr) this->copy_ = std::make_unique<std::string>(this->value_);
       markAsUsed(); this->value_.insert(index, str.get(), index_str, count); return *this;
     }
@@ -363,6 +389,7 @@ class SafeString : public SafeBase {
     inline SafeString& insert(
       size_t index, const std::string& str, size_t index_str, size_t count = std::string::npos
     ) {
+      requireMutableAccess();
       if (this->copy_ == nullptr) this->copy_ = std::make_unique<std::string>(this->value_);
       markAsUsed(); this->value_.insert(index, str, index_str, count); return *this;
     }
@@ -374,6 +401,7 @@ class SafeString : public SafeBase {
      * @return An iterator that points to the inserted character.
      */
     inline std::string::iterator insert(std::string::const_iterator pos, char ch) {
+      requireMutableAccess();
       if (this->copy_ == nullptr) this->copy_ = std::make_unique<std::string>(this->value_);
       markAsUsed(); return this->value_.insert(pos, ch);
     }
@@ -386,6 +414,7 @@ class SafeString : public SafeBase {
      * @return An iterator that points to the first inserted character.
      */
     inline std::string::iterator insert(std::string::const_iterator pos, size_t count, char ch) {
+      requireMutableAccess();
       if (this->copy_ == nullptr) this->copy_ = std::make_unique<std::string>(this->value_);
       markAsUsed(); return this->value_.insert(pos, count, ch);
     }
@@ -401,6 +430,7 @@ class SafeString : public SafeBase {
     template <class InputIt> inline std::string::iterator insert(
       std::string::const_iterator pos, InputIt first, InputIt last
     ) {
+      requireMutableAccess();
       if (this->copy_ == nullptr) this->copy_ = std::make_unique<std::string>(this->value_);
       markAsUsed(); return this->value_.insert(pos, first, last);
     }
@@ -414,6 +444,7 @@ class SafeString : public SafeBase {
     inline std::string::iterator insert(
       std::string::const_iterator pos, std::initializer_list<char> ilist
     ) {
+      requireMutableAccess();
       if (this->copy_ == nullptr) this->copy_ = std::make_unique<std::string>(this->value_);
       markAsUsed(); return this->value_.insert(pos, ilist);
     }
@@ -425,6 +456,7 @@ class SafeString : public SafeBase {
      * @return The new value.
      */
     inline SafeString& erase(size_t index = 0, size_t count = std::string::npos) {
+      requireMutableAccess();
       if (this->copy_ == nullptr) this->copy_ = std::make_unique<std::string>(this->value_);
       markAsUsed(); this->value_.erase(index, count); return *this;
     }
@@ -435,6 +467,7 @@ class SafeString : public SafeBase {
      * @return An iterator that points to the character immediately following the erased character.
      */
     inline std::string::iterator erase(std::string::const_iterator position) {
+      requireMutableAccess();
       if (this->copy_ == nullptr) this->copy_ = std::make_unique<std::string>(this->value_);
       markAsUsed(); return this->value_.erase(position);
     }
@@ -449,6 +482,7 @@ class SafeString : public SafeBase {
     inline std::string::iterator erase(
       std::string::const_iterator first, std::string::const_iterator last
     ) {
+      requireMutableAccess();
       if (this->copy_ == nullptr) this->copy_ = std::make_unique<std::string>(this->value_);
       markAsUsed(); return this->value_.erase(first, last);
     }
@@ -458,12 +492,14 @@ class SafeString : public SafeBase {
      * @param ch The character to append.
      */
     inline void push_back(char ch) {
+      requireMutableAccess();
       if (this->copy_ == nullptr) this->copy_ = std::make_unique<std::string>(this->value_);
       markAsUsed(); this->value_.push_back(ch);
     }
 
     /// Remove the last character from the string.
     inline void pop_back() {
+      requireMutableAccess();
       if (this->copy_ == nullptr) this->copy_ = std::make_unique<std::string>(this->value_);
       markAsUsed(); this->value_.pop_back();
     }
@@ -475,6 +511,7 @@ class SafeString : public SafeBase {
      * @return The new value.
      */
     inline SafeString& append(size_t count, char ch) {
+      requireMutableAccess();
       if (this->copy_ == nullptr) this->copy_ = std::make_unique<std::string>(this->value_);
       markAsUsed(); this->value_.append(count, ch); return *this;
     }
@@ -485,6 +522,7 @@ class SafeString : public SafeBase {
      * @return The new value.
      */
     inline SafeString& append(const SafeString& str) {
+      requireMutableAccess();
       if (this->copy_ == nullptr) this->copy_ = std::make_unique<std::string>(this->value_);
       markAsUsed(); this->value_.append(str.get()); return *this;
     }
@@ -495,6 +533,7 @@ class SafeString : public SafeBase {
      * @return The new value.
      */
     inline SafeString& append(const std::string& str) {
+      requireMutableAccess();
       if (this->copy_ == nullptr) this->copy_ = std::make_unique<std::string>(this->value_);
       markAsUsed(); this->value_.append(str); return *this;
     }
@@ -509,6 +548,7 @@ class SafeString : public SafeBase {
     inline SafeString& append(
       const SafeString& str, size_t pos, size_t count = std::string::npos
     ) {
+      requireMutableAccess();
       if (this->copy_ == nullptr) this->copy_ = std::make_unique<std::string>(this->value_);
       markAsUsed(); this->value_.append(str.get(), pos, count); return *this;
     }
@@ -523,6 +563,7 @@ class SafeString : public SafeBase {
     inline SafeString& append(
       const std::string& str, size_t pos, size_t count = std::string::npos
     ) {
+      requireMutableAccess();
       if (this->copy_ == nullptr) this->copy_ = std::make_unique<std::string>(this->value_);
       markAsUsed(); this->value_.append(str, pos, count); return *this;
     }
@@ -534,6 +575,7 @@ class SafeString : public SafeBase {
      * @return The new value.
      */
     inline SafeString& append(const char* s, size_t count) {
+      requireMutableAccess();
       if (this->copy_ == nullptr) this->copy_ = std::make_unique<std::string>(this->value_);
       markAsUsed(); this->value_.append(s, count); return *this;
     }
@@ -544,6 +586,7 @@ class SafeString : public SafeBase {
      * @return The new value.
      */
     inline SafeString& append(const char* s) {
+      requireMutableAccess();
       if (this->copy_ == nullptr) this->copy_ = std::make_unique<std::string>(this->value_);
       markAsUsed(); this->value_.append(s); return *this;
     }
@@ -556,6 +599,7 @@ class SafeString : public SafeBase {
      * @return The new value.
      */
     template <class InputIt> inline SafeString& append(InputIt first, InputIt last) {
+      requireMutableAccess();
       if (this->copy_ == nullptr) this->copy_ = std::make_unique<std::string>(this->value_);
       markAsUsed(); this->value_.append(first, last); return *this;
     }
@@ -566,6 +610,7 @@ class SafeString : public SafeBase {
      * @return The new value.
      */
     inline SafeString& append(std::initializer_list<char> ilist) {
+      requireMutableAccess();
       if (this->copy_ == nullptr) this->copy_ = std::make_unique<std::string>(this->value_);
       markAsUsed(); this->value_.append(ilist); return *this;
     }
@@ -729,10 +774,12 @@ class SafeString : public SafeBase {
      * @return The new value.
      */
     inline SafeString& replace(size_t pos, size_t count, const SafeString& str) {
+      requireMutableAccess();
       if (this->copy_ == nullptr) this->copy_ = std::make_unique<std::string>(this->value_);
       markAsUsed(); this->value_.replace(pos, count, str.get()); return *this;
     }
     inline SafeString& replace(size_t pos, size_t count, const std::string& str) {
+      requireMutableAccess();
       if (this->copy_ == nullptr) this->copy_ = std::make_unique<std::string>(this->value_);
       markAsUsed(); this->value_.replace(pos, count, str); return *this;
     }
@@ -749,12 +796,14 @@ class SafeString : public SafeBase {
     inline SafeString& replace(
       std::string::const_iterator first, std::string::const_iterator last, const SafeString& str
     ) {
+      requireMutableAccess();
       if (this->copy_ == nullptr) this->copy_ = std::make_unique<std::string>(this->value_);
       markAsUsed(); this->value_.replace(first, last, str.get()); return *this;
     }
     inline SafeString& replace(
       std::string::const_iterator first, std::string::const_iterator last, const std::string& str
     ) {
+      requireMutableAccess();
       if (this->copy_ == nullptr) this->copy_ = std::make_unique<std::string>(this->value_);
       markAsUsed(); this->value_.replace(first, last, str); return *this;
     }
@@ -773,12 +822,14 @@ class SafeString : public SafeBase {
     inline SafeString& replace(
       size_t pos, size_t count, const SafeString& str, size_t pos2, size_t count2 = std::string::npos
     ) {
+      requireMutableAccess();
       if (this->copy_ == nullptr) this->copy_ = std::make_unique<std::string>(this->value_);
       markAsUsed(); this->value_.replace(pos, count, str.get(), pos2, count2); return *this;
     }
     inline SafeString& replace(
       size_t pos, size_t count, const std::string& str, size_t pos2, size_t count2 = std::string::npos
     ) {
+      requireMutableAccess();
       if (this->copy_ == nullptr) this->copy_ = std::make_unique<std::string>(this->value_);
       markAsUsed(); this->value_.replace(pos, count, str, pos2, count2); return *this;
     }
@@ -797,6 +848,7 @@ class SafeString : public SafeBase {
       std::string::const_iterator first, std::string::const_iterator last,
       InputIt first2, InputIt last2
     ) {
+      requireMutableAccess();
       if (this->copy_ == nullptr) this->copy_ = std::make_unique<std::string>(this->value_);
       markAsUsed(); this->value_.replace(first, last, first2, last2); return *this;
     }
@@ -810,6 +862,7 @@ class SafeString : public SafeBase {
      * @return The new value.
      */
     inline SafeString& replace(size_t pos, size_t count, const char* cstr, size_t count2) {
+      requireMutableAccess();
       if (this->copy_ == nullptr) this->copy_ = std::make_unique<std::string>(this->value_);
       markAsUsed(); this->value_.replace(pos, count, cstr, count2); return *this;
     }
@@ -826,6 +879,7 @@ class SafeString : public SafeBase {
       std::string::const_iterator first, std::string::const_iterator last,
       const char* cstr, size_t count
     ) {
+      requireMutableAccess();
       if (this->copy_ == nullptr) this->copy_ = std::make_unique<std::string>(this->value_);
       markAsUsed(); this->value_.replace(first, last, cstr, count); return *this;
     }
@@ -838,6 +892,7 @@ class SafeString : public SafeBase {
      * @return The new value.
      */
     inline SafeString& replace(size_t pos, size_t count, const char* cstr) {
+      requireMutableAccess();
       if (this->copy_ == nullptr) this->copy_ = std::make_unique<std::string>(this->value_);
       markAsUsed(); this->value_.replace(pos, count, cstr); return *this;
     }
@@ -852,6 +907,7 @@ class SafeString : public SafeBase {
     inline SafeString& replace(
       std::string::const_iterator first, std::string::const_iterator last, const char* cstr
     ) {
+      requireMutableAccess();
       if (this->copy_ == nullptr) this->copy_ = std::make_unique<std::string>(this->value_);
       markAsUsed(); this->value_.replace(first, last, cstr); return *this;
     }
@@ -865,6 +921,7 @@ class SafeString : public SafeBase {
      * @return The new value.
      */
     inline SafeString& replace(size_t pos, size_t count, size_t count2, char ch) {
+      requireMutableAccess();
       if (this->copy_ == nullptr) this->copy_ = std::make_unique<std::string>(this->value_);
       markAsUsed(); this->value_.replace(pos, count, count2, ch); return *this;
     }
@@ -881,6 +938,7 @@ class SafeString : public SafeBase {
       std::string::const_iterator first, std::string::const_iterator last,
       size_t count, char ch
     ) {
+      requireMutableAccess();
       if (this->copy_ == nullptr) this->copy_ = std::make_unique<std::string>(this->value_);
       markAsUsed(); this->value_.replace(first, last, count, ch); return *this;
     }
@@ -896,6 +954,7 @@ class SafeString : public SafeBase {
       std::string::const_iterator first, std::string::const_iterator last,
       std::initializer_list<char> ilist
     ) {
+      requireMutableAccess();
       if (this->copy_ == nullptr) this->copy_ = std::make_unique<std::string>(this->value_);
       markAsUsed(); this->value_.replace(first, last, ilist); return *this;
     }
@@ -910,6 +969,7 @@ class SafeString : public SafeBase {
     inline SafeString& replace(
       size_t pos, size_t count, const std::string_view& sv
     ) {
+      requireMutableAccess();
       if (this->copy_ == nullptr) this->copy_ = std::make_unique<std::string>(this->value_);
       markAsUsed(); this->value_.replace(pos, count, sv); return *this;
     }
@@ -924,6 +984,7 @@ class SafeString : public SafeBase {
     inline SafeString& replace(
       std::string::const_iterator first, std::string::const_iterator last, const std::string_view& sv
     ) {
+      requireMutableAccess();
       if (this->copy_ == nullptr) this->copy_ = std::make_unique<std::string>(this->value_);
       markAsUsed(); this->value_.replace(first, last, sv); return *this;
     }
@@ -940,6 +1001,7 @@ class SafeString : public SafeBase {
     inline SafeString& replace(
       size_t pos, size_t count, const std::string_view& sv, size_t pos2, size_t count2 = std::string::npos
     ) {
+      requireMutableAccess();
       if (this->copy_ == nullptr) this->copy_ = std::make_unique<std::string>(this->value_);
       markAsUsed(); this->value_.replace(pos, count, sv, pos2, count2); return *this;
     }
@@ -970,6 +1032,7 @@ class SafeString : public SafeBase {
      * @param count The new size of the string.
      */
     inline void resize(size_t count) {
+      requireMutableAccess();
       if (this->copy_ == nullptr) this->copy_ = std::make_unique<std::string>(this->value_);
       markAsUsed(); this->value_.resize(count);
     }
@@ -980,6 +1043,7 @@ class SafeString : public SafeBase {
      * @param ch The character to use as filling.
      */
     inline void resize(size_t count, char ch) {
+      requireMutableAccess();
       if (this->copy_ == nullptr) this->copy_ = std::make_unique<std::string>(this->value_);
       markAsUsed(); this->value_.resize(count, ch);
     }
@@ -989,6 +1053,7 @@ class SafeString : public SafeBase {
      * @param str The string to swap with.
      */
     inline void swap(std::string& str) {
+      requireMutableAccess();
       if (this->copy_ == nullptr) this->copy_ = std::make_unique<std::string>(this->value_);
       markAsUsed(); this->value_.swap(str);
     }
@@ -997,7 +1062,9 @@ class SafeString : public SafeBase {
      * Swap the contents of this string with another SafeString.
      * @param other The string to swap with.
      */
-    inline void swap(SafeString& other) noexcept {
+    inline void swap(SafeString& other) {
+      requireMutableAccess();
+      other.requireMutableAccess();
       if (this->copy_ == nullptr) this->copy_ = std::make_unique<std::string>(this->value_);
       if (other.copy_ == nullptr) other.copy_ = std::make_unique<std::string>(other.value_);
       markAsUsed(); other.markAsUsed(); this->value_.swap(other.value_);
@@ -1272,22 +1339,27 @@ class SafeString : public SafeBase {
     ///@{
     /** Assignment operator. */
     inline SafeString& operator=(const SafeString& other) {
+      requireMutableAccess();
       if (this->copy_ == nullptr) this->copy_ = std::make_unique<std::string>(this->value_);
       markAsUsed(); this->value_ = other.get(); return *this;
     }
     inline SafeString& operator=(const std::string& other) {
+      requireMutableAccess();
       if (this->copy_ == nullptr) this->copy_ = std::make_unique<std::string>(this->value_);
       markAsUsed(); this->value_ = other; return *this;
     }
     inline SafeString& operator=(const char* s) {
+      requireMutableAccess();
       if (this->copy_ == nullptr) this->copy_ = std::make_unique<std::string>(this->value_);
       markAsUsed(); this->value_ = s; return *this;
     }
     inline SafeString& operator=(char ch) {
+      requireMutableAccess();
       if (this->copy_ == nullptr) this->copy_ = std::make_unique<std::string>(this->value_);
       markAsUsed(); this->value_ = ch; return *this;
     }
     inline SafeString& operator=(std::initializer_list<char> ilist) {
+      requireMutableAccess();
       if (this->copy_ == nullptr) this->copy_ = std::make_unique<std::string>(this->value_);
       markAsUsed(); this->value_ = ilist; return *this;
     }
@@ -1296,22 +1368,27 @@ class SafeString : public SafeBase {
     ///@{
     /** Compound assignment operator. */
     inline SafeString& operator+=(const SafeString& str) {
+      requireMutableAccess();
       if (this->copy_ == nullptr) this->copy_ = std::make_unique<std::string>(this->value_);
       markAsUsed(); this->value_.operator+=(str.get()); return *this;
     }
     inline SafeString& operator+=(const std::string& str) {
+      requireMutableAccess();
       if (this->copy_ == nullptr) this->copy_ = std::make_unique<std::string>(this->value_);
       markAsUsed(); this->value_.operator+=(str); return *this;
     }
     inline SafeString& operator+=(const char* s) {
+      requireMutableAccess();
       if (this->copy_ == nullptr) this->copy_ = std::make_unique<std::string>(this->value_);
       markAsUsed(); this->value_.operator+=(s); return *this;
     }
     inline SafeString& operator+=(char ch) {
+      requireMutableAccess();
       if (this->copy_ == nullptr) this->copy_ = std::make_unique<std::string>(this->value_);
       markAsUsed(); this->value_.operator+=(ch); return *this;
     }
     inline SafeString& operator+=(std::initializer_list<char> ilist) {
+      requireMutableAccess();
       if (this->copy_ == nullptr) this->copy_ = std::make_unique<std::string>(this->value_);
       markAsUsed(); this->value_.operator+=(ilist); return *this;
     }
@@ -1320,6 +1397,7 @@ class SafeString : public SafeBase {
     ///@{
     /** Subscript/Indexing operator. */
     inline char& operator[](size_t pos) {
+      requireMutableAccess();
       if (this->copy_ == nullptr) this->copy_ = std::make_unique<std::string>(this->value_);
       markAsUsed(); return this->value_.operator[](pos);
     }
@@ -1377,10 +1455,13 @@ class SafeString : public SafeBase {
     ///@}
 
     /// Commit the value.
-    inline void commit() override { this->copy_ = nullptr; this->registered_ = false; }
+  private:
+    void applyCommit() noexcept override { this->copy_ = nullptr; this->registered_ = false; }
 
+  public:
     /// Revert the value.
     inline void revert() override {
+      this->requireMutableAccess();
       if (this->copy_ != nullptr) {
         // Copying a string doesn't copy its capacity, we have to do it manually.
         // Same goes for reserve() and shrink_to_fit().

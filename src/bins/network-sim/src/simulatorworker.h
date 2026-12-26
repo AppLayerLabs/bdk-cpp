@@ -18,10 +18,10 @@ class SimulatorWorker {
   private:
     HTTPSyncClient client_; ///< HTTP sync client object.
     const std::pair<net::ip::address_v4, uint16_t> httpEndpoint_; ///< HTTP endpoint to be used.
-    std::vector<WorkerAccount> accounts_; ///< List of accounts to be used when creating transactions.
+    std::vector<SimulatorAccount> accounts_; ///< List of accounts to be used when creating transactions.
     const uint64_t chainId_;  ///< Chain ID to be used when creating transactions.
     const uint256_t txNativeBalance_; ///< Balance to be used when creating transactions.
-    std::vector<std::string> packet_; ///< Transactions (serialized) to be sent.
+    std::vector<TxBlock> packet_; ///< Signed transactions to be sent.
     std::vector<std::pair<Hash, bool>> packetHashes_; ///< Hashes of the transactions and their confirmation status.
     std::atomic<uint64_t> createTransactionTime_; ///< Maximum time spent to create a transaction.
     std::atomic<uint64_t> sendTransactionTime_; ///< Maximum time spent to send a transaction.
@@ -42,7 +42,7 @@ class SimulatorWorker {
      */
     SimulatorWorker(
       const std::pair<net::ip::address_v4, uint16_t>& httpEndpoint,
-      const std::vector<WorkerAccount>& accounts, const uint64_t& chainId, const uint256_t& txNativeBalance
+      const std::vector<SimulatorAccount>& accounts, const uint64_t& chainId, const uint256_t& txNativeBalance
     );
 
     SimulatorWorker(const SimulatorWorker& other) = delete; ///< Copy constructor (deleted, Rule of Zero)
@@ -60,8 +60,8 @@ class SimulatorWorker {
      * @param txNativeBalance Balance to be used when creating transactions.
      * @param to The address to be used when creating the transactions.
      */
-    static std::vector<std::string> createTransactions(
-      std::vector<WorkerAccount>& accounts, const uint256_t& txNativeBalance,
+    static std::vector<TxBlock> createTransactions(
+      std::vector<SimulatorAccount>& accounts, const uint256_t& txNativeBalance,
       const uint64_t& chainId, const Address& to
     );
 
@@ -71,7 +71,7 @@ class SimulatorWorker {
      * @param client Reference to the HTTP sync client.
      */
     static std::vector<std::pair<Hash, bool>> sendTransactions(
-      const std::vector<std::string>& packet, HTTPSyncClient& client
+      const std::vector<TxBlock>& packet, HTTPSyncClient& client
     );
 
     /**

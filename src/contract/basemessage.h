@@ -62,7 +62,7 @@ public:
   constexpr const uint256_t& value() const { return value_; }
 
 private:
-  const uint256_t& value_;
+  const uint256_t value_;
 };
 
 class InputField {
@@ -103,6 +103,15 @@ public:
 
 private:
   View<Address> codeAddress_;
+};
+
+class CallerField {
+public:
+  explicit constexpr CallerField(const BaseContract& caller) : caller_(caller) {}
+  constexpr const BaseContract& caller() const { return caller_; }
+
+private:
+  const BaseContract& caller_;
 };
 
 template<typename M>

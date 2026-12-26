@@ -27,6 +27,9 @@ class NativeWrapper : public ERC20 {
     void registerContractFunctions() override;
 
   public:
+    using DescriptorOwner = NativeWrapper;
+    using InheritedContracts = std::tuple<ERC20>;
+
     /// ConstructorArguments is a tuple of the contract constructor arguments in the order they appear in the constructor.
     using ConstructorArguments = std::tuple<
       const std::string &, const std::string &, const uint8_t &

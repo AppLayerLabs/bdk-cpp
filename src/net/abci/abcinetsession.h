@@ -2,6 +2,8 @@
 #define _ABCINETSESSION_H_
 
 #include <boost/asio.hpp>
+#include <array>
+#include <memory>
 
 class ABCINetServer;
 
@@ -25,8 +27,15 @@ class ABCINetSession : public std::enable_shared_from_this<ABCINetSession> {
 
     boost::asio::local::stream_protocol::socket socket_; ///< Socket object for reading from this established ABCI stream socket connection.
     boost::asio::strand<boost::asio::any_io_executor> strand_; ///< Strand that synchronizes all access to the socket object.
+    boost::asio::steady_timer closeTimer_; ///< Bounds response delivery after shutdown begins.
+    boost::asio::steady_timer frameTimer_; ///< Absolute deadline from the first received prefix byte.
+    bool frameInFlight_ = false; ///< Owns one server unfinished-frame slot; strand_ only.
+    uint64_t frameGeneration_ = 0; ///< Disambiguates an already queued expiry from a later frame.
+    bool responseInFlight_ = false; ///< A handler's response is being written; accessed only on strand_.
+    bool closeDeadlineArmed_ = false; ///< The response drain timer is pending; accessed only on strand_.
 
-    std::vector<uint8_t> databuf_; ///< Preallocated raw data buffer for in/out ABCI request/response messages (keeps size of largest message ever received or sent).
+    std::vector<uint8_t> databuf_; ///< Received body bytes or serialized response; released before the next frame.
+    std::unique_ptr<std::array<uint8_t, 64 * 1024>> readChunk_; ///< Fixed scratch, allocated only for an admitted body.
     uint64_t databuf_message_size_; ///< Size of the message stored in the data buffer, since message size <= buffer size.
 
     std::vector<uint8_t> varint_buffer_; ///< Write buffer for sending a varint.
@@ -34,11 +43,16 @@ class ABCINetSession : public std::enable_shared_from_this<ABCINetSession> {
     uint64_t varint_value_; ///< Read buffer for reconstructing the whole varint_value_.
     int varint_shift_; ///< Bit shift counter that is increased for each varint_byte_ received while assembling the varint_value_.
 
-    void do_close(); ///< Closes this session (net handler in strand_).
+    void failAndClose(const std::string& reason); ///< Preserve the server failure latch and retire this terminal session.
+    void rejectPeer(const std::string& reason); ///< Retire a faulty peer without setting the global application failure latch.
+    bool beginFrame(); ///< Acquire aggregate admission and arm the absolute deadline on strand_.
+    void endFrame(); ///< Release admission and cancel the deadline exactly once on strand_.
+    void do_close(bool force = false); ///< Closes this session once any in-flight response drains (net handler in strand_).
     void start_read_varint(); ///< Starts reading a new incoming varint (net handler in strand_).
     void start_read_varint_byte(); ///< Starts reading the next byte in the current varint being read (net handler in strand_).
     void handle_read_varint_byte(boost::system::error_code ec, std::size_t length); ///< Processes an incoming byte for the current varint being read (net handler in strand_).
     void handle_read_message_length(bool success, uint64_t msg_len); ///< Incoming varint finished being assembled, must read the incoming message (net handler in strand_).
+    void read_message_chunk(); ///< Receive at most one fixed-size chunk without reserving the declared body.
     void handle_read_message(boost::system::error_code ec, std::size_t length);  ///< Finished reading the incoming message, must parse/process it as an ABCI request (net handler in strand_).
     void do_write_message(); ///< Finished serializing an ABCI response message in the outgoing buffer, must send it (net handler in strand_).
     void handle_write_varint(boost::system::error_code ec, std::size_t length); ///< Finished serializing an outgoing varint value, must send it (net handler in strand_).

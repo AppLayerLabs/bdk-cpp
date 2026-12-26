@@ -10,11 +10,58 @@ See the LICENSE.txt file in the project root for more information.
 
 #include "httpparser.h"
 
+#include "noderpcinterface.h"
+
+#include <atomic>
+#include <chrono>
+#include <cstddef>
+
 // Forward declarations.
 class HTTPSession;  // HTTPQueue depends on HTTPSession and vice-versa
-class State;
-class Storage;
-namespace P2P { class ManagerNormal; }
+
+/**
+ * Bounds the number of HTTP sessions that may be admitted concurrently.
+ *
+ * The listener consults this gate before handing an accepted socket to a
+ * session; sessions release their slot when destroyed. Rejecting instead of
+ * admitting an unbounded number of peers keeps worker threads and file
+ * descriptors available even when many clients connect and then stall.
+ */
+class HTTPAdmissionControl {
+  private:
+    /// Maximum number of sessions that may hold a slot at the same time.
+    const std::size_t capacity_;
+
+    /// Number of sessions that currently hold a slot.
+    std::atomic<std::size_t> active_{0};
+
+  public:
+    /// Default documented bound on concurrently admitted sessions.
+    static constexpr std::size_t DEFAULT_MAX_CONCURRENT_SESSIONS = 64;
+
+    /**
+     * Constructor.
+     * @param capacity Maximum concurrently admitted sessions (clamped to >= 1).
+     */
+    explicit HTTPAdmissionControl(
+      std::size_t capacity = DEFAULT_MAX_CONCURRENT_SESSIONS
+    );
+
+    /**
+     * Try to reserve one slot for a new session.
+     * @return `true` if a slot was reserved, `false` if the bound is reached.
+     */
+    bool try_acquire();
+
+    /// Release one previously reserved slot.
+    void release();
+
+    /// Number of slots currently held.
+    std::size_t active() const;
+
+    /// Configured maximum number of slots.
+    std::size_t capacity() const;
+};
 
 /// Class used for HTTP pipelining.
 class HTTPQueue {
@@ -61,6 +108,9 @@ class HTTPQueue {
 /// Class that handles an HTTP connection session.
 class HTTPSession : public std::enable_shared_from_this<HTTPSession> {
   private:
+    /// Reference to the RPC implementor
+    NodeRPCInterface& rpc_;
+
     /// TCP/IP stream socket.
     beast::tcp_stream stream_;
 
@@ -80,17 +130,24 @@ class HTTPSession : public std::enable_shared_from_this<HTTPSession> {
      */
     boost::optional<http::request_parser<http::string_body>> parser_;
 
-    /// Reference pointer to the blockchain's state.
-    State& state_;
+    /// Admission gate shared with the listener; may be null for direct users.
+    std::shared_ptr<HTTPAdmissionControl> admission_;
 
-    /// Reference pointer to the blockchain's storage.
-    const Storage& storage_;
+    /// Whether this session holds one slot in admission_.
+    bool admitted_;
 
-    /// Reference pointer to the P2P connection manager.
-    P2P::ManagerNormal& p2p_;
+    /**
+     * Whether an asynchronous write is currently in flight.
+     * beast::tcp_stream shares one expiry timer for both directions, so a
+     * pending write's deadline must not be refreshed by a pipelined read.
+     */
+    bool writing_;
 
-    /// Reference pointer to the options singleton.
-    const Options& options_;
+    /// Refresh the finite read deadline on the Beast stream.
+    void armReadDeadline();
+
+    /// Refresh the finite write deadline on the Beast stream.
+    void armWriteDeadline();
 
     /// Read whatever is on the internal buffer.
     void do_read();
@@ -116,26 +173,38 @@ class HTTPSession : public std::enable_shared_from_this<HTTPSession> {
     void do_close();
 
   public:
+    /// Finite deadline applied before each read operation (10 seconds).
+    static constexpr std::chrono::seconds READ_TIMEOUT{10};
+
+    /// Finite deadline applied before each write operation (10 seconds).
+    static constexpr std::chrono::seconds WRITE_TIMEOUT{10};
+
     /**
      * Constructor.
      * @param sock The socket to take ownership of.
      * @param docroot Reference pointer to the root directory of the endpoint.
-     * @param state Reference pointer to the blockchain's state.
-     * @param storage Reference pointer to the blockchain's storage.
-     * @param p2p Reference pointer to the P2P connection manager.
-     * @param options Reference pointer to the options singleton.
+     * @param rpc Reference to the RPC implementor.
+     * @param admission Shared admission gate; may be null for direct users.
      */
-    HTTPSession(tcp::socket&& sock,
-      const std::shared_ptr<const std::string>& docroot,
-      State& state,
-      const Storage& storage,
-      P2P::ManagerNormal& p2p,
-      const Options& options
-    ) : stream_(std::move(sock)), docroot_(docroot), queue_(*this), state_(state),
-      storage_(storage), p2p_(p2p), options_(options)
+    HTTPSession(
+      tcp::socket&& sock, const std::shared_ptr<const std::string>& docroot,
+      NodeRPCInterface& rpc,
+      std::shared_ptr<HTTPAdmissionControl> admission = nullptr
+    ) : rpc_(rpc), stream_(std::move(sock)), docroot_(docroot), queue_(*this),
+        admission_(std::move(admission)), admitted_(false), writing_(false)
     {
-      stream_.expires_never();
+      if (this->admission_ && this->admission_->try_acquire()) {
+        this->admitted_ = true;
+      }
+      // Never leave the stream without a finite deadline.
+      this->armReadDeadline();
     }
+
+    /// Releases the admission slot, if any.
+    ~HTTPSession();
+
+    /// Whether this session currently holds an admission slot.
+    bool admitted() const { return this->admitted_; }
 
     /// Start the HTTP session.
     void start();

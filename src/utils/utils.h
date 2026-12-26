@@ -20,10 +20,8 @@ See the LICENSE.txt file in the project root for more information.
 
 #include <boost/beast/core/error.hpp>
 #include <boost/asio/ip/address.hpp>
-
-#include <boost/multiprecision/cpp_dec_float.hpp>
-
-using cpp_float = boost::multiprecision::number<boost::multiprecision::cpp_dec_float<200>>;
+#include <boost/process.hpp>
+#include <boost/unordered/unordered_flat_map.hpp>
 
 #include <ethash/keccak.h>
 
@@ -31,9 +29,11 @@ using cpp_float = boost::multiprecision::number<boost::multiprecision::cpp_dec_f
 
 #include "../bytes/join.h" // range.h, view.h, initializer.h
 
+#include "../contract/nativeidentity.h"
 #include "../contract/variables/safeint.h"
 #include "../contract/variables/safeuint.h"
 
+#include "bytes.h" // Byte, Bytes
 #include "dynamicexception.h" // included by strings.h, leave it for now to avoid AddressSanitizer runtime errors - TODO: see create_view_span()
 #include "logger.h"
 #include "strings.h" // hex.h, openssl/rand.h, libs/zpp_bits.h -> algorithm, array, span, variant
@@ -41,20 +41,12 @@ using cpp_float = boost::multiprecision::number<boost::multiprecision::cpp_dec_f
 /// Localhost IPv4 address constant
 inline const boost::asio::ip::address LOCALHOST = boost::asio::ip::address::from_string("127.0.0.1");
 
-// Testnet Address generation fork height at 23630635
-inline constexpr int64_t TESTNET_ADDRESSGEN_FORK_HEIGHT = 23630635;
-
 /// @file utils.h
 // Forward declaration.
 class Hash;
 
 /// Typedef for json.
 using json = nlohmann::ordered_json;
-
-// TODO: duplicated in hex.h, strconv.h, evmcconv.h and (u)intconv.h, find a better way to handle this
-using Byte = uint8_t; ///< Typedef for Byte.
-using Bytes = std::vector<Byte>; ///< Typedef for Bytes.
-template <std::size_t N> using BytesArr = std::array<Byte, N>; ///< Typedef for BytesArr.
 
 /// Base case for the recursive helper - now using requires for an empty body function.
 template <size_t I = 0, typename... Tp> requires (I == sizeof...(Tp))
@@ -104,8 +96,8 @@ template <typename... Tp> struct printAtExit {
  * Instead, they are deployed in the constructor of State.
  */
 const boost::unordered_flat_map<std::string, Address> ProtocolContractAddresses = {
-  {"rdPoS", Address(Hex::toBytes("0xb23aa52dbeda59277ab8a962c69f5971f22904cf"))},           // Sha3("randomDeterministicProofOfStake").substr(0,20)
-  {"ContractManager", Address(Hex::toBytes("0x0001cb47ea6d8b55fe44fdd6b1bdb579efb43e61"))}  // Sha3("ContractManager").substr(0,20)
+  {"ContractManager", Address(Hex::toBytes("0x0001cb47ea6d8b55fe44fdd6b1bdb579efb43e61"))}, // Sha3("ContractManager").substr(0,20)
+  {"SystemContract",  Address(Hex::toBytes("0x0d6e210bae00b550db133853c1e4a96484717512"))}  // Sha3("SystemContract").substr(0,20)
 };
 
 /**
@@ -137,7 +129,7 @@ struct Account {
   uint256_t balance = 0;                       ///< Account balance.
   uint64_t nonce = 0;                          ///< Account nonce.
   Hash codeHash = Hash();                      ///< Account code hash (if any)
-  std::shared_ptr<Bytes> code = nullptr;                        ///< Account code (if any)
+  std::shared_ptr<Bytes> code = nullptr;                    ///< Account code (if any)
   ContractType contractType = ContractType::NOT_A_CONTRACT; ///< Account contract type.
 
   /// Default constructor.
@@ -461,23 +453,27 @@ namespace Utils {
   }
 
   /**
-   * Get the real type name of a type.
+   * Get a native type's stable historical identity, or a utility type's RTTI name.
    * For example, `getRealTypeName<std::string>()` will return
    * "std::basic_string<char, std::char_traits<char>, std::allocator<char>>".
    * @tparam T The type to get the name of.
    * @return The real type name.
    */
   template <typename T> std::string getRealTypeName() {
-    int status;
-    char* demangledName = nullptr;
-    std::string mangledName = typeid(T).name();
-    demangledName = abi::__cxa_demangle(mangledName.c_str(), nullptr, nullptr, &status);
-    if (status == 0 && demangledName != nullptr) {
-      std::string realName(demangledName);
-      free(demangledName);
-      return realName;
+    if constexpr (NativeIdentity::Defined<T>) {
+      return std::string(NativeIdentity::Definition<std::remove_cvref_t<T>>::name);
     } else {
-      return mangledName;
+      int status;
+      char* demangledName = nullptr;
+      std::string mangledName = typeid(T).name();
+      demangledName = abi::__cxa_demangle(mangledName.c_str(), nullptr, nullptr, &status);
+      if (status == 0 && demangledName != nullptr) {
+        std::string realName(demangledName);
+        free(demangledName);
+        return realName;
+      } else {
+        return mangledName;
+      }
     }
   }
 
@@ -486,9 +482,7 @@ namespace Utils {
    * @param vec The vector to convert.
    * @return The converted span.
    */
-  inline View<Bytes> create_view_span(const Bytes& vec) {
-    return View<Bytes>(vec.data(), vec.size());
-  }
+  View<Bytes> create_view_span(const Bytes& vec);
 
   /**
    * Convert a "subvector" to const span.
@@ -530,9 +524,7 @@ namespace Utils {
    * @param str The string to convert.
    * @return The converted span.
    */
-  inline View<Bytes> create_view_span(const std::string_view str) {
-    return View<Bytes>(reinterpret_cast<const uint8_t*>(str.data()), str.size());
-  }
+  View<Bytes> create_view_span(const std::string_view str);
 
   /**
    * Convert a substring to span.
@@ -567,6 +559,20 @@ namespace Utils {
   }
 
   /**
+   * Compute a SHA256 of a byte array.
+   * @param input The input data.
+   * @param output The `Hash` object that gets assigned the SHA256 computer over the input data.
+   */
+  void sha256(const Bytes& input, Hash& output);
+
+  /**
+   * Compute a SHA256 of a byte array.
+   * @param input The input data.
+   * @return A `Hash` object with the SHA256 computer over the input data.
+   */
+  Hash sha256(const Bytes& input);
+
+  /**
    * Given an UNIX signal number, return the name followed by the number in parenthesis.
    * @param signum The signal number.
    * @return A string containing the signal name (or "Unknown signal") and number.
@@ -580,10 +586,37 @@ namespace Utils {
   T exp10(const uint64_t& exponent) {
     T base = 10;  // Base 10 for decimal exponentiation
     if (exponent == 0) {
-     return T(1);
+      return T(1);
     }
     return boost::multiprecision::pow(base, exponent);
   }
+
+  /**
+   * Convert a timestamp string to nanoseconds since epoch.
+   * Example: "2025-01-15T16:46:34.326703208Z" --> 1736959594326703208
+   * The complete input is validated: only the exact
+   * `YYYY-MM-DDTHH:MM:SS[.fraction][Z]` shape is accepted, the fractional part
+   * must contain 1 to 9 digits, calendar normalization is rejected, and the
+   * result must be a representable nonnegative uint64 nanosecond value.
+   * @param timestamp ISO 8601 timestamp string (function assumes this is in UTC).
+   * @return Equivalent nanoseconds since epoch.
+   * @throw DynamicException if the input is malformed, pre-epoch or overflows.
+   */
+  uint64_t stringToNanos(const std::string& timestamp);
+
+  /**
+   * Convert nanoseconds since epoch to a timestamp string.
+   * @param nanosecondsSinceEpoch Nanoseconds since epoch.
+   * @return Equivalent ISO 8601 timestamp string (in UTC).
+   */
+  std::string nanosToString(uint64_t nanosecondsSinceEpoch);
+
+  /**
+   * Read JSON file.
+   * @param jsonFile The JSON file to read.
+   * @return Parsed JSON file.
+   */
+  json readJson(const std::string& jsonFile);
 };
 
 #endif  // UTILS_H

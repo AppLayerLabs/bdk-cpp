@@ -10,6 +10,29 @@ See the LICENSE.txt file in the project root for more information.
 #include "../../utils/intconv.h"
 #include "../../utils/strconv.h"
 
+namespace {
+// Scene storage predates public ABI intM range guards. Keep its existing
+// 32-byte word layout and wider C++ magnitude domain locally. This does not
+// change the raw dimension helpers or recover historically lost sign bits.
+template<typename T> auto sceneStorageValue(const T& value) {
+  if constexpr (std::is_same_v<T,int256_t> || std::is_same_v<T,int136_t>) {
+    return Bytes32(IntConv::int256ToBytes(int256_t(value)));
+  } else if constexpr (ABI::isTuple<T>::value) {
+    return std::apply([](const auto&... items) {
+      return std::make_tuple(sceneStorageValue(items)...);
+    },value);
+  } else if constexpr (ABI::isVectorV<T>) {
+    using Item = decltype(sceneStorageValue(std::declval<const typename T::value_type&>()));
+    std::vector<Item> result;
+    result.reserve(value.size());
+    for (const auto& item : value) result.push_back(sceneStorageValue(item));
+    return result;
+  } else {
+    return value;
+  }
+}
+}
+
 SnailTracerOptimized::SnailTracerOptimized(
   int136_t w, int136_t h, const Address& address, const Address& creator, const uint64_t& chainId
 ) : DynamicContract("SnailTracerOptimized", address, creator, chainId), width_(w), height_(h) {
@@ -60,6 +83,10 @@ SnailTracerOptimized::SnailTracerOptimized(
     triNor = norm(cross(sub(triB, triA), sub(triC, triA)));
   }
 
+  // Initialize the ephemeral render scratch state
+  buffer_.clear();
+  seed_ = uint32_t(0);
+
   // Commit and register vars and functions
   width_.commit();
   height_.commit();
@@ -69,13 +96,13 @@ SnailTracerOptimized::SnailTracerOptimized(
   spheres_.commit();
   triangles_.commit();
   registerContractFunctions();
-  width_.enableRegister();
-  height_.enableRegister();
-  camera_.enableRegister();
-  deltaX_.enableRegister();
-  deltaY_.enableRegister();
-  spheres_.enableRegister();
-  triangles_.enableRegister();
+  width_.enableLegacyOwnerlessRegistration();
+  height_.enableLegacyOwnerlessRegistration();
+  camera_.enableLegacyOwnerlessRegistration();
+  deltaX_.enableLegacyOwnerlessRegistration();
+  deltaY_.enableLegacyOwnerlessRegistration();
+  spheres_.enableLegacyOwnerlessRegistration();
+  triangles_.enableLegacyOwnerlessRegistration();
 }
 
 SnailTracerOptimized::SnailTracerOptimized(
@@ -90,6 +117,10 @@ SnailTracerOptimized::SnailTracerOptimized(
   this->spheres_ = std::get<0>(ABI::Decoder::decodeData<std::vector<Sphere>>(db.get(std::string("spheres_"), this->getDBPrefix())));
   this->triangles_ = std::get<0>(ABI::Decoder::decodeData<std::vector<Triangle>>(db.get(std::string("triangles_"), this->getDBPrefix())));
 
+  // Initialize the ephemeral render scratch state (not part of the stored schema)
+  buffer_.clear();
+  seed_ = uint32_t(0);
+
   width_.commit();
   height_.commit();
   camera_.commit();
@@ -98,13 +129,13 @@ SnailTracerOptimized::SnailTracerOptimized(
   spheres_.commit();
   triangles_.commit();
   registerContractFunctions();
-  width_.enableRegister();
-  height_.enableRegister();
-  camera_.enableRegister();
-  deltaX_.enableRegister();
-  deltaY_.enableRegister();
-  spheres_.enableRegister();
-  triangles_.enableRegister();
+  width_.enableLegacyOwnerlessRegistration();
+  height_.enableLegacyOwnerlessRegistration();
+  camera_.enableLegacyOwnerlessRegistration();
+  deltaX_.enableLegacyOwnerlessRegistration();
+  deltaY_.enableLegacyOwnerlessRegistration();
+  spheres_.enableLegacyOwnerlessRegistration();
+  triangles_.enableLegacyOwnerlessRegistration();
 }
 
 SnailTracerOptimized::~SnailTracerOptimized() {};
@@ -116,6 +147,7 @@ std::tuple<uint8_t, uint8_t, uint8_t> SnailTracerOptimized::TracePixel(const int
 }
 
 Bytes SnailTracerOptimized::TraceScanline(const int136_t& y, const int136_t& spp) {
+  buffer_.clear();
   for (int136_t x = 0; x < width_.get(); x++) {
     Vector color = trace(x, y, spp);
     auto& [colorX, colorY, colorZ] = color;
@@ -127,6 +159,7 @@ Bytes SnailTracerOptimized::TraceScanline(const int136_t& y, const int136_t& spp
 }
 
 Bytes SnailTracerOptimized::TraceImage(const int136_t& spp) {
+  buffer_.clear();
   for (int136_t y = height_.get() - 1; y >= 0; y--) {
     for (int136_t x = 0; x < width_.get(); x++) {
       Vector color = trace(x, y, spp);
@@ -140,7 +173,12 @@ Bytes SnailTracerOptimized::TraceImage(const int136_t& spp) {
 }
 
 std::tuple<uint8_t, uint8_t, uint8_t> SnailTracerOptimized::Benchmark() {
-  // Configure scene for benchmarking
+  // Configure scene for benchmarking (restored before returning so the
+  // contract instance keeps rendering the originally configured image)
+  const int136_t savedWidth = width_.get();
+  const int136_t savedHeight = height_.get();
+  const Vector savedDeltaX = deltaX_.raw();
+  const Vector savedDeltaY = deltaY_.raw();
   width_ = 1024; height_ = 768;
   deltaX_ = Vector(width_.get() * 513500 / height_.get(), 0, 0);
   deltaY_ = div(mul(norm(cross(deltaX_.raw(), get<1>(camera_))), 513500), 1000); // camera.direction
@@ -151,6 +189,10 @@ std::tuple<uint8_t, uint8_t, uint8_t> SnailTracerOptimized::Benchmark() {
   color = add(color, trace(600, 600, 8)); // Refractive surface reflecting right wall
   color = add(color, trace(522, 524, 8)); // Reflective surface mirroring the refractive surface reflecting the light
   color = div(color, 4);
+  width_ = savedWidth;
+  height_ = savedHeight;
+  deltaX_ = savedDeltaX;
+  deltaY_ = savedDeltaY;
   auto& [x, y, z] = color;
   return std::make_tuple(uint8_t(x), uint8_t(y), uint8_t(z));
 }
@@ -211,8 +253,18 @@ int136_t SnailTracerOptimized::sin(int136_t x) {
 }
 
 int136_t SnailTracerOptimized::cos(const int136_t& x) {
-  int136_t s = sin(x);
-  return sqrt(1000000000000 - s*s);
+  // Normalize the angle into [0, 2PI) with a bounded modulo so the quadrant
+  // lookup below stays within the resource limits even for large x.
+  // sin() normalizes internally, so passing the already-normalized angle
+  // leaves the deterministic sine convention unchanged.
+  int136_t angle = x % 6283184;
+  if (angle < 0) angle += 6283184;
+  int136_t s = sin(angle);
+  int136_t magnitude = sqrt(1000000000000 - s*s);
+  // The Pythagorean identity only gives |cos|; restore the sign from the
+  // quadrant: cos is negative in (PI/2, 3PI/2) of the normalized range.
+  if (angle > 1570796 && angle < 4712388) return -magnitude;
+  return magnitude;
 }
 
 int136_t SnailTracerOptimized::abs(const int136_t& x) {
@@ -457,7 +509,9 @@ SnailTracerOptimized::Vector SnailTracerOptimized::refractive(
 }
 
 std::tuple<int136_t, SnailTracerOptimized::Primitive, uint136_t> SnailTracerOptimized::traceray(const Ray& ray) {
-  int136_t dist = 0; Primitive p; uint136_t id;
+  int136_t dist = 0;
+  Primitive p = Primitive::PSphere;
+  uint136_t id = 0;
 
   // Intersect the ray with all the spheres
   for (std::size_t i = 0; i < spheres_.size(); i++) { // NOTE: original code uses int for i
@@ -517,12 +571,11 @@ DBBatch SnailTracerOptimized::dump() const {
 
   dbBatch.push_back(StrConv::stringToBytes("width_"), IntConv::int136ToBytes(width_.get()), this->getDBPrefix());
   dbBatch.push_back(StrConv::stringToBytes("height_"), IntConv::int136ToBytes(height_.get()), this->getDBPrefix());
-  dbBatch.push_back(StrConv::stringToBytes("camera_"), ABI::Encoder::encodeData<Ray>(camera_.raw()), this->getDBPrefix());
-  dbBatch.push_back(StrConv::stringToBytes("deltaX_"), ABI::Encoder::encodeData<Vector>(deltaX_.raw()), this->getDBPrefix());
-  dbBatch.push_back(StrConv::stringToBytes("deltaY_"), ABI::Encoder::encodeData<Vector>(deltaY_.raw()), this->getDBPrefix());
-  dbBatch.push_back(StrConv::stringToBytes("spheres_"), ABI::Encoder::encodeData<std::vector<Sphere>>(spheres_.get()), this->getDBPrefix());
-  dbBatch.push_back(StrConv::stringToBytes("triangles_"), ABI::Encoder::encodeData<std::vector<Triangle>>(triangles_.get()), this->getDBPrefix());
+  dbBatch.push_back(StrConv::stringToBytes("camera_"), ABI::Encoder::encodeData(sceneStorageValue(camera_.raw())), this->getDBPrefix());
+  dbBatch.push_back(StrConv::stringToBytes("deltaX_"), ABI::Encoder::encodeData(sceneStorageValue(deltaX_.raw())), this->getDBPrefix());
+  dbBatch.push_back(StrConv::stringToBytes("deltaY_"), ABI::Encoder::encodeData(sceneStorageValue(deltaY_.raw())), this->getDBPrefix());
+  dbBatch.push_back(StrConv::stringToBytes("spheres_"), ABI::Encoder::encodeData(sceneStorageValue(spheres_.get())), this->getDBPrefix());
+  dbBatch.push_back(StrConv::stringToBytes("triangles_"), ABI::Encoder::encodeData(sceneStorageValue(triangles_.get())), this->getDBPrefix());
 
   return dbBatch;
 }
-

@@ -129,7 +129,7 @@ public:
   /**
    * @return hexadecimal representation of the range
    */
-  Hex hex(bool strict = false) const { return Hex::fromBytes(self(), strict); }
+  Hex hex(bool strict = false, bool upper = false) const { return Hex::fromBytes(self(), strict, upper); }
 
   /**
    * @param pos the starting position of the view

@@ -56,11 +56,16 @@ namespace Secp256k1 {
   Signature makeSig(const uint256_t& r, const uint256_t& s, const uint8_t& v);
 
   /**
-   * Check if an ECDSA signature is valid.
+   * Check if an ECDSA signature is a canonical (EIP-2) transaction signature.
+   * Requires `v` in {0, 1}, `0 < r < n` and `0 < s <= n/2`, where `n` is
+   * `Secp256k1::ecConst`. High-S signatures are rejected: they are malleable
+   * encodings of an equivalent low-S signature. This is used only by the
+   * TxBlock constructors; `recover` (and therefore ECRECOVER) still accepts
+   * high-S signatures, as required by EIP-2.
    * @param r The first half (32 bytes) of the ECDSA signature.
    * @param s The second half (32 bytes) of the ECDSA signature.
    * @param v The recovery ID (1 byte).
-   * @return `true` if the signature is valid, `false` otherwise.
+   * @return `true` if the signature is a valid canonical transaction signature.
    */
   bool verifySig(const uint256_t& r, const uint256_t& s, const uint8_t& v);
 

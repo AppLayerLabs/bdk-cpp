@@ -11,6 +11,7 @@ See the LICENSE.txt file in the project root for more information.
 #include <iterator>
 #include <stack>
 #include <tuple>
+#include <type_traits>
 #include <vector>
 
 #include "safebase.h"
@@ -49,43 +50,115 @@ template <typename T> class SafeVector : public SafeBase {
     std::unique_ptr<std::vector<T>> copy_; ///< Full copy of the current value.
     std::unique_ptr<std::stack<UndoOp, std::vector<UndoOp>>> undo_; ///< Undo stack of the current value.
 
+    /// Apply one recorded inverse operation to a target sequence.
+    static void applyUndoOp(std::vector<T>& target, const UndoOp& op) {
+      const auto& [opType, index, quantity, oldVals] = op;
+      switch (opType) {
+        case AT: target.at(index) = oldVals[0]; break;
+        case OPERATOR_BRACKETS: target[index] = oldVals[0]; break;
+        case FRONT: target.at(0) = oldVals[0]; break;
+        case BACK: target.at(target.size() - 1) = oldVals[0]; break;
+        case INSERT:
+        case EMPLACE: target.erase(target.begin() + index); break;
+        case ERASE: target.insert(target.begin() + index, oldVals[0]); break;
+        case INSERT_BULK:
+          for (std::size_t i = 0; i < quantity; i++) {
+            target.erase(target.begin() + index);
+          }
+          break;
+        case ERASE_BULK:
+          for (std::size_t i = 0; i < quantity; i++) {
+            target.insert(target.begin() + index + i, oldVals[i]);
+          }
+          break;
+        case PUSH_BACK:
+        case EMPLACE_BACK: target.pop_back(); break;
+        case POP_BACK: target.push_back(oldVals[0]); break;
+        // For resize(), treat index as quantity
+        case RESIZE_MORE:
+          for (std::size_t i = 0; i < index; i++) target.pop_back(); break;
+        case RESIZE_LESS:
+          for (std::size_t i = 0; i < index; i++) target.push_back(oldVals[i]); break;
+        default:
+          // Do nothing, for completeness
+          break;
+      }
+    }
+
     /// Undo all changes in the undo stack on top of the current value.
     void processUndoStack() {
       while (!this->undo_->empty()) {
-        const auto& op = this->undo_->top();
-        const auto& [opType, index, quantity, oldVals] = op;
-        switch (opType) {
-          case AT: this->value_.at(index) = oldVals[0]; break;
-          case OPERATOR_BRACKETS: this->value_[index] = oldVals[0]; break;
-          case FRONT: this->value_.at(0) = oldVals[0]; break;
-          case BACK: this->value_.at(this->value_.size() - 1) = oldVals[0]; break;
-          case INSERT:
-          case EMPLACE: this->value_.erase(this->value_.begin() + index); break;
-          case ERASE: this->value_.insert(this->value_.begin() + index, oldVals[0]); break;
-          case INSERT_BULK:
-            for (std::size_t i = 0; i < quantity; i++) {
-              this->value_.erase(this->value_.begin() + index);
-            }
-            break;
-          case ERASE_BULK:
-            for (std::size_t i = 0; i < quantity; i++) {
-              this->value_.insert(this->value_.begin() + index + i, oldVals[i]);
-            }
-            break;
-          case PUSH_BACK:
-          case EMPLACE_BACK: this->value_.pop_back(); break;
-          case POP_BACK: this->value_.push_back(oldVals[0]); break;
-          // For resize(), treat index as quantity
-          case RESIZE_MORE:
-            for (std::size_t i = 0; i < index; i++) this->value_.pop_back(); break;
-          case RESIZE_LESS:
-            for (std::size_t i = 0; i < index; i++) this->value_.push_back(oldVals[i]); break;
-            break;
-          default:
-            // Do nothing, for completeness
-            break;
-        }
+        applyUndoOp(this->value_, this->undo_->top());
         this->undo_->pop();
+      }
+    }
+
+    /**
+     * Take the full-operation snapshot of the pre-scope value. Any pending
+     * partial undo records are folded into the snapshot first, so a later
+     * revert() cannot replay them a second time.
+     */
+    void snapshotForFullOperation() {
+      if (this->copy_ != nullptr) return;
+      auto snapshot = std::make_unique<std::vector<T>>(this->value_);
+      if (this->undo_ != nullptr && !this->undo_->empty()) {
+        // Copy the records before replaying them: a throwing replay must leave
+        // the live undo stack untouched so the class state stays consistent.
+        auto pending = *this->undo_;
+        while (!pending.empty()) {
+          applyUndoOp(*snapshot, pending.top());
+          pending.pop();
+        }
+      }
+      this->copy_ = std::move(snapshot);
+      this->undo_ = nullptr;
+    }
+
+    /**
+     * Push a prepared inverse record, then run a mutation whose std::vector
+     * operation provides the strong guarantee: push_back, emplace_back,
+     * pop_back, and length_error/allocation failures detected before any
+     * element is touched leave the live sequence unchanged. If the mutation
+     * throws, the record is discarded so revert() never replays an operation
+     * that did not take effect, and earlier valid records still roll back.
+     */
+    template <class Fn> decltype(auto) mutateWithUndo(UndoOp op, Fn&& fn) {
+      if (this->undo_ == nullptr) this->undo_ = std::make_unique<std::stack<UndoOp, std::vector<UndoOp>>>();
+      this->undo_->push(std::move(op));
+      try {
+        return fn();
+      } catch (...) {
+        this->undo_->pop();
+        throw;
+      }
+    }
+
+    /**
+     * Run a mutation whose std::vector operation only guarantees the basic
+     * exception guarantee (middle insert/emplace/erase, bulk insert/erase and
+     * resize may move or assign existing elements before throwing). The
+     * pre-mutation sequence is snapshotted first; if the mutation or the
+     * recording push throws, the snapshot is swapped back so the live sequence
+     * and the surviving undo records stay mutually consistent. The swap is
+     * noexcept, so no second exception escapes. A snapshot copy failure happens
+     * before any mutation and propagates without touching the undo records.
+     */
+    template <class Fn> decltype(auto) mutateWithSnapshot(UndoOp op, Fn&& fn) {
+      std::vector<T> pre = this->value_;
+      try {
+        if constexpr (std::is_void_v<std::invoke_result_t<Fn&>>) {
+          fn();
+          if (this->undo_ == nullptr) this->undo_ = std::make_unique<std::stack<UndoOp, std::vector<UndoOp>>>();
+          this->undo_->push(std::move(op));
+        } else {
+          decltype(auto) result = fn();
+          if (this->undo_ == nullptr) this->undo_ = std::make_unique<std::stack<UndoOp, std::vector<UndoOp>>>();
+          this->undo_->push(std::move(op));
+          return result;
+        }
+      } catch (...) {
+        this->value_.swap(pre);
+        throw;
       }
     }
 
@@ -146,7 +219,8 @@ template <typename T> class SafeVector : public SafeBase {
      * @param value The value to copy.
      */
     inline void assign(std::size_t count, const T& value) {
-      if (this->copy_ == nullptr) this->copy_ = std::make_unique<std::vector<T>>(this->value_);
+      requireMutableAccess();
+      this->snapshotForFullOperation();
       markAsUsed(); this->value_.assign(count, value);
     }
 
@@ -157,7 +231,8 @@ template <typename T> class SafeVector : public SafeBase {
      * @param last An iterator to the last element.
      */
     template<class InputIt> inline void assign(InputIt first, InputIt last) {
-      if (this->copy_ == nullptr) this->copy_ = std::make_unique<std::vector<T>>(this->value_);
+      requireMutableAccess();
+      this->snapshotForFullOperation();
       markAsUsed(); this->value_.assign(first, last);
     }
 
@@ -166,7 +241,8 @@ template <typename T> class SafeVector : public SafeBase {
      * @param ilist The initializer list to use.
      */
     inline void assign(const std::initializer_list<T>& ilist) {
-      if (this->copy_ == nullptr) this->copy_ = std::make_unique<std::vector<T>>(this->value_);
+      requireMutableAccess();
+      this->snapshotForFullOperation();
       markAsUsed(); this->value_.assign(ilist);
     }
 
@@ -178,6 +254,7 @@ template <typename T> class SafeVector : public SafeBase {
      * @throws std::out_of_range if pos is bigger than the vector's size.
      */
     inline T& at(std::size_t pos) {
+      requireMutableAccess();
       T& ret = this->value_.at(pos);
       if (this->copy_ == nullptr) {
         if (this->undo_ == nullptr) this->undo_ = std::make_unique<std::stack<UndoOp, std::vector<UndoOp>>>();
@@ -195,6 +272,7 @@ template <typename T> class SafeVector : public SafeBase {
      * @return The element at the given index.
      */
     inline T& operator[](std::size_t pos) {
+      requireMutableAccess();
       if (this->copy_ == nullptr) {
         if (this->undo_ == nullptr) this->undo_ = std::make_unique<std::stack<UndoOp, std::vector<UndoOp>>>();
         this->undo_->emplace(VectorOp::OPERATOR_BRACKETS, pos, 1, std::vector<T>{this->value_[pos]});
@@ -207,6 +285,7 @@ template <typename T> class SafeVector : public SafeBase {
     ///@{
     /** Access the first element of the vector. */
     inline T& front() {
+      requireMutableAccess();
       if (this->copy_ == nullptr) {
         if (this->undo_ == nullptr) this->undo_ = std::make_unique<std::stack<UndoOp, std::vector<UndoOp>>>();
         this->undo_->emplace(VectorOp::FRONT, 0, 1, std::vector<T>{this->value_.at(0)});
@@ -219,6 +298,7 @@ template <typename T> class SafeVector : public SafeBase {
     ///@{
     /** Access the last element of the vector. */
     inline T& back() {
+      requireMutableAccess();
       if (this->copy_ == nullptr) {
         if (this->undo_ == nullptr) this->undo_ = std::make_unique<std::stack<UndoOp, std::vector<UndoOp>>>();
         this->undo_->emplace(VectorOp::BACK, this->value_.size() - 1, 1, std::vector<T>{this->value_.at(this->value_.size() - 1)});
@@ -273,7 +353,8 @@ template <typename T> class SafeVector : public SafeBase {
 
     /// Clear the vector.
     inline void clear() {
-      if (this->copy_ == nullptr) this->copy_ = std::make_unique<std::vector<T>>(this->value_);
+      requireMutableAccess();
+      this->snapshotForFullOperation();
       markAsUsed(); this->value_.clear();
     }
 
@@ -284,12 +365,14 @@ template <typename T> class SafeVector : public SafeBase {
      * @return An iterator to the element that was inserted.
      */
     typename std::vector<T>::const_iterator insert(typename std::vector<T>::const_iterator pos, const T& value) {
+      requireMutableAccess();
+      markAsUsed();
       if (this->copy_ == nullptr) {
-        if (this->undo_ == nullptr) this->undo_ = std::make_unique<std::stack<UndoOp, std::vector<UndoOp>>>();
         std::size_t index = std::distance(this->value_.cbegin(), pos);
-        this->undo_->emplace(VectorOp::INSERT, index, 1, std::vector<T>());
+        return this->mutateWithSnapshot(UndoOp(VectorOp::INSERT, index, 1, std::vector<T>()),
+          [&]() { return this->value_.insert(pos, value); });
       }
-      markAsUsed(); return this->value_.insert(pos, value);
+      return this->value_.insert(pos, value);
     }
 
     /**
@@ -299,12 +382,14 @@ template <typename T> class SafeVector : public SafeBase {
      * @return An iterator to the element that was inserted.
      */
     typename std::vector<T>::const_iterator insert(typename std::vector<T>::const_iterator pos, T&& value) {
+      requireMutableAccess();
+      markAsUsed();
       if (this->copy_ == nullptr) {
-        if (this->undo_ == nullptr) this->undo_ = std::make_unique<std::stack<UndoOp, std::vector<UndoOp>>>();
         std::size_t index = std::distance(this->value_.cbegin(), pos);
-        this->undo_->emplace(VectorOp::INSERT, index, 1, std::vector<T>());
+        return this->mutateWithSnapshot(UndoOp(VectorOp::INSERT, index, 1, std::vector<T>()),
+          [&]() { return this->value_.insert(pos, std::move(value)); });
       }
-      markAsUsed(); return this->value_.insert(pos, std::move(value));
+      return this->value_.insert(pos, std::move(value));
     }
 
     /**
@@ -315,12 +400,14 @@ template <typename T> class SafeVector : public SafeBase {
      * @return An iterator to the first element that was inserted.
      */
     typename std::vector<T>::const_iterator insert(typename std::vector<T>::const_iterator pos, std::size_t count, const T& value) {
+      requireMutableAccess();
+      markAsUsed();
       if (this->copy_ == nullptr) {
-        if (this->undo_ == nullptr) this->undo_ = std::make_unique<std::stack<UndoOp, std::vector<UndoOp>>>();
         std::size_t index = std::distance(this->value_.cbegin(), pos);
-        this->undo_->emplace(VectorOp::INSERT_BULK, index, count, std::vector<T>());
+        return this->mutateWithSnapshot(UndoOp(VectorOp::INSERT_BULK, index, count, std::vector<T>()),
+          [&]() { return this->value_.insert(pos, count, value); });
       }
-      markAsUsed(); return this->value_.insert(pos, count, value);
+      return this->value_.insert(pos, count, value);
     }
 
     /**
@@ -333,13 +420,28 @@ template <typename T> class SafeVector : public SafeBase {
     template<class InputIt> requires std::input_iterator<InputIt> typename std::vector<T>::const_iterator insert(
       typename std::vector<T>::const_iterator pos, InputIt first, InputIt last
     ) {
+      requireMutableAccess();
+      markAsUsed();
       if (this->copy_ == nullptr) {
-        if (this->undo_ == nullptr) this->undo_ = std::make_unique<std::stack<UndoOp, std::vector<UndoOp>>>();
         std::size_t index = std::distance(this->value_.cbegin(), pos);
-        std::size_t diff = std::distance(first, last);
-        this->undo_->emplace(VectorOp::INSERT_BULK, index, diff, std::vector<T>());
+        if constexpr (std::forward_iterator<InputIt>) {
+          // Multipass range: measuring then inserting reads the range twice,
+          // which is valid for forward/random-access iterators.
+          std::size_t diff = std::distance(first, last);
+          return this->mutateWithSnapshot(UndoOp(VectorOp::INSERT_BULK, index, diff, std::vector<T>()),
+            [&]() { return this->value_.insert(pos, first, last); });
+        } else {
+          // Single-pass range: std::distance(first, last) would consume the
+          // shared source before vector::insert reads it, so materialize the
+          // supplied range exactly once and insert from that buffer. The undo
+          // quantity is the actual number of elements inserted.
+          std::vector<T> buffer(first, last);
+          std::size_t diff = buffer.size();
+          return this->mutateWithSnapshot(UndoOp(VectorOp::INSERT_BULK, index, diff, std::vector<T>()),
+            [&]() { return this->value_.insert(pos, buffer.cbegin(), buffer.cend()); });
+        }
       }
-      markAsUsed(); return this->value_.insert(pos, first, last);
+      return this->value_.insert(pos, first, last);
     }
 
     /**
@@ -349,12 +451,14 @@ template <typename T> class SafeVector : public SafeBase {
      * @return An iterator to the first element that was inserted.
      */
     typename std::vector<T>::const_iterator insert(typename std::vector<T>::const_iterator pos, std::initializer_list<T> ilist) {
+      requireMutableAccess();
+      markAsUsed();
       if (this->copy_ == nullptr) {
-        if (this->undo_ == nullptr) this->undo_ = std::make_unique<std::stack<UndoOp, std::vector<UndoOp>>>();
         std::size_t index = std::distance(this->value_.cbegin(), pos);
-        this->undo_->emplace(VectorOp::INSERT_BULK, index, ilist.size(), std::vector<T>());
+        return this->mutateWithSnapshot(UndoOp(VectorOp::INSERT_BULK, index, ilist.size(), std::vector<T>()),
+          [&]() { return this->value_.insert(pos, ilist); });
       }
-      markAsUsed(); return this->value_.insert(pos, ilist);
+      return this->value_.insert(pos, ilist);
     }
 
     /**
@@ -364,11 +468,14 @@ template <typename T> class SafeVector : public SafeBase {
      * @return An iterator to the element that was emplaced.
      */
     template <class... Args> typename std::vector<T>::const_iterator emplace(typename std::vector<T>::const_iterator pos, Args&&... args) {
+      requireMutableAccess();
+      markAsUsed();
       if (this->copy_ == nullptr) {
-        if (this->undo_ == nullptr) this->undo_ = std::make_unique<std::stack<UndoOp, std::vector<UndoOp>>>();
-        this->undo_->emplace(VectorOp::EMPLACE, std::distance(this->value_.cbegin(), pos), 1, std::vector<T>());
+        std::size_t index = std::distance(this->value_.cbegin(), pos);
+        return this->mutateWithSnapshot(UndoOp(VectorOp::EMPLACE, index, 1, std::vector<T>()),
+          [&]() { return this->value_.emplace(pos, args...); });
       }
-      markAsUsed(); return this->value_.emplace(pos, args...);
+      return this->value_.emplace(pos, args...);
     }
 
     /**
@@ -377,12 +484,14 @@ template <typename T> class SafeVector : public SafeBase {
      * @return An iterator to the element after the removed one.
      */
     typename std::vector<T>::const_iterator erase(typename std::vector<T>::const_iterator pos) {
+      requireMutableAccess();
+      markAsUsed();
       if (this->copy_ == nullptr) {
-        if (this->undo_ == nullptr) this->undo_ = std::make_unique<std::stack<UndoOp, std::vector<UndoOp>>>();
         std::size_t index = std::distance(this->value_.cbegin(), pos);
-        this->undo_->emplace(VectorOp::ERASE, index, 1, std::vector<T>{this->value_.at(index)});
+        return this->mutateWithSnapshot(UndoOp(VectorOp::ERASE, index, 1, std::vector<T>{this->value_.at(index)}),
+          [&]() { return this->value_.erase(pos); });
       }
-      markAsUsed(); return this->value_.erase(pos);
+      return this->value_.erase(pos);
     }
 
     /**
@@ -394,14 +503,16 @@ template <typename T> class SafeVector : public SafeBase {
     typename std::vector<T>::const_iterator erase(
       typename std::vector<T>::const_iterator first, typename std::vector<T>::const_iterator last
     ) {
+      requireMutableAccess();
+      markAsUsed();
       if (this->copy_ == nullptr) {
-        if (this->undo_ == nullptr) this->undo_ = std::make_unique<std::stack<UndoOp, std::vector<UndoOp>>>();
         std::size_t index = std::distance(this->value_.cbegin(), first);
         std::size_t diff = std::distance(first, last);
         std::vector<T> oldVals = std::vector<T>(first, last);
-        this->undo_->emplace(VectorOp::ERASE_BULK, index, diff, oldVals);
+        return this->mutateWithSnapshot(UndoOp(VectorOp::ERASE_BULK, index, diff, std::move(oldVals)),
+          [&]() { return this->value_.erase(first, last); });
       }
-      markAsUsed(); return this->value_.erase(first, last);
+      return this->value_.erase(first, last);
     }
 
     /**
@@ -409,11 +520,14 @@ template <typename T> class SafeVector : public SafeBase {
      * @param value The value to append.
      */
     void push_back(const T& value) {
+      requireMutableAccess();
+      markAsUsed();
       if (this->copy_ == nullptr) {
-        if (this->undo_ == nullptr) this->undo_ = std::make_unique<std::stack<UndoOp, std::vector<UndoOp>>>();
-        this->undo_->emplace(VectorOp::PUSH_BACK, 0, 0, std::vector<T>());
+        this->mutateWithUndo(UndoOp(VectorOp::PUSH_BACK, 0, 0, std::vector<T>()),
+          [&]() { this->value_.push_back(value); });
+        return;
       }
-      markAsUsed(); this->value_.push_back(value);
+      this->value_.push_back(value);
     }
 
     /**
@@ -421,11 +535,14 @@ template <typename T> class SafeVector : public SafeBase {
      * @param value The value to append.
      */
     void push_back(T&& value) {
+      requireMutableAccess();
+      markAsUsed();
       if (this->copy_ == nullptr) {
-        if (this->undo_ == nullptr) this->undo_ = std::make_unique<std::stack<UndoOp, std::vector<UndoOp>>>();
-        this->undo_->emplace(VectorOp::PUSH_BACK, 0, 0, std::vector<T>());
+        this->mutateWithUndo(UndoOp(VectorOp::PUSH_BACK, 0, 0, std::vector<T>()),
+          [&]() { this->value_.push_back(std::move(value)); });
+        return;
       }
-      markAsUsed(); this->value_.push_back(std::move(value));
+      this->value_.push_back(std::move(value));
     }
 
     /**
@@ -433,20 +550,25 @@ template <typename T> class SafeVector : public SafeBase {
      * @param value The value to emplace.
      */
     T& emplace_back(T&& value) {
+      requireMutableAccess();
+      markAsUsed();
       if (this->copy_ == nullptr) {
-        if (this->undo_ == nullptr) this->undo_ = std::make_unique<std::stack<UndoOp, std::vector<UndoOp>>>();
-        this->undo_->emplace(VectorOp::EMPLACE_BACK, 0, 0, std::vector<T>());
+        return this->mutateWithUndo(UndoOp(VectorOp::EMPLACE_BACK, 0, 0, std::vector<T>()),
+          [&]() -> T& { return this->value_.emplace_back(value); });
       }
-      markAsUsed(); return this->value_.emplace_back(value);
+      return this->value_.emplace_back(value);
     }
 
     /// Erase the element at the end of the vector.
     void pop_back() {
+      requireMutableAccess();
+      markAsUsed();
       if (this->copy_ == nullptr) {
-        if (this->undo_ == nullptr) this->undo_ = std::make_unique<std::stack<UndoOp, std::vector<UndoOp>>>();
-        this->undo_->emplace(VectorOp::POP_BACK, 0, 0, std::vector<T>{this->value_.back()});
+        this->mutateWithUndo(UndoOp(VectorOp::POP_BACK, 0, 0, std::vector<T>{this->value_.back()}),
+          [&]() { this->value_.pop_back(); });
+        return;
       }
-      markAsUsed(); this->value_.pop_back();
+      this->value_.pop_back();
     }
 
     /**
@@ -455,26 +577,29 @@ template <typename T> class SafeVector : public SafeBase {
      * @param count The number of items for the new size.
      */
     void resize(std::size_t count) {
-      if (this->copy_ == nullptr) {
-        if (count == 0) { // Treat as full operation if resize(0), otherwise treat as partial
-          this->copy_ = std::make_unique<std::vector<T>>(this->value_);
-        } else if (count != this->value_.size()) { // Only consider undo if size will actually change
-          if (this->undo_ == nullptr) this->undo_ = std::make_unique<std::stack<UndoOp, std::vector<UndoOp>>>();
-          VectorOp vecOp; // RESIZE_MORE (will be bigger) or RESIZE_LESS (will be smaller)
-          std::size_t diff = 0; // Size difference between old and new vector
-          std::vector<T> vals = {}; // Old values from before the operation
-          if (count > this->value_.size()) {
-            vecOp = VectorOp::RESIZE_MORE;
-            diff = count - this->value_.size();
-          } else if (count < this->value_.size()) {
-            vecOp = VectorOp::RESIZE_LESS;
-            diff = this->value_.size() - count;
-            vals = std::vector<T>(this->value_.end() - diff, this->value_.end());
-          }
-          this->undo_->emplace(vecOp, diff, 0, vals);
-        }
+      requireMutableAccess();
+      markAsUsed();
+      if (count == 0) { // Treat as full operation if resize(0), otherwise treat as partial
+        this->snapshotForFullOperation();
+        this->value_.resize(count);
+        return;
       }
-      markAsUsed(); this->value_.resize(count);
+      if (this->copy_ != nullptr || count == this->value_.size()) {
+        this->value_.resize(count);
+        return;
+      }
+      VectorOp vecOp; // RESIZE_MORE (will be bigger) or RESIZE_LESS (will be smaller)
+      std::size_t diff = 0; // Size difference between old and new vector
+      std::vector<T> vals = {}; // Old values from before the operation
+      if (count > this->value_.size()) {
+        vecOp = VectorOp::RESIZE_MORE;
+        diff = count - this->value_.size();
+      } else {
+        vecOp = VectorOp::RESIZE_LESS;
+        diff = this->value_.size() - count;
+        vals = std::vector<T>(this->value_.end() - diff, this->value_.end());
+      }
+      this->mutateWithSnapshot(UndoOp(vecOp, diff, 0, std::move(vals)), [&]() { this->value_.resize(count); });
     }
 
     /**
@@ -484,26 +609,29 @@ template <typename T> class SafeVector : public SafeBase {
      * @param value The value to append and initialize.
      */
     void resize(std::size_t count, const T& value) {
-      if (this->copy_ == nullptr) {
-        if (count == 0) { // Treat as full operation if resize(0), otherwise treat as partial
-          this->copy_ = std::make_unique<std::vector<T>>(this->value_);
-        } else if (count != this->value_.size()) { // Only consider undo if size will actually change
-          if (this->undo_ == nullptr) this->undo_ = std::make_unique<std::stack<UndoOp, std::vector<UndoOp>>>();
-          VectorOp vecOp; // RESIZE_MORE (will be bigger) or RESIZE_LESS (will be smaller)
-          std::size_t diff = 0; // Size difference between old and new vector
-          std::vector<T> vals = {}; // Old values from before the operation
-          if (count > this->value_.size()) {
-            vecOp = VectorOp::RESIZE_MORE;
-            diff = count - this->value_.size();
-          } else if (count < this->value_.size()) {
-            vecOp = VectorOp::RESIZE_LESS;
-            diff = this->value_.size() - count;
-            vals = std::vector<T>(this->value_.end() - diff, this->value_.end());
-          }
-          this->undo_->emplace(vecOp, diff, 0, vals);
-        }
+      requireMutableAccess();
+      markAsUsed();
+      if (count == 0) { // Treat as full operation if resize(0), otherwise treat as partial
+        this->snapshotForFullOperation();
+        this->value_.resize(count, value);
+        return;
       }
-      markAsUsed(); this->value_.resize(count, value);
+      if (this->copy_ != nullptr || count == this->value_.size()) {
+        this->value_.resize(count, value);
+        return;
+      }
+      VectorOp vecOp; // RESIZE_MORE (will be bigger) or RESIZE_LESS (will be smaller)
+      std::size_t diff = 0; // Size difference between old and new vector
+      std::vector<T> vals = {}; // Old values from before the operation
+      if (count > this->value_.size()) {
+        vecOp = VectorOp::RESIZE_MORE;
+        diff = count - this->value_.size();
+      } else {
+        vecOp = VectorOp::RESIZE_LESS;
+        diff = this->value_.size() - count;
+        vals = std::vector<T>(this->value_.end() - diff, this->value_.end());
+      }
+      this->mutateWithSnapshot(UndoOp(vecOp, diff, 0, std::move(vals)), [&]() { this->value_.resize(count, value); });
     }
 
     ///@{
@@ -512,11 +640,13 @@ template <typename T> class SafeVector : public SafeBase {
      * @param other The new value to assign.
      */
     inline SafeVector& operator=(const std::vector<T>& other) {
-      if (this->copy_ == nullptr) this->copy_ = std::make_unique<std::vector<T>>(this->value_);
+      requireMutableAccess();
+      this->snapshotForFullOperation();
       markAsUsed(); this->value_ = other; return *this;
     }
     inline SafeVector& operator=(const SafeVector<T>& other) {
-      if (this->copy_ == nullptr) this->copy_ = std::make_unique<std::vector<T>>(this->value_);
+      requireMutableAccess();
+      this->snapshotForFullOperation();
       markAsUsed(); this->value_ = other.get(); return *this;
     }
     ///@}
@@ -531,10 +661,13 @@ template <typename T> class SafeVector : public SafeBase {
     ///@}
 
     /// Commit the value.
-    void commit() override { this->copy_ = nullptr; this->undo_ = nullptr; this->registered_ = false; }
+  private:
+    void applyCommit() noexcept override { this->copy_ = nullptr; this->undo_ = nullptr; this->registered_ = false; }
 
+  public:
     /// Revert the value.
     void revert() override {
+      this->requireMutableAccess();
       if (this->copy_ != nullptr) this->value_ = *this->copy_;
       if (this->undo_ != nullptr && !this->undo_->empty()) this->processUndoStack();
       this->copy_ = nullptr; this->undo_ = nullptr; this->registered_ = false;

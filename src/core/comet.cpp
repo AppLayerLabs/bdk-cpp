@@ -1,3 +1,5 @@
+#include <sys/socket.h>
+#include <optional>
 /*
 Copyright (c) [2023-2024] [AppLayer Developers]
 
@@ -6,14 +8,20 @@ See the LICENSE.txt file in the project root for more information.
 */
 
 #include "comet.h"
+#include "comet-rpc-deadline.h"
 
 #include "../libs/toml.hpp"
 #include "../libs/base64.hpp"
 
 #include "../utils/utils.h"
+#include "../utils/dynamicexception.h"
 
 #include "../net/abci/abciserver.h"
 #include "../net/abci/abcihandler.h"
+#if defined(BUILD_TESTS)
+#include "../net/abci/abcinetserver.h"
+#include "../net/abci/abcinetsession.h"
+#endif
 
 #include <boost/asio.hpp>
 #include <boost/beast.hpp>
@@ -22,6 +30,20 @@ See the LICENSE.txt file in the project root for more information.
 #include <cryptopp/sha.h>
 #include <cryptopp/ripemd.h>
 #include <cryptopp/cryptlib.h>
+
+#include <algorithm>
+#include <array>
+#include <cerrno>
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
+#include <limits>
+#include <sstream>
+#include <vector>
+
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 /*
   NOTE: CometBFT keys
@@ -87,6 +109,16 @@ json rpcMakeInternalError(const std::string& message) {
  * FIXME: Need to fix utils/logger.h instance logging macros (LOGxxx) to work in template classes like WebsocketRPCConnection.
  *        (Or replace the current logger macros with something better).
  */
+#if defined(BUILD_TESTS)
+namespace CometTesting {
+  std::mutex syncTraceMutex;
+  bool syncTraceEnabled=false;
+  json syncTrace=json::array();
+  void beginSyncTraceForTest() {std::lock_guard lock(syncTraceMutex);syncTrace=json::array();syncTraceEnabled=true;}
+  json endSyncTraceForTest() {std::lock_guard lock(syncTraceMutex);syncTraceEnabled=false;return syncTrace;}
+}
+#endif
+
 template <typename T>
 class WebsocketRPCConnection : public Log::LogicalLocationProvider {
   protected:
@@ -118,6 +150,15 @@ class WebsocketRPCConnection : public Log::LogicalLocationProvider {
 
     static constexpr uint64_t FIRST_DUMMY_REQUEST_ID = 0xFFFFFFFF00000000; ///< Large async request ID range for dummy async requests.
     uint64_t dummyRequestIdGenerator_ = FIRST_DUMMY_REQUEST_ID; ///< Dummy request ID generator.
+#if defined(BUILD_TESTS)
+    std::function<void(uint64_t)> syncPublishedForTest_;
+    std::function<void(uint64_t,bool)> syncObservedForTest_;
+    std::function<void()> beforePostForTest_,beforeWriteForTest_;
+    std::function<void()> beforeRearmForTest_,beforeResetJoinForTest_;
+    std::function<void()> beforeStoppedWriteForTest_,beforeStreamDestroyForTest_;
+    std::atomic<unsigned> pendingReadsForTest_{0};
+#endif
+
 
     /**
      * Helper to set a JSON-RPC response to the correct map.
@@ -143,27 +184,28 @@ class WebsocketRPCConnection : public Log::LogicalLocationProvider {
      * @param errorMessage The JSON-RPC error message to use for the cancelled RPCs.
      */
     void rpcCancelAllAsyncRequests(const std::string& errorMessage);
+    void rpcCancelAllSyncRequests(const std::string& errorMessage);
 
     /**
      * Start the persisted rpcSocket_ connection to the cometbft process_.
-     * NOTE: The caller must have locked mutex.
+     * NOTE: Caller owns stateLock and the lifecycle gate (rpcStopMutex_).
      * @param port Localhost TCP listen port to connect to (-1 to use previously given port number).
      * @return `true` if the connection was established or is already established, `false` if failed to
      * connect or can't connect (e.g. RPC port number is not yet known).
      */
-    bool rpcDoStart(int rpcPort = -1);
+    bool rpcDoStart(std::unique_lock<std::mutex>& stateLock, int rpcPort = -1);
 
     /**
      * Stop the websocket connection to the cometbft process_ (if there is one).
-     * NOTE: The caller must have locked rpcStateMutex_.
+     * NOTE: Caller owns stateLock and the lifecycle gate.
      */
-    void rpcDoStop();
+    void rpcDoStop(std::unique_lock<std::mutex>& stateLock);
 
     /**
      * Actually stops the websocket (called by rpcDoStop() and rpcDoStart()).
-     * NOTE: The caller must have locked rpcStateMutex_.
+     * NOTE: Caller owns stateLock and the lifecycle gate; reset temporarily unlocks stateLock.
      */
-    void rpcDoReset();
+    void rpcDoReset(std::unique_lock<std::mutex>& stateLock);
 
     /**
      * Back-end to rpcAsyncCall() and rpcSyncCall(). Generates an odd or even JSON-RPC request ID depending
@@ -176,13 +218,21 @@ class WebsocketRPCConnection : public Log::LogicalLocationProvider {
      * RPC call-result callback (*must not* be T{}). If a sync call, this *must be* T{}.
      * @return The requestId (can be passed to rpcGetSyncResponse() later) if successful, or 0 on error.
      */
-    uint64_t rpcDoCall(const std::string& method, const json& params, const T& requestData);
+    uint64_t rpcDoCall(const std::string& method, const json& params, const T& requestData, std::future<json>* syncFuture = nullptr);
 
   public:
 
     std::string getLogicalLocation() const override { return instanceIdStr_; } ///< Log instance
 
     WebsocketRPCConnection(std::string instanceIdStr) : instanceIdStr_(instanceIdStr) {} ///< Constructor
+#if defined(BUILD_TESTS)
+    std::pair<size_t,size_t> asyncResponseCountsForTest() {
+      std::lock_guard lock(rpcAsyncResponseMapMutex_);size_t dummy=0;
+      for(const auto& [id,response]:rpcAsyncResponseMap_) if(id>=FIRST_DUMMY_REQUEST_ID) ++dummy;
+      return {rpcAsyncResponseMap_.size(),dummy};
+    }
+#endif
+
 
     /**
      * Start the persisted rpcSocket_ connection to the cometbft process_.
@@ -257,16 +307,25 @@ void WebsocketRPCConnection<T>::rpcSetResponse(const uint64_t requestId, const j
     }
     rpcAsyncResponseCv_.notify_one();
   } else {
-    std::scoped_lock lock(rpcSyncResponseMapMutex_);
-    auto it = rpcSyncResponseMap_.find(requestId);
-    if (it != rpcSyncResponseMap_.end()) {
-      it->second.set_value(response);
-      rpcSyncResponseMap_.erase(it);
+    std::optional<std::promise<json>> promise;
+    {
+      std::lock_guard lock(rpcSyncResponseMapMutex_);
+      auto it = rpcSyncResponseMap_.find(requestId);
+      if (it != rpcSyncResponseMap_.end()) {
+        promise.emplace(std::move(it->second));
+        rpcSyncResponseMap_.erase(it);
+      }
+    }
+    const bool known = promise.has_value();
+    if (known) {
+      // Remove ownership before fulfillment: duplicates cannot set this promise twice.
+      promise->set_value(response);
     } else {
-      // Every request that we know is a sync request must have a promise.
-      // If no promise is found, which should never happen, just log it and discard.
       SLOGWARNING("WebsocketRPCConnection::rpcSetResponse(): got an unexpected response: " + response.dump());
     }
+#if defined(BUILD_TESTS)
+    if(syncObservedForTest_) syncObservedForTest_(requestId,known);
+#endif
   }
 }
 
@@ -283,6 +342,10 @@ void WebsocketRPCConnection<T>::rpcAsyncRead() {
     return;
   }
   // Post handler for the next read of a complete message (websocket/JSON-RPC).
+#if defined(BUILD_TESTS)
+  ++pendingReadsForTest_;
+#endif
+  try {
   rpcWs_->async_read(
     rpcReadBuffer_,
     boost::asio::bind_executor(
@@ -290,10 +353,19 @@ void WebsocketRPCConnection<T>::rpcAsyncRead() {
       std::bind(&WebsocketRPCConnection::rpcHandleAsyncRead, this, std::placeholders::_1, std::placeholders::_2)
     )
   );
+  } catch (...) {
+#if defined(BUILD_TESTS)
+    --pendingReadsForTest_;
+#endif
+    throw;
+  }
 }
 
 template <typename T>
 void WebsocketRPCConnection<T>::rpcHandleAsyncRead(boost::system::error_code ec, std::size_t) {
+#if defined(BUILD_TESTS)
+  --pendingReadsForTest_;
+#endif
   // If the handler knows it is cancelled, then just skip it
   if (ec == boost::asio::error::operation_aborted) {
     SLOGXTRACE("Read operation aborted; ignoring.");
@@ -365,8 +437,26 @@ void WebsocketRPCConnection<T>::rpcHandleAsyncRead(boost::system::error_code ec,
     // A message format failure (which is unlikely) would not necessarily mean a failure of the connection itself
   }
   // Post the next read handler
+#if defined(BUILD_TESTS)
+  if(beforeRearmForTest_) beforeRearmForTest_();
+#endif
   std::scoped_lock stateLock(rpcStateMutex_);
   rpcAsyncRead();
+}
+
+template <typename T>
+void WebsocketRPCConnection<T>::rpcCancelAllSyncRequests(const std::string& errorMessage) {
+  decltype(rpcSyncResponseMap_) cancelled;
+  {
+    std::lock_guard lock(rpcSyncResponseMapMutex_);
+    cancelled.swap(rpcSyncResponseMap_);
+  }
+  if (cancelled.empty()) return;
+  const auto response = rpcMakeInternalError(errorMessage);
+  for (auto& [id, promise] : cancelled) {
+    try { promise.set_value(response); }
+    catch (const std::exception&) { /* Destruction still wakes an unfulfilled future. */ }
+  }
 }
 
 template <typename T>
@@ -379,34 +469,24 @@ void WebsocketRPCConnection<T>::rpcCancelAllAsyncRequests(const std::string& err
   // So we need to iterate over every txSent_ entry we have with a requestID
   //   waiting for an RPC response and generate local failure responses.
   //
-  // NOTE: sync calls hold an exclusive mutex over the entire RPC engine, so
-  // RPC failures can be directly addressed inside rpcSyncCall() instead.
+  // Sync promises are cancelled separately by rpcDoReset().
   json rpcClosedResponse = rpcMakeInternalError(errorMessage);
-  // The rpcAsyncSent_ map is what gets filled in with pending requestIDs, so
-  // we need to collect all those IDs
-  std::vector<uint64_t> requestIds;
-  requestIds.reserve(rpcAsyncSent_.size());
-  std::unique_lock<std::mutex> sentLock(rpcAsyncSentMutex_);
-  for (const auto& kv : rpcAsyncSent_) {
-    const uint64_t& requestId = kv.first;
-    requestIds.push_back(requestId);
-  }
+  // The rpcAsyncSent_ map is what gets filled in with pending requestIDs.
   // Don't need and should not erase rpcAsyncSent_ elements here because the user has
   // to "manually" collect both the rpcAsyncSent_ and the rpcAsyncResponseMap_ entries now
   // via some rpcGetXX() method.
-  sentLock.unlock();
   // Manufacture erroneous JSON-RPC responses for all requests that were pending
   {
-    std::scoped_lock reqLock(rpcAsyncResponseMapMutex_);
-    for (uint64_t requestId : requestIds) {
-      rpcAsyncResponseMap_[requestId] = rpcClosedResponse;
+    std::scoped_lock lock(rpcAsyncSentMutex_, rpcAsyncResponseMapMutex_);
+    for (const auto& kv : rpcAsyncSent_) {
+      rpcAsyncResponseMap_.try_emplace(kv.first, rpcClosedResponse); // Keep an answer that has arrived.
     }
   }
   rpcAsyncResponseCv_.notify_one();
 }
 
 template <typename T>
-bool WebsocketRPCConnection<T>::rpcDoStart(int rpcPort) {
+bool WebsocketRPCConnection<T>::rpcDoStart(std::unique_lock<std::mutex>& stateLock, int rpcPort) {
   if (rpcRunning_) {
     return true;
   }
@@ -421,8 +501,11 @@ bool WebsocketRPCConnection<T>::rpcDoStart(int rpcPort) {
     rpcRunning_ = true; // Set this first to ensure rpcDoReset() in catch() below will work.
     boost::asio::ip::tcp::endpoint endpoint(LOCALHOST, rpcServerPort_);
     rpcWs_ = std::make_unique<boost::beast::websocket::stream<boost::asio::ip::tcp::socket>>(rpcIoc_);
-    rpcWs_->next_layer().connect(endpoint);
-    rpcWs_->handshake(endpoint.address().to_string(), "/websocket");
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    bdk::completeCometRpcOperation(rpcIoc_, deadline,
+      rpcWs_->next_layer().async_connect(endpoint, boost::asio::use_future));
+    bdk::completeCometRpcOperation(rpcIoc_, deadline,
+      rpcWs_->async_handshake(endpoint.address().to_string(), "/websocket", boost::asio::use_future));
     rpcAsyncRead(); // Post the first async_read operation
     rpcThread_ = std::thread([this]() {
       try {
@@ -435,39 +518,72 @@ bool WebsocketRPCConnection<T>::rpcDoStart(int rpcPort) {
     return true;
   } catch (const std::exception& ex) {
     SLOGXTRACE("ERROR: websocket connection failed: " + std::string(ex.what()));
-    rpcDoReset();
+    rpcDoReset(stateLock);
     return false;
   }
 }
 
 template <typename T>
-void WebsocketRPCConnection<T>::rpcDoStop() {
-  rpcDoReset();
+void WebsocketRPCConnection<T>::rpcDoStop(std::unique_lock<std::mutex>& stateLock) {
+  rpcDoReset(stateLock);
   rpcCancelAllAsyncRequests("RPC_CONNECTION_CLOSED");
 }
 
 template <typename T>
-void WebsocketRPCConnection<T>::rpcDoReset() {
-  if (!rpcRunning_) {
-    return;
-  }
-  rpcRunning_ = false; // Set this first so that completion handlers can avoid calling rpcDoStop() again
-  if (rpcWs_) {
-    boost::system::error_code ec;
-    if (rpcWs_) {
-      rpcWs_->close(boost::beast::websocket::close_code::normal, ec);
-      rpcWs_.reset();
-    }
-  }
+void WebsocketRPCConnection<T>::rpcDoReset(std::unique_lock<std::mutex>& stateLock) {
+  // The lifecycle owner either holds rpcStopMutex_ (start/request failure), or
+  // has published rpcStop_ under it (explicit stop). Every public start/request
+  // honors that gate, so no new connection can appear while stateLock is open.
+  rpcCancelAllSyncRequests("RPC_CONNECTION_CLOSED");
+  if (!rpcRunning_) return;
+  rpcRunning_ = false;
   rpcIoc_.stop();
   if (rpcThread_.joinable()) {
+#if defined(BUILD_TESTS)
+    if(beforeResetJoinForTest_) beforeResetJoinForTest_();
+#endif
+    // Successful reads and queued writes may still need this mutex to finish.
+    // Keep their socket/buffer alive until they return; stop() alone cannot
+    // interrupt an executing handler blocked on stateLock.
+    stateLock.unlock();
     rpcThread_.join();
+    stateLock.lock();
   }
+  if (rpcWs_) {
+    boost::system::error_code ec;
+    rpcWs_->next_layer().cancel(ec);
+    rpcWs_->next_layer().shutdown(boost::asio::ip::tcp::socket::shutdown_both, ec);
+    rpcWs_->next_layer().close(ec);
+  }
+  // Keep the stream and input buffer alive until canceled asynchronous reads
+  // complete. No I/O thread exists now; the lifecycle gate excludes new public
+  // start/request calls and nonrunning handlers cannot start more socket work.
+  rpcIoc_.restart();
+  stateLock.unlock();
+  for (;;) {
+    try {
+      rpcIoc_.run();
+      break;
+    } catch (...) {
+      // A throwing handler was removed, but the strand may still own queued
+      // handlers. Continue draining before reconnect; even error reporting may
+      // allocate, so do not let a one-shot allocation failure escape cleanup.
+      rpcFailed_ = true;
+    }
+  }
+  stateLock.lock();
+  if (rpcWs_) {
+#if defined(BUILD_TESTS)
+    if(beforeStreamDestroyForTest_) beforeStreamDestroyForTest_();
+#endif
+    rpcWs_.reset();
+  }
+  rpcReadBuffer_.consume(rpcReadBuffer_.size());
   rpcIoc_.restart();
 }
 
 template <typename T>
-uint64_t WebsocketRPCConnection<T>::rpcDoCall(const std::string& method, const json& params, const T& requestData) {
+uint64_t WebsocketRPCConnection<T>::rpcDoCall(const std::string& method, const json& params, const T& requestData, std::future<json>* syncFuture) {
   // Maybe this shouldn't be here -- potentially unnecessary, but otherwise it's guaranteed harmless
   // (the connection was flagged as failed for whatever reason, meaning we should positively not be
   // making RPC calls -- an RPC call request, sync or async, in a failed connection must itself fail).
@@ -498,6 +614,25 @@ uint64_t WebsocketRPCConnection<T>::rpcDoCall(const std::string& method, const j
     {"id", requestId}
   };
   auto message = std::make_shared<std::string>(requestBody.dump());
+#if defined(BUILD_TESTS)
+  {std::lock_guard lock(CometTesting::syncTraceMutex);
+   if(CometTesting::syncTraceEnabled) CometTesting::syncTrace.push_back(requestBody);}
+#endif
+
+
+  bool syncRegistered = false;
+  if (isSyncCall) {
+    if (syncFuture == nullptr) return 0;
+    std::promise<json> promise;
+    auto future = promise.get_future();
+    {
+      std::lock_guard lock(rpcSyncResponseMapMutex_);
+      const auto [it, inserted] = rpcSyncResponseMap_.emplace(requestId, std::move(promise));
+      if (!inserted) throw DynamicException("Duplicate synchronous RPC request ID");
+    }
+    *syncFuture = std::move(future);
+    syncRegistered = true;
+  }
 
   // rpcAsyncSent_ is used by async calls only
   if (requestData != T{}) {
@@ -505,29 +640,54 @@ uint64_t WebsocketRPCConnection<T>::rpcDoCall(const std::string& method, const j
     rpcAsyncSent_[requestId] = requestData;
   }
 
-  boost::asio::post(rpcStrand_, [this, requestId, message]() {
-    boost::system::error_code ec;
-    std::unique_lock<std::mutex> stateLock(rpcStateMutex_);
-    if (!rpcRunning_ && !rpcDoStart()) { // rpcRunning_ == true *must* mean that rpcWs_ is set (while holding rpcStateMutex_)
-      rpcSetResponse(requestId, rpcMakeInternalError("Websocket write failed, can't reconnect to RPC port."));
-    } else {
-      rpcWs_->write(boost::asio::buffer(*message), ec);
-      if (ec) {
-        rpcFailed_ = true;
-        // Since we can't make rpcDoCall() block on the completion handler, if the
-        // websocket->write() fails, it will set an error response to the request Id.
-        rpcSetResponse(requestId, rpcMakeInternalError("Websocket write failed: " + ec.message()));
+  try {
+#if defined(BUILD_TESTS)
+    if(isSyncCall && beforePostForTest_) beforePostForTest_();
+#endif
+    boost::asio::post(rpcStrand_, [this, requestId, message]() {
+      boost::system::error_code ec;
+      std::unique_lock<std::mutex> stateLock(rpcStateMutex_);
+      if (!rpcRunning_) {
+        // Reconnect is owned by a public lifecycle caller. Never reset/join
+        // this I/O thread from one of its own queued write handlers.
+#if defined(BUILD_TESTS)
+        if(beforeStoppedWriteForTest_) beforeStoppedWriteForTest_();
+#endif
+        rpcSetResponse(requestId, rpcMakeInternalError("RPC_CONNECTION_CLOSED"));
+      } else {
+#if defined(BUILD_TESTS)
+        if(beforeWriteForTest_) beforeWriteForTest_();
+#endif
+        rpcWs_->write(boost::asio::buffer(*message), ec);
+        if (ec) {
+          rpcFailed_ = true;
+          // Since we can't make rpcDoCall() block on the completion handler, if the
+          // websocket->write() fails, it will set an error response to the request Id.
+          rpcSetResponse(requestId, rpcMakeInternalError("Websocket write failed: " + ec.message()));
+        }
       }
+    });
+  } catch (...) {
+    if (syncRegistered) {
+      std::lock_guard lock(rpcSyncResponseMapMutex_);
+      rpcSyncResponseMap_.erase(requestId);
     }
-  });
+    throw;
+  }
 
   return requestId;
 }
 
 template <typename T>
 bool WebsocketRPCConnection<T>::rpcStartConnection(int rpcPort) {
-  std::scoped_lock lock(rpcStateMutex_);
-  return rpcDoStart(rpcPort);
+  std::unique_lock stopLock(rpcStopMutex_);
+  while (rpcStop_) {
+    stopLock.unlock();
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    stopLock.lock();
+  }
+  std::unique_lock stateLock(rpcStateMutex_);
+  return rpcDoStart(stateLock, rpcPort);
 }
 
 template <typename T>
@@ -557,7 +717,7 @@ void WebsocketRPCConnection<T>::rpcStopConnection() {
   std::this_thread::sleep_for(std::chrono::seconds(1));
   // Now that we gave it some time for in-flight async RPC responses to be absorbed, do stop
   std::unique_lock<std::mutex> stateLock(rpcStateMutex_);
-  rpcDoStop();
+  rpcDoStop(stateLock);
   stateLock.unlock();
   // Finally, allow new rpc requests to go through
   stopLock.lock();
@@ -595,21 +755,24 @@ uint64_t WebsocketRPCConnection<T>::rpcGetNextAsyncResponse(json& outResponse, T
     requestId = it->first;
     if (requestId >= FIRST_DUMMY_REQUEST_ID) {
       // Fake async request response detected; this call is just being interrupted.
-      // These entries are otherwise harmless; even if we restart the driver and keep
-      //   the RPC response queue for some reason, it's always fine to have these in
-      //   the response map as they are just discarded over time.
+      // Retire the wakeup under the map lock. Leaving it queued would keep the
+      // wait predicate true after restart and could hide real responses.
+      rpcAsyncResponseMap_.erase(it);
       return 0;
     }
     // Retrieve the response and erase it from the async request map
     outResponse = it->second;
     rpcAsyncResponseMap_.erase(it);
   }
-  // If you have a response (rpcAsyncResponseMap_ entry) then you necessarily have a T in rpcAsyncSent_.
+  // If you have a response (rpcAsyncResponseMap_ entry) then you normally have a T in rpcAsyncSent_.
   // And if every request always gets a response set eventually (which is required for this
   // class to be correct) then both objects get eventually cleared by rpcGetNextAsyncResponse.
+  // The exception is a cancel that runs between the two steps here: it answers the same request
+  // a second time. That answer has no request data left, so drop it.
   {
     std::scoped_lock lock(rpcAsyncSentMutex_);
     auto it = rpcAsyncSent_.find(requestId);
+    if (it == rpcAsyncSent_.end()) return 0;
     outRequestData = it->second;
     rpcAsyncSent_.erase(it);
   }
@@ -636,6 +799,52 @@ uint64_t WebsocketRPCConnection<T>::rpcGetPendingAsyncCount() {
   return rpcAsyncSent_.size();
 }
 
+
+#if defined(BUILD_TESTS)
+json CometTesting::asyncWakeupQueueProbe(unsigned layout,unsigned dummies,unsigned mode) {
+  struct Probe:WebsocketRPCConnection<uint64_t> {
+    Probe():WebsocketRPCConnection("wakeup-test") {}
+    void layout(unsigned n) {
+      std::lock_guard lock(rpcAsyncResponseMapMutex_);
+      rpcAsyncResponseMap_.max_load_factor(n%2?0.25f:2.0f);
+      rpcAsyncResponseMap_.reserve(n%3==0?11:(n%3==1?37:257));
+    }
+    void prepare(uint64_t id) {std::lock_guard lock(rpcAsyncSentMutex_);rpcAsyncSent_[id]=id+100;}
+    void reply(uint64_t id) {rpcSetResponse(id,json{{"result",id}});}
+    size_t sent() {std::lock_guard lock(rpcAsyncSentMutex_);return rpcAsyncSent_.size();}
+  } queue;
+  queue.layout(layout);
+  for(unsigned i=0;i<6;++i) queue.prepare(2+2*i);
+  if(layout%2==0) for(unsigned i=0;i<dummies;++i) queue.rpcInterruptGetNextAsyncResponse();
+  if(mode==0) for(unsigned i=0;i<6;++i) queue.reply(2+2*((i+layout)%6));
+  if(layout%2!=0) for(unsigned i=0;i<dummies;++i) queue.rpcInterruptGetNextAsyncResponse();
+  std::thread producer;
+  if(mode) producer=std::thread([&] {
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    for(unsigned i=0;i<6;++i) {
+      if(mode==2) queue.rpcInterruptGetNextAsyncResponse();
+      queue.reply(2+2*((i+layout)%6));
+    }
+  });
+  json delivered=json::array();bool preserved=true;
+  const unsigned bound=6+dummies+(mode==2?6:0)+4;
+  for(unsigned i=0;i<bound;++i) {
+    json response="unchanged";uint64_t data=999;
+    const auto id=queue.rpcGetNextAsyncResponse(response,data,mode?100:0);
+    if(id) delivered.push_back({{"id",id},{"data",data},{"response",response}});
+    else preserved&=response=="unchanged" && data==999;
+  }
+  if(producer.joinable()) producer.join();
+  const auto counts=queue.asyncResponseCountsForTest();
+  json response="unchanged";uint64_t data=999;
+  const auto start=std::chrono::steady_clock::now();
+  const auto idleId=queue.rpcGetNextAsyncResponse(response,data,100);
+  const auto millis=std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now()-start).count();
+  return {{"delivered",delivered},{"preserved",preserved},{"remaining",counts.first},{"dummies",counts.second},
+    {"pending",queue.sent()},{"idle_id",idleId},{"idle_ms",millis}};
+}
+#endif
+
 template <typename T>
 uint64_t WebsocketRPCConnection<T>::rpcAsyncCall(const std::string& method, const json& params, const T& requestData) {
   if (requestData == T{}) {
@@ -658,12 +867,12 @@ uint64_t WebsocketRPCConnection<T>::rpcAsyncCall(const std::string& method, cons
   }
 
   // Get the state mutex
-  std::scoped_lock stateLock(rpcStateMutex_);
+  std::unique_lock stateLock(rpcStateMutex_);
 
   // While holding both mutexes, it is safe to try to *start* the connection if we are not connected
   // (say, if we stopped due to detecting rpcFailed_ above).
   if (!rpcRunning_) {
-    rpcDoStart();
+    rpcDoStart(stateLock);
   }
 
   // Finally, do the call (if not connected or still failed, this will return 0)
@@ -693,49 +902,45 @@ bool WebsocketRPCConnection<T>::rpcSyncCall(const std::string& method, const jso
   // While holding both mutexes, it is safe to try to *start* the connection if we are not connected
   // (say, if we stopped due to detecting rpcFailed_ above).
   if (!rpcRunning_) {
-    rpcDoStart();
+    rpcDoStart(stateLock);
   }
 
-  // Do the sync call
-  uint64_t requestId;
+  // Registration and future ownership precede publication of the write.
+  uint64_t requestId = 0;
+  std::future<json> future;
   try {
-    // T{} is how rpcDoCall() knows it's being used for a sync call
-    requestId = rpcDoCall(method, params, T{});
+    requestId = rpcDoCall(method, params, T{}, &future);
   } catch (const std::exception& ex) {
     outResult = rpcMakeInternalError("Exception caught: " + std::string(ex.what()));
     return false;
   }
-
-  // Release the state mutex as we are done with comms and will
-  // just busy loop polling the rpcSyncRequestMap_
   stateLock.unlock();
-
-  // Block waiting for a response to the request.
-  // It is imperative that every request that is successfully sent gets a response
-  // OR that the RPC connection is closed.
+  stopLock.unlock(); // A pending call must not prevent stop from cancelling it.
   if (requestId == 0) {
+    outResult = rpcMakeInternalError("RPC connection unavailable");
     return false;
   }
-
-  // Create the sync response slot (promise) and get the wait object for it (future)
-  std::promise<json> promise;
-  auto future = promise.get_future();
-  {
-    std::lock_guard<std::mutex> lock(rpcSyncResponseMapMutex_);
-    rpcSyncResponseMap_.emplace(requestId, std::move(promise));
-  }
-
-  // If the connection fails or closes for whatever reason, just fail the sync call since, upon stop,
-  // rpcCancelAllAsyncRequests() -- as the name implies -- doesn't do anything for sync calls (and stop
-  // isn't even called here on failure).
-  // NOTE: rpcCheckConnection() acquires the state mutex so you can't be already holding it here.
-  // Also, since it is conceivable that the RPC connection is power-cycled (thus making our promise
-  // unfulfillable) and we miss that here, we will also just wait for a maximum amount of time.
-  int timeoutSeconds = 10;
-  while (rpcCheckConnection()) {
-    // Wait for a response for 1 second, which should be more than enough for all requests.
-    // If an answer hasn't arrived, wake up and re-check the RPC connection.
+  struct PendingGuard {
+    std::mutex& mutex;
+    decltype(rpcSyncResponseMap_)& pending;
+    uint64_t id;
+    ~PendingGuard() { std::lock_guard lock(mutex); pending.erase(id); }
+  } pendingGuard{rpcSyncResponseMapMutex_, rpcSyncResponseMap_, requestId};
+#if defined(BUILD_TESTS)
+  if(syncPublishedForTest_) syncPublishedForTest_(requestId);
+#endif
+  // A completed response owns its outcome even if the connection closes next.
+  // Otherwise check connection loss between bounded waits, retaining the 10s limit.
+  for (int remaining = 10; remaining > 0; --remaining) {
     try {
+      if (future.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+        outResult = future.get();
+        return !outResult.contains("error");
+      }
+      if (!rpcCheckConnection()) {
+        outResult = rpcMakeInternalError("RPC_CONNECTION_CLOSED");
+        return false;
+      }
       if (future.wait_for(std::chrono::seconds(1)) == std::future_status::ready) {
         outResult = future.get();
         return !outResult.contains("error");
@@ -744,15 +949,160 @@ bool WebsocketRPCConnection<T>::rpcSyncCall(const std::string& method, const jso
       outResult = rpcMakeInternalError("rpcSyncCall(): exception in future: " + std::string(ex.what()));
       return false;
     }
-    if (--timeoutSeconds <= 0) {
-      outResult = rpcMakeInternalError("rpcSyncCall(): timed out (10s)");
-      std::lock_guard<std::mutex> lock(rpcSyncResponseMapMutex_);
-      rpcSyncResponseMap_.erase(requestId);
-      return false;
-    }
   }
+  outResult = rpcMakeInternalError("rpcSyncCall(): timed out (10s)");
   return false;
 }
+
+
+#if defined(BUILD_TESTS)
+namespace CometTesting {
+json resetRearmPeerProbe(int port,bool asynchronous,bool drainFailure) {
+  struct Probe:WebsocketRPCConnection<uint64_t> {
+    std::mutex mutex;std::condition_variable cv;
+    bool paused=false,release=false,joining=false,published=false,armed=true;
+    unsigned publishedCount=0;std::atomic<unsigned> injections{0};
+    explicit Probe(bool drainFailure):WebsocketRPCConnection("reset-rearm-test") {
+      beforeRearmForTest_=[this] {
+        std::unique_lock lock(mutex);if(!armed) return;armed=false;paused=true;cv.notify_all();
+        cv.wait(lock,[&] {return release;});
+      };
+      beforeResetJoinForTest_=[this] {std::lock_guard lock(mutex);joining=true;cv.notify_all();};
+      syncPublishedForTest_=[this](uint64_t id) {if(id==3 || id==5) {std::lock_guard lock(mutex);++publishedCount;published=true;cv.notify_all();}};
+      if(drainFailure) beforeStoppedWriteForTest_=[this] {if(injections++==0) throw std::bad_alloc();};
+    }
+    bool waitBoth() {std::unique_lock lock(mutex);return cv.wait_for(lock,std::chrono::seconds(3),[&] {return publishedCount==2;});}
+    bool wait(bool Probe::*flag) {std::unique_lock lock(mutex);return cv.wait_for(lock,std::chrono::seconds(3),[&] {return this->*flag;});}
+    void unblock() {std::lock_guard lock(mutex);release=true;cv.notify_all();}
+    size_t pending() {std::lock_guard lock(rpcSyncResponseMapMutex_);return rpcSyncResponseMap_.size();}
+  } peer(drainFailure);
+  json out={{"connected",peer.rpcStartConnection(port)}};
+  if(!out["connected"].get<bool>()) return out;
+  std::future<std::pair<bool,json>> first;
+  uint64_t firstId=1;
+  if(asynchronous) firstId=peer.rpcAsyncCall("health",json::object(),55);
+  else first=std::async(std::launch::async,[&] {json result;const bool ok=peer.rpcSyncCall("health",json::object(),result);return std::pair{ok,result};});
+  out["read_paused"]=peer.wait(&Probe::paused);
+  if(!out["read_paused"].get<bool>()) {peer.unblock();peer.rpcStopConnection();return out;}
+  if(asynchronous) {
+    json response;uint64_t metadata=0;
+    out["first_id"]=peer.rpcGetNextAsyncResponse(response,metadata,1000);out["first_metadata"]=metadata;
+    out["first_success"]=response.contains("result");out["first_response"]=response;
+  } else {
+    const auto value=first.get();out["first_success"]=value.first;out["first_response"]=value.second;out["first_id"]=firstId;
+  }
+  auto pending=std::async(std::launch::async,[&] {json result;const bool ok=peer.rpcSyncCall("pending",json::object(),result);return std::pair{ok,result};});
+  out["pending_published"]=peer.wait(&Probe::published);
+  std::future<std::pair<bool,json>> second;
+  if(drainFailure) {
+    second=std::async(std::launch::async,[&] {json result;const bool ok=peer.rpcSyncCall("pending2",json::object(),result);return std::pair{ok,result};});
+    out["both_published"]=peer.waitBoth();
+  }
+  auto stopping=std::async(std::launch::async,[&] {peer.rpcStopConnection();});
+  out["join_entered"]=peer.wait(&Probe::joining);
+  auto restarting=std::async(std::launch::async,[&] {return peer.rpcStartConnection(port);});
+  out["restart_waited"]=restarting.wait_for(std::chrono::milliseconds(50))==std::future_status::timeout;
+  const auto start=std::chrono::steady_clock::now();peer.unblock();
+  if(stopping.wait_for(std::chrono::seconds(2))!=std::future_status::ready) {
+    std::cerr<<"reset_rearm_deadlock read_paused="<<out["read_paused"]<<" join_entered="<<out["join_entered"]
+      <<" pending_published="<<out["pending_published"]<<std::endl;std::_Exit(79);
+  }
+  stopping.get();out["stop_after_release_ms"]=std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now()-start).count();
+  out["reconnected"]=restarting.get();const auto cancelled=pending.get();
+  out["cancelled_success"]=cancelled.first;out["cancelled_response"]=cancelled.second;out["pending_after_reset"]=peer.pending();
+  if(drainFailure) {const auto value=second.get();out["second_success"]=value.first;out["second_response"]=value.second;out["drain_injections"]=peer.injections.load();}
+  json response;out["reconnect_success"]=peer.rpcSyncCall("header",json::object(),response);out["reconnect_response"]=response;
+  out["pending"]=peer.pending();peer.rpcStopConnection();out["pending_after_stop"]=peer.pending();
+  return out;
+}
+json streamLifetimePeerProbe(int port) {
+  struct Probe:WebsocketRPCConnection<uint64_t> {
+    std::vector<unsigned> destroyReads;
+    Probe():WebsocketRPCConnection("stream-lifetime-test") {
+      beforeStreamDestroyForTest_=[this] {destroyReads.push_back(pendingReadsForTest_.load());};
+    }
+    unsigned reads() {return pendingReadsForTest_.load();}
+  } peer;
+  json out={{"connected",peer.rpcStartConnection(port)}};json response;
+  out["success"]=peer.rpcSyncCall("health",json::object(),response);out["response"]=response;
+  const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(2);
+  while(peer.reads()!=1 && std::chrono::steady_clock::now()<deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  out["before_stop_reads"]=peer.reads();peer.rpcStopConnection();out["after_stop_reads"]=peer.reads();
+  out["reconnected"]=peer.rpcStartConnection(port);out["reconnect_success"]=peer.rpcSyncCall("header",json::object(),response);out["reconnect_response"]=response;
+  peer.rpcStopConnection();out["destroy_reads"]=peer.destroyReads;out["final_reads"]=peer.reads();return out;
+}
+json syncRPCPeerProbe(int port,unsigned mode) {
+  struct Probe:WebsocketRPCConnection<uint64_t> {
+    std::mutex observedMutex;std::condition_variable observedCv;
+    std::vector<std::pair<uint64_t,bool>> observations;
+    bool published=false,barrierObserved=false;std::atomic<bool> writeFault{false};
+    explicit Probe(unsigned mode):WebsocketRPCConnection("sync-peer-test") {
+      syncObservedForTest_=[this](uint64_t id,bool known) {
+        std::lock_guard lock(observedMutex);observations.emplace_back(id,known);observedCv.notify_all();
+      };
+      syncPublishedForTest_=[this,mode](uint64_t id) {
+        std::unique_lock lock(observedMutex);published=true;observedCv.notify_all();
+        if(mode==0 || mode==8) barrierObserved=observedCv.wait_for(lock,std::chrono::seconds(2),[&] {
+          return std::any_of(observations.begin(),observations.end(),[&](const auto& x) {return x.first==id;});
+        });
+      };
+      if(mode==7) beforePostForTest_=[] {throw std::bad_alloc();};
+      if(mode==8) beforeWriteForTest_=[this] {
+        writeFault=true;::shutdown(rpcWs_->next_layer().native_handle(),SHUT_WR);
+      };
+    }
+    size_t pending() {std::lock_guard lock(rpcSyncResponseMapMutex_);return rpcSyncResponseMap_.size();}
+    bool waitPublished() {std::unique_lock lock(observedMutex);return observedCv.wait_for(lock,std::chrono::seconds(3),[&] {return published;});}
+  } peer(mode);
+  json out={{"connected",peer.rpcStartConnection(port)}};
+  if(mode==10) {
+    std::vector<std::future<std::pair<bool,json>>> calls;
+    for(unsigned i=0;i<8;++i) calls.emplace_back(std::async(std::launch::async,[&,i] {
+      json result;const auto method="concurrent"+std::to_string(i);
+      const bool ok=peer.rpcSyncCall(method,json::object(),result);
+      return std::pair{ok,json{{"method",method},{"response",result}}};
+    }));
+    out["concurrent"]=json::array();
+    for(auto& call:calls) {auto [ok,result]=call.get();result["success"]=ok;out["concurrent"].push_back(std::move(result));}
+    out["pending"]=peer.pending();peer.rpcStopConnection();out["pending_after_stop"]=peer.pending();
+    {std::lock_guard lock(peer.observedMutex);out["observations"]=peer.observations;}
+    return out;
+  }
+
+  json result;bool success=false;long long stopMs=-1;
+  const auto start=std::chrono::steady_clock::now();
+  if(mode==6) {
+    auto pending=std::async(std::launch::async,[&] {return peer.rpcSyncCall("health",json::object(),result);});
+    out["published"]=peer.waitPublished();const auto stopStart=std::chrono::steady_clock::now();
+    peer.rpcStopConnection();
+    stopMs=std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now()-stopStart).count();
+    success=pending.get();
+  } else success=peer.rpcSyncCall("health",json::object(),result);
+  if(mode==3) {
+    std::unique_lock lock(peer.observedMutex);
+    out["duplicate_seen"]=peer.observedCv.wait_for(lock,std::chrono::seconds(2),[&] {return peer.observations.size()>=2;});
+  }
+  out["success"]=success;out["response"]=result;
+  out["elapsed_ms"]=std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now()-start).count();
+  out["pending"]=peer.pending();out["stop_ms"]=stopMs;out["barrier_observed"]=peer.barrierObserved;out["write_fault"]=peer.writeFault.load();
+  if(mode==4) {
+    peer.rpcStopConnection();out["reconnected"]=peer.rpcStartConnection(port);
+    json again;out["reconnect_success"]=peer.rpcSyncCall("header",json::object(),again);
+    out["reconnect_response"]=again;out["pending_reconnect"]=peer.pending();
+  }
+  if(mode<=3) {
+    const auto id=peer.rpcAsyncCall("block",json::object(),99);
+    json response;uint64_t metadata=0,received=0;
+    const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(2);
+    while(!received && std::chrono::steady_clock::now()<deadline) received=peer.rpcGetNextAsyncResponse(response,metadata,100);
+    out["async_id"]=id;out["async_received"]=received;out["async_data"]=metadata;out["async_response"]=response;
+  }
+  peer.rpcStopConnection();out["pending_after_stop"]=peer.pending();
+  {std::lock_guard lock(peer.observedMutex);out["observations"]=peer.observations;}
+  return out;
+}
+}
+#endif
 
 // ---------------------------------------------------------------------------------------
 // RPC request data types
@@ -785,6 +1135,15 @@ using CometRPCRequestType = std::variant<
   GetBlockType,
   DefaultAsyncRPCType
 >;
+
+/// Saved output of a cometbft process. The two threads that read it share the
+/// ownership, because they can outlive the function that started the process.
+struct CometProcessOutput {
+  std::mutex mutex;                  ///< Protects out and err.
+  std::string out;                   ///< Standard output, without the last line break.
+  std::string err;                   ///< Standard error, without the last line break.
+  std::atomic<bool> errDone = false; ///< Set when standard error has ended.
+};
 
 // ---------------------------------------------------------------------------------------
 // CometImpl class
@@ -819,7 +1178,6 @@ class CometImpl : public ABCIHandler, public Log::LogicalLocationProvider {
     std::unique_ptr<ABCIServer> abciServer_; ///< TCP server for cometbft ABCI connection
 
     std::unique_ptr<boost::process::child> process_; ///< boost::process that points to the internally-tracked async cometbft process
-    std::string processStdout_, processStderr_; ///< Buffers for saving the output of process_ (if not redirecting to the log file).
     std::shared_ptr<std::atomic<bool>> processDone_; ///< Set to `true` when process_ (likely) exited.
 
     std::mutex stateMutex_; //< Serializes start() and stop() calls
@@ -839,6 +1197,9 @@ class CometImpl : public ABCIHandler, public Log::LogicalLocationProvider {
 
     std::mutex nodeIdMutex_; ///< mutex to protect reading/writing nodeId_.
     std::string nodeId_; ///< Cometbft node id or an empty string if not yet retrieved.
+#if defined(BUILD_TESTS)
+    std::function<void(unsigned,bool)> nodeIdProbeForTest_;
+#endif
 
     std::mutex validatorPubKeyMutex_; ///< mutex to protect reading/writing validatorPubKey_.
     Bytes validatorPubKey_; ///< Validator ETH address derived from its secp256k1 public key (set by priv_validator_key.json), if any.
@@ -854,8 +1215,8 @@ class CometImpl : public ABCIHandler, public Log::LogicalLocationProvider {
     static void doStartCometBFT(
       const std::vector<std::string>& cometArgs,
       std::unique_ptr<boost::process::child>& process, std::shared_ptr<std::atomic<bool>> processDone,
-      std::string* processStdout = nullptr, std::string* processStderr = nullptr, std::string instanceId = ""
-    ); ///< Start CometBFT utility function.
+      std::shared_ptr<CometProcessOutput> output = nullptr, std::string instanceId = ""
+    ); ///< Start CometBFT utility function. The output goes to `output` if given, else to the log.
     static void doStopCometBFT(
       std::unique_ptr<boost::process::child>& process, std::string instanceId = ""
     ); ///< Stop CometBFT utility function.
@@ -867,6 +1228,7 @@ class CometImpl : public ABCIHandler, public Log::LogicalLocationProvider {
     void cleanup(); ///< Ensure Comet is in a cleaned up state (kill cometbft, close RPC connection, stop & delete ABCI server, etc.)
     void startCometBFT(const std::vector<std::string>& cometArgs, bool saveOutput); ///< Start CometBFT process_.
     void stopCometBFT(); ///< Stop CometBFT process_.
+    void requireCometBFT(); ///< Throw if CometBFT process_ has ended. Then another program can still answer on its RPC port.
     void workerLoop(); ///< Worker loop responsible for establishing and managing a connection to cometbft.
     void workerLoopInner(); ///< Called by workerLoop().
 
@@ -875,6 +1237,13 @@ class CometImpl : public ABCIHandler, public Log::LogicalLocationProvider {
     std::string getLogicalLocation() const override { return instanceIdStr_; } ///< Log instance
     CometImpl(CometListener* listener, std::string instanceIdStr, const Options& options, json configToml = nullptr);
     virtual ~CometImpl();
+#if defined(BUILD_TESTS)
+    void setNodeIdProbeForTest(std::function<void(unsigned,bool)> probe) {nodeIdProbeForTest_=std::move(probe);}
+#endif
+#if defined(BUILD_TESTS)
+    std::pair<size_t,size_t> asyncResponseCountsForTest() {return rpc_.asyncResponseCountsForTest();}
+#endif
+
     bool getStatus();
     const std::string& getErrorStr();
     CometError getErrorCode();
@@ -959,13 +1328,15 @@ CometState CometImpl::getPauseState() {
 std::string CometImpl::waitPauseState(uint64_t timeoutMillis) {
   auto timeoutTime = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMillis);
   while (timeoutMillis == 0 || std::chrono::steady_clock::now() < timeoutTime) {
-    if (!this->status_) {
+    // A terminal state published by the worker follows publication of any
+    // failure. Observe the state first so its error cannot look like a timeout.
+    const auto state = this->state_.load(std::memory_order_acquire);
+    if (!this->status_.load(std::memory_order_acquire)) {
       return this->errorStr_;
-    }
-    if (this->pauseState_ == this->state_ || this->pauseState_ == CometState::NONE) {
+    } else if (this->pauseState_ == state || this->pauseState_ == CometState::NONE) {
       return ""; // succeed if the pause state is reached or if pause is disabled (set to NONE)
     }
-    if (this->state_ >= CometState::FINISHED) {
+    if (state >= CometState::FINISHED) {
       // FINISHED or TERMINATED state
       // worker thread is done, no other state will be achieved in this start/stop cycle
       // so that's a "timeout" even if timeoutMillis is set to 0 (wait forever).
@@ -1116,7 +1487,8 @@ void CometImpl::runCometBFT(
 ) {
   std::unique_ptr<boost::process::child> process;
   std::shared_ptr<std::atomic<bool>> processDone = std::make_shared<std::atomic<bool>>(false);
-  doStartCometBFT(cometArgs, process, processDone, outStdout, outStderr, instanceId);
+  auto output = std::make_shared<CometProcessOutput>();
+  doStartCometBFT(cometArgs, process, processDone, output, instanceId);
   int runTries = 100; // Wait at most 10 seconds for cometbft to finish normally
   while (!(*processDone) && --runTries > 0) {
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
@@ -1134,6 +1506,13 @@ void CometImpl::runCometBFT(
     }
     throw DynamicException(ii + "runCometBFT() timed out while waiting for cometbft child process; terminated it. ");
   }
+  // The process is gone, so its stderr ends too. Wait for the last lines, but not for ever.
+  for (int i = 0; i < 100 && !output->errDone; ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  std::scoped_lock lock(output->mutex);
+  if (outStdout) *outStdout = output->out;
+  if (outStderr) *outStderr = output->err;
 }
 
 void CometImpl::checkCometBFT() {
@@ -1141,11 +1520,11 @@ void CometImpl::checkCometBFT() {
   // This throws an exception if it can't find cometbft, for example
   runCometBFT({ "version" }, &cometOut, &cometErr);
   // Right now we expect an exact cometbft version to pair with the Comet driver.
-  // "1.0.0+ce344cc66" is the version for "git checkout v1.0.0" + modifying the code.
+  // "0.38.19+be5677c" is the version for "git checkout v0.38.19" + modifying the code.
   // This version includes our replacement of sha256 with eth sha3 for Tx hash and TxKey.
   // Unfortunately, the git commit hex varies in length depending on the machine
   // (not sure why), so we will check for a "version+" prefix only.
-  const std::string expectedVersionPrefix = "1.0.0+";
+  const std::string expectedVersionPrefix = "0.38.19+";
   if (!cometOut.starts_with(expectedVersionPrefix)) {
     throw DynamicException("Expected version prefix [" + expectedVersionPrefix + "] from cometbft, got version [" + cometOut + "] instead");
   }
@@ -1175,20 +1554,20 @@ void CometImpl::setState(const CometState& state) {
 }
 
 void CometImpl::setError(const std::string& errorStr) {
-  LOGDEBUG("Comet ERROR raised: " + errorStr);
+  LOGERROR("Comet ERROR raised: " + errorStr);
   this->errorStr_ = errorStr;
   // If we raise an error condition, with an error message, but the error code
   // is still unset, then set the error to the generic CometError::ERROR value.
   if (this->errorCode_ == CometError::NONE) {
     this->errorCode_ = CometError::ERROR;
   }
-  this->status_ = false;
+  // Publish the error code and message together to startup waiters.
+  this->status_.store(false, std::memory_order_release);
 }
 
 void CometImpl::setErrorCode(CometError errorCode) {
   LOGDEBUG("Comet ERROR raised (code): " + std::to_string(static_cast<int>(errorCode)));
   this->errorCode_ = errorCode;
-  this->status_ = false;
 }
 
 void CometImpl::resetError() {
@@ -1205,32 +1584,16 @@ void CometImpl::cleanup() {
   // Stop the CometBFT node, if any
   //
   // NOTE: It is *probably* not necessary to sync with our ABCI callback handlers, since
-  //  the cometbft process should catch the SIGTERM we send its way and wait for its own
-  //  in-flight ABCI calls to us to finish before it exits.
-  // Things will not be smooth if SIGTERM fails (it shouldn't unless something bad is
-  //  going on) and stopCometBFT() reverts to kill -9 cometbft. But then again, processes
-  //  crashing arbitrarily has to be handled anyways, and if SIGTERM is not working, then
-  //  we already entered a failure mode -- not tryharding to fix it is acceptable.
-  // From CometBFT docs (https://docs.cometbft.com/v1.0/explanation/core/running-in-production):
-  //  "Signal handling: We catch SIGINT and SIGTERM and try to clean up nicely."
+  //  stopCometBFT() ends the cometbft process with SIGKILL (that is what
+  //  boost::process::child::terminate() sends), so it makes no more calls to us.
+  // CometBFT recovers from this at its next start, because it keeps a log of its
+  //  own steps and has to handle a crash at any point anyway.
   stopCometBFT();
 
   // Stop and destroy the ABCI net engine, if any
   if (abciServer_) {
-    LOGTRACE("Waiting for abciServer_ networking to stop running (a side-effect of the cometbft process exiting.)");
-    // wait up to 4s for the ABCI connection to close from the cometbft end
-    // we don't actually need to wait at all for this, but it's arguably better if cometbft is gone
-    //   before we close the ABCI app server.
-    int waitRunningTries = 200;
-    while (abciServer_->running() && --waitRunningTries > 0) {
-      LOGXTRACE("abciServer_ networking not stopped yet, waiting...");
-      std::this_thread::sleep_for(std::chrono::milliseconds(20));
-    }
-    if (waitRunningTries) {
-      LOGTRACE("abciServer_ networking has stopped running, we can now stop the ABCI net engine.");
-    } else {
-      LOGDEBUG("WARNING: abciServer_ has not stopped running after waiting (cometbft might still be up); will stop the ABCI net engine regardless.");
-    }
+    // The cometbft process is gone. The server does not stop by itself when its
+    // peer closes the connection; stop() joins its workers and drains callbacks.
     abciServer_->stop();
     LOGTRACE("abciServer_ networking engine stopped.");
     abciServer_.reset();
@@ -1260,12 +1623,27 @@ void CometImpl::cleanup() {
 }
 
 void CometImpl::startCometBFT(const std::vector<std::string>& cometArgs, bool saveOutput) {
-  try {
-    if (saveOutput) {
-      doStartCometBFT(cometArgs, process_, processDone_, &processStdout_, &processStderr_, instanceIdStr_);
-    } else {
-      doStartCometBFT(cometArgs, process_, processDone_, nullptr, nullptr, instanceIdStr_);
+  // If another program uses our RPC port, our cometbft ends at once. If that program is the cometbft of another
+  //   node on this machine, it would answer our RPC calls, and we would take its blocks for ours.
+  // Wait up to 10 seconds, because the cometbft of a node that has crashed may need some time to close the port.
+  for (int tries = 100; ; --tries) {
+    boost::asio::io_context ioContext;
+    boost::asio::ip::tcp::socket socket(ioContext);
+    boost::system::error_code ec;
+    socket.connect({LOCALHOST, static_cast<uint16_t>(rpcPort_)}, ec);
+    if (ec) break;
+    if (stop_) return;
+    if (tries == 100) LOGWARNING("The cometbft RPC port " + std::to_string(rpcPort_) + " is in use. Waiting up to 10 seconds for it.");
+    if (tries == 0) {
+      setErrorCode(CometError::RUN);
+      throw DynamicException("Another program (for example another node) already uses the cometbft RPC port " + std::to_string(rpcPort_));
     }
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  }
+
+  try {
+    doStartCometBFT(cometArgs, process_, processDone_,
+      saveOutput ? std::make_shared<CometProcessOutput>() : nullptr, instanceIdStr_);
   } catch (const std::exception& ex) {
     // A non-recoverable error
     // The ABCI server will be stopped/collected during stop()
@@ -1278,9 +1656,16 @@ void CometImpl::stopCometBFT() {
   doStopCometBFT(process_);
 }
 
+void CometImpl::requireCometBFT() {
+  std::error_code ec;
+  if (process_->running(ec)) return;
+  setErrorCode(CometError::RPC_TIMEOUT);
+  throw DynamicException("cometbft has stopped.");
+}
+
 void CometImpl::doStartCometBFT(
   const std::vector<std::string>& cometArgs, std::unique_ptr<boost::process::child>& process,
-  std::shared_ptr<std::atomic<bool>> processDone, std::string* processStdout, std::string* processStderr,
+  std::shared_ptr<std::atomic<bool>> processDone, std::shared_ptr<CometProcessOutput> output,
   std::string instanceId
 ) {
   if (process) {
@@ -1293,8 +1678,6 @@ void CometImpl::doStartCometBFT(
     ii = instanceId + "|";
   }
 
-  if (processStdout) { *processStdout = ""; }
-  if (processStderr) { *processStderr = ""; }
   if (processDone) { *processDone = false; }
 
   // execute either setpriv or cometbft directly
@@ -1379,12 +1762,15 @@ void CometImpl::doStartCometBFT(
 
   // Spawn two detached threads to pump stdout and stderr to bdk.log.
   // They should go away naturally when process is terminated.
-  std::thread stdout_thread([bpout, pidStr, processStdout, processDone, ii]() {
+  // They read until the stream ends: if they stopped earlier, the pipe would fill
+  // up and block the process. They can outlive the caller, so they own what they write to.
+  std::thread stdout_thread([bpout, pidStr, output, processDone, ii]() {
     std::string line;
-    while (*bpout && std::getline(*bpout, line) && !line.empty()) {
-      if (processStdout) {
+    while (std::getline(*bpout, line)) {
+      if (output) {
         GLOGXTRACE(ii + "CometBFT: " + line);
-        *processStdout += line + '\n';
+        std::scoped_lock lock(output->mutex);
+        output->out += line + '\n';
       } else {
         // Leaving cometbft output to TRACE is probably optimal.
         // This makes DEBUG logs far less verbose (when the bug is unrelated to consensus traffic).
@@ -1392,16 +1778,20 @@ void CometImpl::doStartCometBFT(
       }
     }
     // remove trailing \n so that e.g. the node id from cometbft show-node-id is exactly processStdout without a need to trim it.
-    if (processStdout) { if (!processStdout->empty()) { processStdout->pop_back(); } }
+    if (output) {
+      std::scoped_lock lock(output->mutex);
+      if (!output->out.empty()) output->out.pop_back();
+    }
     GLOGTRACE(ii+"cometbft stdout stream pump thread finished, cometbft pid = " + pidStr);
-    if (processDone) { *processDone = true; } // if actually interested in reading processStderr_ you can just e.g. sleep(1s) first
+    if (processDone) { *processDone = true; } // stderr has its own flag in the output
   });
-  std::thread stderr_thread([bperr, pidStr, processStderr, ii]() {
+  std::thread stderr_thread([bperr, pidStr, output, ii]() {
     std::string line;
-    while (*bperr && std::getline(*bperr, line) && !line.empty()) {
-      if (processStderr) {
+    while (std::getline(*bperr, line)) {
+      if (output) {
         GLOGXTRACE(ii + "CometBFT(stderr): " + line);
-        *processStderr += line + '\n';
+        std::scoped_lock lock(output->mutex);
+        output->err += line + '\n';
       } else {
         // Leaving cometbft output to TRACE is probably optimal.
         // This makes DEBUG logs far less verbose (when the bug is unrelated to consensus traffic).
@@ -1409,7 +1799,11 @@ void CometImpl::doStartCometBFT(
         GLOGTRACE(ii + "CometBFT(stderr): " + line);
       }
     }
-    if (processStderr) { if (!processStderr->empty()) { processStderr->pop_back(); } }
+    if (output) {
+      std::scoped_lock lock(output->mutex);
+      if (!output->err.empty()) output->err.pop_back();
+      output->errDone = true;
+    }
     GLOGTRACE(ii+"cometbft stderr stream pump thread finished, cometbft pid = " + pidStr);
   });
   stdout_thread.detach();
@@ -1423,13 +1817,13 @@ void CometImpl::doStopCometBFT(std::unique_ptr<boost::process::child>& process, 
     ii = instanceId + "|";
   }
 
-  // if process is running then we will send SIGTERM to it and if needed SIGKILL
+  // if process is running then we will send SIGKILL to it
   if (process) {
     SLOGTRACE(ii+"Terminating CometBFT process");
     // terminate the process
     pid_t pid = process->id();
     try {
-      process->terminate(); // SIGTERM (graceful termination, equivalent to terminal CTRL+C/SIGINT)
+      process->terminate(); // Boost sends SIGKILL
       SLOGTRACE(ii+"Process with PID " + std::to_string(pid) + " terminated");
       process->wait();  // Ensure the process is fully terminated
       SLOGTRACE(ii+"Process with PID " + std::to_string(pid) + " joined");
@@ -1456,6 +1850,91 @@ void CometImpl::doStopCometBFT(std::unique_ptr<boost::process::child>& process, 
   }
 }
 
+// Replace one file of the comet home as a whole. The content is staged in a
+// ".bdk-tmp" sibling, written, fsynced and closed with every result checked, and
+// then renamed over the destination. The rename is the only commit point: any
+// failure before it leaves the previous file byte-identical and removes the
+// staging file. A process killed while staging cannot clean up; nothing reads
+// that leftover and the next replacement removes it.
+//
+// The mode of the previous file is kept, and its owner too when the process may
+// set it (root). A new file is private to its owner, because some of these files
+// hold private keys. A symbolic link keeps pointing to its target, which is the
+// file that is replaced. A file that already has the content is left alone.
+void replaceCometConfigFile(const std::string& path, const std::string& content) {
+  std::error_code ec;
+  std::filesystem::path target(path);
+  // canonical() cannot follow a link whose target does not exist yet.
+  for (int links = 0; links < 40 && std::filesystem::is_symlink(target, ec); ++links) {
+    const auto next = std::filesystem::read_symlink(target, ec);
+    if (ec) break;
+    target = next.is_absolute() ? next : target.parent_path() / next;
+  }
+  const std::string staging = target.string() + ".bdk-tmp";
+  std::filesystem::remove(staging, ec);
+
+  if (std::ifstream current(target, std::ios::binary); current.is_open()) {
+    std::ostringstream existing;
+    existing << current.rdbuf();
+    if (!current.bad() && existing.str() == content) return;
+  }
+
+  int fd = -1;
+  const auto fail = [&](const std::string& what, const int error) {
+    throw DynamicException(what + " while replacing " + path + ": " + std::strerror(error));
+  };
+  try {
+    fd = ::open(staging.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (fd < 0) fail("Could not open the temporary file", errno);
+
+    std::string_view remaining(content);
+    while (!remaining.empty()) {
+      const ssize_t written = ::write(fd, remaining.data(), remaining.size());
+      if (written < 0) {
+        if (errno == EINTR) continue;
+        fail("Could not write the temporary file", errno);
+      }
+      remaining.remove_prefix(static_cast<size_t>(written));
+    }
+
+    if (struct stat previous{}; ::stat(target.c_str(), &previous) == 0) {
+      if (::fchmod(fd, previous.st_mode & 07777) != 0) fail("Could not keep the file permissions", errno);
+      // Only a privileged process may change ownership; best effort here.
+      if (::geteuid() == 0 && ::fchown(fd, previous.st_uid, previous.st_gid) != 0) {
+        SLOGWARNING("Could not keep the owner of " + path + ": " + std::strerror(errno));
+      }
+    }
+
+    if (::fsync(fd) != 0) fail("Could not flush the temporary file", errno);
+#if defined(BUILD_TESTS)
+    // Test-only fault injection: a failing close(2) on a regular local file
+    // cannot be produced from outside the process. The descriptor is closed
+    // before the injected failure is reported.
+    const bool injectedCloseFailure = std::getenv("BDK_TEST_ONLY_COMET_CONFIG_CLOSE_FAILURE") != nullptr;
+#else
+    constexpr bool injectedCloseFailure = false;
+#endif
+    const int closeResult = ::close(fd);
+    const int closeError = (closeResult != 0) ? errno : EIO;
+    fd = -1;
+    if (closeResult != 0 || injectedCloseFailure) fail("Could not close the temporary file", closeError);
+
+    if (::rename(staging.c_str(), target.c_str()) != 0) fail("Could not rename the temporary file", errno);
+  } catch (...) {
+    if (fd >= 0) ::close(fd);
+    std::filesystem::remove(staging, ec);
+    throw;
+  }
+
+  // Make the rename itself durable. The file is already replaced, so a failure
+  // here is only logged.
+  const int directory = ::open(target.parent_path().c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  if (directory < 0 || ::fsync(directory) != 0) {
+    SLOGWARNING("Could not fsync the directory of " + path + ": " + std::strerror(errno));
+  }
+  if (directory >= 0) ::close(directory);
+}
+
 void CometImpl::workerLoop() {
   LOGTRACE("Comet worker thread: started");
   // So basically we take every exception that can be thrown in the inner worker loop and if
@@ -1475,7 +1954,12 @@ void CometImpl::workerLoop() {
   } catch (const std::exception& ex) {
     setError("Exception caught in comet worker thread: " + std::string(ex.what()));
     LOGTRACE("Comet worker thread: finishing with error (calling cleanup)");
-    cleanup();
+    try {
+      cleanup();
+    } catch (const std::exception& cleanupError) {
+      // The TERMINATED state below must always be reached: the daemon waits for it.
+      LOGERROR("Comet worker thread: cleanup failed: " + std::string(cleanupError.what()));
+    }
     LOGTRACE("Comet worker thread: finished with error (cleanup done, setting TERMINATED state)");
     setState(CometState::TERMINATED); // state transition callback CANNOT reenter Comet::stop()
   }
@@ -1545,12 +2029,25 @@ void CometImpl::workerLoopInner() {
 
     LOGINFO("Options RootPath: " + options_.getRootPath());
 
-    json opt; // = options_.getCometBFT(); TODO: Make it read getCometBFT() from options...
+    json opt = options_.getCometBFT(); // TODO: Make it read getCometBFT() from options...
 
     if (opt.is_null()) {
       LOGWARNING("Configuration option cometBFT is null.");
     } else {
-      LOGTRACE("Configuration option cometBFT: " + opt.dump());
+      // Never log the full cometBFT options object: it contains node and
+      // validator private keys. Only the nonsecret top-level option names are
+      // logged so startup remains diagnosable.
+      std::string configuredOptionNames;
+      if (opt.is_object()) {
+        for (const auto& [optionName, optionValue] : opt.items()) {
+          (void)optionValue;
+          if (!configuredOptionNames.empty()) configuredOptionNames += ", ";
+          configuredOptionNames += optionName;
+        }
+      } else {
+        configuredOptionNames = "non-object value";
+      }
+      LOGTRACE("Configuration option cometBFT is set; keys: " + configuredOptionNames);
     }
 
     bool hasGenesis = opt.contains(COMET_OPTION_GENESIS_JSON);
@@ -1567,7 +2064,13 @@ void CometImpl::workerLoopInner() {
 
     // If configToml_ options to force isn't null, we need apply them here.
     if (!configToml_.is_null()) {
-      LOGTRACE("CometBFT config.toml overrides: " + configToml_.dump());
+      // The override object may contain arbitrary operator-supplied values, so
+      // log only its shape and never its contents.
+      LOGTRACE(
+        "CometBFT config.toml overrides are set (" +
+        std::to_string(configToml_.is_object() ? configToml_.size() : 0) +
+        " top-level keys)."
+      );
       // Need opt to not be null
       if (opt.is_null()) {
         opt = {};
@@ -1577,7 +2080,7 @@ void CometImpl::workerLoopInner() {
         opt[COMET_OPTION_CONFIG_TOML] = configToml_;
       } else {
         // Apply configToml_ on top of the existing "config.toml" config object
-        LOGXTRACE("Config.toml option before applying forced options: " + opt[COMET_OPTION_CONFIG_TOML].dump());
+        LOGXTRACE("Applying CometBFT config.toml overrides to the existing config.toml option.");
         std::function<void(json&, const json&)> mergeJsonObjectFn = [&](json& target, const json& source) {
           for (auto& [key, value] : source.items()) {
             if (target.contains(key) && target[key].is_object() && value.is_object()) {
@@ -1588,7 +2091,7 @@ void CometImpl::workerLoopInner() {
           }
         };
         mergeJsonObjectFn(opt[COMET_OPTION_CONFIG_TOML], configToml_);
-        LOGXTRACE("Config.toml option after applying forced options: " + opt[COMET_OPTION_CONFIG_TOML].dump());
+        LOGXTRACE("Applied CometBFT config.toml overrides to the existing config.toml option.");
       }
     }
 
@@ -1614,25 +2117,32 @@ void CometImpl::workerLoopInner() {
       setErrorCode(CometError::CONFIG);
       throw DynamicException("CometBFT config option " + COMET_OPTION_GENESIS_JSON + " is empty.");
     } else {
-      LOGINFO("CometBFT config option " + COMET_OPTION_GENESIS_JSON + ": " + genesisJSON.dump());
+      // Genesis JSON is not a secret, but it is large and may embed operator
+      // data; log presence only and keep the useful chain/validator status
+      // elsewhere (chain_id, validator public key, node ID).
+      LOGINFO("CometBFT config option " + COMET_OPTION_GENESIS_JSON + " is set.");
     }
 
     if (!hasPrivValidatorKey) {
       LOGINFO("CometBFT config option " + COMET_OPTION_PRIV_VALIDATOR_KEY_JSON + " is empty.");
     } else {
-      LOGINFO("CometBFT config option " + COMET_OPTION_PRIV_VALIDATOR_KEY_JSON + ": " + privValidatorKeyJSON.dump());
+      // Never dump the private validator key material.
+      LOGINFO("CometBFT config option " + COMET_OPTION_PRIV_VALIDATOR_KEY_JSON + " is set.");
     }
 
     if (!hasNodeKey) {
       LOGINFO("CometBFT config option " + COMET_OPTION_NODE_KEY_JSON + " is empty.");
     } else {
-      LOGINFO("CometBFT config option " + COMET_OPTION_NODE_KEY_JSON + ": " + nodeKeyJSON.dump());
+      // Never dump the node private key material.
+      LOGINFO("CometBFT config option " + COMET_OPTION_NODE_KEY_JSON + " is set.");
     }
 
     if (!hasConfigToml) {
       LOGINFO("CometBFT config option " + COMET_OPTION_CONFIG_TOML + " is empty.");
     } else {
-      LOGINFO("CometBFT config option " + COMET_OPTION_CONFIG_TOML + ": " + configTomlJSON.dump());
+      // Never dump the full config.toml option object; operators may put
+      // sensitive values in arbitrary fields.
+      LOGINFO("CometBFT config option " + COMET_OPTION_CONFIG_TOML + " is set.");
     }
 
     if (!hasP2PPort) {
@@ -1724,7 +2234,7 @@ void CometImpl::workerLoopInner() {
       LOGTRACE("Comet worker: creating comet directory");
 
       // run cometbft init cometPath to create the cometbft directory with default configs
-      runCometBFT({ "init", "--home=" + cometPath, "-k=secp256k1"}, nullptr, nullptr, instanceIdStr_);
+      runCometBFT({ "init", "--home=" + cometPath}, nullptr, nullptr, instanceIdStr_);
 
       // check it exists now, otherwise halt node
       if (!std::filesystem::exists(cometPath)) {
@@ -1745,59 +2255,24 @@ void CometImpl::workerLoopInner() {
     // Comet home directory exists; check its configuration is consistent with the current
     //   BDK configuration options. If it isn't then sync them all here.
 
-    // If cometBFT::nodeKey is set in options, write it over the default
-    //   node_key.json comet file to ensure it is the same.
-    if (hasNodeKey) {
-      std::ofstream outputFile(cometConfigNodeKeyPath);
-      if (outputFile.is_open()) {
-        outputFile << nodeKeyJSON.dump(4);
-        outputFile.close();
-      } else {
-        setErrorCode(CometError::FATAL);
-        throw DynamicException("Cannot open comet nodeKey file for writing: " + cometConfigNodeKeyPath);
-      }
-    }
-
-    // If cometBFT::privValidatorKey is set in options, write it over the default
-    //   priv_validator_key.json comet file to ensure it is the same.
+    // Validate the priv_validator_key option before any comet file is replaced.
+    // A malformed pub_key must be a DATA error observed with every preexisting
+    // file untouched, not an error reported only after node_key.json,
+    // priv_validator_key.json or genesis.json have already been overwritten.
     if (hasPrivValidatorKey) {
-      std::ofstream outputFile(cometConfigPrivValidatorKeyPath);
-      if (outputFile.is_open()) {
-        outputFile << privValidatorKeyJSON.dump(4);
-        outputFile.close();
-
-        // Compute the validator address and save it.
-        if (!privValidatorKeyJSON.contains("pub_key") || !privValidatorKeyJSON["pub_key"].is_object()) {
-          setErrorCode(CometError::DATA);
-          throw DynamicException("CometBFT priv_validator_key.json pub_key field is missing or invalid.");
-        }
-        const json& pubKeyObject = privValidatorKeyJSON["pub_key"];
-        if (!pubKeyObject.contains("value") || !pubKeyObject["value"].is_string()) {
-          setErrorCode(CometError::DATA);
-          throw DynamicException("CometBFT priv_validator_key.json pub_key::value field is missing or invalid.");
-        }
-        std::string validatorPubKeyStr = pubKeyObject["value"].get<std::string>();
-        std::scoped_lock(this->validatorPubKeyMutex_);
-        validatorPubKey_ = base64::decode_into<Bytes>(validatorPubKeyStr);
-        LOGINFO("Validator public key: " + Hex::fromBytes(validatorPubKey_).get());
-      } else {
-        setErrorCode(CometError::FATAL);
-        throw DynamicException("Cannot open comet privValidatorKey file for writing: " + cometConfigPrivValidatorKeyPath);
+      if (!privValidatorKeyJSON.contains("pub_key") || !privValidatorKeyJSON["pub_key"].is_object()) {
+        setErrorCode(CometError::DATA);
+        throw DynamicException("CometBFT priv_validator_key.json pub_key field is missing or invalid.");
       }
-    }
-
-    // NOTE: If genesis option is required, must test for it earlier.
-    // If cometBFT::genesis is set in options, write it over the default
-    //   genesis.json comet file to ensure it is the same.
-    if (hasGenesis) {
-      std::ofstream outputFile(cometConfigGenesisPath);
-      if (outputFile.is_open()) {
-        outputFile << genesisJSON.dump(4);
-        outputFile.close();
-      } else {
-        setErrorCode(CometError::FATAL);
-        throw DynamicException("Cannot open comet genesis file for writing: " + cometConfigGenesisPath);
+      const json& pubKeyObject = privValidatorKeyJSON["pub_key"];
+      if (!pubKeyObject.contains("value") || !pubKeyObject["value"].is_string()) {
+        setErrorCode(CometError::DATA);
+        throw DynamicException("CometBFT priv_validator_key.json pub_key::value field is missing or invalid.");
       }
+      std::string validatorPubKeyStr = pubKeyObject["value"].get<std::string>();
+      std::scoped_lock scopedLock(this->validatorPubKeyMutex_);
+      validatorPubKey_ = base64::decode_into<Bytes>(validatorPubKeyStr);
+      LOGINFO("Validator public key: " + Hex::fromBytes(validatorPubKey_).get());
     }
 
     // Sanity check the existence of the config.toml file
@@ -1836,23 +2311,168 @@ void CometImpl::workerLoopInner() {
           }
           stack.push(Level(nestedTable, &value, logKey)); // push nested object onto the stack
         } else {
-          std::string valueStr = value.dump();
           std::string configType;
           bool unsupportedType = false;
           if (value.is_boolean()) {
             configType = "boolean";
             currentTable->insert_or_assign(key, toml::value(value.get<bool>()));
           } else if (value.is_number()) {
-            configType = "number";
-            currentTable->insert_or_assign(key, toml::value(value.get<double>()));
+            // Preserve the JSON scalar type in the emitted TOML, but only where the
+            // target key's existing TOML type can accept it. Rendering every number
+            // through get<double>() silently turns integer overrides into TOML
+            // floats (which integer-typed CometBFT keys cannot decode) and loses
+            // precision above 2^53. The decision is made per existing TOML node so
+            // an incompatible numeric override is rejected before the config.toml
+            // rewrite instead of silently changing that node's type.
+            const bool keyExists = currentTable->contains(key);
+            const toml::node* existingNode = keyExists ? &currentTable->at(key) : nullptr;
+            const bool existingIsString = existingNode != nullptr && existingNode->is_string();
+            const bool existingIsInteger = existingNode != nullptr && existingNode->is_integer();
+            const bool existingIsFloating = existingNode != nullptr && existingNode->is_floating_point();
+            // A numeric override of an existing TOML string is only accepted for
+            // CometBFT duration fields, and that decision is made from the key's
+            // identity, never from the current string's text. Deriving it from the
+            // text let a real non-duration key whose persisted value happened to be
+            // duration-like (for example moniker = "2s" written by an earlier string
+            // override) be silently rewritten to "<integer>s" on the next start of
+            // the same home instead of failing with CometError::CONFIG. The allow-list
+            // below is the set of real CometBFT 0.38 config.toml keys whose vendor
+            // type is a duration string; every other existing string key is rejected.
+            const auto isCometDurationKey = [](const std::string& keyName) -> bool {
+              return keyName == "consensus.timeout_commit"
+                  || keyName == "consensus.peer_gossip_sleep_duration"
+                  || keyName == "consensus.timeout_propose"
+                  || keyName == "consensus.timeout_prevote"
+                  || keyName == "consensus.timeout_precommit"
+                  || keyName == "rpc.timeout_broadcast_tx_commit"
+                  || keyName == "mempool.recheck_interval"
+                  || keyName == "p2p.flush_throttle_timeout"
+                  || keyName == "statesync.discovery_time"
+                  || keyName == "statesync.chunk_request_timeout"
+                  || keyName == "statesync.chunk_fetcher_timeout"
+                  || keyName == "storage.pruning_interval";
+            };
+            const bool existingIsDurationKey =
+              existingIsString && isCometDurationKey(logKey);
+            if (value.is_number_unsigned() || value.is_number_integer()) {
+              int64_t intValue = 0;
+              if (value.is_number_unsigned()) {
+                const uint64_t unsignedValue = value.get<uint64_t>();
+                if (unsignedValue > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+                  setErrorCode(CometError::CONFIG);
+                  throw DynamicException(
+                    "CometBFT config.toml numeric override out of int64 range for key: " + logKey
+                  );
+                }
+                intValue = static_cast<int64_t>(unsignedValue);
+              } else {
+                intValue = value.get<int64_t>();
+              }
+              // CometBFT duration fields are TOML strings (e.g. "2s"), not floats and
+              // not raw nanosecond integers. For these known keys, accept an integer
+              // override but emit the vendor-native duration string.
+              if (existingIsString) {
+                if (!existingIsDurationKey) {
+                  // Never silently change the TOML type of an existing string value.
+                  setErrorCode(CometError::CONFIG);
+                  throw DynamicException(
+                    "Refusing integer override of existing string config.toml key: " + logKey
+                  );
+                }
+                configType = "duration-string";
+                currentTable->insert_or_assign(key, toml::value(std::to_string(intValue) + "s"));
+              } else if (existingNode != nullptr && !existingIsInteger) {
+                // An integer override cannot replace a floating, boolean, table,
+                // array or datetime node without silently changing its type.
+                setErrorCode(CometError::CONFIG);
+                throw DynamicException(
+                  "Refusing integer override of incompatible existing config.toml key type: " + logKey
+                );
+              } else {
+                configType = "integer";
+                currentTable->insert_or_assign(key, toml::value(intValue));
+              }
+            } else {
+              const double doubleValue = value.get<double>();
+              if (!std::isfinite(doubleValue)) {
+                setErrorCode(CometError::CONFIG);
+                throw DynamicException(
+                  "CometBFT config.toml numeric override is not finite for key: " + logKey
+                );
+              }
+              if (existingIsInteger) {
+                // A fractional override of an integer-typed key would otherwise be
+                // written as a TOML float and fail later inside CometBFT.
+                setErrorCode(CometError::CONFIG);
+                throw DynamicException(
+                  "Refusing fractional override of existing integer config.toml key: " + logKey
+                );
+              }
+              if (existingNode != nullptr && !existingIsFloating) {
+                setErrorCode(CometError::CONFIG);
+                throw DynamicException(
+                  "Refusing fractional override of incompatible existing config.toml key type: " + logKey
+                );
+              }
+              configType = "float";
+              currentTable->insert_or_assign(key, toml::value(doubleValue));
+            }
           } else if (value.is_string()) {
             configType = "string";
             currentTable->insert_or_assign(key, toml::value(value.get<std::string>()));
           } else if (value.is_array()) {
-            // REVIEW: not sure if this needs to be supported
-            // Would be a for loop pushing any arrays or tables onto the stack?
-            configType = "array";
-            unsupportedType = true;
+            // Arrays are only supported for the three pinned CometBFT keys whose
+            // vendor schema declares them as []string. The decision is made from
+            // the key's identity, never from the shape of the supplied JSON: an
+            // arbitrary array, an array of objects, or a mixed/typed array for any
+            // other key stays a bounded CONFIG error instead of being written as a
+            // TOML array the pinned CometBFT could not decode. This mirrors the
+            // key-identity rule already used for numeric duration overrides.
+            //
+            // The identity is the structural table path, never the dot-joined
+            // display string: a root-level literal key named
+            // "rpc.cors_allowed_origins" (or an rpc sub-table key whose name
+            // merely resembles a pinned field) has the same logKey but is not
+            // the pinned nested rpc table field and must stay rejected.
+            // currentPrefix is the literal parent table key at depth one, so
+            // requiring exactly "rpc" plus an exact field key below matches the
+            // real TOML structure.
+            const bool isCometStringArrayKey =
+              currentPrefix == "rpc"
+              && (key == "cors_allowed_origins"
+               || key == "cors_allowed_methods"
+               || key == "cors_allowed_headers");
+            if (!isCometStringArrayKey) {
+              configType = "array";
+              unsupportedType = true;
+            } else {
+              // The pinned schema declares these keys as []string, so an existing
+              // TOML node must already be an array. Replacing a scalar, boolean or
+              // table would silently change the key's TOML type.
+              const bool keyExists = currentTable->contains(key);
+              const toml::node* existingNode = keyExists ? &currentTable->at(key) : nullptr;
+              if (existingNode != nullptr && !existingNode->is_array()) {
+                setErrorCode(CometError::CONFIG);
+                throw DynamicException(
+                  "Refusing string-array override of incompatible existing config.toml key type: " + logKey
+                );
+              }
+              // Every element must be a JSON string; nested arrays, objects,
+              // numbers, booleans and nulls are rejected before the config.toml
+              // rewrite. An empty array is valid and is emitted as `[]`.
+              toml::array stringArray;
+              for (const auto& element : value) {
+                if (!element.is_string()) {
+                  setErrorCode(CometError::CONFIG);
+                  throw DynamicException(
+                    "CometBFT config.toml string-array override requires string elements for key: " + logKey
+                  );
+                }
+                stringArray.push_back(element.get<std::string>());
+              }
+              configType = "string-array";
+              currentTable->insert_or_assign(key, std::move(stringArray));
+            }
           } else if (value.is_null()) {
             configType = "null";
             unsupportedType = true;
@@ -1867,7 +2487,10 @@ void CometImpl::workerLoopInner() {
             setErrorCode(CometError::CONFIG);
             throw DynamicException("Unsupported config JSON value type '" + configType + "' for key: " + logKey);
           }
-          LOGTRACE("Setting " + configType + " config: " + logKey + " = " + valueStr);
+          // Log only the key and its resolved type: operator-supplied values may
+          // be secrets (for example credentials embedded in a moniker or an RPC
+          // address), so the value itself must never reach the logs.
+          LOGTRACE("Setting " + configType + " config: " + logKey);
         }
       }
     }
@@ -1875,28 +2498,61 @@ void CometImpl::workerLoopInner() {
     // Below are all config.toml option values that are always forced
     configToml.insert_or_assign("abci", "socket"); // gets overwritten by --abci, and this is the default value anyway
     configToml.insert_or_assign("proxy_app", "unix://" + cometUNIXSocketPath); // gets overwritten by --proxy_app
-    configToml["storage"].as_table()->insert_or_assign("discard_abci_responses", toml::value(true)); // This "saves considerable disk space" according to CometBFT docs
-    configToml["rpc"].as_table()->insert_or_assign("max_body_bytes", COMET_RPC_MAX_BODY_BYTES);
+    // Forced values that live inside sub-tables need the sub-table to exist. A config.toml may
+    // omit the table entirely (CometBFT can generate a minimal file), or it may contain a
+    // non-table value under that key (e.g. `storage = "scalar"`). In the first case we create
+    // the missing table; in the second case we fail with a bounded CONFIG error instead of
+    // dereferencing a null table pointer.
+    auto resolveForcedTable = [&](const std::string& tableKey, const std::string& forcedBy) -> toml::table& {
+      auto tableIt = configToml.find(tableKey);
+      if (tableIt == configToml.end()) {
+        LOGTRACE("Forced config.toml table '" + tableKey + "' is missing; creating it for " + forcedBy);
+        tableIt = configToml.insert_or_assign(tableKey, toml::table()).first;
+      }
+      toml::table* table = tableIt->second.as_table();
+      if (table == nullptr) {
+        setErrorCode(CometError::CONFIG);
+        throw DynamicException("Invalid config.toml: key '" + tableKey + "' must be a table to apply forced option " + forcedBy);
+      }
+      return *table;
+    };
+
+    resolveForcedTable("storage", "storage.discard_abci_responses")
+      .insert_or_assign("discard_abci_responses", toml::value(true)); // This "saves considerable disk space" according to CometBFT docs
+    resolveForcedTable("rpc", "rpc.max_body_bytes")
+      .insert_or_assign("max_body_bytes", COMET_RPC_MAX_BODY_BYTES);
     // Since the RPC port should be made accessible for local (loopback) connections only, it can
     // accept unsafe comands if we need it to.
     //configToml["rpc"].as_table()->insert_or_assign("unsafe", toml::value(true));
 
-    // Overwrite updated config.toml
-    std::ofstream configTomlOutFile(cometConfigTomlPath);
-    if (!configTomlOutFile.is_open()) {
-      setErrorCode(CometError::FATAL);
-      throw DynamicException("Could not open file for writing: " + cometConfigTomlPath);
-    }
-    configTomlOutFile << configToml;
-    if (configTomlOutFile.fail()) {
-      setErrorCode(CometError::FATAL);
-      throw DynamicException("Could not write file: " + cometConfigTomlPath);
-    }
-    configTomlOutFile.close();
-    if (configTomlOutFile.fail()) {
-      setErrorCode(CometError::FATAL);
-      throw DynamicException("Failed to close file properly: " + cometConfigTomlPath);
-    }
+    // --------------------------------------------------------------------------------------
+    // Publish the new key/genesis/TOML file set only after every deterministic
+    // configuration check above has succeeded: the existing config.toml was
+    // parsed, every supported JSON override was converted with its type checked,
+    // and the forced sub-table shapes were validated. A rejected configuration
+    // therefore leaves all preexisting comet files byte-identical.
+    //
+    // Each file is replaced as a whole (see replaceCometConfigFile), so none of
+    // them can be left empty or cut. Remaining limit: a crash between two
+    // replacements leaves a mix of old and new files, which the next start
+    // corrects because it publishes the whole set again.
+    const auto publish = [&](const std::string& path, const std::string& content) {
+      try {
+        replaceCometConfigFile(path, content);
+      } catch (...) {
+        setErrorCode(CometError::FATAL);
+        throw;
+      }
+    };
+    // Render the TOML first: an error here must not leave a partial file set.
+    std::ostringstream configTomlDocument;
+    configTomlDocument << configToml;
+
+    if (hasNodeKey) publish(cometConfigNodeKeyPath, nodeKeyJSON.dump(4));
+    if (hasPrivValidatorKey) publish(cometConfigPrivValidatorKeyPath, privValidatorKeyJSON.dump(4));
+    // NOTE: If genesis option is required, must test for it earlier.
+    if (hasGenesis) publish(cometConfigGenesisPath, genesisJSON.dump(4));
+    publish(cometConfigTomlPath, configTomlDocument.str());
 
     setState(CometState::CONFIGURED);
 
@@ -1931,8 +2587,21 @@ void CometImpl::workerLoopInner() {
 
     LOGINFO("Node ID: " + showNodeIdStdout);
     std::unique_lock<std::mutex> lock(this->nodeIdMutex_);
+#if defined(BUILD_TESTS)
+    if(nodeIdProbeForTest_) nodeIdProbeForTest_(0,lock.owns_lock());
+#endif
     this->nodeId_ = showNodeIdStdout;
-    this->nodeIdMutex_.unlock();
+    lock.unlock();
+#if defined(BUILD_TESTS)
+    if(nodeIdProbeForTest_) {
+      const bool stillOwns=lock.owns_lock();
+      // Observe the raw-unlock ownership contradiction before it reaches the
+      // destructor. Only this installed test probe relinquishes the stale
+      // owner so the baseline can shut down normally without a second unlock.
+      if(stillOwns) lock.release();
+      nodeIdProbeForTest_(1,stillOwns);
+    }
+#endif
 
     // Check if quitting
     if (stop_) break;
@@ -2067,6 +2736,9 @@ void CometImpl::workerLoopInner() {
       lastCometBFTBlockHashHeight_ = lastCometBFTBlockHeight_;
       LOGTRACE("Parsed block successfully; last block hash: " + hashStr);
     }
+
+    // Two nodes with the same RPC port can start at the same moment. Then the answers above can come from the other one.
+    requireCometBFT();
 
     // Notify the application of the height that CometBFT has in its block store.
     // If the application is ahead of this, it will need a strategy to cope with it.
@@ -2205,26 +2877,38 @@ void CometImpl::workerLoopInner() {
 
     // Start RPC connection
     LOGTRACE("Will connect to cometbft RPC at port: " + std::to_string(rpcPort_));
-    int rpcTries = 50; //5s
+    // CometBFT opens this port only after it has sent us every block that our state
+    // does not have yet. That can take minutes, and a time limit would make the node
+    // fail in the same way at each start. So wait as long as the process is alive.
+    // stop() and interrupt() end the wait.
     bool rpcSuccess = false;
-    while (rpcTries-- > 0 && !stop_) {
+    for (unsigned attempt = 1; !stop_; ++attempt) {
       // wait first, otherwise 1st connection attempt always fails
       std::this_thread::sleep_for(std::chrono::milliseconds(100));
       if (rpc_.rpcStartConnection(rpcPort_)) {
         rpcSuccess = true;
         break;
       }
-      LOGTRACE("Retrying RPC connection: " + std::to_string(rpcTries));
+      std::error_code ec;
+      if (!abciServer_->running() || !process_->running(ec)) break;
+      if (attempt % 100 == 0) {
+        LOGINFO("Waiting for CometBFT to finish its start. It may still be sending old blocks, or waiting for the genesis time.");
+      }
     }
 
     // Check if quitting
     if (stop_) break;
 
-    // So, it turns out that in some kinds of failed-to-start node scenarios, the RPC port will not be available.
+    // CometBFT or our ABCI server ended before the port was open.
     // As far as we know, some of these failure modes may be recoverable with a retry.
     if (!rpcSuccess) {
+      if (!abciServer_->running()) {
+        // For example because a block that CometBFT sent again could not be applied.
+        setErrorCode(CometError::ABCI_SERVER_FAILED);
+        throw DynamicException("Can't connect to the cometbft RPC port (RPC test): our ABCI server has stopped.");
+      }
       setErrorCode(CometError::RPC_TIMEOUT);
-      throw DynamicException("Can't connect to the cometbft RPC port (RPC test).");
+      throw DynamicException("Can't connect to the cometbft RPC port (RPC test): cometbft has stopped.");
     }
 
     // Test the RPC connection (and also check node health)
@@ -2257,9 +2941,9 @@ void CometImpl::workerLoopInner() {
     while (!stop_) {
 
       // --------------------------------------------------------------------------------
-      // The ABCI connection can die if e.g. cometbft errors out and decides to close it or if
-      //   the cometbft process dies. In any case, the ABCI connection closing means this
-      //   run of the cometbft process is over.
+      // Application/internal ABCI failure is fatal. Individual peer transport faults
+      //   retire only that session; the pinned Comet child supervises its established
+      //   channels and exits on loss, which the RPC health path detects below.
       // --------------------------------------------------------------------------------
 
       if (!abciServer_->running()) {
@@ -2287,6 +2971,9 @@ void CometImpl::workerLoopInner() {
         }
         LOGINFO("Cometbft RPC connection restarted successfully.");
       }
+
+      // The RPC connection can also work because another node uses the port now. So look at our own process too.
+      requireCometBFT();
 
       // --------------------------------------------------------------------------------
       // Process all ready-to-read async RPC responses here
@@ -2396,9 +3083,48 @@ std::string toStringForProtobuf(const Bytes& bytes) {
 }
 
 // Helper to convert a google.protobuf.Timestamp to uint64_t nanoseconds since epoch.
+//
+// A protobuf Timestamp carries a signed seconds value and a signed nanos value.
+// Converting either one directly to uint64_t, or multiplying an out-of-range
+// seconds value, silently wraps and hands a bogus block time to the listener.
+// Reject everything that cannot be represented exactly as a nonnegative uint64
+// nanosecond count before any listener or state code observes it.
 uint64_t toNanosSinceEpoch(const google::protobuf::Timestamp& timestamp) {
-  uint64_t nanoseconds_since_epoch = static_cast<uint64_t>(timestamp.seconds()) * 1000000000ULL + static_cast<uint64_t>(timestamp.nanos());
-  return nanoseconds_since_epoch;
+  const int64_t seconds = timestamp.seconds();
+  const int32_t nanos = timestamp.nanos();
+  // These helpers are file-local free functions, not members, so the
+  // member-context LOG*P macros (which reference `this`) cannot be used here.
+  if (seconds < 0) {
+    SLOGFATALP_THROW("ABCI timestamp has negative seconds: " + std::to_string(seconds));
+  }
+  if (nanos < 0 || nanos >= 1000000000) {
+    SLOGFATALP_THROW("ABCI timestamp nanos out of range [0, 1000000000): " + std::to_string(nanos));
+  }
+  const uint64_t secondsUnsigned = static_cast<uint64_t>(seconds);
+  const uint64_t nanosUnsigned = static_cast<uint64_t>(nanos);
+  if (secondsUnsigned > (std::numeric_limits<uint64_t>::max() - nanosUnsigned) / 1000000000ULL) {
+    SLOGFATALP_THROW("ABCI timestamp overflows uint64 nanoseconds: seconds=" + std::to_string(seconds) + " nanos=" + std::to_string(nanos));
+  }
+  return secondsUnsigned * 1000000000ULL + nanosUnsigned;
+}
+
+// Helper to validate the genesis timestamp seconds before they are converted to
+// the uint64 microsecond domain used by State::initChain. The genesis handler
+// preserves its historical whole-second precision. The ignored fraction must
+// still be a valid protobuf nanos component before any listener can reset State.
+uint64_t toGenesisEpochSeconds(const google::protobuf::Timestamp& timestamp) {
+  const int64_t seconds = timestamp.seconds();
+  if (seconds < 0) {
+    SLOGFATALP_THROW("ABCI genesis timestamp has negative seconds: " + std::to_string(seconds));
+  }
+  if (timestamp.nanos() < 0 || timestamp.nanos() >= 1000000000) {
+    SLOGFATALP_THROW("ABCI genesis timestamp nanos out of range [0, 1000000000): " + std::to_string(timestamp.nanos()));
+  }
+  const uint64_t secondsUnsigned = static_cast<uint64_t>(seconds);
+  if (secondsUnsigned > std::numeric_limits<uint64_t>::max() / 1000000ULL) {
+    SLOGFATALP_THROW("ABCI genesis timestamp overflows uint64 microseconds: seconds=" + std::to_string(seconds));
+  }
+  return secondsUnsigned;
 }
 
 void CometImpl::echo(const tendermint::abci::RequestEcho& req, tendermint::abci::ResponseEcho* res) {
@@ -2423,7 +3149,9 @@ void CometImpl::info(const tendermint::abci::RequestInfo& req, tendermint::abci:
   //
   // If the application hasn't reacted appropriately to the CometListener::currentCometBFTHeight() callback,
   // here we will have to error out, which is better than having cometbft error out downstream from this.
-  if (lastCometBFTBlockHeight_ < height) {
+  // Only the first Info of a cometbft process is the handshake. Later ones come from its RPC (abci_info)
+  // while new blocks are applied, and the block store height was read at start-up.
+  if (infoCount_ == 0 && lastCometBFTBlockHeight_ < height) {
     LOGFATALP_THROW("FATAL: Comet app height is " + std::to_string(height) + " but cometbft block store is at previous height " + std::to_string(lastCometBFTBlockHeight_));
   }
 
@@ -2444,22 +3172,26 @@ void CometImpl::init_chain(const tendermint::abci::RequestInitChain& req, tender
     validatorUpdates.push_back(validatorUpdate);
   }
 
+  const uint64_t genesisEpochSeconds = toGenesisEpochSeconds(req.time());
+
   Bytes hashBytes;
-  listener_->initChain(req.time().seconds(), req.chain_id(), toBytes(req.app_state_bytes()), req.initial_height(), validatorUpdates, hashBytes);
+  listener_->initChain(genesisEpochSeconds, req.chain_id(), toBytes(req.app_state_bytes()), req.initial_height(), validatorUpdates, hashBytes);
 
   std::string hashString(hashBytes.begin(), hashBytes.end());
   res->set_app_hash(hashString);
 
   auto* consensus_params = res->mutable_consensus_params();
 
-  // NOTE: initial_height, block params, validator params, evidence params, validator pub key types, etc.
+  // NOTE: initial_height, validator params, evidence params, validator pub key types, etc.
   // all that should be is in the genesis file so we assume we don't have to update or confirm these here.
 
-  // If we'd want to override what the genesis file is requesting w.r.t block limits, this is how we'd do it.
-  //
-  //auto* block_params = consensus_params->mutable_block();
-  //block_params->set_max_bytes(COMETBFT_BLOCK_PARAM_MAX_BYTES);
-  //block_params->set_max_gas(COMETBFT_BLOCK_PARAM_MAX_GAS);
+  // Bind the exact custom CometBFT block limits to the same activation-bound values used by
+  // BDK admission, proposal/finalize preflight, EVMC and RPC. The byte limit and the gas budget
+  // are deliberately independent: max_bytes bounds serialized block size while max_gas bounds
+  // execution work (and lets cometbft enforce the gasWanted reported by CheckTx).
+  auto* block_params = consensus_params->mutable_block();
+  block_params->set_max_bytes(COMETBFT_BLOCK_PARAM_MAX_BYTES);
+  block_params->set_max_gas(COMETBFT_BLOCK_PARAM_MAX_GAS);
 
   // NOTE: From the cometbft docs:
   //  If InitChainResponse.Validators is empty, the initial validator set will be the InitChainRequest.Validators
@@ -2473,8 +3205,9 @@ void CometImpl::init_chain(const tendermint::abci::RequestInitChain& req, tender
   //auto* vote_extensions_height = feature_params->mutable_vote_extensions_enable_height();
   //vote_extensions_height->set_value(1);
 
-  // TODO: Enable PBTS from block #1 and onwards
-  abci_params->set_vote_extensions_enable_height(1);
+  // Do not enable vote extensions for now. https://docs.cometbft.com/v0.38/spec/abci/abci++_app_requirements#abciparamsvoteextensionsenableheight
+  // 0 == disabled.
+  abci_params->set_vote_extensions_enable_height(0);
 
   // TODO? configure its consensus parameters
   // auto* synchrony_params = res->mutable_consensus_params()->mutable_synchrony();
@@ -2673,6 +3406,7 @@ void CometImpl::apply_snapshot_chunk(const tendermint::abci::RequestApplySnapsho
 void CometImpl::extend_vote(const tendermint::abci::RequestExtendVote& req, tendermint::abci::ResponseExtendVote* res) {
 }
 void CometImpl::verify_vote_extension(const tendermint::abci::RequestVerifyVoteExtension& req, tendermint::abci::ResponseVerifyVoteExtension* res) {
+
 }
 
 // ---------------------------------------------------------------------------------------
@@ -2688,6 +3422,60 @@ Comet::Comet(CometListener* listener, std::string instanceIdStr, const Options& 
 Comet::~Comet() {
   impl_->stop();
 }
+
+#if defined(BUILD_TESTS)
+namespace CometTesting {
+namespace AbciPeerProbe {
+template<class Tag, typename Tag::Member Pointer> struct Inspect {
+  friend typename Tag::Member inspect(Tag) {return Pointer;}
+};
+struct Impl {using Member=std::unique_ptr<CometImpl> Comet::*;friend Member inspect(Impl);};
+struct App {using Member=std::unique_ptr<ABCIServer> CometImpl::*;friend Member inspect(App);};
+struct Net {using Member=std::shared_ptr<ABCINetServer> ABCIServer::*;friend Member inspect(Net);};
+struct Sessions {using Member=std::vector<std::shared_ptr<ABCINetSession>> ABCINetServer::*;friend Member inspect(Sessions);};
+struct Mutex {using Member=std::mutex ABCINetServer::*;friend Member inspect(Mutex);};
+struct Socket {using Member=boost::asio::local::stream_protocol::socket ABCINetSession::*;friend Member inspect(Socket);};
+struct Strand {using Member=boost::asio::strand<boost::asio::any_io_executor> ABCINetSession::*;friend Member inspect(Strand);};
+template struct Inspect<Impl,&Comet::impl_>;
+template struct Inspect<App,&CometImpl::abciServer_>;
+template struct Inspect<Net,&ABCIServer::abciNetServer_>;
+template struct Inspect<Sessions,&ABCINetServer::sessions_>;
+template struct Inspect<Mutex,&ABCINetServer::sessionsMutex_>;
+template struct Inspect<Socket,&ABCINetSession::socket_>;
+template struct Inspect<Strand,&ABCINetSession::strand_>;
+}
+// Caller holds the actual worker at its RUNNING pause point, keeping its
+// ABCIServer owner stable. Socket inspection/cut runs on each session strand.
+json activeAbciPeersForTest(Comet& comet,int cutPid,int cutFd) {
+  using namespace AbciPeerProbe;
+  auto& impl=comet.*inspect(Impl{});
+  auto& app=(*impl).*inspect(App{});
+  auto net=(*app).*inspect(Net{});
+  std::vector<std::shared_ptr<ABCINetSession>> sessions;
+  {std::lock_guard lock((*net).*inspect(Mutex{}));sessions=(*net).*inspect(Sessions{});}
+  json out={{"running_before",net->running()},{"peers",json::array()},{"cut",false}};
+  for(auto session:sessions) {
+    auto answer=std::make_shared<std::promise<json>>();auto result=answer->get_future();
+    boost::asio::post((*session).*inspect(Strand{}),[session,answer,cutPid,cutFd] {
+      auto& socket=(*session).*inspect(Socket{});ucred credentials{};socklen_t size=sizeof(credentials);
+      json value={{"cut",false}};
+      if(::getsockopt(socket.native_handle(),SOL_SOCKET,SO_PEERCRED,&credentials,&size)) value["error"]=errno;
+      else {
+        value["pid"]=credentials.pid;value["uid"]=credentials.uid;value["fd"]=socket.native_handle();
+        if(credentials.pid==cutPid && (cutFd<0 || socket.native_handle()==cutFd)) value["cut"]=(::shutdown(socket.native_handle(),SHUT_RDWR)==0);
+      }
+      answer->set_value(std::move(value));
+    });
+    if(result.wait_for(std::chrono::seconds(2))!=std::future_status::ready) throw DynamicException("ABCI peer probe timed out");
+    auto value=result.get();out["peers"].push_back(value);
+    if(value.value("cut",false)) {out["cut"]=true;break;}
+  }
+  out["running_after"]=net->running();return out;
+}
+}
+std::pair<size_t,size_t> Comet::asyncResponseCountsForTest() {return impl_->asyncResponseCountsForTest();}
+void Comet::setNodeIdProbeForTest(std::function<void(unsigned,bool)> probe) {impl_->setNodeIdProbeForTest(std::move(probe));}
+#endif
 
 bool Comet::getStatus() {
   return impl_->getStatus();

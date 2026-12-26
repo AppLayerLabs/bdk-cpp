@@ -10,29 +10,11 @@ See the LICENSE.txt file in the project root for more information.
 
 #include <evmc/evmc.hpp>
 
-#include "../bytes/view.h"
-
 #include "strings.h" // Functor
-
-using Byte = uint8_t; ///< Typedef for Byte.
-using Bytes = std::vector<Byte>; ///< Typedef for Bytes.
-template <std::size_t N> using BytesArr = std::array<Byte, N>; ///< Typedef for BytesArr.
-
-// TODO: reroute this later, this is a placeholder
-using uint256_t = boost::multiprecision::number<boost::multiprecision::cpp_int_backend<256, 256, boost::multiprecision::unsigned_magnitude, boost::multiprecision::cpp_int_check_type::checked, void>>;
+#include "uintconv.h" // utils/bytes.h, bytes/view.h
 
 /// Namespace for general EVMC-related functions.
 namespace EVMCConv {
-  /**
-   * Wrapper for EVMC's `ecrecover()` function.
-   * @param hash The hash to recover an address from.
-   * @param v The recover ID.
-   * @param r The first half of the ECDSA signature.
-   * @param s The second half of the ECDSA signature.
-   * @return The recovered address.
-   */
-  evmc::address ecrecover(evmc::bytes32 hash, evmc::bytes32 v, evmc::bytes32 r, evmc::bytes32 s); // TODO: not implemented(???)
-
   ///@{
   /**
    * Convert a given EVMC type to a BDK type, or vice-versa.
@@ -42,6 +24,19 @@ namespace EVMCConv {
   uint256_t evmcUint256ToUint256(const evmc::uint256be& x);
   evmc::uint256be uint256ToEvmcUint256(const uint256_t& x);
   BytesArr<32> evmcUint256ToBytes(const evmc::uint256be& x);
+  /**
+   * Convert a fixed-width big-endian byte view to an EVMC uint256.
+   *
+   * Width contract: `x` MUST contain exactly 32 bytes. Every other width
+   * (including 0, 1, 31, 33 and 64 bytes) is rejected deterministically with
+   * `std::invalid_argument` before any output byte is written, so a partially
+   * initialized value is never exposed and no out-of-bounds copy occurs.
+   * Accepted input keeps its exact big-endian byte order, byte-for-byte.
+   *
+   * @param x The exact 32-byte big-endian input view.
+   * @return The converted EVMC uint256 value.
+   * @throw std::invalid_argument if `x.size() != 32`.
+   */
   evmc::uint256be bytesToEvmcUint256(const View<Bytes> x);
   ///@}
 

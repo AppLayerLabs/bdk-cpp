@@ -2,8 +2,8 @@
 # This software is distributed under the MIT License.
 # See the LICENSE.txt file in the project root for more information.
 
-# Start from a base Debian image
-FROM debian:trixie
+# Start from a base Debian Trixie image
+FROM debian:13.2
 
 # Set shell to Bash because Docker standards are stupid
 SHELL ["/bin/bash", "-c"]
@@ -17,11 +17,9 @@ WORKDIR /bdk-cpp
 # Copy the local folder to the container
 COPY . /bdk-cpp
 
-# Install Docker-specific dependencies
-RUN apt-get -y install nano vim unison curl jq unzip
-
-# Install dependencies
-RUN bash /bdk-cpp/scripts/deps.sh --install
+# Install Docker-specific and deps-specific dependencies
+RUN apt-get -y install nano vim unison curl jq unzip \
+  build-essential cmake git golang liblz4-dev mold perl procps python3 tmux
 
 # Create the synchronized directory
 RUN mkdir /bdk-volume
@@ -33,6 +31,7 @@ COPY sync.prf /root/.unison/sync.prf
 CMD nohup unison -repeat 1 /bdk-volume /bdk-cpp -auto -batch \
     -ignore 'Name {build}' \
     -ignore 'Name {build_local_testnet}' \
+    -ignore 'Name {local_testnet}' \
     -ignore 'Name {.vscode}' \
     -ignore 'Name {proto/metrics.pb.cc}' \
     -ignore 'Name {proto/metrics.pb.h}' \
@@ -58,3 +57,4 @@ CMD nohup unison -repeat 1 /bdk-volume /bdk-cpp -auto -batch \
     -ignore 'Name {*.gch}' \
     > /dev/null 2>&1 & \
     /bin/bash
+

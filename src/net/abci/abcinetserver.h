@@ -17,6 +17,14 @@ class ABCIHandler;
  */
 class ABCINetServer : public std::enable_shared_from_this<ABCINetServer> {
   private:
+    friend class ABCINetSession;
+    // Allow two groups of the four ABCI connections used by pinned Comet.
+    // Idle connections do not reserve a slot; the first frame byte does.
+    static constexpr unsigned MAX_UNFINISHED_FRAMES = 8;
+    std::atomic<unsigned> unfinishedFrames_{0};
+    bool tryAcquireFrame();
+    void releaseFrame();
+
     const std::string cometUNIXSocketPath_; ///< Pathname for the abci.sock UNIX domain sockets file
 
     ABCIHandler *handler_; ///< Listener for all ABCI callbacks received by this netserver.
@@ -28,11 +36,12 @@ class ABCINetServer : public std::enable_shared_from_this<ABCINetServer> {
     boost::asio::local::stream_protocol::acceptor acceptor_; ///< UNIX listen socket connection acceptor.
 
     std::mutex sessionsMutex_; ///< Serialize access to sessions_ (also protects acceptor_ so we don't need an acceptor strand).
-    std::vector<std::shared_ptr<ABCINetSession>> sessions_; ///< So we can explicitly close all sockets on stop().
+    std::mutex stopMutex_; ///< Every stop caller waits for the completed I/O drain.
+    std::vector<std::shared_ptr<ABCINetSession>> sessions_; ///< Live sessions; terminal sessions retire themselves; stop() takes the remaining owners.
 
-    std::atomic<bool> started_; ///< If net engine was ever started.
-    std::atomic<bool> stopped_; ///< If net engine was ever stopped (cannot be restarted).
-    std::atomic<bool> failed_; ///< If an I/O failure was detected.
+    std::atomic<bool> started_{false}; ///< If net engine was ever started.
+    std::atomic<bool> stopped_{false}; ///< If net engine was ever stopped (cannot be restarted).
+    std::atomic<bool> failed_{false}; ///< If an application or internal server failure was detected.
     std::atomic<int> sessionDestroyed_{0}; ///< Count number of ABCINetSession objects that have been deleted by ASIO.
 
     void do_accept(); ///< Accepts another incoming ABCI stream connection through acceptor_ (net handler).
@@ -61,7 +70,7 @@ class ABCINetServer : public std::enable_shared_from_this<ABCINetServer> {
     void stop();
 
     /**
-     * An ABCINetSession (socket reader/writer) is notifying the ABCINetServer of an I/O failure.
+     * An application callback, response serializer or internal server operation failed.
      * Marks this instance as failed, so running() returns false.
      */
     void failed(const std::string &reason);
@@ -70,6 +79,10 @@ class ABCINetServer : public std::enable_shared_from_this<ABCINetServer> {
      * Notifies of one ABCINetSession being destroyed.
      */
     void sessionDestroyed();
+
+    /** Relinquish server ownership after terminal socket close. In-flight
+     * callbacks retain their own shared_ptr until they finish. */
+    void sessionClosed(const ABCINetSession* session);
 
     /**
      * Check if the net server is running (started, not stopped, and not failed).

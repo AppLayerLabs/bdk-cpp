@@ -158,8 +158,15 @@ protected:
 
   /**
    * Check if the receipient can receive a ERC721 token.
+   * @param operatorAddress The account that initiated the safe transfer (the
+   * ERC-721 `operator` argument of onERC721Received).
+   * @param from The prior owner of the token (the ERC-721 `from` argument of
+   * onERC721Received).
+   * @param to The receiving account, which is called when it is a contract.
+   * @param tokenId The id of the token being transferred.
+   * @param data The exact data supplied to the safe transfer overload.
    */
-  void checkOnERC721Received_(const Address& from, const Address& to, const uint256_t& tokenId, const Bytes& data);
+  void checkOnERC721Received_(const Address& operatorAddress, const Address& from, const Address& to, const uint256_t& tokenId, const Bytes& data);
 
   void registerContractFunctions() override;
 

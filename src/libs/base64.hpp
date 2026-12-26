@@ -502,6 +502,9 @@ inline OutputBuffer encode_into(InputIterator begin, InputIterator end) {
                 std::is_same_v<output_value_type, signed char> ||
                 std::is_same_v<output_value_type, unsigned char> ||
                 std::is_same_v<output_value_type, std::byte>);
+  // An empty range encodes to an empty buffer. Return before dereferencing
+  // begin: *begin on an empty (possibly null-backed) range is undefined.
+  if (begin == end) return OutputBuffer();
   const size_t binarytextsize = end - begin;
   const size_t encodedsize = (binarytextsize / 3 + (binarytextsize % 3 > 0))
                              << 2;

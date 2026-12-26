@@ -46,24 +46,15 @@ bool ABCIServer::stop() {
 
   LOGXTRACE("ABCIServer::stop() NetServer stopping");
   abciNetServer_->stop();
-  LOGXTRACE("ABCIServer::stop() NetServer stopped, waiting for it to be destroyed");
-
-  std::weak_ptr<ABCINetServer> weakNetServer = abciNetServer_;
+  LOGXTRACE("ABCIServer::stop() NetServer drained");
 
   // Destroy the net engine
   // We should not have to worry about ABCI net engine objects still
   //   existing and calling back the handler_ object after this.
   abciNetServer_.reset();
 
-  while (true) {
-    {
-      auto locked = weakNetServer.lock();
-      if (!locked) {
-        break;
-      }
-    }
-    std::this_thread::sleep_for(std::chrono::milliseconds(100));
-  }
+  // stop() has joined every worker and drained all operation callbacks.
+  // No polling or peer-driven lifetime condition remains after that boundary.
   LOGXTRACE("ABCIServer::stop() NetServer destroyed");
 
   started_ = false;

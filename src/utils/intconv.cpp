@@ -60,15 +60,6 @@ BytesArr<8> IntConv::int64ToBytes(const int64_t& i) {
   return ret;
 }
 
-BytesArr<4> IntConv::int32ToBytes(const int32_t& i) {
-  BytesArr<4> ret = {0};
-  std::memcpy(&ret[0], &i, 4);
-  #if __BYTE_ORDER == __LITTLE_ENDIAN
-    std::reverse(ret.begin(), ret.end());
-  #endif
-  return ret;
-}
-
 // ==========================================================================
 // BYTES TO INT
 // ==========================================================================
@@ -84,11 +75,11 @@ int256_t IntConv::bytesToInt256(const View<Bytes> b) {
   // Manually compute two's complement in reverse, since boost::multiprecision::cpp_int doesn't support it
   // Subtract one from the byte array
   if (b[0] & 0x80) {
-    int borrow = 1;
-    for (int i = 31; i >= 0 && borrow; i--) {
-      borrow = (b[i] == 0);
-      ret -= (uint256_t(1) << (8 * (31 - i)));
-    }
+    // The imported value is the raw two's-complement bit pattern. Subtracting
+    // one borrows across the whole 256-bit word, so decrement the imported
+    // integer once instead of subtracting per-byte powers of two (which
+    // over-subtracts whenever the low byte(s) are zero, e.g. -256 -> -512).
+    ret -= 1;
     ret = ~ret;
     return -ret.convert_to<int256_t>();
   } else {
@@ -117,14 +108,3 @@ int64_t IntConv::bytesToInt64(const View<Bytes> b) {
   return ret;
 }
 
-int32_t IntConv::bytesToInt32(const View<Bytes> b) {
-  if (b.size() != 4) throw DynamicException(std::string(__func__)
-    + ": Invalid bytes size - expected 4, got " + std::to_string(b.size())
-  );
-  int32_t ret = 0;
-  std::memcpy(&ret, b.data(), 4);
-  #if __BYTE_ORDER == __LITTLE_ENDIAN
-    return __builtin_bswap32(ret);
-  #endif
-  return ret;
-}

@@ -10,11 +10,9 @@ See the LICENSE.txt file in the project root for more information.
 
 #include <boost/multiprecision/cpp_int.hpp>
 
-#include "../bytes/view.h"
+#include "bytes.h" // Byte, Bytes, BytesArr
 
-using Byte = uint8_t; ///< Typedef for Byte.
-using Bytes = std::vector<Byte>; ///< Typedef for Bytes.
-template <std::size_t N> using BytesArr = std::array<Byte, N>; ///< Typedef for BytesArr.
+#include "../bytes/view.h"
 
 // Used internally by bytesToInt256().
 using uint256_t = boost::multiprecision::number<boost::multiprecision::cpp_int_backend<256, 256, boost::multiprecision::unsigned_magnitude, boost::multiprecision::cpp_int_check_type::checked, void>>;
@@ -64,7 +62,6 @@ namespace IntConv {
   BytesArr<32> int256ToBytes(const int256_t& i);
   BytesArr<17> int136ToBytes(const int136_t& i);
   BytesArr<8> int64ToBytes(const int64_t& i);
-  BytesArr<4> int32ToBytes(const int32_t& i);
   ///@}
 
   ///@{
@@ -77,7 +74,6 @@ namespace IntConv {
   int256_t bytesToInt256(const View<Bytes> b);
   int136_t bytesToInt136(const View<Bytes> b);
   int64_t bytesToInt64(const View<Bytes> b);
-  int32_t bytesToInt32(const View<Bytes> b);
   ///@}
 };
 

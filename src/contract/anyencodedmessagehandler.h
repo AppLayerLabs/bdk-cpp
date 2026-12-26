@@ -17,6 +17,7 @@ public:
     anyHandler.onCall_ = static_cast<Bytes(*)(void*, EncodedCallMessage&)>(generic);
     anyHandler.onStaticCall_ = static_cast<Bytes(*)(void*, EncodedStaticCallMessage&)>(generic);
     anyHandler.onDelegateCall_ = static_cast<Bytes(*)(void*, EncodedDelegateCallMessage&)>(generic);
+    anyHandler.onCallCode_ = static_cast<Bytes(*)(void*, EncodedCallCodeMessage&)>(generic);
 
     return anyHandler;
   }
@@ -31,6 +32,8 @@ public:
 
   Bytes onMessage(EncodedDelegateCallMessage& msg) { return std::invoke(onDelegateCall_, handler_, msg); }
 
+  Bytes onMessage(EncodedCallCodeMessage& msg) { return std::invoke(onCallCode_, handler_, msg); }
+
 private:
   void *handler_;
   Address (*onCreate_)(void*, EncodedCreateMessage&);
@@ -38,6 +41,7 @@ private:
   Bytes (*onCall_)(void*, EncodedCallMessage&);
   Bytes (*onStaticCall_)(void*, EncodedStaticCallMessage&);
   Bytes (*onDelegateCall_)(void*, EncodedDelegateCallMessage&);
+  Bytes (*onCallCode_)(void*, EncodedCallCodeMessage&);
 };
 
 #endif // BDK_MESSAGES_ANYENCODEDMESSAGEHANDLER_H

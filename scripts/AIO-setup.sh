@@ -1,581 +1,187 @@
+#!/bin/bash
 # Copyright (c) [2023-2024] [AppLayer Developers]
 # This software is distributed under the MIT License.
 # See the LICENSE.txt file in the project root for more information.
 
-## A given network has a minimum requirement of 5 Validators, 6 Normal Nodes and 1 Discovery Node.
-## Discovery Nodes are described within the options.json file.
-## This script is meant to be executed within the   main directory of this project
-## It will create a new directory, called "local_testnet" and will create
-## New directories for each Validator and Discovery Node created (5 and 1 respectively)
-## This script is also meant to build the project within a new folder called "build_local_testnet"
-## It does not clean the build folder, only the local_testnet folder
+# Main deploy script for the BDK project.
+# Starts a local testnet of 5 Validators, 6 Normal Nodes and 1 Discovery Node on this machine.
+# The script MUST be called from the project's root directory for paths to work.
 
-# Kill the tmux terminals "local_testnet_validatorX" and "local_testnet_discovery"
-tmux kill-session -t local_testnet_validator1
-tmux kill-session -t local_testnet_normal1
-tmux kill-session -t local_testnet_normal2
-tmux kill-session -t local_testnet_normal3
-tmux kill-session -t local_testnet_normal4
-tmux kill-session -t local_testnet_normal5
-tmux kill-session -t local_testnet_normal6
-tmux kill-session -t local_testnet_discovery
+# The script does the following:
+# - Build the project inside a folder called "build_local_testnet"
+# - Create a new folder with one subfolder for each node (Discovery, Normal and Validator)
+# - Copy the required stuff to that folder (bdkd, bdkd-discovery, cometbft-bdk) and write an options.json
+#   for each node (see local-testnet-options.py) based on what was configured in the nodeopts folder
+# - Stop the local testnet of a previous run and replace its folder "local_testnet" with the new one
+# - Launch each node in a separate tmux session in a given order (Discovery, then Validator, then Normal)
+# - Wait until every node has the first block
+# TODO: deploy script shouldn't build the project, it should reuse the already existing build in the build folder
+
+# ============================================================================
+
+set -euo pipefail
+
+NODES=(local_testnet_discovery local_testnet_validator{1..5} local_testnet_normal{1..6})
+
+fail() {
+  echo "$1" >&2
+  exit 1
+}
+
+# Stop the nodes of a previous run and wait until they have saved their data.
+# Only the sessions of the local testnet are closed. Other tmux sessions are left alone.
+stop_nodes() {
+  local node pane pid pids=()
+  SESSIONS=0
+  for node in "${NODES[@]}"; do
+    tmux has-session -t "=$node" 2>/dev/null || continue
+    SESSIONS=$((SESSIONS + 1))
+    for pane in $(tmux list-panes -s -t "=$node" -F '#{pane_pid}' 2>/dev/null); do
+      pids+=($(pgrep -P "$pane" -x 'bdkd|bdkd-discovery')) || true
+    done
+  done
+  for pid in "${pids[@]}"; do kill "$pid" 2>/dev/null || true; done
+  for pid in "${pids[@]}"; do
+    for _ in {1..600}; do
+      kill -0 "$pid" 2>/dev/null || continue 2
+      sleep 0.1
+    done
+    fail "The node with process ID $pid does not stop. Nothing was deleted."
+  done
+  for node in "${NODES[@]}"; do tmux kill-session -t "=$node" 2>/dev/null || true; done
+}
+
+# Wait until every node answers and has at least the first block.
+wait_for_nodes() {
+  python3 - local_testnet/*/*/options.json <<'PYTHON'
+import http.client, json, sys, time, urllib.request
+node = urllib.request.build_opener(urllib.request.ProxyHandler({}))  # Never ask a proxy for 127.0.0.1
+waiting = {name.split("/")[1]: json.load(open(name))["httpPort"] for name in sys.argv[1:]}
+request = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "eth_blockNumber", "params": []}).encode()
+deadline = time.monotonic() + 120
+while waiting and time.monotonic() < deadline:
+  for name, port in list(waiting.items()):
+    try:
+      with node.open(f"http://127.0.0.1:{port}", request, timeout=2) as answer:
+        if int(json.load(answer)["result"], 16) >= 1: del waiting[name]
+    except (OSError, ValueError, KeyError, TypeError, http.client.HTTPException): pass
+  time.sleep(0.5)
+for name in waiting: print(f"{name} has no block after 120 seconds. Its log: tmux a -t {name}", file=sys.stderr)
+sys.exit(bool(waiting))
+PYTHON
+}
+
+# ============================================================================
 
 # Set default values
 CLEAN=false # Clean the build folder
 DEPLOY=true # Deploy the executables to the local_testnet folder
 ONLY_DEPLOY=false # Only deploy, do not build
+STOP=false # Only stop the nodes
 DEBUG=OFF # Build the project in debug mode
-CORES=12 # Number of cores for parallel build
+CORES=$(grep -c ^processor /proc/cpuinfo) # Number of cores for parallel build
 
-for arg in "$@"
-do
+for arg in "$@"; do
   case $arg in
-    --clean)
-      CLEAN=true
-      shift
-      ;;
-    --no-deploy)
-      DEPLOY=false
-      shift
-      ;;
-    --only-deploy)
-      ONLY_DEPLOY=true
-      DEPLOY=true
-      shift
-      ;;
-    --debug=*)
-      DEBUG="${arg#*=}"
-      shift
-      ;;
-    --cores=*)
-      CORES="${arg#*=}"
-      shift
-      ;;
-    *)
-      shift
-      ;;
+    --clean) CLEAN=true ;;
+    --no-deploy) DEPLOY=false ;;
+    --only-deploy) ONLY_DEPLOY=true ;;
+    --stop) STOP=true ;;
+    --debug=*) DEBUG="${arg#*=}" ;;
+    --cores=*) CORES="${arg#*=}" ;;
+    *) fail "Unknown option: $arg" ;;
   esac
 done
 
-#If no-deploy and only-deploy are passed, exit
 if [ "$DEPLOY" = false ] && [ "$ONLY_DEPLOY" = true ]; then
-  echo "Please run this script with either the --no-deploy flag or the --only-deploy flag"
-  exit 1
+  fail "Please run this script with either the --no-deploy flag or the --only-deploy flag"
 fi
 
 # Check if the user is running this script from the main directory of the project
 if [ ! -f "scripts/AIO-setup.sh" ]; then
-  echo "Please run this script from the main directory of the project"
-  exit 1
+  fail "Please run this script from the main directory of the project"
 fi
 
-# If only-deploy is true and build_local_testnet doesn't exist, exit
-if [ "$ONLY_DEPLOY" = true ]; then
-  if [ ! -d "build_local_testnet" ]; then
-    echo "Please run this script with the --only-deploy flag after compiling the project"
-    exit 1
+if [ "$STOP" = true ] || [ "$DEPLOY" = true ]; then
+  for tool in tmux python3 pgrep; do
+    command -v $tool >/dev/null || fail "Please install $tool, the local testnet needs it"
+  done
+fi
+
+if [ "$STOP" = true ]; then
+  stop_nodes
+  if [ "$SESSIONS" = 0 ]; then
+    echo "No tmux session of the local testnet was found"
+  else
+    echo "The local testnet is stopped"
   fi
+  exit 0
 fi
 
-## Clean the build folder if the user specified the --clean flag
-if [ "$CLEAN" = true ]; then
-  if [ -d "build_local_testnet" ]; then
-    rm -rf build_local_testnet
-  fi
-  echo "Running a clean build"
+if [ "$ONLY_DEPLOY" = true ] && [ ! -d "build_local_testnet" ]; then
+  fail "Please run this script with the --only-deploy flag after compiling the project"
 fi
-
-# Create the new directory "build_local_testnet" if it doesn't exist
-if [ ! -d "build_local_testnet" ]; then
-  mkdir build_local_testnet
-fi
-
-# Create the new directory "local_testnet", empty it if it already exists
-if [ -d "local_testnet" ]; then
-  rm -rf local_testnet
-fi
-mkdir local_testnet
 
 if [ "$ONLY_DEPLOY" = false ]; then
-  ## Build the project
-  cd build_local_testnet
-  cmake -DDEBUG=$DEBUG -DBUILD_TESTS=OFF -DBUILD_VARIABLES_TESTS=OFF ..
-  make -j${CORES}
+  # Clean the build folder if the user specified the --clean flag
+  if [ "$CLEAN" = true ]; then
+    echo "Running a clean build"
+    rm -rf build_local_testnet
+  fi
+  # Build the project
+  mkdir -p build_local_testnet
+  (
+    cd build_local_testnet
+    cmake -DDEBUG="$DEBUG" -DBUILD_TESTS=OFF ..
+    make -j"$CORES"
+  )
 fi
 
 if [ "$DEPLOY" = true ]; then
-  if [ "$ONLY_DEPLOY" = true ]; then
-    cd build_local_testnet
-  fi
-  ## Copy the bdkd and bdkd-discovery executables to the local_testnet directory
-  cp src/bins/bdkd/bdkd ../local_testnet
-  cp src/bins/bdkd-discovery/bdkd-discovery ../local_testnet
+  # Prepare the new local testnet first. If something is missing or wrong, a running one is left alone.
+  new=build_local_testnet/new_local_testnet
+  rm -rf "$new"
+  mkdir "$new"
 
-  # Create the directories for the Validators and Discovery Node and copy the executables
-  cd ../local_testnet
-  for i in $(seq 1 1); do
-    mkdir local_testnet_validator$i
-    mkdir local_testnet_validator$i/blockchain
-    cp bdkd local_testnet_validator$i
+  # Copy the executables. CMake knows where it found CometBFT.
+  cometbft=$(sed -n 's/^COMETBFT_EXEC:[A-Z]*=//p' build_local_testnet/CMakeCache.txt)
+  cp build_local_testnet/src/bins/bdkd/bdkd build_local_testnet/src/bins/bdkd-discovery/bdkd-discovery "$new"
+  cp "$cometbft" "$new/cometbft-bdk"
+
+  # Create the folder and the options.json of each node.
+  # Use the user-defined options.json, or defaults.json if the former does not exist.
+  options=nodeopts/options.json
+  [ -f "$options" ] || options=nodeopts/defaults.json
+  python3 scripts/local-testnet-options.py "$options" "$new"
+
+  # Nodes of a previous run must be stopped before their folders are replaced
+  stop_nodes
+  python3 scripts/local-testnet-options.py --check-ports
+  rm -rf local_testnet
+  mv "$new" local_testnet
+
+  # Launch each node in sequence through tmux - Discovery, then Validators, then Normals.
+  # Last part of the command string ensures the session won't exit when the node stops
+  for node in "${NODES[@]}"; do
+    daemon=bdkd
+    [ "$node" != local_testnet_discovery ] || daemon=bdkd-discovery
+    ln -s "../$daemon" ../cometbft-bdk "local_testnet/$node"
+    echo "Launching $node"
+    tmux new-session -d -s "$node" -c "$PWD/local_testnet/$node" "./$daemon; exec bash"
   done
-  for i in $(seq 1 6); do
-    mkdir local_testnet_normal$i
-    mkdir local_testnet_normal$i/blockchain
-    cp bdkd local_testnet_normal$i
-  done
-  mkdir local_testnet_discovery
-  mkdir local_testnet_discovery/discoveryNode
-  cp bdkd-discovery local_testnet_discovery
 
-  # Create the JSON files for the Discovery Node, Validators and Normal Nodes
-  echo '{
-    "rootPath": "discoveryNode",
-    "web3clientVersion": "bdk/cpp/linux_x86-64/0.2.0",
-    "version": 1,
-    "chainID": 808080,
-    "chainOwner": "0x00dead00665771855a34155f5e7405489df2c3c6",
-    "p2pIp" : "127.0.0.1",
-    "p2pPort": 8080,
-    "httpPort": 9999,
-    "minDiscoveryConns": 11,
-    "minNormalConns": 11,
-    "maxDiscoveryConns": 200,
-    "maxNormalConns": 50,
-    "eventBlockCap": 2000,
-    "eventLogCap": 10000,
-    "stateDumpTrigger" : 1000,
-    "minValidators": 4,
-    "privKey": "0000000000000000000000000000000000000000000000000000000000000000",
-    "genesis" : {
-      "validators": [
-        "0x7588b0f553d1910266089c58822e1120db47e572",
-        "0xcabf34a268847a610287709d841e5cd590cc5c00",
-        "0x5fb516dc2cfc1288e689ed377a9eebe2216cf1e3",
-        "0x795083c42583842774febc21abb6df09e784fce5",
-        "0xbec7b74f70c151707a0bfb20fe3767c6e65499e0"
-      ],
-      "timestamp" : 1656356646000000,
-      "signer" : "0x4d48bdf34d65ef2bed2e4ee9020a7d3162b494ac31d3088153425f286f3d3c8c",
-      "balances": [
-        { "address": "0x00dead00665771855a34155f5e7405489df2c3c6", "balance": "100000000000000000000000000000000000000000" }
-      ]
-    },
-    "indexingMode" : "RPC"
-  }' >> local_testnet_discovery/discoveryNode/options.json
-
-  # Create the JSON file for the Validators
-  echo '{
-    "rootPath": "blockchain",
-    "web3clientVersion": "bdk/cpp/linux_x86-64/0.2.0",
-    "version": 1,
-    "chainID": 808080,
-    "chainOwner": "0x00dead00665771855a34155f5e7405489df2c3c6",
-    "p2pIp" : "127.0.0.1",
-    "p2pPort": 8081,
-    "httpPort": 8090,
-    "minDiscoveryConns": 5,
-    "minNormalConns": 5,
-    "maxDiscoveryConns": 200,
-    "maxNormalConns": 50,
-    "eventBlockCap": 2000,
-    "eventLogCap": 10000,
-    "stateDumpTrigger" : 1000,
-    "minValidators": 4,
-    "privKey": "0xba5e6e9dd9cbd263969b94ee385d885c2d303dfc181db2a09f6bf19a7ba26759",
-    "extraValidators": [
-        "0xfd84d99aa18b474bf383e10925d82194f1b0ca268e7a339032679d6e3a201ad4",
-        "0x66ce71abe0b8acd92cfd3965d6f9d80122aed9b0e9bdd3dbe018230bafde5751",
-        "0x856aeb3b9c20a80d1520a2406875f405d336e09475f43c478eb4f0dafb765fe7",
-        "0x81f288dd776f4edfe256d34af1f7d719f511559f19115af3e3d692e741faadc6"
-    ],
-    "genesis" : {
-      "validators": [
-        "0x7588b0f553d1910266089c58822e1120db47e572",
-        "0xcabf34a268847a610287709d841e5cd590cc5c00",
-        "0x5fb516dc2cfc1288e689ed377a9eebe2216cf1e3",
-        "0x795083c42583842774febc21abb6df09e784fce5",
-        "0xbec7b74f70c151707a0bfb20fe3767c6e65499e0"
-      ],
-      "timestamp" : 1656356646000000,
-      "signer" : "0x4d48bdf34d65ef2bed2e4ee9020a7d3162b494ac31d3088153425f286f3d3c8c",
-      "balances": [
-        { "address": "0x00dead00665771855a34155f5e7405489df2c3c6", "balance": "100000000000000000000000000000000000000000" }
-      ]
-    },
-    "discoveryNodes": [
-      {
-        "address" : "127.0.0.1",
-        "port" : 8080
-      }
-    ],
-    "indexingMode" : "RPC_TRACE"
-  }' >> local_testnet_validator1/blockchain/options.json
-
-  # Create the json file for the Normal Nodes
-  echo '{
-    "rootPath": "blockchain",
-    "web3clientVersion": "bdk/cpp/linux_x86-64/0.2.0",
-    "version": 1,
-    "chainID": 808080,
-    "chainOwner": "0x00dead00665771855a34155f5e7405489df2c3c6",
-    "p2pIp" : "127.0.0.1",
-    "p2pPort": 8086,
-    "httpPort": 8095,
-    "minDiscoveryConns": 5,
-    "minNormalConns": 5,
-    "maxDiscoveryConns": 200,
-    "maxNormalConns": 50,
-    "eventBlockCap": 2000,
-    "eventLogCap": 10000,
-    "stateDumpTrigger" : 1000,
-    "minValidators": 4,
-    "genesis" : {
-      "validators": [
-        "0x7588b0f553d1910266089c58822e1120db47e572",
-        "0xcabf34a268847a610287709d841e5cd590cc5c00",
-        "0x5fb516dc2cfc1288e689ed377a9eebe2216cf1e3",
-        "0x795083c42583842774febc21abb6df09e784fce5",
-        "0xbec7b74f70c151707a0bfb20fe3767c6e65499e0"
-      ],
-      "timestamp" : 1656356646000000,
-      "signer" : "0x4d48bdf34d65ef2bed2e4ee9020a7d3162b494ac31d3088153425f286f3d3c8c",
-      "balances": [
-        { "address": "0x00dead00665771855a34155f5e7405489df2c3c6", "balance": "100000000000000000000000000000000000000000" }
-      ]
-    },
-    "discoveryNodes": [
-      {
-        "address" : "127.0.0.1",
-        "port" : 8080
-      }
-    ],
-    "indexingMode" : "RPC"
-  }' >> local_testnet_normal1/blockchain/options.json
-
-  echo '{
-    "rootPath": "blockchain",
-    "web3clientVersion": "bdk/cpp/linux_x86-64/0.2.0",
-    "version": 1,
-    "chainID": 808080,
-    "chainOwner": "0x00dead00665771855a34155f5e7405489df2c3c6",
-    "p2pIp" : "127.0.0.1",
-    "p2pPort": 8087,
-    "httpPort": 8096,
-    "minDiscoveryConns": 5,
-    "minNormalConns": 5,
-    "maxDiscoveryConns": 200,
-    "maxNormalConns": 50,
-    "eventBlockCap": 2000,
-    "eventLogCap": 10000,
-    "stateDumpTrigger" : 1000,
-    "minValidators": 4,
-    "genesis" : {
-      "validators": [
-        "0x7588b0f553d1910266089c58822e1120db47e572",
-        "0xcabf34a268847a610287709d841e5cd590cc5c00",
-        "0x5fb516dc2cfc1288e689ed377a9eebe2216cf1e3",
-        "0x795083c42583842774febc21abb6df09e784fce5",
-        "0xbec7b74f70c151707a0bfb20fe3767c6e65499e0"
-      ],
-      "timestamp" : 1656356646000000,
-      "signer" : "0x4d48bdf34d65ef2bed2e4ee9020a7d3162b494ac31d3088153425f286f3d3c8c",
-      "balances": [
-        { "address": "0x00dead00665771855a34155f5e7405489df2c3c6", "balance": "100000000000000000000000000000000000000000" }
-      ]
-    },
-    "discoveryNodes": [
-      {
-        "address" : "127.0.0.1",
-        "port" : 8080
-      }
-    ],
-    "indexingMode" : "RPC"
-  }' >> local_testnet_normal2/blockchain/options.json
-
-  echo '{
-    "rootPath": "blockchain",
-    "web3clientVersion": "bdk/cpp/linux_x86-64/0.2.0",
-    "version": 1,
-    "chainID": 808080,
-    "chainOwner": "0x00dead00665771855a34155f5e7405489df2c3c6",
-    "p2pIp" : "127.0.0.1",
-    "p2pPort": 8088,
-    "httpPort": 8097,
-    "minDiscoveryConns": 5,
-    "minNormalConns": 5,
-    "maxDiscoveryConns": 200,
-    "maxNormalConns": 50,
-    "eventBlockCap": 2000,
-    "eventLogCap": 10000,
-    "stateDumpTrigger" : 1000,
-    "minValidators": 4,
-    "genesis" : {
-      "validators": [
-        "0x7588b0f553d1910266089c58822e1120db47e572",
-        "0xcabf34a268847a610287709d841e5cd590cc5c00",
-        "0x5fb516dc2cfc1288e689ed377a9eebe2216cf1e3",
-        "0x795083c42583842774febc21abb6df09e784fce5",
-        "0xbec7b74f70c151707a0bfb20fe3767c6e65499e0"
-      ],
-      "timestamp" : 1656356646000000,
-      "signer" : "0x4d48bdf34d65ef2bed2e4ee9020a7d3162b494ac31d3088153425f286f3d3c8c",
-      "balances": [
-        { "address": "0x00dead00665771855a34155f5e7405489df2c3c6", "balance": "100000000000000000000000000000000000000000" }
-      ]
-    },
-    "discoveryNodes": [
-      {
-        "address" : "127.0.0.1",
-        "port" : 8080
-      }
-    ],
-    "indexingMode" : "RPC"
-  }' >> local_testnet_normal3/blockchain/options.json
-
-  echo '{
-    "rootPath": "blockchain",
-    "web3clientVersion": "bdk/cpp/linux_x86-64/0.2.0",
-    "version": 1,
-    "chainID": 808080,
-    "chainOwner": "0x00dead00665771855a34155f5e7405489df2c3c6",
-    "p2pIp" : "127.0.0.1",
-    "p2pPort": 8089,
-    "httpPort": 8098,
-    "minDiscoveryConns": 5,
-    "minNormalConns": 5,
-    "maxDiscoveryConns": 200,
-    "maxNormalConns": 50,
-    "eventBlockCap": 2000,
-    "eventLogCap": 10000,
-    "stateDumpTrigger" : 1000,
-    "minValidators": 4,
-    "genesis" : {
-      "validators": [
-        "0x7588b0f553d1910266089c58822e1120db47e572",
-        "0xcabf34a268847a610287709d841e5cd590cc5c00",
-        "0x5fb516dc2cfc1288e689ed377a9eebe2216cf1e3",
-        "0x795083c42583842774febc21abb6df09e784fce5",
-        "0xbec7b74f70c151707a0bfb20fe3767c6e65499e0"
-      ],
-      "timestamp" : 1656356646000000,
-      "signer" : "0x4d48bdf34d65ef2bed2e4ee9020a7d3162b494ac31d3088153425f286f3d3c8c",
-      "balances": [
-        { "address": "0x00dead00665771855a34155f5e7405489df2c3c6", "balance": "100000000000000000000000000000000000000000" }
-      ]
-    },
-    "discoveryNodes": [
-      {
-        "address" : "127.0.0.1",
-        "port" : 8080
-      }
-    ],
-    "indexingMode" : "RPC"
-  }' >> local_testnet_normal4/blockchain/options.json
-
-  echo '{
-    "rootPath": "blockchain",
-    "web3clientVersion": "bdk/cpp/linux_x86-64/0.2.0",
-    "version": 1,
-    "chainID": 808080,
-    "chainOwner": "0x00dead00665771855a34155f5e7405489df2c3c6",
-    "p2pIp" : "127.0.0.1",
-    "p2pPort": 8110,
-    "httpPort": 8099,
-    "minDiscoveryConns": 5,
-    "minNormalConns": 5,
-    "maxDiscoveryConns": 200,
-    "maxNormalConns": 50,
-    "eventBlockCap": 2000,
-    "eventLogCap": 10000,
-    "stateDumpTrigger" : 1000,
-    "minValidators": 4,
-    "genesis" : {
-      "validators": [
-        "0x7588b0f553d1910266089c58822e1120db47e572",
-        "0xcabf34a268847a610287709d841e5cd590cc5c00",
-        "0x5fb516dc2cfc1288e689ed377a9eebe2216cf1e3",
-        "0x795083c42583842774febc21abb6df09e784fce5",
-        "0xbec7b74f70c151707a0bfb20fe3767c6e65499e0"
-      ],
-      "timestamp" : 1656356646000000,
-      "signer" : "0x4d48bdf34d65ef2bed2e4ee9020a7d3162b494ac31d3088153425f286f3d3c8c",
-      "balances": [
-        { "address": "0x00dead00665771855a34155f5e7405489df2c3c6", "balance": "100000000000000000000000000000000000000000" }
-      ]
-    },
-    "discoveryNodes": [
-      {
-        "address" : "127.0.0.1",
-        "port" : 8080
-      }
-    ],
-    "indexingMode" : "RPC"
-  }' >> local_testnet_normal5/blockchain/options.json
-
-  echo '{
-    "rootPath": "blockchain",
-    "web3clientVersion": "bdk/cpp/linux_x86-64/0.2.0",
-    "version": 1,
-    "chainID": 808080,
-    "chainOwner": "0x00dead00665771855a34155f5e7405489df2c3c6",
-    "p2pIp" : "127.0.0.1",
-    "p2pPort": 8111,
-    "httpPort": 8100,
-    "minDiscoveryConns": 5,
-    "minNormalConns": 5,
-    "maxDiscoveryConns": 200,
-    "maxNormalConns": 50,
-    "eventBlockCap": 2000,
-    "eventLogCap": 10000,
-    "stateDumpTrigger" : 1000,
-    "minValidators": 4,
-    "genesis" : {
-      "validators": [
-        "0x7588b0f553d1910266089c58822e1120db47e572",
-        "0xcabf34a268847a610287709d841e5cd590cc5c00",
-        "0x5fb516dc2cfc1288e689ed377a9eebe2216cf1e3",
-        "0x795083c42583842774febc21abb6df09e784fce5",
-        "0xbec7b74f70c151707a0bfb20fe3767c6e65499e0"
-      ],
-      "timestamp" : 1656356646000000,
-      "signer" : "0x4d48bdf34d65ef2bed2e4ee9020a7d3162b494ac31d3088153425f286f3d3c8c",
-      "balances": [
-        { "address": "0x00dead00665771855a34155f5e7405489df2c3c6", "balance": "100000000000000000000000000000000000000000" }
-      ]
-    },
-    "discoveryNodes": [
-      {
-        "address" : "127.0.0.1",
-        "port" : 8080
-      }
-    ],
-    "indexingMode" : "RPC"
-  }' >> local_testnet_normal6/blockchain/options.json
-
-  echo '{
-    "rootPath": "blockchain",
-    "web3clientVersion": "bdk/cpp/linux_x86-64/0.2.0",
-    "version": 1,
-    "chainID": 808080,
-    "chainOwner": "0x00dead00665771855a34155f5e7405489df2c3c6",
-    "p2pIp" : "127.0.0.1",
-    "p2pPort": 8110,
-    "httpPort": 8099,
-    "minDiscoveryConns": 5,
-    "minNormalConns": 5,
-    "maxDiscoveryConns": 200,
-    "maxNormalConns": 50,
-    "eventBlockCap": 2000,
-    "eventLogCap": 10000,
-    "stateDumpTrigger" : 1000,
-    "minValidators": 4,
-    "genesis" : {
-      "validators": [
-        "0x7588b0f553d1910266089c58822e1120db47e572",
-        "0xcabf34a268847a610287709d841e5cd590cc5c00",
-        "0x5fb516dc2cfc1288e689ed377a9eebe2216cf1e3",
-        "0x795083c42583842774febc21abb6df09e784fce5",
-        "0xbec7b74f70c151707a0bfb20fe3767c6e65499e0"
-      ],
-      "timestamp" : 1656356646000000,
-      "signer" : "0x4d48bdf34d65ef2bed2e4ee9020a7d3162b494ac31d3088153425f286f3d3c8c",
-      "balances": [
-        { "address": "0x00dead00665771855a34155f5e7405489df2c3c6", "balance": "100000000000000000000000000000000000000000" }
-      ]
-    },
-    "discoveryNodes": [
-      {
-        "address" : "127.0.0.1",
-        "port" : 8080
-      }
-    ],
-    "indexingMode" : "RPC"
-  }' >> local_testnet_normal5/blockchain/options.json
-
-  echo '{
-    "rootPath": "blockchain",
-    "web3clientVersion": "bdk/cpp/linux_x86-64/0.2.0",
-    "version": 1,
-    "chainID": 808080,
-    "chainOwner": "0x00dead00665771855a34155f5e7405489df2c3c6",
-    "p2pIp" : "127.0.0.1",
-    "p2pPort": 8111,
-    "httpPort": 8100,
-    "minDiscoveryConns": 5,
-    "minNormalConns": 5,
-    "maxDiscoveryConns": 200,
-    "maxNormalConns": 50,
-    "eventBlockCap": 2000,
-    "eventLogCap": 10000,
-    "stateDumpTrigger" : 1000,
-    "minValidators": 4,
-    "genesis" : {
-      "validators": [
-        "0x7588b0f553d1910266089c58822e1120db47e572",
-        "0xcabf34a268847a610287709d841e5cd590cc5c00",
-        "0x5fb516dc2cfc1288e689ed377a9eebe2216cf1e3",
-        "0x795083c42583842774febc21abb6df09e784fce5",
-        "0xbec7b74f70c151707a0bfb20fe3767c6e65499e0"
-      ],
-      "timestamp" : 1656356646000000,
-      "signer" : "0x4d48bdf34d65ef2bed2e4ee9020a7d3162b494ac31d3088153425f286f3d3c8c",
-      "balances": [
-        { "address": "0x00dead00665771855a34155f5e7405489df2c3c6", "balance": "100000000000000000000000000000000000000000" }
-      ]
-    },
-    "discoveryNodes": [
-      {
-        "address" : "127.0.0.1",
-        "port" : 8080
-      }
-    ],
-    "indexingMode" : "RPC"
-  }' >> local_testnet_normal6/blockchain/options.json
-
-  # Launch the Discovery Node through tmux
-  echo "Launching Discovery Node"
-  cd local_testnet_discovery
-  tmux new-session -d -s local_testnet_discovery './bdkd-discovery || bash && bash'
-  sleep 1
-
-  # Launch the Validators through tmux, don't exit the tmux session when closing the terminal
-  echo "Launching Validator 1"
-  cd ../local_testnet_validator1
-  tmux new-session -d -s local_testnet_validator1 './bdkd || bash && bash'
-
-  # Launch the Normal Nodes through tmux, don't exit the tmux session when closing the terminal
-  echo "Launching Normal Node 1"
-  cd ../local_testnet_normal1
-  tmux new-session -d -s local_testnet_normal1 './bdkd || bash && bash'
-
-  echo "Launching Normal Node 2"
-  cd ../local_testnet_normal2
-  tmux new-session -d -s local_testnet_normal2 './bdkd || bash && bash'
-
-  echo "Launching Normal Node 3"
-  cd ../local_testnet_normal3
-  tmux new-session -d -s local_testnet_normal3 './bdkd || bash && bash'
-
-  echo "Launching Normal Node 4"
-  cd ../local_testnet_normal4
-  tmux new-session -d -s local_testnet_normal4 './bdkd || bash && bash'
-
-  echo "Launching Normal Node 5"
-  cd ../local_testnet_normal5
-  tmux new-session -d -s local_testnet_normal5 './bdkd || bash && bash'
-
-  echo "Launching Normal Node 6"
-  cd ../local_testnet_normal6
-  tmux new-session -d -s local_testnet_normal6 './bdkd > output.txt || bash && bash'
+  echo "Waiting for the first block"
+  wait_for_nodes || fail "The local testnet does not work. \"$0 --stop\" stops the nodes."
 
   # Finish deploying
   GREEN=$'\e[0;32m'
   NC=$'\e[0m'
-  echo "${GREEN}Success! All nodes are launched${NC}"
-  echo "You can now access the local testnet through your favorite web3 client"
-  echo "RPC URL: http://127.0.0.1:8090"
-  echo "ChainID: 808080"
-  echo "You can also attach your terminal to the tmux session to see the logs related to transactions and blocks being processed."
-  echo "\"tmux a -t local_testnet_validator1\" to attach to the tmux session of the first validator"
+  echo "${GREEN}Success! All nodes are running${NC}"
+  echo "You can now access your local testnet at http://127.0.0.1 through your favorite Web3 client:"
+  awk '/httpPort/ || /chainID/' local_testnet/local_testnet_validator1/blockchain/options.json
+  echo "You can also attach your terminal to the tmux session to see the logs related to transactions and blocks being processed:"
+  echo "\"tmux ls\" to list all sessions, then \"tmux a -t session_name\" to attach"
+  echo "e.g. \"tmux a -t local_testnet_validator1\" to attach to the first Validator's session"
+  echo "OR (CTRL+B, S) inside \"tmux\" (no params) to do it all interactively"
+  echo "\"$0 --stop\" to bring the nodes down if required. Run the script again to replace them with a new local testnet"
 fi
-

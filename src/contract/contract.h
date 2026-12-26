@@ -8,25 +8,41 @@ See the LICENSE.txt file in the project root for more information.
 #ifndef CONTRACT_H
 #define CONTRACT_H
 
-#include "../core/dump.h" // core/storage.h, utils/db.h -> utils.h -> strings.h, libs/json.hpp -> cstdint, memory, string, tuple
+#include "../utils/address.h"
+#include "../utils/hash.h"
+#include "../utils/db.h"
 
 #include "../utils/uintconv.h"
 #include "../utils/strconv.h"
+#include "../utils/dynamicexception.h"
+#include <atomic>
+#include <memory>
+#include <mutex>
 
 // Forward declarations.
 class ContractHost;
 class State;
+class ExecutionContext;
 
-class BlockNumberObserver;
-class BlockTimestampObserver;
+// A context owns this token. Contracts retain only a weak binding, so an
+// execution cannot leave a dangling pointer in a persistent native object.
+struct ExecutionCapabilityState {
+    std::atomic<bool> readOnly{false};
+
+    void requireMutable() const {
+      if (readOnly.load(std::memory_order_relaxed)) {
+        throw DynamicException("Read-only call cannot change state");
+      }
+    }
+};
 
 /// Class that maintains global variables for contracts.
 class ContractGlobals {
   protected:
-    static Address coinbase_;         ///< Coinbase address (creator of current block).
-    static Hash blockHash_;           ///< Current block hash.
-    static uint64_t blockHeight_;     ///< Current block height.
-    static uint64_t blockTimestamp_;  ///< Current block timestamp.
+    static thread_local Address coinbase_;         ///< Bound execution's Ethereum coinbase.
+    static thread_local Hash blockHash_;
+    static thread_local uint64_t blockHeight_;
+    static thread_local uint64_t blockTimestamp_;
 
   public:
     ///@{
@@ -36,6 +52,27 @@ class ContractGlobals {
     static const uint64_t& getBlockHeight() { return ContractGlobals::blockHeight_; }
     static const uint64_t& getBlockTimestamp() { return ContractGlobals::blockTimestamp_; }
     ///@}
+
+    // Legacy native getters retain their ABI. Each host binds them from its
+    // immutable ExecutionContext, restoring the enclosing frame on every exit.
+    class Scope {
+      Address coinbase = coinbase_;
+      Hash hash = blockHash_;
+      uint64_t height = blockHeight_, time = blockTimestamp_;
+    public:
+      Scope(View<Address> nextCoinbase, View<Hash> nextHash, uint64_t nextHeight, uint64_t nextTime) {
+        coinbase_ = Address(nextCoinbase); blockHash_ = Hash(nextHash);
+        blockHeight_ = nextHeight; blockTimestamp_ = nextTime;
+      }
+      Scope(const Scope&) = delete;
+      Scope& operator=(const Scope&) = delete;
+      void publish() noexcept {
+        coinbase = coinbase_; hash = blockHash_; height = blockHeight_; time = blockTimestamp_;
+      }
+      ~Scope() {
+        coinbase_ = coinbase; blockHash_ = hash; blockHeight_ = height; blockTimestamp_ = time;
+      }
+    };
 
     /// State can update private global vars (e.g. before starting transaction execution).
     friend class State;
@@ -59,20 +96,115 @@ class ContractLocals : public ContractGlobals {
     friend class ContractHost;
 };
 
-/// Base class for all contracts.
-class BaseContract : public ContractLocals, public Dumpable {
+/**
+ * Base class for all contracts.
+ * NOTE: All contracts know how to serialize themselves by overriding dump() and
+ * how to deserialize themselves by taking a DB& in one of their constructor and
+ * loading their instance data from the DB (given the contract instance address,
+ * which is the instance key in the DB file).
+ */
+class BaseContract : public ContractLocals {
   private:
     const Address contractAddress_;  ///< Address where the contract is deployed.
     const Bytes dbPrefix_;     ///< Prefix for the contract DB.
     const std::string contractName_; ///< Name of the contract, used to identify the Contract Class.
     const Address contractCreator_;  ///< Address of the creator of the contract.
     const uint64_t contractChainId_; ///< Chain where the contract is deployed.
+    mutable std::mutex capabilityMutex_;
+    mutable std::weak_ptr<ExecutionCapabilityState> capability_;
+
+    void bindExecutionCapability(const std::shared_ptr<ExecutionCapabilityState>& capability) const {
+      std::lock_guard lock(capabilityMutex_);
+      if (auto current = capability_.lock(); current != nullptr && current != capability) {
+        throw DynamicException("Contract is active in another execution context");
+      }
+      capability_ = capability;
+    }
+
+    friend class ExecutionContext;
 
   protected:
     mutable ContractHost* host_ = nullptr; ///< Reference to the ContractHost instance.
     bool reentrancyLock_ = false; ///< Lock (for reentrancy).
 
+    void requireMutableBoundContext() const {
+      std::shared_ptr<ExecutionCapabilityState> capability;
+      {
+        std::lock_guard lock(capabilityMutex_);
+        capability = capability_.lock();
+      }
+      if (capability != nullptr) capability->requireMutable();
+    }
+
+    /**
+     * True only while this contract runs in a
+     * native frame bound to a host whose block height is above
+     * ContractActivation::lastLegacyHeight. Host-less (off-chain) use and
+     * every height <= lastLegacyHeight return false, so legacy execution is
+     * unchanged.
+     */
+    bool isPostLegacyNativeFrame() const;
+
+    /**
+     * From the first post-legacy height, charge `items * gasPerItem`
+     * on the gas meter of the active native frame before the state-proportional
+     * work starts. A product that does not fit 256 bits charges the maximum,
+     * which always runs the meter out of gas. No-op when
+     * isPostLegacyNativeFrame() is false.
+     * @throw OutOfGas (meter drained) when the frame cannot pay.
+     */
+    void chargeNativeWork(const uint256_t& items, uint64_t gasPerItem) const;
+
+    /**
+     * From the first post-legacy height, charge
+     * NATIVE_WORK_WORD_COST for every 32-byte word (ceil(size / 32), minimum
+     * one word) of a creator- or caller-sized string returned by a registered
+     * getter, before the string is copied. No-op when
+     * isPostLegacyNativeFrame() is false.
+     * @throw OutOfGas (meter drained) when the frame cannot pay.
+     */
+    void chargeReturnedBytes(std::size_t size) const;
+
   public:
+    /**
+     * Scoped native execution frame. Binds the active host, the immediate
+     * caller and the exact value for the duration of one native dispatch and
+     * restores the exact parent frame tuple on every exit path, including
+     * exceptional exits. Nested frames therefore cannot leave a null or stale
+     * host pointer behind for the parent frame.
+     */
+    class NativeExecutionFrame {
+      public:
+        NativeExecutionFrame(
+          BaseContract& contract, ContractHost* host,
+          const Address& caller, const uint256_t& value
+        ) : contract_(contract),
+            previousHost_(contract.host_),
+            previousCaller_(contract.caller_),
+            previousValue_(contract.value_) {
+          contract_.host_ = host;
+          contract_.caller_ = caller;
+          contract_.value_ = value;
+        }
+
+        ~NativeExecutionFrame() {
+          contract_.host_ = previousHost_;
+          contract_.caller_ = previousCaller_;
+          contract_.value_ = previousValue_;
+        }
+
+        NativeExecutionFrame(const NativeExecutionFrame&) = delete;
+        NativeExecutionFrame& operator=(const NativeExecutionFrame&) = delete;
+        NativeExecutionFrame(NativeExecutionFrame&&) = delete;
+        NativeExecutionFrame& operator=(NativeExecutionFrame&&) = delete;
+
+      private:
+        BaseContract& contract_;
+        ContractHost* previousHost_;
+        Address previousCaller_;
+        uint256_t previousValue_;
+    };
+
     /**
      * Constructor from scratch.
      * @param contractName The name of the contract.
@@ -92,7 +224,14 @@ class BaseContract : public ContractLocals, public Dumpable {
         contractName_(contractName), contractCreator_(creator), contractChainId_(chainId) {
     }
 
-    DBBatch dump() const override {
+    /**
+     * Generate a DB write delta with global/absolute keys that contain
+     * the entire state of this contract instance such that the instance's
+     * state can be completely restored just by reading the key/value pairs
+     * inserted by this delta.
+     * @return A DBBatch object containing the write delta.
+     */
+    virtual DBBatch dump() const {
       DBBatch batch;
       batch.push_back(StrConv::stringToBytes("contractName_"), StrConv::stringToBytes(contractName_), this->getDBPrefix());
       batch.push_back(StrConv::stringToBytes("contractAddress_"), contractAddress_, this->getDBPrefix());
@@ -179,10 +318,6 @@ class BaseContract : public ContractLocals, public Dumpable {
 
     Address getOrigin() const; ///< Get the origin of the transaction.
     uint64_t getNonce(const Address& address) const; ///< Get the nonce of an address.
-
-    virtual std::span<const BlockNumberObserver> getBlockNumberObservers() const { return std::span<const BlockNumberObserver>{}; }
-
-    virtual std::span<const BlockTimestampObserver> getBlockTimestampObservers() const { return std::span<const BlockTimestampObserver>{}; }
 };
 
 #endif // CONTRACT_H

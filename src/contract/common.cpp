@@ -1,25 +1,5 @@
 #include "common.h"
 
-#ifdef BUILD_TESTNET
-Address deprecatedGenerateContractAddress(uint64_t nonce, View<Address> address) {
-  // TODO: Make forkable
-  uint8_t rlpSize = 0xc0;
-  rlpSize += 20;
-  rlpSize += (nonce < 0x80) ? 1 : 1 + Utils::bytesRequired(nonce);
-  Bytes rlp;
-  rlp.insert(rlp.end(), rlpSize);
-  rlp.insert(rlp.end(), address.cbegin(), address.cend());
-  if (nonce < 0x80) {
-    rlp.insert(rlp.end(), static_cast<char>(nonce));
-  } else {
-    rlp.insert(rlp.end(), 0x80 + Utils::bytesRequired(nonce));
-    Utils::appendBytes(rlp, Utils::uintToBytes(nonce));
-  }
-
-  return Address(Utils::sha3(rlp).view(12));
-}
-#endif
-
 Address generateContractAddress(uint64_t nonce, View<Address> address) {
   Bytes payload;
   payload.push_back(0x80 + 20);

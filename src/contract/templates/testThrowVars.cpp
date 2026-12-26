@@ -25,7 +25,8 @@ TestThrowVars::TestThrowVars(
 }
 
 TestThrowVars::TestThrowVars(const Address& address, const DB& db
-) : DynamicContract(address, db), var1_(this), var2_(this), var3_(this) {
+) : DynamicContract(address, db
+), var1_(this), var2_(this), var3_(this) {
   // Do nothing
 }
 

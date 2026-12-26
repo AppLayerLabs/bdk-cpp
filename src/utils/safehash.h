@@ -26,7 +26,7 @@ struct SafeHash {
   using is_transparent = void;
 
   ///@{
-  /** Wrapper for `splitmix()`. */
+  /** Wrapper for `wyhash()`. */
   size_t operator()(const uint64_t& i) const {
     return wyhash(std::bit_cast<const void*>(&i), sizeof(i), 0, _wyp);
   }
@@ -47,33 +47,22 @@ struct SafeHash {
     return functor.value; // Functor is already a hash. Just return it.
   }
 
-  size_t operator()(const TxValidator& tx) const { return SafeHash()(tx.hash()); }
+  size_t operator()(const Hash& hash) const {
+    return wyhash(std::bit_cast<const void*>(hash.data()), hash.size(), 0, _wyp);
+  }
 
   template <typename T> size_t operator()(const std::shared_ptr<T>& ptr) const {
     return SafeHash()(*ptr->get());
-  }
-
-  template <typename T> size_t operator()(const std::unique_ptr<T>& ptr) const {
-    return SafeHash()(*ptr->get());
-  }
-
-  template <typename T> size_t operator()(const std::weak_ptr<T>& ptr) const {
-    return SafeHash()(*ptr.lock().get());
   }
 
   size_t operator()(View<Bytes> data) const {
     return wyhash(data.data(), data.size(), 0, _wyp);
   }
 
-  template<typename T, typename U>
-  size_t operator()(const std::pair<T, U>& pair) const {
+  template<typename T, typename U> size_t operator()(const std::pair<T, U>& pair) const {
     size_t hash = (*this)(pair.first);
     boost::hash_combine(hash, pair.second);
     return hash;
-  }
-
-  size_t operator()(const std::pair<int32_t, int32_t>& pair) const {
-    return wyhash(std::bit_cast<const void*>(&pair), sizeof(pair), 0, _wyp);
   }
 
   template <typename Key, typename T> size_t operator()(const boost::unordered_flat_map<Key, T, SafeHash>& a) const {

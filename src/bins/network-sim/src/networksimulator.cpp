@@ -1,5 +1,96 @@
 #include "networksimulator.h"
 
+#include "core/feeprofile.h"
+
+#include <algorithm>
+#include <bit>
+#include <cerrno>
+#include <fcntl.h>
+#include <limits>
+#include <system_error>
+#include <unistd.h>
+#include <utility>
+
+namespace {
+
+const uint256_t fundingFee = simulatorTransferGas * FeeProfile::price;
+
+class ExportDescriptor {
+public:
+  ExportDescriptor(int fd, const char* error) : fd_(fd) {
+    if (fd_ < 0) throw std::system_error(errno, std::generic_category(), error);
+  }
+
+  ~ExportDescriptor() { if (fd_ >= 0) ::close(fd_); }
+  ExportDescriptor(const ExportDescriptor&) = delete;
+  ExportDescriptor& operator=(const ExportDescriptor&) = delete;
+  int get() const { return fd_; }
+
+  void closeChecked() {
+    if (::close(std::exchange(fd_, -1)) != 0) {
+      throw std::system_error(errno, std::generic_category(), "Cannot close generated-key output");
+    }
+  }
+
+private:
+  int fd_;
+};
+
+void exportWorkerKeys(const std::filesystem::path& output, const std::vector<std::vector<SimulatorAccount>>& accounts) {
+  const auto parent = output.has_parent_path() ? output.parent_path() : std::filesystem::path(".");
+  const ExportDescriptor directory(::open(parent.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC),
+                                   "Cannot create generated-key output");
+  ExportDescriptor file(::openat(directory.get(), ".", O_TMPFILE | O_WRONLY | O_CLOEXEC, 0600),
+                        "Cannot create generated-key output");
+  for (const auto& worker : accounts) {
+    for (const auto& account : worker) {
+      const auto line = account.privKey.hex().get() + '\n';
+      std::string_view remaining(line);
+      while (!remaining.empty()) {
+        const auto written = ::write(file.get(), remaining.data(), remaining.size());
+        if (written < 0 && errno == EINTR) continue;
+        if (written <= 0) {
+          throw std::system_error(written < 0 ? errno : EIO, std::generic_category(), "Cannot write generated keys");
+        }
+        remaining.remove_prefix(static_cast<std::size_t>(written));
+      }
+    }
+  }
+  if (::fsync(file.get()) != 0) throw std::system_error(errno, std::generic_category(), "Cannot flush generated keys");
+
+  // Keep the unnamed inode open across the checked write-handle close.
+  // Use the proc descriptor link so publication needs no elevated capability.
+  ExportDescriptor publication(::fcntl(file.get(), F_DUPFD_CLOEXEC, 0), "Cannot retain generated-key output");
+  file.closeChecked();
+  const auto source = "/proc/self/fd/" + std::to_string(publication.get());
+  if (::linkat(AT_FDCWD, source.c_str(), directory.get(), output.filename().c_str(), AT_SYMLINK_FOLLOW) != 0) {
+    throw std::system_error(errno, std::generic_category(), "Cannot publish generated keys");
+  }
+  publication.closeChecked();
+  if (::fsync(directory.get()) != 0) {
+    throw std::system_error(errno, std::generic_category(), "Cannot flush generated-key directory");
+  }
+}
+
+} // namespace
+
+void NetworkSimulator::validateDimensions(uint64_t packetSize, uint64_t packetCount,
+                                          uint64_t workers, const uint256_t& initialBalance) {
+  if (packetSize == 0 || packetSize > 100000) {
+    throw std::invalid_argument("Packet size must be between 1 and 100000");
+  }
+  if (packetCount == 0) throw std::invalid_argument("Packet count must be positive");
+  if (workers == 0) throw std::invalid_argument("Worker count must be positive");
+
+  const auto maxPackets = std::numeric_limits<uint64_t>::max() / packetSize;
+  if (packetCount > maxPackets) throw std::overflow_error("Transaction count exceeds uint64 range");
+  if (workers > maxPackets) throw std::overflow_error("Account count exceeds uint64 range");
+  const uint256_t maxPerAccount = std::numeric_limits<uint256_t>::max() / (workers * packetSize);
+  if (fundingFee > maxPerAccount || initialBalance > maxPerAccount - fundingFee) {
+    throw std::overflow_error("Initial funding exceeds uint256 range");
+  }
+}
+
 NetworkSimulator::NetworkSimulator(
   const PrivKey& chainOwnerPrivKey,
   const uint64_t& chainId,
@@ -16,14 +107,27 @@ NetworkSimulator::NetworkSimulator(
     initNativeBalance_(initNativeBalance),
     txNativeBalance_(txNativeBalance),
     workerThreads_(workerThreads),
-    httpEndpoints_(httpEndpoints) {}
+    httpEndpoints_([&] {
+      validateDimensions(packetSize, packetCount, workerThreads, initNativeBalance);
+      if (httpEndpoints.size() != workerThreads) {
+        throw std::invalid_argument("Expected one HTTP endpoint for each worker");
+      }
+      if (std::ranges::any_of(httpEndpoints, [](const auto& endpoint) { return endpoint.second == 0; })) {
+        throw std::invalid_argument("HTTP endpoint ports must be positive");
+      }
+      return httpEndpoints;
+    }()) {}
 
 
-void NetworkSimulator::setup() {
+void NetworkSimulator::setup(const std::filesystem::path& keyOutput) {
+  auto expected = SetupState::idle;
+  if (!setupState_.compare_exchange_strong(expected, SetupState::started)) {
+    throw std::logic_error("Simulator setup has already started");
+  }
   std::cout << "Setting up the network simulator..." << std::endl;
   std::cout << "Creating accounts for each worker..." << std::endl;
   for (uint64_t i = 0; i < workerThreads_; i++) {
-    std::vector<WorkerAccount> accounts;
+    std::vector<SimulatorAccount> accounts;
     for (uint64_t j = 0; j < packetSize_; j++) {
       Utils::randBytes(32);
       accounts.emplace_back(PrivKey(Utils::randBytes(32)));
@@ -32,67 +136,44 @@ void NetworkSimulator::setup() {
   }
 
   std::cout << "Accounts created!" << std::endl;
+  if (!keyOutput.empty()) exportWorkerKeys(keyOutput, accounts_);
 
   std::cout << "Creating the necessary transactions from the chain owner to the workers accounts..." << std::endl;
-  std::vector<std::vector<std::string>> packets;
-
-  // Using only the chainOwnerAccount for now is extremely inefficient as only one transaction (one nonce) can be created at a time from each account.
-  // We must prepare packets in multiples of 2 using the accounts_ themselves.
-  // For this we need to calculate the balance for each packet (initNativeBalance_ * packetSize_ * workerThreads_) and then
-  // Half the value for each packet
-  // Example:
-  // Init balance: 1000000000000000000
-  // 100 Total accounts
-  // First packet  TxValue:  1000000000000000000:   ChainOwner -> Account001
-  // Second Packet TxValue:  500000000000000000:    ChainOwner -> Account002 | Account001 -> Account003
-  // Third Packet: TxValue:  250000000000000000:    ChainOwner -> Account004 | Account001 -> Account005 | Account002 -> Account006 | Account003 -> Account007
-  // Fourth Packet: TxValue: 125000000000000000:    ChainOwner -> Account008 | Account001 -> Account009 | Account002 -> Account010 | Account003 -> Account011
-  //                                             |  Account004 -> Account012 | Account005 -> Account013 | Account006 -> Account014 | Account007 -> Account015
-  // And so on... Until we fill all 100 accounts
+  std::vector<std::vector<TxBlock>> packets;
 
   {
     // Reference wrapper so we can modify the nonce of the accounts within the accounts_ vector
     // each of the vector inside accounts_ will be passed to a SimulatorWorker instance when run() is called
-    std::vector<std::reference_wrapper<WorkerAccount>> allAccounts;
+    std::vector<std::reference_wrapper<SimulatorAccount>> allAccounts;
     for (auto& accounts : accounts_) {
       for (auto& account : accounts) {
         allAccounts.emplace_back(account);
       }
     }
-    std::vector<WorkerAccount> chainOwnerAccount = { WorkerAccount(this->chainOwnerPrivKey_) };
-    uint256_t txValue = initNativeBalance_ * packetSize_ * workerThreads_;
-    std::vector<std::reference_wrapper<WorkerAccount>> createTxAccounts;
-    createTxAccounts.emplace_back(chainOwnerAccount[0]);
+    SimulatorAccount owner(chainOwnerPrivKey_);
+    std::vector<uint256_t> fundingValues(allAccounts.size(), initNativeBalance_);
+    // Position zero is the owner. Each round first funds position 1, 2, 4, ...
+    // from the owner, then uses the earlier recipients in order as senders.
+    // Add the value and fee of each outgoing transfer to its sender's incoming budget.
+    for (std::size_t recipient = fundingValues.size(); recipient > 0; --recipient) {
+      const auto parent = recipient - std::bit_floor(recipient);
+      if (parent != 0) fundingValues[parent - 1] += fundingValues[recipient - 1] + fundingFee;
+    }
 
-    uint64_t currentTo = 0;
-    while (createTxAccounts.size() < allAccounts.size()) {
-      std::vector<std::string> packet;
-      auto currentCreateTxAccounts = createTxAccounts;
-      for (auto& account : currentCreateTxAccounts) {
-        if (currentTo >= allAccounts.size()) {
-          break;
-        }
-        packet.emplace_back(
-          makeRequestMethod("eth_sendRawTransaction",
-            json::array({Hex::fromBytes(
-              TxBlock(
-                allAccounts[currentTo].get().address,
-                account.get().address,
-                {},
-                808080,
-                account.get().nonce,
-                txValue,
-                1000000000,
-                1000000000,
-                21000,
-                account.get().privKey).rlpSerialize()
-              ,true).forRPC()})));
-        createTxAccounts.emplace_back(allAccounts[currentTo]);
-        ++account.get().nonce;
-        ++currentTo;
+    std::size_t funded = 0;
+    while (funded < allAccounts.size()) {
+      const auto count = std::min(funded + 1, allAccounts.size() - funded);
+      auto& packet = packets.emplace_back();
+      packet.reserve(count);
+      for (std::size_t sender = 0; sender < count; ++sender) {
+        auto& account = sender == 0 ? owner : allAccounts[sender - 1].get();
+        const auto recipient = funded + sender;
+        packet.emplace_back(allAccounts[recipient].get().address, account.address, Bytes{},
+                            chainId_, account.nonce, fundingValues[recipient], 0,
+                            FeeProfile::price, simulatorTransferGas, account.privKey);
+        ++account.nonce;
       }
-      txValue = txValue / 2;
-      packets.emplace_back(packet);
+      funded += count;
     }
   }
 
@@ -119,18 +200,14 @@ void NetworkSimulator::setup() {
     auto endTime = std::chrono::high_resolution_clock::now();
     std::cout << "Time taken: " << std::chrono::duration_cast<std::chrono::milliseconds>(endTime - startTime).count() << " ms" << std::endl;
   }
-  std::cout << "Setup complete! Dumping privkeys to privkeys.txt" << std::endl;
-  // Write to "privkeys.txt" file one line per hex private key
-  std::ofstream privKeysFile("privkeys.txt");
-  for (auto& accounts : accounts_) {
-    for (auto& account : accounts) {
-      privKeysFile << account.privKey.hex() << std::endl;
-    }
-  }
-  privKeysFile.close();
+  setupState_ = SetupState::ready;
+  std::cout << "Setup complete!" << std::endl;
 }
 
 void NetworkSimulator::run() {
+  if (setupState_ != SetupState::ready) {
+    throw std::logic_error("Simulator funding has not completed");
+  }
   std::vector<std::unique_ptr<SimulatorWorker>> workers;
   std::cout << "Creating worker threads..." << std::endl;
   for (uint64_t i = 0; i < workerThreads_; i++) {
@@ -149,8 +226,10 @@ void NetworkSimulator::run() {
   }
 
   uint64_t totalSentPackets = 0;
+  const auto maxPackets = std::numeric_limits<uint64_t>::max() / packetSize_;
   while (totalSentPackets < this->packetCount_) {
     std::this_thread::sleep_for(std::chrono::seconds(1));
+    totalSentPackets = 0;
     uint64_t totalTransactionCreationTime = 0;
     uint64_t totalTransactionSendTime = 0;
     uint64_t totalTransactionConfirmTime = 0;
@@ -159,7 +238,7 @@ void NetworkSimulator::run() {
       totalTransactionCreationTime += workers[i]->getCreateTransactionTime();
       totalTransactionSendTime += workers[i]->getSendTransactionTime();
       totalTransactionConfirmTime += workers[i]->getConfirmTransactionTime();
-      totalSentPackets += workers[i]->getTotalSentPackets();
+      totalSentPackets += std::min(workers[i]->getTotalSentPackets(), maxPackets - totalSentPackets);
     }
     std::cout << "Average - Create: " << totalTransactionCreationTime / workerThreads_ << " ms, Send: " << totalTransactionSendTime / workerThreads_ << " ms, Confirm: " << totalTransactionConfirmTime / workerThreads_ << " ms" << std::endl;
     std::cout << "Total transactions sent: " << totalSentPackets * packetSize_ << std::endl;

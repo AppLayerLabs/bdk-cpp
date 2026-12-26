@@ -6,6 +6,7 @@
 
 struct EncodedCallMessage : BaseMessage<FromField, ToField, GasField, ValueField, InputField> {
   using BaseMessage::BaseMessage;
+  bool nativePayout = false;
 };
 
 struct EncodedStaticCallMessage : BaseMessage<FromField, ToField, GasField, InputField> {
@@ -24,15 +25,15 @@ struct EncodedDelegateCallMessage : BaseMessage<FromField, ToField, GasField, Va
   using BaseMessage::BaseMessage;
 };
 
-struct EncodedCallCodeMessage : EncodedCallMessage {
-  using EncodedCallMessage::EncodedCallMessage;
+struct EncodedCallCodeMessage : BaseMessage<FromField, ToField, GasField, ValueField, InputField, CodeAddressField> {
+  using BaseMessage::BaseMessage;
 };
 
 template<>
-constexpr bool concepts::EnableDelegate<EncodedDelegateCallMessage> = true;
+inline constexpr bool concepts::EnableDelegate<EncodedDelegateCallMessage> = true;
 
 template<>
-constexpr bool concepts::EnableCallCode<EncodedCallCodeMessage> = true;
+inline constexpr bool concepts::EnableCallCode<EncodedCallCodeMessage> = true;
 
 using EncodedMessageVariant = std::variant<
   EncodedCreateMessage,

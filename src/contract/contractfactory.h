@@ -10,9 +10,12 @@ See the LICENSE.txt file in the project root for more information.
 
 // Leave it in to avoid "invalid use of incomplete type" warnings
 #include "contracthost.h" // utils/{contractreflectioninterface.h,safehash.h,string.h,utils.h}, contractmanager.h -> abi.h, contract.h
-
+#include "activation.h"
 #include "../utils/evmcconv.h"
 #include "../utils/uintconv.h"
+#include <type_traits>
+
+class SnailTracerOptimized;
 
 /// Factory **namespace** that does the setup, creation and registration of contracts to the blockchain.
 /// As it is a namespace, it must take the required arguments (such as current contract list, etc.) as parameters.
@@ -32,6 +35,20 @@ See the LICENSE.txt file in the project root for more information.
  *     > createContractFuncs_;
  */
 namespace ContractFactory {
+    // Keep diagnostic provenance inside the existing std::function value. The
+    // public callback map and every constructor's wire identity stay the same.
+    struct RegisteredCreationCallback {
+      std::string signature;
+      std::function<void(const evmc_message&, const Address&,
+        boost::unordered_flat_map<Address, std::unique_ptr<BaseContract>, SafeHash, SafeCompare>&,
+        const uint64_t&, ContractHost*)> callback;
+
+      void operator()(const evmc_message& message, const Address& address,
+        boost::unordered_flat_map<Address, std::unique_ptr<BaseContract>, SafeHash, SafeCompare>& contracts,
+        const uint64_t& chainId, ContractHost* host) const {
+        callback(message, address, contracts, chainId, host);
+      }
+    };
     /**
      * Helper function to create a new contract from a given call info.
      * @tparam TContract The contract type to create.
@@ -58,6 +75,9 @@ namespace ContractFactory {
           chainId
         );
       } catch (const std::exception& ex) {
+        // Out of gas keeps its identity from the first height after activation.
+        if (ContractGlobals::getBlockHeight() > static_cast<uint64_t>(ContractActivation::lastLegacyHeight) &&
+            dynamic_cast<const OutOfGas*>(&ex) != nullptr) throw;
         // TODO: If the contract constructor throws an exception, the contract is not created.
         // But the variables owned by the contract were registered as used in the ContractCallLogger.
         // Meaning: we throw here, the variables are freed (as TContract ceases from existing), but a reference to the variable is still
@@ -96,12 +116,14 @@ namespace ContractFactory {
      * @throw DynamicException if non contract creator tries to create a contract.
      * @throw DynamicException if contract already exists as either a Dynamic or Protocol contract.
      */
-    template <typename TContract> auto setupNewContractArgs(const evmc_message& callInfo) {
+    template <typename TContract> auto setupNewContractArgs(
+      const evmc_message& callInfo, int64_t height = ContractActivation::lastLegacyHeight + 1) {
       // Setup the contract
       using ConstructorArguments = typename TContract::ConstructorArguments;
       using DecayedArguments = decltype(Utils::removeQualifiers<ConstructorArguments>());
-      DecayedArguments arguments = std::apply([&callInfo](auto&&... args) {
-        return ABI::Decoder::decodeData<std::decay_t<decltype(args)>...>(EVMCConv::getFunctionArgs(callInfo));
+      DecayedArguments arguments = std::apply([&callInfo, height](auto&&... args) {
+        return ABI::Decoder::decodeDataAtHeight<std::decay_t<decltype(args)>...>(
+          EVMCConv::getFunctionArgs(callInfo), height);
       }, DecayedArguments{});
       return arguments;
     }
@@ -120,8 +142,21 @@ namespace ContractFactory {
                                                          boost::unordered_flat_map<Address, std::unique_ptr<BaseContract>, SafeHash, SafeCompare>& contracts,
                                                          const uint64_t& chainId,
                                                          ContractHost* host) {
+      host->context().requireMutable();
+      if (host->context().inspectCreationDestination(derivedAddress).collision()) {
+        throw DynamicException(
+          "ContractFactory::createNewContract(): creation destination collides with existing state");
+      }
       using ConstructorArguments = typename TContract::ConstructorArguments;
-      auto decodedData = setupNewContractArgs<TContract>(callInfo);
+      auto decodedData = setupNewContractArgs<TContract>(callInfo, host->context().getBlockNumber());
+      if constexpr (std::is_same_v<TContract, SnailTracerOptimized>) {
+        // The legacy snapshot stores magnitudes without signs. Preserve old
+        // creation replay, but admit only unambiguous dimensions after the last legacy height.
+        if (host->context().getBlockNumber() > ContractActivation::lastLegacyHeight &&
+            (std::get<0>(decodedData) <= 0 || std::get<1>(decodedData) <= 0)) {
+          throw DynamicException("SnailTracerOptimized requires positive dimensions");
+        }
+      }
       if (!ContractReflectionInterface::isContractFunctionsRegistered<TContract>()) {
         throw DynamicException("Contract " + Utils::getRealTypeName<TContract>() + " is not registered");
       }
@@ -131,7 +166,6 @@ namespace ContractFactory {
       auto contract = createContractWithTuple<TContract, ConstructorArguments>(
         Address(callInfo.sender), derivedAddress, chainId, decodedData
       );
-      host->addContractObservers(*contract);
       host->context().addContract(derivedAddress, std::move(contract));
     }
 
@@ -161,7 +195,16 @@ namespace ContractFactory {
       auto hash = Utils::sha3(Utils::create_view_span(createSignature));
       Functor functor;
       functor.value = UintConv::bytesToUint32(hash.view(0,4));
-      createContractFuncs[functor] = createFunc;
+      const auto existing = createContractFuncs.find(functor);
+      if (existing != createContractFuncs.end()) {
+        const auto* previous = existing->second.target<RegisteredCreationCallback>();
+        const std::string priorSignature = previous ? previous->signature : "<unidentified pre-registered callback>";
+        throw DynamicException("Constructor selector collision " + functor.hex().get() +
+          " between " + priorSignature + " and " + createSignature);
+      }
+      // Build the complete value before publication. A throwing callback copy
+      // must not leave the empty entry that operator[] would have installed.
+      createContractFuncs.emplace(functor, RegisteredCreationCallback{createSignature, createFunc});
     }
 
     /**

@@ -55,7 +55,14 @@ Signature Secp256k1::makeSig(const uint256_t& r, const uint256_t& s, const uint8
 }
 
 bool Secp256k1::verifySig(const uint256_t& r, const uint256_t& s, const uint8_t& v) {
-  return (v <= 1 && r > 0 && s > 0 && r < Secp256k1::ecConst && s < Secp256k1::ecConst);
+  // Transaction-signature predicate (EIP-2): `v` must be a recovery id, both
+  // scalars must be in range, and `s` must be in the lower half of the curve
+  // order. `Secp256k1::sign` already emits low-S, so honest senders are
+  // unaffected. This predicate is used only by the TxBlock constructors; the
+  // generic `Secp256k1::recover` path (and therefore ECRECOVER) deliberately
+  // keeps accepting high-S signatures.
+  return (v <= 1 && r > 0 && s > 0 && r < Secp256k1::ecConst
+    && s <= (Secp256k1::ecConst / 2));
 }
 
 UPubKey Secp256k1::toUPub(const PrivKey& key) {

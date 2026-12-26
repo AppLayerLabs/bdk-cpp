@@ -6,8 +6,11 @@ See the LICENSE.txt file in the project root for more information.
 */
 
 #include "erc721uristorage.h"
+#include "../../activation.h"
 
 #include "../../../utils/strconv.h"
+
+#include <utility>
 
 ERC721URIStorage::ERC721URIStorage(const Address& address, const DB& db)
   : DynamicContract(address, db),
@@ -16,7 +19,13 @@ ERC721URIStorage::ERC721URIStorage(const Address& address, const DB& db)
   for (const auto& dbEntry : db.getBatch(this->getNewPrefix("tokenURIs_"))) {
     this->_tokenURIs[Utils::fromBigEndian<uint256_t>(dbEntry.key)] = StrConv::bytesToString(dbEntry.value);
   }
+  // The loaded values are the committed
+  // state. Without this the undo journal still says "absent" for each loaded
+  // URI, and the first failed or simulated legacy-height transaction after the
+  // load erases it. This applies at every height.
+  this->_tokenURIs.commit();
   ERC721URIStorage::registerContractFunctions();
+  this->_tokenURIs.enableRegisterFromHeight(ContractActivation::lastLegacyHeight + 1);
 }
 
 ERC721URIStorage::ERC721URIStorage(
@@ -26,6 +35,7 @@ ERC721URIStorage::ERC721URIStorage(
     ERC721("ERC721URIStorage", erc721_name, erc721_symbol, address, creator, chainId),
     _tokenURIs(this) {
   ERC721URIStorage::registerContractFunctions();
+  this->_tokenURIs.enableRegisterFromHeight(ContractActivation::lastLegacyHeight + 1);
 }
 
 ERC721URIStorage::ERC721URIStorage(
@@ -36,6 +46,7 @@ ERC721URIStorage::ERC721URIStorage(
     ERC721(derivedTypeName, erc721_name, erc721_symbol, address, creator, chainId),
     _tokenURIs(this) {
   ERC721URIStorage::registerContractFunctions();
+  this->_tokenURIs.enableRegisterFromHeight(ContractActivation::lastLegacyHeight + 1);
 }
 
 DBBatch ERC721URIStorage::dump() const {
@@ -70,7 +81,10 @@ Address ERC721URIStorage::update_(const Address& to, const uint256_t& tokenId, c
   } else {
     prevOwner = this->ownerOf_(tokenId);
   }
-  if (prevOwner == Address() && this->_tokenURIs.find(tokenId) != this->_tokenURIs.end()) {
+  if (
+    prevOwner == Address()
+    && std::as_const(this->_tokenURIs).find(tokenId) != this->_tokenURIs.cend()
+  ) {
     this->_tokenURIs.erase(tokenId);
   }
   return prevOwner;
@@ -79,6 +93,14 @@ Address ERC721URIStorage::update_(const Address& to, const uint256_t& tokenId, c
 std::string ERC721URIStorage::tokenURI(const uint256_t &tokenId) const {
   this->requireMinted_(tokenId);
   auto it = this->_tokenURIs.find(tokenId);
+  // After the last legacy height the stored URI (sized by whoever set it) is
+  // paid per returned word before it is copied. The fallback below pays in
+  // ERC721::tokenURI instead, so no path is charged twice.
+  if (this->isPostLegacyNativeFrame()) {
+    const std::size_t stored = (it != this->_tokenURIs.cend()) ? it->second.size() : 0;
+    const std::size_t baseSize = this->baseURI_().size();
+    if (baseSize == 0 || stored > 0) this->chargeReturnedBytes(baseSize + stored);
+  }
   std::string _tokenURI;
   if (it != this->_tokenURIs.cend()) _tokenURI = it->second;
   std::string base = this->baseURI_();

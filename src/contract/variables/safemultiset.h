@@ -9,9 +9,12 @@ See the LICENSE.txt file in the project root for more information.
 #define SAFEMULTISET_H
 
 #include <functional>
+#include <memory>
 #include <set>
 #include <utility>
 #include "safebase.h"
+#include "../dynamiccontract.h" // SafeBase::getActiveHost, DynamicContract::getHost
+#include "../../utils/dynamicexception.h"
 
 // TODO: missing functions (not sure if necessary):
 // merge, equal_range, operator==, operator<=>
@@ -26,8 +29,21 @@ See the LICENSE.txt file in the project root for more information.
 template <class Key, class Compare = std::less<Key>>  // TODO: Allocator? Do we need it?
 class SafeMultiSet : public SafeBase {
   private:
-    std::multiset<Key, Compare> value_; ///<  Current ("original") value.
-    std::multiset<Key, Compare> copy_;  ///< Previous ("temporary") value.
+    using Set = std::multiset<Key, Compare>;
+    Set value_;
+    std::unique_ptr<Set> copy_;
+    std::unique_ptr<Set> prepared_;
+
+    void prepareCommit() override {
+      this->requireMutableAccess();
+      prepared_ = std::make_unique<Set>(value_);
+    }
+
+    void applyCommit() noexcept override {
+      copy_ = std::move(prepared_);
+      this->registered_ = false;
+    }
+
   public:
     /// Default Constructor.
     SafeMultiSet() : SafeBase(nullptr) {};
@@ -43,22 +59,19 @@ class SafeMultiSet : public SafeBase {
      * @param first Iterator to the start of the data.
      * @param last Iterator to the end of the data.
      */
-    template<class InputIt> SafeMultiSet(InputIt first, InputIt last) {
-      this->value_.insert(first, last);
-      this->copy_.insert(first, last);
-    }
+    template<class InputIt> SafeMultiSet(InputIt first, InputIt last)
+      : value_(first, last), copy_(std::make_unique<Set>(value_)) {}
 
     /**
      * Constructor with initializer list.
      * @param init The initializer list.
      */
-    SafeMultiSet(std::initializer_list<Key> init) {
-      for (const auto& val : init) { this->value_.emplace(val); this->copy_.emplace(val); }
-    }
+    SafeMultiSet(std::initializer_list<Key> init)
+      : value_(init), copy_(std::make_unique<Set>(value_)) {}
 
     /// Copy constructor. only copies CURRENT value.
-    SafeMultiSet(const SafeMultiSet& other) : value_(other.value_), copy_(other.value_) {
-    }
+    SafeMultiSet(const SafeMultiSet& other)
+      : value_(other.value_), copy_(std::make_unique<Set>(value_)) {}
     /// Return the value set const begin().
     inline typename std::multiset<Key>::iterator begin() { this->markAsUsed(); return this->value_.begin(); };
 
@@ -177,10 +190,37 @@ n     */
 
     /**
      * Swap elements with another set. Swaps only elements from the TEMPORARY sets.
+     * Self-swap is an explicit no-op. For distinct operands, both must share the
+     * same active execution host; the host precondition is checked before either
+     * operand is marked used or mutated, so an incompatible-host attempt leaves
+     * both live values and journals untouched. Registration viability is also
+     * resolved up front: an operand that would have to enroll into a journal but
+     * has no active host fails closed before either operand is enrolled, so a
+     * first/second enrollment failure cannot leave a one-sided journal entry.
      * @param other The set to swap with.
+     * @throw DynamicException if both operands are bound to different hosts, or
+     *        if either operand needs registration but has no active host.
      */
     void swap(SafeMultiSet& other) {
-      this->markAsUsed(); this->value_.swap(other.value_);
+      if (this == &other) return; // Self-swap is an explicit no-op.
+      this->requireMutableAccess(); other.requireMutableAccess();
+      ContractHost* thisHost = this->getActiveHost();
+      ContractHost* otherHost = other.getActiveHost();
+      if (thisHost != nullptr && otherHost != nullptr && thisHost != otherHost) {
+        throw DynamicException(
+          "SafeMultiSet::swap requires both operands to share the same active execution host"
+        );
+      }
+      const bool thisCannotEnroll =
+        thisHost == nullptr && this->getOwner() != nullptr && this->shouldRegister_;
+      const bool otherCannotEnroll =
+        otherHost == nullptr && other.getOwner() != nullptr && other.shouldRegister_;
+      if (thisCannotEnroll || otherCannotEnroll) {
+        throw DynamicException(
+          "SafeMultiSet::swap cannot enroll an operand without an active execution host"
+        );
+      }
+      this->markAsUsed(); other.markAsUsed(); this->value_.swap(other.value_);
     }
 
     /**
@@ -281,15 +321,12 @@ n     */
       return oldSize - this->value_.size();
     }
 
-    /// Commit function.
-    void commit() override {
-      this->copy_ = this->value_;
-      this->registered_ = false;
-    }
-
     /// Rollback function.
     void revert() override {
-      this->value_ = this->copy_;
+      this->requireMutableAccess();
+      prepared_.reset();
+      if (copy_) value_ = *copy_;
+      else value_.clear();
       this->registered_ = false;
     }
 

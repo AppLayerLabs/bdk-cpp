@@ -9,6 +9,8 @@ See the LICENSE.txt file in the project root for more information.
 #define COMET_H
 
 #include <boost/process.hpp>
+#include <utility>
+#include <functional>
 
 #include "../utils/options.h"
 #include "../utils/logger.h"
@@ -202,13 +204,13 @@ class CometListener {
      * Callback from cometbft to check what is the current state of the application.
      * @param height Outparam to be set with the height of the last block processed to generate the current application state.
      * @param appHash Outparam to be set with the hash of the current application state (i.e. the state at `height`).
-     * @param appSemVer Outparam to be set with the application's semantic version string e.g. "1.0.0" (logged in every block).
+     * @param appSemVer Outparam to be set with the application's semantic version string e.g. "0.38.19" (logged in every block).
      * @param appVersion Outparam with the uint version of the application (0 if never modified from its original/genesis version).
      */
     virtual void getCurrentState(uint64_t& height, Bytes& appHash, std::string& appSemVer, uint64_t& appVersion) {
       height = 0;
       appHash.clear();
-      appSemVer = "1.0.0";
+      appSemVer = "0.38.19";
       appVersion = 0;
     }
 
@@ -364,6 +366,13 @@ class Comet : public Log::LogicalLocationProvider {
      * Destructor; ensures all subordinate jobs are stopped.
      */
     virtual ~Comet();
+#if defined(BUILD_TESTS)
+    /// Read-only queue observation for bounded restart regressions.
+    std::pair<size_t,size_t> asyncResponseCountsForTest(); // all entries, dummy entries
+    /// Install before start; phases bracket the actual node-ID publication.
+    void setNodeIdProbeForTest(std::function<void(unsigned,bool)> probe);
+#endif
+
 
     /**
      * Get the global status of the Comet worker.
@@ -529,6 +538,13 @@ class Comet : public Log::LogicalLocationProvider {
     std::string getLogicalLocation() const override { return instanceIdStr_; }
 };
 
+#if defined(BUILD_TESTS)
+namespace CometTesting {
+  /// Exercise the actual private RPC queue with controlled valid request metadata.
+  json asyncWakeupQueueProbe(unsigned layout,unsigned dummies,unsigned mode);
+}
+#endif
+
 ///@{
 /** Options key "cometBFT" has these configuration option json subkeys. */
 inline const std::string COMET_OPTION_GENESIS_JSON = "genesis.json";
@@ -550,14 +566,33 @@ inline const std::string COMET_OPTION_CONFIG_TOML = "config.toml";
 /// Five seconds is plenty for the propagation of a timestamp worldwide.
 #define COMETBFT_PBTS_SYNCHRONY_PARAM_MESSAGE_DELAY_SECONDS 5
 
-// Use/keep the genesis file parameters instead.
-//
-// Consensus parameter: Maximum block size in bytes.
-// The hard-coded maximum block size in cometbft is 100MB.
-//#define COMETBFT_BLOCK_PARAM_MAX_BYTES 104857600
-//
-// Consensus parameter: Maximum gas in a block. -1 means we give no gas limit for cometbft to
-// work with and so we have to deal with gas limits ourselves when generating valid block proposals.
-//#define COMETBFT_BLOCK_PARAM_MAX_GAS -1
+/// Consensus parameter: Maximum block size in bytes (activation-bound block byte budget).
+/// The hard-coded maximum block size in cometbft is 100MB. This is kept strictly separate from
+/// the gas budget below: the byte budget bounds wire/serialization size, the gas budget bounds
+/// execution work.
+#define COMETBFT_BLOCK_PARAM_MAX_BYTES 104857600
+
+/// Consensus parameter: Maximum gas in a block (activation-bound block gas budget).
+/// This single value is shared by BDK CheckTx admission, PrepareProposal/ProcessProposal,
+/// FinalizeBlock/replay preflight, the EVMC block gas limit and the RPC/gas-estimation context.
+/// A value of -1 would hand all gas limiting to cometbft with no application-side bound.
+#define COMETBFT_BLOCK_PARAM_MAX_GAS 30000000
+
+/**
+ * Checked accumulation of one transaction's declared gas limit against the activation-bound
+ * block gas budget. Rejects an unrepresentable (larger than `uint64_t`) or overflowing limit,
+ * and rejects the transaction when the running total would exceed `budget`.
+ * @param budget The activation-bound block gas budget (`COMETBFT_BLOCK_PARAM_MAX_GAS`).
+ * @param total In/out running total of already-admitted gas; never exceeds `budget` on `true`.
+ * @param txGas The candidate transaction's declared gas limit.
+ * @return `true` when `txGas` was added to `total` without overflow or exceeding `budget`.
+ */
+inline bool blockGasWithinBudget(const uint64_t budget, uint64_t& total, const uint256_t& txGas) {
+  if (total > budget || txGas > uint256_t(budget) || txGas > uint256_t(budget - total)) {
+    return false;
+  }
+  total += static_cast<uint64_t>(txGas);
+  return true;
+}
 
 #endif

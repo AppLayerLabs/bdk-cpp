@@ -10,9 +10,12 @@ See the LICENSE.txt file in the project root for more information.
 
 #include <ranges>
 
-#include "../../../core/storage.h" // utils/safehash.h -> tx.h -> ecdsa.h -> utils.h
-
 #include "error.h"
+
+#include "../libs/json.hpp"
+using json = nlohmann::ordered_json;
+
+#include "../utils/strings.h"
 
 namespace jsonrpc {
   /**
@@ -63,12 +66,7 @@ namespace jsonrpc {
     uint64_t operator()(const json& data) const;  ///< Function call operator.
   };
 
-  /// Specialization
-  template<> struct Parser<std::string> {
-    std::string operator()(const json& data) const;  ///< Function call operator.
     /// Specialization.
-  };
-
   template<> struct Parser<uint256_t> {
     uint256_t operator()(const json& data) const;  ///< Function call operator.
   };

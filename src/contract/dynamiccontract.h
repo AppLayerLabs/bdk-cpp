@@ -11,7 +11,15 @@ See the LICENSE.txt file in the project root for more information.
 #include "../utils/evmcconv.h" // getFunctor, getFunctionArgs
 
 #include "contracthost.h" // contractmanager.h -> contract.h, ...utils/utils.h,safehash.h
+#include "variables/safebase.h" // SafeBase::getActiveHost (defined at the end of this header)
 #include <boost/unordered/unordered_flat_set.hpp>
+#include <array>
+#include <cstring>
+#include <map>
+#include <memory>
+#include <optional>
+#include <string>
+#include <type_traits>
 
 
 /// Template for a smart contract. All contracts must inherit this class.
@@ -20,7 +28,7 @@ class DynamicContract : public BaseContract {
     /**
      * Boolean that accompany a PointerNullifier to identify if it has been registered already
      */
-    bool nullifiable_ = true;
+    mutable bool nullifiable_ = true;
 
    /**
     * Set of non-payable functions that can be called by the contract.
@@ -47,6 +55,19 @@ class DynamicContract : public BaseContract {
     > viewFunctions_;
 
     /**
+     * Per-instance admission record for packed native member invocations.
+     *
+     * The key is the type-erased representation of the member function pointer
+     * that was actually registered by this exact contract instance. It is only
+     * a lookup key into this instance's own registration authority, never an
+     * authority token on its own. A member function registered twice with
+     * conflicting mutability becomes ambiguous (std::nullopt) and is rejected.
+     */
+    std::map<
+      std::array<unsigned char, 64>, std::optional<FunctionTypes>
+    > packedMethodAdmissions_;
+
+    /**
      * Map for all the functions, regardless of mutability
      * The reason for having all these functions in a single mapping is because
      * EVM expects a contract call to actually return the ABI serialized data
@@ -70,10 +91,6 @@ class DynamicContract : public BaseContract {
      */
     std::vector<Functor> supportedInterfaces_ = { Functor(33540519) };
 
-    std::vector<BlockNumberObserver> blockNumberObservers_;
-
-    std::vector<BlockTimestampObserver> blockTimestampObservers_;
-
     /**
      * Register a callable function (a function that is called by a transaction),
      * adding it to the callable functions map.
@@ -84,15 +101,50 @@ class DynamicContract : public BaseContract {
     void registerFunction(
       const Functor& functor, const std::function<Bytes(const evmc_message& tx)>& f, const FunctionTypes& type
     ) {
+      if (type != FunctionTypes::NonPayable && type != FunctionTypes::Payable && type != FunctionTypes::View) {
+        throw DynamicException("Invalid function type for registerFunction.");
+      }
       this->evmFunctions_[functor] = f;
+      this->nonpayableFunctions_.erase(functor);
+      this->payableFunctions_.erase(functor);
+      this->viewFunctions_.erase(functor);
       if (type == FunctionTypes::NonPayable) {
         this->nonpayableFunctions_.insert(functor);
       } else if (type == FunctionTypes::Payable) {
         this->payableFunctions_.insert(functor);
-      } else if (type == FunctionTypes::View) {
-        this->viewFunctions_.insert(functor);
       } else {
-        throw DynamicException("Invalid function type for registerFunction.");
+        this->viewFunctions_.insert(functor);
+      }
+    }
+
+    /**
+     * Build a type-erased lookup key for a member function pointer.
+     * @param memFunc The member function pointer registered by this instance.
+     * @return The zero-padded object representation of the pointer.
+     */
+    template <typename M>
+    static std::array<unsigned char, 64> makePackedMethodKey(M memFunc) {
+      static_assert(std::is_member_function_pointer_v<M>,
+        "Packed call admission requires a member function pointer");
+      static_assert(sizeof(M) <= 64,
+        "Unsupported packed member function pointer representation");
+      std::array<unsigned char, 64> key{};
+      std::memcpy(key.data(), &memFunc, sizeof(M));
+      return key;
+    }
+
+    /**
+     * Record the registered mutability of a member function on this instance.
+     * A repeated registration with a conflicting mutability is ambiguous.
+     * @param memFunc The member function pointer registered by this instance.
+     * @param methodMutability The mutability declared at registration.
+     */
+    template <typename M>
+    void recordPackedMethodAdmission(M memFunc, const FunctionTypes& methodMutability) {
+      const auto key = makePackedMethodKey(memFunc);
+      auto [it, inserted] = this->packedMethodAdmissions_.emplace(key, methodMutability);
+      if (!inserted && it->second.has_value() && *it->second != methodMutability) {
+        it->second = std::nullopt;
       }
     }
 
@@ -104,8 +156,37 @@ class DynamicContract : public BaseContract {
       if (this->host_ == nullptr) {
         throw DynamicException("Contracts going haywire! trying to register variable use without a host_!");
       }
+      host_->context().requireMutable();
       host_->registerVariableUse(variable);
     }
+
+  public:
+    void requireMutableVariableUse() const {
+      requireMutableBoundContext();
+      if (host_ != nullptr) host_->context().requireMutable();
+    }
+
+    /**
+     * Get the execution host currently bound to this contract.
+     * Used by safe variables to verify that a cross-variable operation stays
+     * within a single active execution host.
+     * @return Pointer to the active ContractHost, or nullptr when unbound.
+     */
+    ContractHost* getHost() const { return this->host_; }
+
+    template<typename F> decltype(auto) withHost(ContractHost* host, F&& call) const {
+      // Only own the binding when this frame introduces it. An enclosing native
+      // execution frame may already have bound this exact contract; arming the
+      // nullifier in that case would null the parent host on unwind.
+      if (this->host_ != nullptr) {
+        return std::forward<F>(call)();
+      }
+      PointerNullifier nullifier(this->host_, this->nullifiable_);
+      this->host_ = host;
+      return std::forward<F>(call)();
+    }
+
+  private:
 
     /**
      * Template for registering a const member function with no arguments.
@@ -130,6 +211,7 @@ class DynamicContract : public BaseContract {
         }
       };
       this->registerFunction(functor, registerFunction, methodMutability);
+      this->recordPackedMethodAdmission(memFunc, methodMutability);
       return functor;
     }
 
@@ -159,6 +241,7 @@ class DynamicContract : public BaseContract {
         throw DynamicException("View must be const because it does not modify the state.");
       }
       this->registerFunction(functor, registerFunction, methodMutability);
+      this->recordPackedMethodAdmission(memFunc, methodMutability);
       return functor;
     }
 
@@ -175,7 +258,8 @@ class DynamicContract : public BaseContract {
       Functor functor = ABI::FunctorEncoder::encode<Args...>(funcSignature);
       auto registrationFunc = [this, instance, memFunc](const evmc_message &callInfo) -> Bytes {
         using DecayedArgsTuple = std::tuple<std::decay_t<Args>...>;
-        DecayedArgsTuple decodedData = ABI::Decoder::decodeData<std::decay_t<Args>...>(EVMCConv::getFunctionArgs(callInfo));
+        DecayedArgsTuple decodedData = ABI::Decoder::decodeDataAtHeight<std::decay_t<Args>...>(
+          EVMCConv::getFunctionArgs(callInfo), this->host_->context().getBlockNumber());
         if constexpr (std::is_same_v<R, void>) {
           std::apply([instance, memFunc](auto&&... args) {
               (instance->*memFunc)(std::forward<decltype(args)>(args)...);
@@ -191,6 +275,7 @@ class DynamicContract : public BaseContract {
         throw DynamicException("View must be const because it does not modify the state.");
       }
       this->registerFunction(functor, registrationFunc, methodMutability);
+      this->recordPackedMethodAdmission(memFunc, methodMutability);
       return functor;
     }
 
@@ -207,7 +292,8 @@ class DynamicContract : public BaseContract {
       Functor functor = ABI::FunctorEncoder::encode<Args...>(funcSignature);
       auto registrationFunc =  [this, instance, memFunc](const evmc_message &callInfo) -> Bytes {
         using DecayedArgsTuple = std::tuple<std::decay_t<Args>...>;
-        DecayedArgsTuple decodedData = ABI::Decoder::decodeData<std::decay_t<Args>...>(EVMCConv::getFunctionArgs(callInfo));
+        DecayedArgsTuple decodedData = ABI::Decoder::decodeDataAtHeight<std::decay_t<Args>...>(
+          EVMCConv::getFunctionArgs(callInfo), this->host_->context().getBlockNumber());
         if constexpr (std::is_same_v<R, void>) {
           // If the function's return type is void, call the member function and return an empty Bytes object
           std::apply([instance, memFunc](Args... args) {
@@ -229,6 +315,7 @@ class DynamicContract : public BaseContract {
         }
       };
       this->registerFunction(functor, registrationFunc, methodMutability);
+      this->recordPackedMethodAdmission(memFunc, methodMutability);
       return functor;
     }
 
@@ -245,66 +332,6 @@ class DynamicContract : public BaseContract {
         xorFunctor ^= this->registerMemberFunction(std::get<0>(methods), std::get<1>(methods), std::get<2>(methods), std::get<3>(methods))
       ), ...);
       this->supportedInterfaces_.push_back(xorFunctor);
-    }
-
-    template<typename C>
-    void registerBlockObserver(const std::string& funcName, uint64_t blockCount, void(C::*memFunc)(), C* instance) {
-      this->registerMemberFunction(funcName, memFunc, FunctionTypes::NonPayable, instance);
-
-      if (blockCount == 0) {
-        throw DynamicException("Block count for block observer must be greater than 0");
-      }
-
-      auto callback = [memFunc, instance] (ContractHost& host) {
-        Gas gas(5'000'000);
-        constexpr uint256_t value = 0;
-        const Address contractAddress = instance->getContractAddress();
-
-        PackedCallMessage<void(C::*)()> msg{
-          contractAddress,
-          contractAddress,
-          gas,
-          value,
-          memFunc
-        };
-
-        host.execute(msg);
-      };
-
-      const auto currentBlockNumber = ContractGlobals::getBlockHeight();
-
-      blockNumberObservers_.emplace_back(callback, currentBlockNumber + blockCount, blockCount);
-    }
-
-    template<typename Rep, typename Period, typename C>
-    void registerBlockObserver(const std::string& funcName, std::chrono::duration<Rep, Period> period, void(C::*memFunc)(), C* instance) {
-      this->registerMemberFunction(funcName, memFunc, FunctionTypes::NonPayable, instance);
-
-      auto callback = [memFunc, instance] (ContractHost& host) {
-        Gas gas(5'000'000);
-        constexpr uint256_t value = 0;
-        const Address contractAddress = instance->getContractAddress();
-        
-        PackedCallMessage<void(C::*)()> msg{
-          contractAddress,
-          contractAddress,
-          gas,
-          value,
-          memFunc
-        };
-        
-        host.execute(msg);
-      };
-      
-      const uint64_t periodInMicroseconds = std::chrono::duration_cast<std::chrono::microseconds>(period).count();
-
-      if (periodInMicroseconds == 0) {
-        throw DynamicException("Period for block observer must be at least 1 microsecond");
-      }
-
-      const auto currentBlockTimestamp = ContractGlobals::getBlockTimestamp();
-
-      blockTimestampObservers_.emplace_back(callback, currentBlockTimestamp + periodInMicroseconds, periodInMicroseconds);
     }
 
     /**
@@ -369,13 +396,20 @@ class DynamicContract : public BaseContract {
 
     Bytes evmEthCall(const evmc_message& callInfo, ContractHost* host) final {
       // TODO: properly review the evmc_message to call the appropriate functions (fallback, receive, payable, nonpayable and finally view)
-      this->host_ = host;
-      PointerNullifier nullifier(this->host_, this->nullifiable_);
+      // Bind only when this entry point owns the host. An enclosing native
+      // execution frame may already have bound the same host for the parent
+      // frame, and nulling it on unwind would corrupt that parent.
+      std::unique_ptr<PointerNullifier<ContractHost>> hostNullifier;
+      if (this->host_ == nullptr) {
+        this->host_ = host;
+        hostNullifier = std::make_unique<PointerNullifier<ContractHost>>(
+          this->host_, this->nullifiable_);
+      }
       Functor funcName = EVMCConv::getFunctor(callInfo);
       // Check if functor exists
       auto funcIt = this->evmFunctions_.find(funcName);
       if (funcIt == this->evmFunctions_.end()) {
-        if (callInfo.flags == EVMC_STATIC) {
+        if ((callInfo.flags & EVMC_STATIC) != 0 || host_->context().isReadOnly()) {
           throw DynamicException("Function not found for evmEthCall, cannot call fallback or receive in static context");
         }
         if (callInfo.input_size == 0) {
@@ -386,20 +420,56 @@ class DynamicContract : public BaseContract {
         return this->fallback(callInfo); // DynamicContract::fallback will throw an exception if not overridden
       }
       // Now we filter view, payable and non-payable functions
-      if (callInfo.flags == EVMC_STATIC) {
+      if ((callInfo.flags & EVMC_STATIC) != 0 || host_->context().isReadOnly()) {
         if (!this->viewFunctions_.contains(funcName)) {
           throw DynamicException("Function not found for evmEthCall, cannot call non-view function in static context");
         }
         return funcIt->second(callInfo);
       } else {
         // Delegate call is already treated by whoever calls evmEthCall, so only 0 flags exists
-        // If it is a nonpayable function, we must check if the value is zero
-        if (this->nonpayableFunctions_.contains(funcName)) {
-          if (!evmc::is_zero(callInfo.value)) {
-            throw DynamicException("Non-payable function called with value");
-          }
+        // Ordinary calls with value require explicit Payable registration.
+        // View methods are callable with zero value, but are not payable.
+        if (!evmc::is_zero(callInfo.value) && !this->payableFunctions_.contains(funcName)) {
+          throw DynamicException("Non-payable function called with value");
         }
         return funcIt->second(callInfo);
+      }
+    }
+
+    /**
+     * Validate a packed native member invocation against this instance's own
+     * registered callable and mutability before any method body executes.
+     *
+     * The member pointer is only a lookup key into the registration authority
+     * recorded by this exact instance; it is never accepted as an authority
+     * token by itself. Unregistered and conflicting (ambiguous) registrations
+     * are rejected. A non-zero value requires Payable registration, while
+     * zero-value NonPayable and View calls remain permitted. A static or
+     * read-only context permits only View methods.
+     *
+     * @param memFunc The member function pointer carried by the packed message.
+     * @param value The native value carried by the packed message.
+     * @param readOnly Whether the current frame is static or read-only.
+     * @throw DynamicException if the invocation is not admitted.
+     */
+    template <typename M>
+    void requirePackedCallAdmission(M memFunc, const uint256_t& value, bool readOnly) const {
+      const auto it = this->packedMethodAdmissions_.find(makePackedMethodKey(memFunc));
+      if (it == this->packedMethodAdmissions_.end()) {
+        throw DynamicException("Packed call rejected: method is not registered on the target contract");
+      }
+      if (!it->second.has_value()) {
+        throw DynamicException("Packed call rejected: method registration is ambiguous on the target contract");
+      }
+      const FunctionTypes mutability = *it->second;
+      if (readOnly) {
+        if (mutability != FunctionTypes::View) {
+          throw DynamicException("Packed call rejected: only View methods may execute in a static or read-only context");
+        }
+        return;
+      }
+      if (value > 0 && mutability != FunctionTypes::Payable) {
+        throw DynamicException("Packed call rejected: non-zero value requires a Payable method");
       }
     }
 
@@ -544,6 +614,36 @@ class DynamicContract : public BaseContract {
     }
 
     /**
+     * Call a contract function (non-view) requiring a canonical true bool
+     * result, with no value attached.
+     * @throw DynamicException if the call returns anything other than true.
+     */
+    template <typename C, typename... Args>
+    bool callContractFunctionChecked(
+      const Address& targetAddr, bool(C::*func)(const Args&...), const Args&... args
+    ) {
+      if (this->host_ == nullptr) {
+        throw DynamicException("Contracts going haywire! trying to call a contract function without a host!");
+      }
+      return this->host_->callContractFunctionChecked(this, targetAddr, 0, func, args...);
+    }
+
+    /**
+     * Call a contract function (non-view) requiring a canonical true bool
+     * result, with a value attached.
+     * @throw DynamicException if the call returns anything other than true.
+     */
+    template <typename C, typename... Args>
+    bool callContractFunctionChecked(
+      const uint256_t& value, const Address& address, bool(C::*func)(const Args&...), const Args&... args
+    ) {
+      if (this->host_ == nullptr) {
+        throw DynamicException("Contracts going haywire! trying to call a contract function without a host!");
+      }
+      return this->host_->callContractFunctionChecked(this, address, value, func, args...);
+    }
+
+    /**
      * Wrapper for calling a contract function (non-view) based on the basic requirements of a contract call.
      * @tparam R The return type of the function.
      * @tparam C The contract type.
@@ -556,13 +656,14 @@ class DynamicContract : public BaseContract {
     template <typename R, typename C, typename... Args> R callContractFunction(
       ContractHost* contractHost, R (C::*func)(const Args&...), const Args&... args
     ) {
-      // We don't want to ever overwrite the host_ pointer if it's already set (nested calls)
-      PointerNullifier nullifier(this->host_, this->nullifiable_);
-
-      if (this->host_ == nullptr) {
-        this->host_ = contractHost;
+      // We don't want to ever overwrite the host_ pointer if it's already set
+      // (nested calls), and arming the nullifier while a parent frame owns the
+      // binding would null that parent host on unwind.
+      if (this->host_ != nullptr) {
+        return (dynamic_cast<C*>(this)->*func)(args...);
       }
-
+      PointerNullifier nullifier(this->host_, this->nullifiable_);
+      this->host_ = contractHost;
       return (dynamic_cast<C*>(this)->*func)(args...);
     }
 
@@ -584,6 +685,9 @@ class DynamicContract : public BaseContract {
         }
         return (dynamic_cast<C*>(this)->*func)();
       } catch (const std::exception& e) {
+        // Out of gas keeps its identity from the first height after activation.
+        if (ContractGlobals::getBlockHeight() > static_cast<uint64_t>(ContractActivation::lastLegacyHeight) &&
+            dynamic_cast<const OutOfGas*>(&e) != nullptr) throw;
         throw DynamicException(e.what());
       }
     }
@@ -615,15 +719,32 @@ class DynamicContract : public BaseContract {
     }
 
     /**
+     * Pay an amount of native value from the contract to another address.
+     *
+     * The host classifies the recipient so EVM contracts (and precompiles)
+     * receive an empty-calldata value call instead of a direct ledger credit.
+     * CPP contracts keep ledger-only semantics and EOAs receive a plain
+     * ledger transfer.
+     *
+     * @param to The address to pay.
+     * @param amount The amount of native value to pay.
+     */
+    void payTo(const Address& to, const uint256_t& amount) {
+      if (this->host_ == nullptr) {
+        throw DynamicException("Contracts going haywire! trying to send tokens without a host!");
+      }
+      host_->payTo(this, to, amount);
+    }
+
+    /**
      * Send an amount of tokens from the contract to another address.
+     * Retained for source compatibility; delegates to the target-aware
+     * payTo boundary so existing callers get EVM receive/fallback dispatch.
      * @param to The address to send the tokens to.
      * @param amount The amount of tokens to send.
      */
     void sendTokens(const Address& to, const uint256_t& amount) {
-      if (this->host_ == nullptr) {
-        throw DynamicException("Contracts going haywire! trying to send tokens without a host!");
-      }
-      host_->context().transferBalance(this->getContractAddress(), to, amount);
+      this->payTo(to, amount);
     }
 
     /**
@@ -636,6 +757,13 @@ class DynamicContract : public BaseContract {
       }
       return host_->getRandomValue();
     }
+
+    /**
+     * Register a variable as used by the contract.
+     * @param contract The contract that uses the variable.
+     * @param variable The variable that is used.
+     */
+    friend void registerVariableUse(DynamicContract& contract, SafeBase& variable);
 
     /**
      * Check if the address is a existing contract.
@@ -658,15 +786,6 @@ class DynamicContract : public BaseContract {
       Functor interfaceFunctor(UintConv::bytesToUint32(interfaceId));
       return std::ranges::any_of(supportedInterfaces_.begin(), supportedInterfaces_.end(),
         [&interfaceFunctor](const Functor& functor) { return functor == interfaceFunctor; });
-    }
-
-
-    std::span<const BlockNumberObserver> getBlockNumberObservers() const override {
-       return blockNumberObservers_;
-     }
-
-    std::span<const BlockTimestampObserver> getBlockTimestampObservers() const override {
-      return blockTimestampObservers_;
     }
 
     /**
@@ -694,5 +813,14 @@ class DynamicContract : public BaseContract {
      */
     friend void registerVariableUse(DynamicContract& contract, SafeBase& variable);
 };
+
+/**
+ * Resolve the active execution host of this variable's owner.
+ * Ownerless variables (locals and copies) have no host, so they are never
+ * treated as an incompatible cross-host operand.
+ */
+inline ContractHost* SafeBase::getActiveHost() const {
+  return this->owner_ == nullptr ? nullptr : this->owner_->getHost();
+}
 
 #endif // DYNAMICCONTRACT_H

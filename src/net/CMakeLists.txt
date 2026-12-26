@@ -1,26 +1,19 @@
 set(NET_HEADERS
+  ${CMAKE_SOURCE_DIR}/src/net/abci/abciserver.h
+  ${CMAKE_SOURCE_DIR}/src/net/abci/abcinetserver.h
+  ${CMAKE_SOURCE_DIR}/src/net/abci/abcinetsession.h
   ${CMAKE_SOURCE_DIR}/src/net/http/httpclient.h
   ${CMAKE_SOURCE_DIR}/src/net/http/httpparser.h
   ${CMAKE_SOURCE_DIR}/src/net/http/httpsession.h
   ${CMAKE_SOURCE_DIR}/src/net/http/httplistener.h
   ${CMAKE_SOURCE_DIR}/src/net/http/httpserver.h
-  ${CMAKE_SOURCE_DIR}/src/net/http/jsonrpc/methods.h
-  ${CMAKE_SOURCE_DIR}/src/net/p2p/encoding.h
-  ${CMAKE_SOURCE_DIR}/src/net/p2p/session.h
-  ${CMAKE_SOURCE_DIR}/src/net/p2p/managerbase.h
-  ${CMAKE_SOURCE_DIR}/src/net/p2p/managerdiscovery.h
-  ${CMAKE_SOURCE_DIR}/src/net/p2p/managernormal.h
-  ${CMAKE_SOURCE_DIR}/src/net/p2p/discovery.h
-  ${CMAKE_SOURCE_DIR}/src/net/p2p/nodeconns.h
-  ${CMAKE_SOURCE_DIR}/src/net/p2p/broadcaster.h
-  ${CMAKE_SOURCE_DIR}/src/net/abci/abcihandler.h
-  ${CMAKE_SOURCE_DIR}/src/net/abci/abcinetserver.h
-  ${CMAKE_SOURCE_DIR}/src/net/abci/abcinetsession.h
-  ${CMAKE_SOURCE_DIR}/src/net/abci/abciserver.h
   PARENT_SCOPE
 )
 
 set(NET_SOURCES
+  ${CMAKE_SOURCE_DIR}/src/net/abci/abciserver.cpp
+  ${CMAKE_SOURCE_DIR}/src/net/abci/abcinetserver.cpp
+  ${CMAKE_SOURCE_DIR}/src/net/abci/abcinetsession.cpp
   ${CMAKE_SOURCE_DIR}/src/net/http/httpclient.cpp
   ${CMAKE_SOURCE_DIR}/src/net/http/httpparser.cpp
   ${CMAKE_SOURCE_DIR}/src/net/http/httpsession.cpp
@@ -29,18 +22,6 @@ set(NET_SOURCES
   ${CMAKE_SOURCE_DIR}/src/net/http/jsonrpc/call.cpp
   ${CMAKE_SOURCE_DIR}/src/net/http/jsonrpc/parser.cpp
   ${CMAKE_SOURCE_DIR}/src/net/http/jsonrpc/blocktag.cpp
-  ${CMAKE_SOURCE_DIR}/src/net/http/jsonrpc/methods.cpp
-  ${CMAKE_SOURCE_DIR}/src/net/p2p/encoding.cpp
-  ${CMAKE_SOURCE_DIR}/src/net/p2p/session.cpp
-  ${CMAKE_SOURCE_DIR}/src/net/p2p/managerbase.cpp
-  ${CMAKE_SOURCE_DIR}/src/net/p2p/managerdiscovery.cpp
-  ${CMAKE_SOURCE_DIR}/src/net/p2p/managernormal.cpp
-  ${CMAKE_SOURCE_DIR}/src/net/p2p/discovery.cpp
-  ${CMAKE_SOURCE_DIR}/src/net/p2p/nodeconns.cpp
-  ${CMAKE_SOURCE_DIR}/src/net/p2p/broadcaster.cpp
-  ${CMAKE_SOURCE_DIR}/src/net/abci/abcinetserver.cpp
-  ${CMAKE_SOURCE_DIR}/src/net/abci/abcinetsession.cpp
-  ${CMAKE_SOURCE_DIR}/src/net/abci/abciserver.cpp
   PARENT_SCOPE
 )
 

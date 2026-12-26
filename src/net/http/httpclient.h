@@ -13,6 +13,8 @@ See the LICENSE.txt file in the project root for more information.
 #include <boost/beast/websocket.hpp>
 #include <boost/asio/buffers_iterator.hpp>
 
+#include <chrono>
+
 namespace beast = boost::beast;         // from <boost/beast.hpp>
 namespace http = beast::http;           // from <boost/beast/http.hpp>
 namespace websocket = beast::websocket; // from <boost/beast/websocket.hpp>
@@ -36,7 +38,11 @@ class HTTPSyncClient {
      */
     HTTPSyncClient(const std::string& host, const std::string& port);
 
-    ~HTTPSyncClient() noexcept; ///< Destructor.
+    /// Connect to a numeric endpoint with an explicit deadline.
+    HTTPSyncClient(const tcp::endpoint& endpoint, std::chrono::milliseconds connectTimeout);
+
+    /// Destructor. Never propagates a shutdown error (noexcept cleanup).
+    ~HTTPSyncClient() noexcept;
     HTTPSyncClient(const HTTPSyncClient&) = delete; ///< Copy constructor (deleted, Rule of Zero).
     HTTPSyncClient& operator=(const HTTPSyncClient&) = delete; ///< Copy assignment operator. (deleted, Rule of Zero).
     HTTPSyncClient(HTTPSyncClient&&) = delete; ///< Move constructor. (deleted, Rule of Zero).
@@ -44,7 +50,13 @@ class HTTPSyncClient {
 
     void connect(); ///< Start the connection.
 
-    void close(); ///< Close the connection.
+    /// Unblock synchronous I/O while keeping the socket owned by this client.
+    void interrupt() noexcept;
+
+    /// Close the connection and release its descriptor. Still throws on a
+    /// shutdown/close error (including a repeated close) so explicit callers
+    /// keep their error-reporting contract; the destructor never propagates it.
+    void close();
 
     /**
      * Perform an HTTP request to the endpoint.

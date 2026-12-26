@@ -3,6 +3,7 @@
 #include "abcinetsession.h"
 
 #include "../../utils/logger.h"
+#include <algorithm>
 
 // Since the ABCI opens 4 stream connections, run 4 threads just so no request can ever block other requests in other connections.
 // REVIEW: Do we actually need 4 threads, or can we get away with processing just one (or two) ABCI requests at a time?
@@ -21,23 +22,40 @@ ABCINetServer::~ABCINetServer() {
   LOGXTRACE("~ABCINetServer()");
 }
 
+bool ABCINetServer::tryAcquireFrame() {
+  unsigned count = unfinishedFrames_.load();
+  while (count < MAX_UNFINISHED_FRAMES) {
+    if (unfinishedFrames_.compare_exchange_weak(count, count + 1)) return true;
+  }
+  return false;
+}
+
+void ABCINetServer::releaseFrame() {
+  unfinishedFrames_.fetch_sub(1);
+}
+
 void ABCINetServer::do_accept() {
-  auto self(shared_from_this());
+  auto weakSelf = weak_from_this();
   acceptor_.async_accept(
-    [this, self](boost::system::error_code ec, boost::asio::local::stream_protocol::socket socket)
+    [weakSelf](boost::system::error_code ec, boost::asio::local::stream_protocol::socket socket)
     {
+      auto self = weakSelf.lock();
+      if (!self) return;
+
       if (!ec) {
-        std::scoped_lock lock(sessionsMutex_);
-        if (!stopped_) {
-          auto session = std::make_shared<ABCINetSession>(handler_, std::move(socket), self);
-          sessions_.push_back(session);
+        std::scoped_lock lock(self->sessionsMutex_);
+        if (!self->stopped_) {
+          auto session = std::make_shared<ABCINetSession>(self->handler_, std::move(socket), self);
+          self->sessions_.push_back(session);
           session->start();
-          do_accept();
+          // The acceptor is also canceled/closed under sessionsMutex_ in
+          // stop(), so rearming it must stay under the same lock.
+          self->do_accept();
         } else {
           socket.close();
         }
-      } else {
-        failed("Error accepting connection: " + ec.message());
+      } else if (!self->stopped_ && ec != boost::asio::error::operation_aborted) {
+        self->failed("Error accepting connection: " + ec.message());
       }
     }
   );
@@ -61,10 +79,22 @@ bool ABCINetServer::start() {
     boost::asio::post(
       threadPool_.get_executor(),
       [this]() {
-        try {
-          this->ioContext_.run();
-        } catch (const std::exception& ex) {
-          GLOGDEBUG("EXCEPTION caught in ABCINetServer IO thread: " + std::string(ex.what()));
+        // An exception from a handler unwinds run(), but the io_context can
+        // continue. Keep this worker available for shutdown callbacks even
+        // when all four ABCI handlers fail at once.
+        for (;;) {
+          try {
+            this->ioContext_.run();
+            return;
+          } catch (const std::exception& ex) {
+            failed_ = true;
+            try { failed("Exception in ABCI I/O handler: " + std::string(ex.what())); }
+            catch (...) { /* Preserve the failure latch and the I/O worker. */ }
+          } catch (...) {
+            failed_ = true;
+            try { failed("Unknown exception in ABCI I/O handler"); }
+            catch (...) { /* Preserve the failure latch and the I/O worker. */ }
+          }
         }
       }
     );
@@ -90,83 +120,44 @@ void ABCINetServer::sessionDestroyed() {
   LOGXTRACE("ABCINetServer::sessionDestroyed() #" + std::to_string(sessionDestroyed_));
 }
 
+void ABCINetServer::sessionClosed(const ABCINetSession* session) {
+  std::scoped_lock lock(sessionsMutex_);
+  // stop() may already have moved these owners into its local drain list.
+  // Erase only this exact session; callbacks on other strands remain live.
+  std::erase_if(sessions_, [session](const auto& owned) { return owned.get() == session; });
+}
+
 void ABCINetServer::stop() {
-  if (stopped_) {
-    return;
+  // stopped_ also closes admission. It alone does not mean that the first
+  // caller has finished draining handlers or joining the worker pool.
+  std::unique_lock stopLock(stopMutex_);
+  std::vector<std::shared_ptr<ABCINetSession>> sessions;
+  {
+    std::scoped_lock lock(sessionsMutex_);
+    if (stopped_) return;
+    stopped_ = true;
+
+    LOGXTRACE("ABCINetServer::stop(): closing acceptor");
+    boost::system::error_code ec;
+    acceptor_.cancel(ec);
+    if (ec) LOGDEBUG("Failed to cancel acceptor operations: " + ec.message());
+    acceptor_.close(ec);
+    if (ec) LOGDEBUG("Failed to close acceptor: " + ec.message());
+
+    sessions.swap(sessions_);
   }
-
-  std::unique_lock<std::mutex> lock(sessionsMutex_);
-
-  LOGXTRACE("ABCINetServer::stop(): closing acceptor");
-
-  // Toggle this inside sessionsMutex_ to sync with do_accept()
-  stopped_ = true;
-
-  // stop creating new sessions
-  boost::system::error_code ec;
-  acceptor_.cancel(ec); // Cancel the acceptor.
-  if (ec) { LOGDEBUG("Failed to cancel acceptor operations: " + ec.message()); }
-  acceptor_.close(ec); // Close the acceptor.
-  if (ec) { LOGDEBUG("Failed to close acceptor: " + ec.message()); }
 
   LOGXTRACE("ABCINetServer::stop(): closing all sessions");
+  for (auto& session : sessions) session->close();
+  sessions.clear();
 
-  // Close all active sessions.
-  // This will close the socket and ensure the event handler queue for that
-  // connection starves, which eventually causes ASIO to forget its shared_ptr
-  // to the ABCINetSession.
-  for (auto &session : sessions_) {
-    session->close();
-  }
-
-  // We only need to count the ~ABCINetSession callbacks, since they all
-  // close their sockets and get destroyed at the same time.
-  int sessionCount = sessions_.size();
-
-  // Delete all our session refs so ASIO is the only thing referencing them,
-  // and when it no longer does so, ~ABCINetSession can run.
-  sessions_.clear();
-
-  lock.unlock();
-
-  LOGXTRACE("ABCINetServer::stop(): waiting for all sessions to be destroyed");
-
-  // NOTE: This CANNOT time out.
-  //       If you put a massive sleep in the ABCI Commit callback for example (to emulate
-  //       a snapshot that takes forever to complete), and concurrently you Comet::stop(),
-  //       this can take a long time to finish since the ABCINetSession will be stuck in
-  //       that massive sleep.
-  //       Now, if you don't unconditionally wait for all sessions to be destroyed here,
-  //       the NetServer will never be destroyed, since we will have called ioContext_.stop(),
-  //       and that means the shared_ptrs to the ABCINetSessions will never go away from
-  //       inside the ASIO engine.
-  //       This could be avoided by using weak_ptr instead of shared_ptr, OR, you just
-  //       wait until all sessions go away before stopping the ioContext_.
-  //
-  // Here we ensure all sessions have removed themselves, meaning
-  // the destructor of all of them has been called. So we don't
-  // have any ABCINetSession objects dangling.
-  //int tries = 200;
-  while (true) {
-    if (sessionDestroyed_ >= sessionCount) {
-      break;
-    }
-    //if (--tries <= 0) {
-    //  // Should never happen
-    //  LOGDEBUG("WARNING: Timed out (4s) waiting for sessions to be destroyed; sessionDestroyed_ == " + std::to_string(sessionDestroyed_));
-    //  break;
-    //}
-    std::this_thread::sleep_for(std::chrono::milliseconds(20));
-  }
-
-  LOGXTRACE("ABCINetServer::stop(): stop IOContext & join threadpool...");
-
-  // completely stop the ABCI net engine so it can be deleted
+  // Let canceled reads, any in-flight response, and the canceled accept
+  // handler run before joining. Stopping ioContext_ here would strand their
+  // shared_ptrs and could leave a live handler reference behind.
   workGuard_.reset();
-  ioContext_.stop();
   threadPool_.join();
 
-  LOGXTRACE("ABCINetServer::stop(): stopped IOContext & joined threadpool.");
+  LOGXTRACE("ABCINetServer::stop(): drained IOContext & joined threadpool.");
 }
 
 void ABCINetServer::failed(const std::string &reason) {

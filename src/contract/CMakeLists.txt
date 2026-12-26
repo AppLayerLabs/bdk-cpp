@@ -2,6 +2,7 @@ set(CONTRACT_HEADERS
   ${CMAKE_SOURCE_DIR}/src/contract/abi.h
   ${CMAKE_SOURCE_DIR}/src/contract/contract.h
   ${CMAKE_SOURCE_DIR}/src/contract/contractstack.h
+  ${CMAKE_SOURCE_DIR}/src/contract/errortext.h
   ${CMAKE_SOURCE_DIR}/src/contract/contracthost.h
   ${CMAKE_SOURCE_DIR}/src/contract/contractfactory.h
   ${CMAKE_SOURCE_DIR}/src/contract/contractmanager.h
@@ -38,11 +39,7 @@ set(CONTRACT_HEADERS
   ${CMAKE_SOURCE_DIR}/src/contract/templates/dexv2/uq112x112.h
   ${CMAKE_SOURCE_DIR}/src/contract/templates/orderbook/orderbook.h
   ${CMAKE_SOURCE_DIR}/src/contract/templates/pebble.h
-  ${CMAKE_SOURCE_DIR}/src/contract/templates/buildthevoid.h
-  ${CMAKE_SOURCE_DIR}/src/contract/templates/btvplayer.h
-  ${CMAKE_SOURCE_DIR}/src/contract/templates/btvcommon.h
-  ${CMAKE_SOURCE_DIR}/src/contract/templates/btvenergy.h
-  ${CMAKE_SOURCE_DIR}/src/contract/templates/btvproposals.h
+  ${CMAKE_SOURCE_DIR}/src/contract/templates/systemcontract.h
   ${CMAKE_SOURCE_DIR}/src/contract/templates/throwtestA.h
   ${CMAKE_SOURCE_DIR}/src/contract/templates/throwtestB.h
   ${CMAKE_SOURCE_DIR}/src/contract/templates/throwtestC.h
@@ -61,7 +58,6 @@ set(CONTRACT_SOURCES
   ${CMAKE_SOURCE_DIR}/src/contract/dynamiccontract.cpp
   ${CMAKE_SOURCE_DIR}/src/contract/trace/call.cpp
   ${CMAKE_SOURCE_DIR}/src/contract/event.cpp
-  ${CMAKE_SOURCE_DIR}/src/contract/blockobservers.cpp
   ${CMAKE_SOURCE_DIR}/src/contract/common.cpp
   ${CMAKE_SOURCE_DIR}/src/contract/executioncontext.cpp
   ${CMAKE_SOURCE_DIR}/src/contract/evmcontractexecutor.cpp
@@ -70,6 +66,7 @@ set(CONTRACT_SOURCES
   ${CMAKE_SOURCE_DIR}/src/contract/precompiles/ripemd160.cpp
   ${CMAKE_SOURCE_DIR}/src/contract/precompiles/blake2f.cpp
   ${CMAKE_SOURCE_DIR}/src/contract/precompiles/modexp.cpp
+  ${CMAKE_SOURCE_DIR}/src/contract/precompiles/p256verify.cpp
   ${CMAKE_SOURCE_DIR}/src/contract/precompiledcontractexecutor.cpp
   ${CMAKE_SOURCE_DIR}/src/contract/templates/ownable.cpp
   ${CMAKE_SOURCE_DIR}/src/contract/templates/standards/erc20.cpp
@@ -88,11 +85,7 @@ set(CONTRACT_SOURCES
   ${CMAKE_SOURCE_DIR}/src/contract/templates/dexv2/dexv2router02.cpp
   ${CMAKE_SOURCE_DIR}/src/contract/templates/orderbook/orderbook.cpp
   ${CMAKE_SOURCE_DIR}/src/contract/templates/pebble.cpp
-  ${CMAKE_SOURCE_DIR}/src/contract/templates/buildthevoid.cpp
-  ${CMAKE_SOURCE_DIR}/src/contract/templates/btvplayer.cpp
-  ${CMAKE_SOURCE_DIR}/src/contract/templates/btvcommon.cpp
-  ${CMAKE_SOURCE_DIR}/src/contract/templates/btvenergy.cpp
-  ${CMAKE_SOURCE_DIR}/src/contract/templates/btvproposals.cpp
+  ${CMAKE_SOURCE_DIR}/src/contract/templates/systemcontract.cpp
   ${CMAKE_SOURCE_DIR}/src/contract/templates/throwtestA.cpp
   ${CMAKE_SOURCE_DIR}/src/contract/templates/throwtestB.cpp
   ${CMAKE_SOURCE_DIR}/src/contract/templates/throwtestC.cpp

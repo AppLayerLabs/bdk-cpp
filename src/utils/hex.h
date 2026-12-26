@@ -10,12 +10,10 @@ See the LICENSE.txt file in the project root for more information.
 
 #include <boost/multiprecision/cpp_int.hpp>
 
-#include "bytes/view.h" // bytes/ranges.h -> ranges -> span libs/zpp_bits.h -> span
-#include "bytes.h"
-#include "utils/view.h"
+#include "bytes.h" // Byte, Bytes, BytesArr
 
-template <std::size_t N>
-using BytesArr = std::array<Byte, N>;
+#include "bytes/view.h" // bytes/ranges.h -> ranges -> span libs/zpp_bits.h -> span
+#include "utils/view.h"
 
 using uint256_t = boost::multiprecision::number<boost::multiprecision::cpp_int_backend<256, 256, boost::multiprecision::unsigned_magnitude, boost::multiprecision::cpp_int_check_type::checked, void>>;
 
@@ -52,9 +50,10 @@ class Hex {
      * Build a Hex object from a byte string (`\x12\x34` = "1234").
      * @param bytes The byte string.
      * @param strict (optional) If `true`, includes "0x". Defaults to `false`.
+     * @param upper (optional) If `true`, outputs `ABCDEF` instead of `abcdef`. Defaults to `false`.
      * @return The constructed Hex object.
      */
-    static Hex fromBytes(const View<Bytes> bytes, bool strict = false);
+    static Hex fromBytes(const View<Bytes> bytes, bool strict = false, bool upper = false);
 
     /**
      * Build a Hex object from a UTF-8 string ("example" = "6578616d706c65").
@@ -135,6 +134,19 @@ class Hex {
      if (c >= 'a' && c <= 'f') return c - 'a' + 10;
      if (c >= 'A' && c <= 'F')	return c - 'A' + 10;
      return -1;
+    }
+
+    static bool has0x(std::string_view s) {
+      return s.size() >= 2 && s[0] == '0' && (s[1] == 'x' || s[1] == 'X');
+    }
+
+    static void normalize(std::string& s, bool strict) {
+      if (strict) {
+        if (!has0x(s)) s.insert(0, "0x");
+      } else {
+        if (has0x(s)) s.erase(0, 2);
+      }
+      if (s.size() >= 2 && s[0] == '0' && s[1] == 'X') s[1] = 'x';
     }
 
     /**

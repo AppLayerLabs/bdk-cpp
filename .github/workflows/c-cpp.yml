@@ -5,6 +5,7 @@ on:
     branches:
       - main
       - development
+      - halley_main
   pull_request:
     branches:
       - main
@@ -13,54 +14,51 @@ on:
 jobs:
   build_test_and_analyse:
     runs-on: [self-hosted, linux, x64]
+    defaults:
+      run:
+        working-directory: .
     env:
       # https://docs.sonarqube.org/latest/analysis/scan/sonarscanner/
       # Directory where build-wrapper output will be placed
       BUILD_WRAPPER_OUT_DIR: build_wrapper_output_directory
       SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
       SONAR_HOST_URL: ${{ secrets.SONAR_HOST_URL }}
-      TARGET_DIR: "/home/actions/actions-runner/_work/bdk-cpp/bdk-cpp"
-      BRANCH_NAME: ${{ github.head_ref || github.ref_name }}
     steps:
-      - name: Clone the repository
-        run: git clone https://github.com/${{github.repository}} ${{env.TARGET_DIR}} || true
-      - name: Sync with remote repository
-        run: git -C ${{env.TARGET_DIR}} fetch
-      - name: Checkout to current branch
-        run: git -C ${{env.TARGET_DIR}} checkout ${{env.BRANCH_NAME}}
-      - name: Set user.email
-        run: git -C ${{env.TARGET_DIR}} config --global user.email "github-actions[bot]@users.noreply.github.com"
-      - name: Set user.name
-        run: git -C ${{env.TARGET_DIR}} config --global user.name "github-actions"
-      - name: Update local repository
-        run: git -C ${{env.TARGET_DIR}} pull
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
       - name: Build the container
-        run: ./scripts/auto.sh -s bdk build
+        run: git rev-parse HEAD && ./scripts/auto.sh -s bdk build
       - name: Stop the container
-        run: ./scripts/auto.sh -s bdk stop
+        run: git rev-parse HEAD && ./scripts/auto.sh -s bdk stop
       - name: Restart the container
-        run: ./scripts/auto.sh -s bdk up
+        run: git rev-parse HEAD && ./scripts/auto.sh -s bdk up
+      - name: Stage the image dependency prefix
+        run: >-
+          git rev-parse HEAD &&
+          ln -s /opt/bdk-deps/target deps/target
       - name: Clean previous build (if there is one)
-        run: ./scripts/auto.sh -s bdk exec 'make -C build clean' || true
+        run: git rev-parse HEAD && ./scripts/auto.sh -s bdk exec 'make -C build clean' || true
       - name: Configure MOLD linker
-        run: ./scripts/auto.sh -s bdk exec 'cmake -S . -B build
+        run: git rev-parse HEAD && ./scripts/auto.sh -s bdk exec 'cmake -S . -B build
              -DSONARQUBE_ANALYSIS=ON -DDEBUG=OFF
              -DCMAKE_EXE_LINKER_FLAGS=\"-fuse-ld=mold\"
              -DCMAKE_SHARED_LINKER_FLAGS=\"-fuse-ld=mold\"'
       - name: Build with SonarQube BuildWrapper + CMake
-        run: ./scripts/auto.sh -s bdk exec \
+        run: git rev-parse HEAD && ./scripts/auto.sh -s bdk exec
              'build-wrapper-linux-x86-64 --out-dir ${{ env.BUILD_WRAPPER_OUT_DIR }}
               cmake --build build --config Release -- -j $(nproc)'
       - name: Run Tests
-        run: ./scripts/auto.sh -s bdk exec \
+        run: git rev-parse HEAD && ./scripts/auto.sh -s bdk exec
              './build/src/bins/bdkd-tests/bdkd-tests -d yes'
       - name: Delete coverage XML report (if any)
-        run: ./scripts/auto.sh -s bdk exec 'rm coverage.xml || true'
+        run: git rev-parse HEAD && ./scripts/auto.sh -s bdk exec 'rm coverage.xml || true'
       - name: Collect coverage into one XML report
-        run: ./scripts/auto.sh -s bdk exec \
+        run: git rev-parse HEAD && ./scripts/auto.sh -s bdk exec
              'gcovr -d --gcov-ignore-parse-errors --exclude-throw-branches --sonarqube -o coverage.xml'
       - name: Run SonarQube Scanner
-        run: ./scripts/auto.sh -s bdk exec \
+        run: git rev-parse HEAD && ./scripts/auto.sh -s bdk exec
              'env SONAR_TOKEN=${{ env.SONAR_TOKEN }}
                   SONAR_HOST_URL=${{ env.SONAR_HOST_URL }}
                   sonar-scanner
@@ -68,10 +66,22 @@ jobs:
                   --define sonar.coverageReportPaths=coverage.xml'
   documentation:
     runs-on: [self-hosted, linux, x64]
+    defaults:
+      run:
+        working-directory: .
     needs: build_test_and_analyse
     steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Prepare the documentation container
+        run: >-
+          git rev-parse HEAD &&
+          ./scripts/auto.sh -s bdk build &&
+          ./scripts/auto.sh -s bdk up
       - name: Generate Doxygen Documentation
-        run: ./scripts/auto.sh -s bdk exec 'doxygen Doxyfile'
+        run: git rev-parse HEAD && ./scripts/auto.sh -s bdk exec 'doxygen Doxyfile'
       - name: Publish Documentation
         uses: actions/upload-artifact@v4
         with:

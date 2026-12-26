@@ -23,6 +23,7 @@ if (BUILD_FAUCET)
   )
 
   target_link_libraries(rollup_faucet_lib PRIVATE bdk_lib
+    SQLiteCpp
     ${CRYPTOPP_LIBRARIES} ${SCRYPT_LIBRARY} ${SECP256K1_LIBRARY}
     ${ETHASH_LIBRARY} ${KECCAK_LIBRARY} ${SPEEDB_LIBRARY}
     ${Boost_LIBRARIES} ${OPENSSL_LIBRARIES} bdk_lib

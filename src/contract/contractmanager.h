@@ -9,11 +9,12 @@ See the LICENSE.txt file in the project root for more information.
 #define CONTRACTMANAGER_H
 
 #include "../utils/contractreflectioninterface.h" // contract/abi.h -> utils.h -> strings.h, libs/json.hpp -> boost/unordered/unordered_flat_map.hpp
-
-#include "contract.h" // core/dump.h -> utils/db.h
-
-#include "blockobservers.h"
+#include "contract.h"
 #include "../utils/strconv.h"
+#include "../utils/safehash.h"
+#include "../utils/options.h"
+#include "../utils/db.h"
+#include "../core/typedefs.h"
 
 /**
  * Class that holds all current contract instances in the blockchain state.
@@ -24,45 +25,32 @@ class ContractManager : public BaseContract {
   private:
     /// Boolean that accompanies the PointerNullifier for EVM calls
     bool nullifiable_ = true;
-    /// Reference to the current dump manager.
-    /// Owned by the State
-    DumpManager& manager_;
-    boost::unordered_flat_map<Address, std::unique_ptr<BaseContract>, SafeHash, SafeCompare>& contracts_;
 
-    /// Functions to create contracts.
-    boost::unordered_flat_map<
-          Functor,
-          std::function<
-            void(const evmc_message&,
-                 const Address&,
-                 boost::unordered_flat_map<Address, std::unique_ptr<BaseContract>, SafeHash, SafeCompare>& contracts_,
-                 const uint64_t&,
-                 ContractHost*
-                 )>,
-          SafeHash
-        > createContractFuncs_;
+    /// Reference of currently deployed contracts, owned by State.
+    ContractsContainerType& contracts_;
+
+    /// Reference to contract creation function list, owned by State.
+    CreateContractFuncsType& createContractFuncs_;
+    const CreateContractFuncsType* legacyCreateContractFuncs_;
+
+    const CreateContractFuncsType& creationFuncs(const ExecutionContext& context) const noexcept;
 
     /**
      * Get all deployed contracts.
+     * Results are ordered by ascending lexicographic comparison of the
+     * complete 20 raw address bytes, independent of insertion order.
      * struct Contract { string name; address addr; }
      * function getDeployedContracts() public view returns (Contract[] memory) {
      */
     std::vector<std::tuple<std::string, Address>> getDeployedContracts() const;
 
-    // Temporary variable to allow the proper execution of evmEthCall
-    bool executed_ = false;
-
     /**
      * Get all deployed contracts from a specific creator address.
+     * The filtered results use the same ascending 20-byte raw address order
+     * as getDeployedContracts().
      * function getDeployedContractsForCreator(Address creator) public view returns (Contract[] memory) {
      */
     std::vector<std::tuple<std::string, Address>> getDeployedContractsForCreator(const Address& creator) const;
-
-    /**
-     * Get the information of a specific contract.
-     * function getContractInfo(address addr) external view returns (ContractInfo memory);
-     */
-    std::tuple<bool, std::string> getContractInfo(const Address& addr) const;
 
     /**
      * Helper function to load all contracts from the database.
@@ -74,8 +62,8 @@ class ContractManager : public BaseContract {
      * @return `true` if the contract exists in the database, `false` otherwise.
      */
     template <typename Tuple, std::size_t... Is>
-    bool loadFromDBHelper(const auto& contract, const Address& contractAddress, const DB& db, BlockObservers& observer, std::index_sequence<Is...>) {
-      return (loadFromDBT<std::tuple_element_t<Is, Tuple>>(contract, contractAddress, db, observer) || ...);
+    bool loadFromDBHelper(const auto& contract, const Address& contractAddress, const DB& db, std::index_sequence<Is...>) {
+      return (loadFromDBT<std::tuple_element_t<Is, Tuple>>(contract, contractAddress, db) || ...);
     }
 
     /**
@@ -87,25 +75,35 @@ class ContractManager : public BaseContract {
      * @return `true` if the contract exists in the database, `false` otherwise.
      */
     template <typename T>
-    bool loadFromDBT(const auto& contract, const Address& contractAddress, const DB& db, BlockObservers& observer) {
+    bool loadFromDBT(const auto& contract, const Address& contractAddress, const DB& db) {
       // Here we disable this template when T is a tuple
       static_assert(!Utils::is_tuple<T>::value, "Must not be a tuple");
       if (StrConv::bytesToString(contract.value) == Utils::getRealTypeName<T>()) {
-        auto it = this->contracts_.insert(std::make_pair(
+        // Decode and validate every versioned native-relation row into the
+        // candidate scope before any native object is constructed. A malformed
+        // or unsupported nested layout is rejected here, so no live State,
+        // contract, approval or height can observe a partially decoded row.
+        validatePersistedNestedRows(Utils::getRealTypeName<T>(), contractAddress, db);
+        this->contracts_.insert(std::make_pair(
           contractAddress, std::make_unique<T>(contractAddress, db)
         ));
-        for (const auto& blockObserver : it.first->second->getBlockNumberObservers()) {
-          observer.add(blockObserver);
-        }
-        for (const auto& timestampObserver : it.first->second->getBlockTimestampObservers()) {
-          observer.add(timestampObserver);
-        }
-        // Dont forget to register the contract on the dump manager
-        this->manager_.pushBack(it.first->second.get());
         return true;
       }
       return false;
     }
+
+    /**
+     * Validate the versioned native-relation (nested map) rows of a persisted
+     * contract before native construction. Rejects mixed, malformed or
+     * unsupported nested layouts without mutating any live State container.
+     * @param realTypeName The persisted contract class name.
+     * @param contractAddress The persisted contract address.
+     * @param db Reference to the snapshot database.
+     * @throw DynamicException if a nested row has an unsupported layout.
+     */
+    static void validatePersistedNestedRows(
+      const std::string& realTypeName, const Address& contractAddress, const DB& db
+    );
 
     /**
      * Load all contracts from the database using the helper function.
@@ -116,10 +114,10 @@ class ContractManager : public BaseContract {
      * @return `true` if the contract exists in the database, `false` otherwise.
      */
     template <typename Tuple> requires Utils::is_tuple<Tuple>::value bool loadFromDB(
-      const auto& contract, const Address& contractAddress, const DB& db, BlockObservers& observer
+      const auto& contract, const Address& contractAddress, const DB& db
     ) {
       return loadFromDBHelper<Tuple>(
-        contract, contractAddress, db, observer, std::make_index_sequence<std::tuple_size<Tuple>::value>{}
+        contract, contractAddress, db, std::make_index_sequence<std::tuple_size<Tuple>::value>{}
       );
     }
 
@@ -132,13 +130,21 @@ class ContractManager : public BaseContract {
      * @param options Reference to the options singleton.
      * @throw DynamicException if contract address doesn't exist in the database.
      */
-    ContractManager(const DB& db,
-                    boost::unordered_flat_map<Address, std::unique_ptr<BaseContract>, SafeHash, SafeCompare>& contracts,
-                    DumpManager& manager,
-                    BlockObservers& observer,
-                    const Options& options);
+    ContractManager(ContractsContainerType& contracts,
+                    CreateContractFuncsType& createContractFuncs,
+                    const Options& options,
+                    const CreateContractFuncsType* legacyCreateContractFuncs = nullptr);
 
     ~ContractManager() override; ///< Destructor. Automatically saves contracts to the database before wiping them.
+
+    /**
+     * Inspect a registered encoded creation call before its attached value is
+     * transferred to this manager. Unknown selectors and view calls are not
+     * creation calls and keep their ordinary dispatch behavior.
+     */
+    bool creationDestinationCollides(
+      View<Bytes> input, View<Address> creator, const ExecutionContext& context
+    ) const;
 
     /**
      * Override the default contract function call.
@@ -171,8 +177,16 @@ class ContractManager : public BaseContract {
      */
     Bytes ethCallView(const evmc_message& data, ContractHost* host) const override;
 
-    /// Dump override
+    /**
+     * The state of a ContractManager instance is a mapping of all deployed contract
+     * addresses to the contract name, which identifies the class of the CPP
+     * contract template for that deployed contract.
+     * @return Speedb write batch with a mapping of all deployed contract addresses
+     * to the template contract class name.
+     */
     DBBatch dump() const override;
+
+    friend class State;
 };
 
 #endif // CONTRACTMANAGER_H

@@ -8,17 +8,54 @@ See the LICENSE.txt file in the project root for more information.
 #ifndef SDKTESTSUITE_H
 #define SDKTESTSUITE_H
 
-#include "../src/core/blockchain.h" // net/http/httpserver.h, consensus.h -> state.h -> rdpos.h -> net/p2p/managernormal.h, (utils/tx.h -> ecdsa.h -> utils.h -> libs/json.hpp -> tuple), (dump.h -> utils/db.h, storage.h -> options.h)
+#include "core/blockchain.h" // net/http/httpserver.h, consensus.h -> state.h
 
-#include "../src/utils/evmcconv.h"
-#include "../src/utils/uintconv.h"
+#include "utils/evmcconv.h"
+#include "utils/uintconv.h"
+#include "utils/contractreflectioninterface.h"
 
-#include "statetest.hpp"
+#include "contract/event.h"
+
 #include "bytes/random.h"
+
+/// Key values required by one Comet node
+struct CometTestKeys {
+  // address, pub_key and priv_key are used to generate both "privValidatorKey:{..." (each for
+  // one comet instance) and "validators:{..." (the full validator set option for the entire
+  // test which is identical for all comet instances that are in the same testcase).
+  //
+  // node_priv_key is used to generate "nodeKey:{..."
+  //
+  // the node_id is not supplied in the cometBFT options json, since it is derived from the
+  // node_priv_key. Comet discovers its node_id dynamically after setting the node_key.json
+  // file (by running 'cometbft show-node-id' and capturing the output).
+  // nevertheless, the precomputed node_id for these test nodes is included here to allow
+  // testcases to specify their peer list immediately from the testcase without having to
+  // spawn and run Comet instances to the point they can know their node ids.
+  std::string address;
+  std::string pub_key; // "type": "tendermint/PubKeySecp256k1"
+  std::string priv_key; // "type": "tendermint/PrivKeySecp256k1"
+  std::string node_id;
+  std::string node_priv_key; // "type": "tendermint/PrivKeyEd25519"
+};
+
+/// Multiple precomputed test keys.
+extern const std::vector<CometTestKeys> cometTestKeys;
+
+/// a set of ports used by one running Comet instance.
+struct CometTestPorts {
+  // proxy_app is an unix sockets file inside comet/ (we don't support remote proxy_apps), so one less net port to manage.
+  int p2p; // CometBFT P2P port e.g. 26656
+  int rpc; // CometBFT RPC port e.g. 26657
+};
+
+/// Value that has been used by SDKTestSuite tests for the uint64_t chainId field in Options
+#define DEFAULT_UINT64_TEST_CHAIN_ID 8080
 
 /// Wrapper struct for accounts used within the SDKTestSuite.
 struct TestAccount {
   const PrivKey privKey;    ///< Private key of the account.
+  const PubKey pubKey;      ///< Public key of the account.
   const Address address;    ///< Address of the account.
   TestAccount() = default;  ///< Empty Account constructor.
 
@@ -26,7 +63,11 @@ struct TestAccount {
    * Account constructor.
    * @param privKey_ Private key of the account.
    */
-  TestAccount(const PrivKey& privKey_) : privKey(privKey_), address(Secp256k1::toAddress(Secp256k1::toPub(privKey))) {}
+  TestAccount(const PrivKey& privKey_)
+    : privKey(privKey_),
+      pubKey(Secp256k1::toPub(privKey)),
+      address(Secp256k1::toAddress(pubKey))
+  {}
 
   /// Create a new random account.
   inline static TestAccount newRandomAccount() { return TestAccount(PrivKey(Utils::randBytes(32))); }
@@ -39,44 +80,86 @@ struct TestAccount {
  * Helper class for seamlessly managing blockchain components during testing
  * (performing txs, creating and calling contracts).
  */
-class SDKTestSuite {
-  private:
-    const Options options_;  ///< Options singleton.
-    P2P::ManagerNormal p2p_; ///< P2P connection manager. NOTE: p2p_ has to be constructed first due to getLogicalLocation()
-    DB db_;                  ///< Database.
-    Storage storage_;        ///< Blockchain storage.
-    StateTest state_;        ///< Blockchain state.
-    HTTPServer http_;        ///< HTTP server.
+// Marks the inclusion/execution status API added to SDKTestSuite::advanceChain().
+#define SDKTESTSUITE_ADVANCE_CHAIN_STATUS_API 1
 
-    // Test listen P2P port number generator needs to be in SDKTestSuite due to createNewEnvironment(),
-    //   which selects the port for the caller.
+class SDKTestSuite : public Blockchain {
+  public:
+    /// Inclusion and execution outcome of one transaction submitted through advanceChain().
+    enum class AdvanceChainTxStatus {
+      NotIncluded,       ///< No block containing this transaction was observed before the deadline.
+      IncludedSucceeded, ///< Included in a finalized block and executed with code 0.
+      IncludedFailed,    ///< Included in a finalized block but execution failed (non-zero code).
+    };
+
+    /// Per-transaction receipt reported by advanceChainWithStatus().
+    struct AdvanceChainTxResult {
+      Hash hash;                                              ///< Hash of the serialized transaction.
+      AdvanceChainTxStatus status = AdvanceChainTxStatus::NotIncluded;
+      uint64_t height = 0;                                    ///< Height of the including block (0 if not included).
+      int64_t gasUsed = -1;                                   ///< Gas used by the executed transaction (-1 if unknown).
+      uint32_t code = 0;                                      ///< CometExecTxResult code (0 == success).
+    };
+
+  private:
+    // Test listen P2P port number generator needs to be in SDKTestSuite due to createNewEnvironment(), which selects the port for the caller.
     // This should be used by all tests that open a node listen port, not only SDKTestSuite tests.
     static int p2pListenPortMin_;
     static int p2pListenPortMax_;
     static int p2pListenPortGen_;
 
+    // Members used by advanceChain(), updated by incomingBlock().
+    // You can only call advanceChain() once at a time and it is a fully synchronous call
+    std::mutex advanceChainMutex_;
+    uint64_t advanceChainHeight_ = 0;
+    std::set<Hash> advanceChainPendingTxs_;
+    // Inclusion/execution receipts per tx hash, recorded by incomingBlock().
+    std::vector<std::pair<Hash, AdvanceChainTxResult>> advanceChainResults_;
+    // Deadline for the bounded wait in advanceChain().
+    uint64_t advanceChainTimeoutMs_ = 15000;
+
+    // Shared receipt recorder used by incomingBlock() and the test-only seam
+    // below. Caller must hold advanceChainMutex_.
+    void recordAdvanceChainReceiptLocked(
+      const Hash& txHash, uint64_t height, int64_t gasUsed, uint32_t code
+    );
+
+    // List of accounts that need test balances is built on ctor, but needs to be set
+    // on initChain() since State ctor now force-resets accounts_.
+    std::vector<TestAccount> testAccounts_;
+
+  public:
     /// Owner of the chain (0x00dead00...).
     static TestAccount chainOwnerAccount() {
       return TestAccount(PrivKey(Hex::toBytes("0xe89ef6409c467285bcae9f80ab1cfeb3487cfe61ab28fb7d36443e1daa0c2867")));
     };
 
-    /// PrivateKeys of the validators for the rdPoS within SDKTestSuite.
-    static std::vector<PrivKey> validatorPrivKeys() {
-      return {
-        PrivKey(Hex::toBytes("0x0a0415d68a5ec2df57aab65efc2a7231b59b029bae7ff1bd2e40df9af96418c8")),
-        PrivKey(Hex::toBytes("0xb254f12b4ca3f0120f305cabf1188fe74f0bd38e58c932a3df79c4c55df8fa66")),
-        PrivKey(Hex::toBytes("0x8a52bb289198f0bcf141688a8a899bf1f04a02b003a8b1aa3672b193ce7930da")),
-        PrivKey(Hex::toBytes("0x9048f5e80549e244b7899e85a4ef69512d7d68613a3dba828266736a580e7745")),
-        PrivKey(Hex::toBytes("0x0b6f5ad26f6eb79116da8c98bed5f3ed12c020611777d4de94c3c23b9a03f739")),
-        PrivKey(Hex::toBytes("0xa69eb3a3a679e7e4f6a49fb183fb2819b7ab62f41c341e2e2cc6288ee22fbdc7")),
-        PrivKey(Hex::toBytes("0xd9b0613b7e4ccdb0f3a5ab0956edeb210d678db306ab6fae1e2b0c9ebca1c2c5")),
-        PrivKey(Hex::toBytes("0x426dc06373b694d8804d634a0fd133be18e4e9bcbdde099fce0ccf3cb965492f"))
-      };
-    };
+    /// Construct a test Blockchain.
+    explicit SDKTestSuite(
+      const Options& options,
+      const std::string instanceId = "",
+      const std::vector<TestAccount>& accounts = {}
+    ) : Blockchain(options, instanceId), testAccounts_(accounts) {
+      // Existing testcases like SimpleContract don't call start(), so the ctor must start().
+      start();
+    }
 
-  // TODO: update tests here because Consensus now exists
+    /// Destructor. Ensure the Blockchain is stopped before it is destroyed.
+    ~SDKTestSuite() { stop(); }
 
-  public:
+    ///@{
+    /* Getter. */
+    Options& getOptions() { return this->options_; }
+    Comet& getComet() { return this->comet_; }
+    State& getState() { return this->state_; }
+    Storage& getStorage() { return this->storage_; }
+    HTTPServer& getHttp() { return this->http_; }
+    ///@}
+
+    #if defined(BUILD_TESTS) && defined(BUILD_BENCHMARK_TESTS)
+    /// Wrapper for State::benchCall() (so we don't have to get State beforehand).
+    void benchCall(TxBlock tx) { this->state_.benchCall(tx); }
+    #endif
 
     /// Get next P2P listen port to use in unit tests.
     static int getTestPort() {
@@ -105,202 +188,140 @@ class SDKTestSuite {
       }
     }
 
-    /**
-     * Constructor for SDKTestSuite based on a given Options.
-     */
-    explicit SDKTestSuite(const Options& options) :
-      options_(options),
-      db_(std::get<0>(DumpManager::getBestStateDBPath(this->options_))),
-      storage_(p2p_.getLogicalLocation(), options_),
-      state_(db_, storage_, p2p_, std::get<1>(DumpManager::getBestStateDBPath(this->options_)), options_),
-      p2p_(LOCALHOST, options_, storage_, state_),
-      http_(state_, storage_, p2p_, options_)
-    {}
+    /// Getter for `chainOwnerAccount_`.
+    TestAccount getChainOwnerAccount() const;
 
-    ~SDKTestSuite() {
-      state_.dumpStopWorker();
-      p2p_.stopDiscovery();
-      p2p_.stop();
-      http_.stop();
+    /// Get the native balance of a given address.
+    const uint256_t getNativeBalance(const Address& address) const;
+
+    /// Get the nonce of a given address.
+    const uint64_t getNativeNonce(const Address& address) const;
+
+    /**
+     * Helper for creating a test dump path.
+     * @param testDir Root path for the BDK instance (test directory root).
+     */
+    static std::string createTestDumpPath(const std::string& testDir) {
+      std::string testDumpPath = Utils::getTestDumpPath() + "/" + testDir;
+      if (std::filesystem::exists(testDumpPath)) {
+        std::filesystem::remove_all(testDumpPath);
+      }
+      if (std::filesystem::exists(testDumpPath)) {
+        throw DynamicException("Failed to delete old test dump path: " + testDumpPath);
+      }
+      std::filesystem::create_directories(testDumpPath);
+      GLOGDEBUG("Test dump path: " + testDumpPath);
+      return testDumpPath;
     }
 
     /**
-     * Initialize all components of a full blockchain node.
+     * Create a SDKTestSuite object for testing.
      * @param sdkPath Path to the SDK folder.
      * @param accounts (optional) List of accounts to initialize the blockchain with. Defaults to none (empty vector).
      * @param options (optional) Options to initialize the blockchain with. Defaults to none (nullptr).
+     * @param instanceId (optional) String instance ID for logging.
+     * @param bench (optional) Whether benchmarking will be tested or not. Defaults to `false`.
      */
     static SDKTestSuite createNewEnvironment(
       const std::string& sdkPath,
       const std::vector<TestAccount>& accounts = {},
       const Options* const options = nullptr,
-      const IndexingMode indexingMode = IndexingMode::RPC_TRACE
-    ) {
-      if (std::filesystem::exists(sdkPath)) std::filesystem::remove_all(sdkPath);
-
-      // Create a default options if none is provided.
-      std::unique_ptr<Options> options_;
-      if (options == nullptr) {
-        // Create a genesis block with a timestamp of 1678887538000000 (2023-02-12 00:45:38 UTC)
-        uint64_t genesisTimestamp = 1678887538000000;
-        PrivKey genesisSigner(Hex::toBytes("0x0a0415d68a5ec2df57aab65efc2a7231b59b029bae7ff1bd2e40df9af96418c8"));
-        FinalizedBlock genesis = FinalizedBlock::createNewValidBlock({}, {}, Hash(), genesisTimestamp, 0, genesisSigner);
-        std::vector<std::pair<boost::asio::ip::address, uint64_t>> discoveryNodes;
-        std::vector<std::pair<Address,uint256_t>> genesisBalances;
-        // Add the chain owner account to the genesis balances.
-        const uint256_t desiredBalance("1000000000000000000000");
-        genesisBalances.emplace_back(chainOwnerAccount().address, desiredBalance);
-        // Add the remaining accounts to the genesis balances.
-        for (const TestAccount& account : accounts) {
-          genesisBalances.emplace_back(account.address, desiredBalance);
-        }
-        std::vector<Address> genesisValidators;
-        for (const auto& privKey : validatorPrivKeys()) {
-          genesisValidators.push_back(Secp256k1::toAddress(Secp256k1::toUPub(privKey)));
-        }
-        options_ = std::make_unique<Options>(
-          sdkPath,
-          "BDK/cpp/linux_x86-64/0.2.0",
-          1,
-          8080,
-          Address(Hex::toBytes("0x00dead00665771855a34155f5e7405489df2c3c6")),
-          LOCALHOST,
-          SDKTestSuite::getTestPort(),
-          9999,
-          11,
-          11,
-          200,
-          50,
-          2000,
-          10000,
-          1000,
-          4,
-          discoveryNodes,
-          genesis,
-          genesisTimestamp,
-          genesisSigner,
-          genesisBalances,
-          genesisValidators,
-          indexingMode
-        );
-      } else {
-        options_ = std::make_unique<Options>(*options);
-      }
-      return SDKTestSuite(*options_);
-    }
+      const std::string& instanceId = "",
+      const bool bench = false
+    );
 
     /**
-     * Get a block by its hash.
-     * @param hash Hash of the block to get.
-     * @return A pointer to the block, or nullptr if not found.
+     * Generate an array of node ports for a given number of test Comet nodes.
+     * @param numNodes Number of nodes to generate test ports for.
+     * @return Vector of requested CometTestPort objects.
      */
-    const std::shared_ptr<const FinalizedBlock> getBlock(const Hash& hash) const {
-      return this->storage_.getBlock(hash);
-    }
+    static std::vector<CometTestPorts> generateCometTestPorts(int numNodes);
 
     /**
-     * Get a block by its height.
-     * @param height Height of the block to get.
-     * @return A pointer to the block, or nullptr if not found.
+     * Get an Options object to test a single Comet instance, but considering the total
+     * number of instances that will be present in the test, as well as all their keys
+     * and network port numbers (contextual information required to generate the BDK
+     * options JSON for every peer, since every peer's config file needs to know about
+     * ALL of the peers).
+     * @param rootPath Root directory for the testcase.
+     * @param appHash Application state hash at genesis.
+     * @param p2pPort The CometBFT P2P local port number to use (if -1, choose one randomly).
+     * @param rpcPort The CometBFT RPC local port number to use (if -1, choose one randomly).
+     * @param keyNumber Index of validator key from the predefined test validator key set.
+     * @param numKeys Number of validator keys to include in the genesis spec.
+     * @param ports Vector of ports allocated by all peers (unused, if numKeys == 1).
+     * @param numNonValidators Number of peers that are not validators (excluded from the validator set).
+     * The non-validator peers, if any, are the last peers in the sequence (e.g. if numKeys == 10 and
+     * numNonValidators == 3, then key indices 0..6 are validators, but keys 7..9 are excluded from the
+     * validator set (but all 10 nodes are still fully connected to each other via persistent_peers).
+     * @param stateDumpTrigger Number of blocks elapsed between Blockchain::saveSnapshot() calls.
+     * @param cometBFTRoundTime CometBFT round time (for each of the 3 rounds).
+     * @param cometBFTTimeoutCommit CometBFT commit timeout.
+     * @param bdkHttpPort The BDK RPC local port number to use (if -1, choose one randomly).
+     * @param defaultConfigTomlOptions JSON object with the default state for the cometBFT::config.toml key.
+     * @return Options object set up for testing a Comet instance.
      */
-    const std::shared_ptr<const FinalizedBlock> getBlock(const uint64_t height) const {
-      return this->storage_.getBlock(height);
-    }
+    static Options getOptionsForTest(
+      const std::string rootPath,
+      const bool stepMode = false,
+      const std::string appHash = "",
+      int p2pPort = -1,
+      int rpcPort = -1,
+      const int keyNumber = 0,
+      const int numKeys = 1,
+      const std::vector<CometTestPorts> ports = {},
+      const int numNonValidators = 0,
+      const int stateDumpTrigger = 1000,
+      const std::string cometBFTRoundTime = "1s",
+      const std::string cometBFTTimeoutCommit = "0s",
+      int bdkHttpPort = -1,
+      const json defaultConfigTomlOptions = {},
+      const std::string nodeKeySentinel = "",
+      const std::string privValidatorKeySentinel = "",
+      const json cometBFTOptionsOverride = json()
+    );
 
     /**
-     * Create a new valid block, finalize it, and add it to the chain.
-     * @param timestamp (optional) Timestamp to use for the block in microseconds. Defaults to 0.
+     * Compatibility method for tests that want to advance a cometbft blockchain.
+     * Timestamp parameter is removed as you can't control the block timestamp.
+     * If given no transactions will fetch the current block and wait for another block to be the head block.
+     * If given transactions, will send them and wait for all of them to be included as per the current head block.
+     * Does not return a block since we can't know how many blocks will be generated and that's not how you're
+     * supposed to test chain or machine state advancement with cometbft.
      * @param txs (optional) List of transactions to include in the block. Defaults to none (empty vector).
-     * @return A pointer to the new block.
      */
-    const std::shared_ptr<const FinalizedBlock> advanceChain(const uint64_t& timestamp = 0,
-                                                             std::vector<TxBlock>&& txs = {}) {
-      auto validators = state_.rdposGetValidators();
-      auto randomList = state_.rdposGetRandomList();
-      Hash blockSignerPrivKey;           // Private key for the block signer.
-      std::vector<Hash> orderedPrivKeys; // Private keys for the rdPoS in the order of the random list, limited to rdPoS' minValidators.
-      orderedPrivKeys.reserve(4);
-      for (const auto& privKey : this->validatorPrivKeys()) {
-        if (Secp256k1::toAddress(Secp256k1::toUPub(privKey)) == randomList[0]) {
-          blockSignerPrivKey = privKey; break;
-        }
-      }
-      for (uint64_t i = 1; i < state_.rdposGetMinValidators() + 1; i++) {
-        for (const auto& privKey : this->validatorPrivKeys()) {
-          if (Secp256k1::toAddress(Secp256k1::toUPub(privKey)) == randomList[i]) {
-            orderedPrivKeys.push_back(privKey); break;
-          }
-        }
-      }
+    void advanceChain(std::vector<TxBlock>&& txs = {});
 
-      // By now we should have randomList[0] privKey in blockSignerPrivKey and
-      // the rest in orderedPrivKeys, ordered by the random list.
-      // We can proceed with creating the block, transactions have to be
-      // **ordered** by the random list.
+    /**
+     * Like advanceChain(), but returns the per-transaction inclusion and execution status
+     * instead of only waiting for inclusion.
+     * A transaction that is already known (the inclusion callback raced ahead of this call)
+     * reuses its recorded receipt and is not dispatched again.
+     * A transaction that is not included before `timeoutMs` is reported as NotIncluded;
+     * a preflight rejection or a dispatch failure (Comet::sendTransaction() returning 0)
+     * throws, because those are not inclusion outcomes.
+     * @param txs Transactions to send and wait for.
+     * @param timeoutMs Deadline in milliseconds (0 means the default bounded wait).
+     * @return One result per input transaction, in input order.
+     */
+    std::vector<AdvanceChainTxResult> advanceChainWithStatus(
+      std::vector<TxBlock>&& txs, uint64_t timeoutMs = 0
+    );
 
-      // Create a block with 8 TxValidator transactions, 2 for each validator, in order (randomHash and random)
-      uint64_t newBlocknHeight = this->storage_.latest()->getNHeight() + 1;
-      uint64_t newBlockTimestamp = std::chrono::duration_cast<std::chrono::microseconds>(
-        std::chrono::high_resolution_clock::now().time_since_epoch()
-      ).count();
-      Hash newBlockPrevHash = this->storage_.latest()->getHash();
-      std::vector<TxValidator> randomHashTxs;
-      std::vector<TxValidator> randomTxs;
-
-      std::vector<Hash> randomSeeds(orderedPrivKeys.size(), bytes::random());
-      for (uint64_t i = 0; i < orderedPrivKeys.size(); ++i) {
-        Address validatorAddress = Secp256k1::toAddress(Secp256k1::toUPub(orderedPrivKeys[i]));
-        Bytes hashTxData = Hex::toBytes("0xcfffe746");
-        Utils::appendBytes(hashTxData, Utils::sha3(randomSeeds[i]));
-        Bytes randomTxData = Hex::toBytes("0x6fc5a2d6");
-        Utils::appendBytes(randomTxData, randomSeeds[i]);
-        randomHashTxs.emplace_back(
-          validatorAddress, hashTxData, 8080, newBlocknHeight, orderedPrivKeys[i]
-        );
-        randomTxs.emplace_back(
-          validatorAddress, randomTxData, 8080, newBlocknHeight, orderedPrivKeys[i]
-        );
-      }
-
-      // Append the transactions to the block.
-      std::vector<TxValidator> txsValidator;
-      for (const auto& tx : randomHashTxs) {
-        this->state_.rdposAddValidatorTx(tx); txsValidator.emplace_back(tx);
-      }
-      for (const auto& tx : randomTxs) {
-        this->state_.rdposAddValidatorTx(tx); txsValidator.emplace_back(tx);
-      }
-
-      // Finalize the block.
-      if (timestamp == 0) {
-        auto finalizedBlock = FinalizedBlock::createNewValidBlock(std::move(txs),
-                                                                  std::move(txsValidator),
-                                                                  newBlockPrevHash,
-                                                                  newBlockTimestamp,
-                                                                  newBlocknHeight,
-                                                                  blockSignerPrivKey);
-        // After finalization, the block should be valid. If it is, process the next one.
-        BlockValidationStatus bvs = state_.tryProcessNextBlock(std::move(finalizedBlock));
-        if (bvs != BlockValidationStatus::valid) {
-          throw DynamicException("SDKTestSuite::advanceBlock: Block is not valid");
-        }
-        return this->storage_.latest();
-      } else {
-        //TODO/REVIEW: These branches are identical?
-        auto finalizedBlock = FinalizedBlock::createNewValidBlock(std::move(txs),
-                                                                  std::move(txsValidator),
-                                                                  newBlockPrevHash,
-                                                                  newBlockTimestamp,
-                                                                  newBlocknHeight,
-                                                                  blockSignerPrivKey);
-        // After finalization, the block should be valid. If it is, process the next one.
-        BlockValidationStatus bvs = state_.tryProcessNextBlock(std::move(finalizedBlock));
-        if (bvs != BlockValidationStatus::valid) {
-          throw DynamicException("SDKTestSuite::advanceBlock: Block is not valid");
-        }
-        return this->storage_.latest();
-      }
-    }
+    /**
+     * Test-only seam that records an inclusion/execution receipt exactly as
+     * incomingBlock() does, without dispatching or executing anything.
+     * It lets a test deterministically simulate the inclusion callback arriving
+     * before advanceChain() registers the transaction, so the callback-ordering
+     * race can be exercised without relying on real node timing.
+     * @param txHash Hash of the serialized transaction.
+     * @param height Height of the including block.
+     * @param gasUsed Gas used by the transaction.
+     * @param code CometExecTxResult code (0 == success, non-zero == included failure).
+     */
+    void recordAdvanceChainReceiptForTest(
+      const Hash& txHash, uint64_t height, int64_t gasUsed, uint32_t code
+    );
 
     /**
      * Create a new TxBlock object based on the provided account and given the current state (for nonce).
@@ -312,56 +333,7 @@ class SDKTestSuite {
      */
     TxBlock createNewTx(
       const TestAccount& from, const Address& to, const uint256_t& value, Bytes data = Bytes()
-    ) {
-      
-      Gas gas(1'000'000'000);
-
-      const uint64_t gasUsed = 10'000 + std::invoke([&] () {
-        if (to) {
-          return this->state_.estimateGas(EncodedCallMessage(from.address, to, gas, value, data));
-        } else {
-          return this->state_.estimateGas(EncodedCreateMessage(from.address, gas, value, data));
-        }
-      });
-
-      return TxBlock(to, from.address, data, this->options_.getChainID(),
-        this->state_.getNativeNonce(from.address),
-        value,
-        1000000000,
-        1000000000,
-        gasUsed,
-        from.privKey
-      );
-    }
-
-    /**
-     * Make a simple transfer transaction. Automatically advances the chain.
-     * @param from Account to send from. (the private key to sign the transaction will be taken from here)
-     * @param to Address to send to.
-     * @param value Amount to send.
-     * @return The hash of the transaction.
-     */
-    const Hash transfer(const TestAccount& from, const Address& to, const uint256_t& value) {
-      TxBlock tx = createNewTx(from, to, value);
-      this->advanceChain(0, {tx});
-      return tx.hash();
-    }
-
-    /**
-     * Get the latest accepted block.
-     * @return A pointer to the latest accepted block.
-     */
-    inline const std::shared_ptr<const FinalizedBlock> getLatestBlock() const { return this->storage_.latest(); }
-
-    /**
-     * Get a transaction from the chain using a given hash.
-     * @param tx The transaction hash to get.
-     * @return A tuple with the found transaction, block hash, index and height, nullptr if the tx was not found
-     * @throw DynamicException on hash mismatch (should never happen).
-     */
-    const std::tuple<
-      const std::shared_ptr<const TxBlock>, const Hash, const uint64_t, const uint64_t
-    > getTx(const Hash& tx) { return this->storage_.getTx(tx); }
+    );
 
     /**
      * Create a transaction to deploy a given EVM bytecode and advance the chain with it.
@@ -369,12 +341,7 @@ class SDKTestSuite {
      * @param bytecode EVM bytecode to deploy.
      * @return Address of the deployed contract.
      */
-    Address deployBytecode(const Bytes& bytecode) {
-      Address newContractAddress = generateContractAddress(this->getNativeNonce(this->getChainOwnerAccount().address), this->getChainOwnerAccount().address);
-      auto createTx = this->createNewTx(this->getChainOwnerAccount(), Address(), 0, bytecode);
-      this->advanceChain(0, {createTx});
-      return newContractAddress;
-    }
+    Address deployBytecode(const Bytes& bytecode);
 
     /**
      * Create a transaction to deploy a new contract and advance the chain with it.
@@ -398,7 +365,7 @@ class SDKTestSuite {
 
       // Create the transaction, advance the chain with it, and get the new contract address.
       TxBlock createContractTx = createNewTx(this->chainOwnerAccount(), ProtocolContractAddresses.at("ContractManager"), 0, data);
-      this->advanceChain(0, {createContractTx});
+      this->advanceChain({createContractTx});
       auto newContractList = this->state_.getCppContracts();
 
       // Filter new contract list to find the new contract.
@@ -442,7 +409,7 @@ class SDKTestSuite {
 
       // Create the transaction, advance the chain with it, and get the new contract address.
       TxBlock createContractTx = createNewTx(this->chainOwnerAccount(), ProtocolContractAddresses.at("ContractManager"), 0, data);
-      this->advanceChain(0, {createContractTx});
+      this->advanceChain({createContractTx});
       auto newContractList = this->state_.getCppContracts();
 
       // Filter new contract list to find the new contract.
@@ -458,7 +425,7 @@ class SDKTestSuite {
       return newContractAddress;
     }
 
-    /**
+   /**
      * Create a transaction to call a contract function and advance the chain with it.
      * Specialization for function without args.
      * @tparam ReturnType Return type of the function.
@@ -492,7 +459,8 @@ class SDKTestSuite {
       );
       ret = tx.hash();
       // Check if the execution is not going to be reverted/throw
-      this->advanceChain(timestamp, {tx});
+      this->advanceChain({tx});
+
       return ret;
     }
 
@@ -516,7 +484,7 @@ class SDKTestSuite {
       const Address& contractAddress,
       const uint256_t& value,
       const TestAccount& testAccount,
-      const uint64_t& timestamp,
+      const uint64_t& timestamp, // FIXME: This argument seems to be unused?
       ReturnType(TContract::*func)(const Args&...),
       const Args&... args
     ) {
@@ -531,15 +499,16 @@ class SDKTestSuite {
       Utils::appendBytes(
         txData, ABI::Encoder::encodeData<Args...>(std::forward<decltype(args)>(args)...)
       );
-      // Use the chain owner account if no account is provided
 
+      // Use the chain owner account if no account is provided
       TxBlock tx = this->createNewTx(
         ((!testAccount) ? this->getChainOwnerAccount() : testAccount),
         contractAddress, value, txData
       );
       ret = tx.hash();
+
       // Check if the execution is not going to be reverted/throw
-      this->advanceChain(timestamp, {tx});
+      this->advanceChain({tx});
       return ret;
     }
 
@@ -691,7 +660,7 @@ class SDKTestSuite {
 
     /**
      * Create a transaction to call a contract function and advance the chain with it.
-     * Specialization for function with args with value and timestamp parameters.
+     * Specialization for function with args with testAccount and timestamp parameters.
      * @tparam ReturnType Return type of the function.
      * @tparam TContract Contract type to call.
      * @tparam Args... Arguments to pass to the function.
@@ -781,7 +750,6 @@ class SDKTestSuite {
       }
     }
 
-
     /**
      * Get all the events emitted under the given inputs.
      * @param fromBlock The initial block height to look for.
@@ -797,7 +765,7 @@ class SDKTestSuite {
       std::vector<std::vector<Hash>> topicsFilter;
       topicsFilter.reserve(topics.size());
 
-      std::transform(topics.begin(), topics.end(), std::back_inserter(topicsFilter), 
+      std::transform(topics.begin(), topics.end(), std::back_inserter(topicsFilter),
         [] (const Hash& hash) { return std::vector<Hash>{hash}; });
 
       return storage_.events().getEvents({
@@ -826,8 +794,9 @@ class SDKTestSuite {
      * Get all events emitted by a given confirmed transaction.
      * @param txHash The hash of the transaction to look for events.
      */
-    std::vector<Event> getEvents(const Hash& txHash) const {
-      std::vector<Event> events = storage_.events().getEvents({ .blockHash = std::get<1>(storage_.getTx(txHash)) }, this->options_.getEventLogCap());
+    std::vector<Event> getEvents(const Hash& txHash) {
+      auto blockhash = this->getBlockHash(this->getTx(txHash).blockHeight);
+      std::vector<Event> events = storage_.events().getEvents({ .blockHash = blockhash }, this->options_.getEventLogCap());
       std::erase_if(events, [&txHash] (const Event& event) { return event.getTxHash() != txHash; });
       return events;
     }
@@ -848,7 +817,7 @@ class SDKTestSuite {
       const Address& address,
       void(TContract::*func)(const EventParam<Args, Flags>&...),
       bool anonymous = false
-    ) {
+    )  {
       // Get all the events emitted by the transaction.
       auto eventSignature = ABI::EventEncoder::encodeSignature<Args...>(
         ContractReflectionInterface::getFunctionName(func)
@@ -857,8 +826,8 @@ class SDKTestSuite {
       if (!anonymous) topicsToFilter.push_back(eventSignature);
       std::vector<Event> filteredEvents;
       // Specifically filter events from the most recent 2000 blocks
-      uint64_t lastBlock = this->storage_.latest()->getNHeight();
-      uint64_t firstBlock = (lastBlock > 2000) ? lastBlock - 2000 : 0;
+      uint64_t lastBlock = this->state_.getHeight();
+      uint64_t firstBlock = (lastBlock - 2000 >= 0) ? lastBlock - 2000 : 0;
       auto allEvents = this->getEvents(firstBlock, lastBlock, address, {});
 
       // Filter the events by the topics
@@ -910,7 +879,7 @@ class SDKTestSuite {
 
       // Filter the events by the topics, from the most recent 2000 blocks
       std::vector<Event> filteredEvents;
-      uint64_t lastBlock = this->storage_.latest()->getNHeight();
+      uint64_t lastBlock = this->state_.getHeight();
       uint64_t firstBlock = (lastBlock > 2000) ? lastBlock - 2000 : 0;
       auto allEvents = this->getEvents(firstBlock, lastBlock, address, {});
       for (const auto& event : allEvents) {
@@ -928,58 +897,68 @@ class SDKTestSuite {
       return filteredEvents;
     }
 
-    // Forward declaration for the extractor
-      template <typename TFunc>
-      struct FunctionTraits;  // Forward declaration
+    // Forward declaration for the extractor.
+    template <typename TFunc> struct FunctionTraits;
 
-      // Specialization for member function pointers
-      template <typename TContract, typename... Args, bool... Flags>
-      struct FunctionTraits<void(TContract::*)(const EventParam<Args, Flags>&...)> {
-          using TupleType = typename Utils::makeTupleType<EventParam<Args, Flags>...>::type;
-      };
+    /// Specialization for member function pointers.
     template <typename TContract, typename... Args, bool... Flags>
-    auto getEventsEmittedByTxTup(const Hash& txHash,
-                                void(TContract::*func)(const EventParam<Args, Flags>&...),
-                                bool anonymous = false) {
-        // Get all the events emitted by the transaction.
-        using TupleType = typename FunctionTraits<decltype(func)>::TupleType;
+    struct FunctionTraits<void(TContract::*)(const EventParam<Args, Flags>&...)> {
+      using TupleType = typename Utils::makeTupleType<EventParam<Args, Flags>...>::type;
+    };
 
-        //if TupleType is a empty tuple, then we throw an error
-        auto eventSignature = ABI::EventEncoder::encodeSignature<Args...>(
-            ContractReflectionInterface::getFunctionName(func)
-        );
-        std::vector<Hash> topicsToFilter;
-        static_assert(ABI::always_false<TupleType>, "");
-        if (!anonymous) topicsToFilter.push_back(eventSignature);
-        std::vector<Event> filteredEvents;
-        auto allEvents = this->getEvents(txHash);
+    /**
+     * Get a list of events emitted by a given transaction.
+     * @tparam TContract The contract with the function(s) that emit the desired events.
+     * @tparam Args The events' arguments.
+     * @tparam Flags The events' anonymous flags.
+     * @param txHash The hash of the transaction that emitted the events.
+     * @param anonymous (optional) If `true`, ignore event signatures as a filter. Defaults to `false`.
+     * @return A list of events.
+     * @throw DynamicException if decoding an empty event (indexed parameters only).
+     */
+    template <typename TContract, typename... Args, bool... Flags> auto getEventsEmittedByTxTup(
+      const Hash& txHash,
+      void(TContract::*func)(const EventParam<Args, Flags>&...),
+      bool anonymous = false
+    ) {
+      // Get all the events emitted by the transaction.
+      using TupleType = typename FunctionTraits<decltype(func)>::TupleType;
 
-        // Filter the events by the topics
-        for (const auto& event : allEvents) {
-            if (topicsToFilter.size() == 0) {
-                filteredEvents.push_back(event);
-            } else {
-                if (event.getTopics().size() < topicsToFilter.size()) continue;
-                bool match = true;
-                for (uint64_t i = 0; i < topicsToFilter.size(); i++) {
-                    if (topicsToFilter[i] != event.getTopics()[i]) { match = false; break; }
-                }
-                if (match) filteredEvents.push_back(event);
-            }
-        }
+      //if TupleType is a empty tuple, then we throw an error
+      auto eventSignature = ABI::EventEncoder::encodeSignature<Args...>(
+        ContractReflectionInterface::getFunctionName(func)
+      );
+      std::vector<Hash> topicsToFilter;
+      if (!anonymous) topicsToFilter.push_back(eventSignature);
+      std::vector<Event> filteredEvents;
+      auto allEvents = this->getEvents(txHash);
 
-        // Process each filtered event to get the tuple of non-indexed arguments
-        std::vector<TupleType> tuples;
-        if constexpr (!std::is_same_v<TupleType, std::tuple<>>) {
-            for (const auto& event : filteredEvents) {
-                auto tuple = ABI::Decoder::decodeDataAsTuple<TupleType>::decode(event.getData());
-                tuples.push_back(tuple);
-            }
+      // Filter the events by the topics
+      for (const auto& event : allEvents) {
+        if (topicsToFilter.size() == 0) {
+          filteredEvents.push_back(event);
         } else {
-            throw DynamicException("Attempted to decode an event with only indexed parameters (empty tuple).");
+          if (event.getTopics().size() < topicsToFilter.size()) continue;
+          bool match = true;
+          for (uint64_t i = 0; i < topicsToFilter.size(); i++) {
+            if (topicsToFilter[i] != event.getTopics()[i]) { match = false; break; }
+          }
+          if (match) filteredEvents.push_back(event);
         }
+      }
 
-        return tuples;
+      // Process each filtered event to get the tuple of non-indexed arguments
+      std::vector<TupleType> tuples;
+      if constexpr (!std::is_same_v<TupleType, std::tuple<>>) {
+        for (const auto& event : filteredEvents) {
+          auto tuple = ABI::Decoder::decodeDataAsTuple<TupleType>::decode(event.getData());
+          tuples.push_back(tuple);
+        }
+      } else {
+        throw DynamicException("Attempted to decode an event with only indexed parameters (empty tuple).");
+      }
+
+      return tuples;
     }
 
     /**
@@ -1008,6 +987,7 @@ class SDKTestSuite {
       std::vector<Event> filteredEvents;
       auto allEvents = this->getEvents(txHash);
 
+      // Filter the events by the topics
       for (const auto& event : allEvents) {
         if (topicsToFilter.size() == 0) {
           filteredEvents.push_back(event);
@@ -1072,42 +1052,31 @@ class SDKTestSuite {
       return filteredEvents;
     }
 
-    /// Getter for `chainOwnerAccount_`.
-    TestAccount getChainOwnerAccount() const { return this->chainOwnerAccount(); };
+    // ------------------------------------------------------------------
+    // CometListener
+    // ------------------------------------------------------------------
 
-    /// Getter for `options_`.
-    const Options& getOptions() const { return this->options_; };
-
-    /// Getter for `db_`.
-    const DB& getDB() { return this->db_; };
-
-    /// Getter for `storage_`.
-    Storage& getStorage() { return this->storage_; };
-
-    /// Getter for `state_`.
-    StateTest& getState() { return this->state_; };
-
-    /// Getter for `p2p_`.
-    P2P::ManagerNormal& getP2P() { return this->p2p_; };
-
-    /// Getter for `http_`.
-    HTTPServer& getHTTP() { return this->http_; };
-
-    /// Get the native balance of a given address.
-    const uint256_t getNativeBalance(const Address& address) const {
-      return this->state_.getNativeBalance(address);
-    }
-
-    /// Get the nonce of a given address.
-    const uint64_t getNativeNonce(const Address& address) const {
-      return this->state_.getNativeNonce(address);
-    }
-
-    /// Initialize the P2P and HTTP servers.
-    void initializeServices() { this->p2p_.start(); this->http_.start(); }
-
-    /// Stop the P2P and HTTP servers.
-    void stopServices() { this->http_.stop(); this->p2p_.stop(); }
+    virtual void initChain(
+      const uint64_t genesisTime, const std::string& chainId, const Bytes& initialAppState, const uint64_t initialHeight,
+      const std::vector<CometValidatorUpdate>& initialValidators, Bytes& appHash
+    ) override;
+    virtual void checkTx(const Bytes& tx, const bool recheck, int64_t& gasWanted, bool& accept) override;
+    virtual void incomingBlock(
+      std::unique_ptr<CometBlock> block, Bytes& appHash,
+      std::vector<CometExecTxResult>& txResults, std::vector<CometValidatorUpdate>& validatorUpdates
+    ) override;
+    virtual void buildBlockProposal(
+      const uint64_t maxTxBytes, const CometBlock& block, bool& noChange, std::vector<size_t>& txIds,
+      std::vector<Bytes>& injectTxs
+    ) override;
+    virtual void validateBlockProposal(const CometBlock& block, bool& accept) override;
+    virtual void getCurrentState(uint64_t& height, Bytes& appHash, std::string& appSemVer, uint64_t& appVersion) override;
+    virtual void persistState(uint64_t& height) override;
+    virtual void currentCometBFTHeight(const uint64_t height, const json& lastBlock) override;
+    virtual void sendTransactionResult(const uint64_t tId, const bool success, const json& response, const std::string& txHash, const Bytes& tx) override;
+    virtual void checkTransactionResult(const uint64_t tId, const bool success, const json& response, const std::string& txHash) override;
+    virtual void rpcAsyncCallResult(const uint64_t tId, const bool success, const json& response, const std::string& method, const json& params) override;
+    virtual void cometStateTransition(const CometState newState, const CometState oldState) override;
 };
 
 #endif // SDKTESTSUITE_H

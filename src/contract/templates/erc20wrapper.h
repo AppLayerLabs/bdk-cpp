@@ -28,6 +28,18 @@ class ERC20Wrapper : public DynamicContract {
      */
     SafeUnorderedMap<Address, boost::unordered_flat_map<Address, uint256_t, SafeHash>> tokensAndBalances_;
 
+    /**
+     * Journaled write of a single user claim (no raw nested-map mutation).
+     * After ContractActivation::lastLegacyHeight only the (token, user) entry is
+     * written and journaled, with SafeUnorderedMap::assignNested. Up to that
+     * height the token's whole claim map is copied, changed and written back
+     * with insert_or_assign. Both leave the same claims and persisted rows.
+     * @param token The address of the token.
+     * @param user The address of the user.
+     * @param value The new claim value.
+     */
+    void setUserBalance(const Address& token, const Address& user, const uint256_t& value);
+
     /// Function for calling the register functions for contracts.
     void registerContractFunctions() override;
 

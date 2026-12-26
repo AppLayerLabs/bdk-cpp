@@ -12,6 +12,8 @@ See the LICENSE.txt file in the project root for more information.
 #include "../../utils/uintconv.h"
 #include "../../utils/strconv.h"
 
+#include <utility>
+
 Pebble::Pebble(const Address& address, const DB& db)
   : DynamicContract(address, db), ERC721(address, db), ERC721URIStorage(address, db), Ownable(address, db),
     maxSupply_(this), tokenIds_(this), tokenRarity_(this),
@@ -145,7 +147,7 @@ void Pebble::mintNFT(const Address& to, const uint64_t& num) {
  #ifdef BUILD_TESTNET
   ReentrancyGuard guard(this->reentrancyLock_);
   if (this->getBlockHeight() > 2200) {
-    auto it = this->minters_.find(this->getCaller());
+    auto it = std::as_const(this->minters_).find(this->getCaller());
     if (it == this->minters_.cend() || !it->second) {
       throw DynamicException("Minter not allowed");
     }
@@ -160,14 +162,19 @@ void Pebble::mintNFT(const Address& to, const uint64_t& num) {
       case Rarity::Gold: ++this->totalGold_; break;
       case Rarity::Diamond: ++this->totalDiamond_; break;
     }
-    this->tokenRarity_[static_cast<uint64_t>(this->tokenIds_.get())] = rarity;
+    if (this->isPostLegacyNativeFrame()) {
+      // Same entry and value as below, without handing out an alias.
+      this->tokenRarity_.insert_or_assign(static_cast<uint64_t>(this->tokenIds_.get()), rarity);
+    } else {
+      this->tokenRarity_[static_cast<uint64_t>(this->tokenIds_.get())] = rarity;
+    }
     this->MintedNFT(to, this->tokenIds_.get(), rarity);
     ++this->tokenIds_;
   }
   #endif
   #ifndef BUILD_TESTNET
   ReentrancyGuard guard(this->reentrancyLock_);
-  auto it = this->minters_.find(this->getCaller());
+  auto it = std::as_const(this->minters_).find(this->getCaller());
   if (it == this->minters_.cend() || !it->second) {
     throw DynamicException("Minter not allowed");
   }
@@ -181,7 +188,12 @@ void Pebble::mintNFT(const Address& to, const uint64_t& num) {
       case Rarity::Gold: ++this->totalGold_; break;
       case Rarity::Diamond: ++this->totalDiamond_; break;
     }
-    this->tokenRarity_[static_cast<uint64_t>(this->tokenIds_.get())] = rarity;
+    if (this->isPostLegacyNativeFrame()) {
+      // Same entry and value as below, without handing out an alias.
+      this->tokenRarity_.insert_or_assign(static_cast<uint64_t>(this->tokenIds_.get()), rarity);
+    } else {
+      this->tokenRarity_[static_cast<uint64_t>(this->tokenIds_.get())] = rarity;
+    }
     this->MintedNFT(to, this->tokenIds_.get(), rarity);
     ++this->tokenIds_;
   }
@@ -211,7 +223,12 @@ uint256_t Pebble::goldRarity() const { return this->goldRarity_.get(); }
 uint256_t Pebble::diamondRarity() const { return this->diamondRarity_.get(); }
 
 void Pebble::setRaritySeed(const uint256_t &seed) {
-  this->onlyOwner(); this->raritySeed_ = seed;
+  this->onlyOwner();
+  // The seed divides every rarity draw, and dividing by zero stops the node.
+  if (seed == 0 && this->isPostLegacyNativeFrame()) {
+    throw DynamicException("Pebble: rarity seed cannot be zero");
+  }
+  this->raritySeed_ = seed;
 }
 
 void Pebble::setGoldRarity(const uint256_t &rarity) {
@@ -223,12 +240,22 @@ void Pebble::setDiamondRarity(const uint256_t &rarity) {
 }
 
 std::string Pebble::tokenURI(const uint256_t &tokenId) const {
+  std::string uri;
   auto it = this->tokenRarity_.find(static_cast<uint64_t>(tokenId));
-  if (it == this->tokenRarity_.cend()) return "";
-  return std::string("https://s3.amazonaws.com/com.applayer.pebble/") + this->rarityToString(it->second) + ".json";
+  if (it != this->tokenRarity_.cend()) {
+    uri = "https://s3.amazonaws.com/com.applayer.pebble/" + this->rarityToString(it->second) + ".json";
+  }
+  // Paid per returned word after activation, like every ERC721 tokenURI.
+  this->chargeReturnedBytes(uri.size());
+  return uri;
 }
 
 Pebble::Rarity Pebble::determineRarity(const uint256_t& randomNumber) const {
+  if (this->raritySeed_.get() == 0 && this->isPostLegacyNativeFrame()) {
+    // Boost does not check this divisor: the processor fault would stop the node.
+    // Only a seed stored before activation can be zero; the owner can replace it.
+    throw DynamicException("Pebble: rarity seed is zero");
+  }
   auto value = randomNumber % this->raritySeed_.get();
   //                                         1.000.000
   /**
@@ -250,6 +277,9 @@ std::string Pebble::rarityToString(const Rarity& rarity) const {
     case Rarity::Normal: ret = "Normal"; break;
     case Rarity::Gold: ret = "Gold"; break;
     case Rarity::Diamond: ret = "Diamond"; break;
+    default:
+      // Calldata can carry any uint8. Older heights answer with an empty string.
+      if (this->isPostLegacyNativeFrame()) throw DynamicException("Pebble: invalid rarity");
   }
   return ret;
 }
@@ -265,14 +295,23 @@ void Pebble::changeAuthorizer(const Address& newAuthorizer) {
   this->authorizer_ = newAuthorizer;
 }
 
+void Pebble::setMinter_(const Address& minter, bool allowed) {
+  if (this->isPostLegacyNativeFrame()) {
+    // Same entry and value as below, without handing out an alias.
+    this->minters_.insert_or_assign(minter, allowed);
+  } else {
+    this->minters_[minter] = allowed;
+  }
+}
+
 void Pebble::addMinter(const Address& minter) {
   this->onlyAuthorizer();
-  this->minters_[minter] = true;
+  this->setMinter_(minter, true);
 }
 
 void Pebble::removeMinter(const Address& minter) {
   this->onlyAuthorizer();
-  this->minters_[minter] = false;
+  this->setMinter_(minter, false);
 }
 
 void Pebble::canMint(const Address& minter) const {
