@@ -51,6 +51,8 @@ Optionally you can also install:
 
 Most of the other dependencies are compiled alongside the project or do not need strict versioning. Check the `deps` subfolder for more information.
 
+The static library of LZ4 (`liblz4.a`) must be installed too, otherwise the build stops at its last step. On Debian and Ubuntu it is in the package `liblz4-dev`. Arch Linux and its variants only ship the shared library, so there you have to build the static one yourself.
+
 ### Docker
 
 We have a Dockerfile at the root of the repository, for building the project and deploying the network inside a container.

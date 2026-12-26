@@ -4,6 +4,7 @@
 nohup unison -repeat 1 /bdk-volume /bdk-cpp -auto -batch \
     -ignore 'Name {build}' \
     -ignore 'Name {build_local_testnet}' \
+    -ignore 'Name {local_testnet}' \
     -ignore 'Name {.vscode}' \
     -ignore 'Name {proto/metrics.pb.cc}' \
     -ignore 'Name {proto/metrics.pb.h}' \

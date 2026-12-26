@@ -1228,6 +1228,7 @@ class CometImpl : public ABCIHandler, public Log::LogicalLocationProvider {
     void cleanup(); ///< Ensure Comet is in a cleaned up state (kill cometbft, close RPC connection, stop & delete ABCI server, etc.)
     void startCometBFT(const std::vector<std::string>& cometArgs, bool saveOutput); ///< Start CometBFT process_.
     void stopCometBFT(); ///< Stop CometBFT process_.
+    void requireCometBFT(); ///< Throw if CometBFT process_ has ended. Then another program can still answer on its RPC port.
     void workerLoop(); ///< Worker loop responsible for establishing and managing a connection to cometbft.
     void workerLoopInner(); ///< Called by workerLoop().
 
@@ -1553,7 +1554,7 @@ void CometImpl::setState(const CometState& state) {
 }
 
 void CometImpl::setError(const std::string& errorStr) {
-  LOGDEBUG("Comet ERROR raised: " + errorStr);
+  LOGERROR("Comet ERROR raised: " + errorStr);
   this->errorStr_ = errorStr;
   // If we raise an error condition, with an error message, but the error code
   // is still unset, then set the error to the generic CometError::ERROR value.
@@ -1622,6 +1623,24 @@ void CometImpl::cleanup() {
 }
 
 void CometImpl::startCometBFT(const std::vector<std::string>& cometArgs, bool saveOutput) {
+  // If another program uses our RPC port, our cometbft ends at once. If that program is the cometbft of another
+  //   node on this machine, it would answer our RPC calls, and we would take its blocks for ours.
+  // Wait up to 10 seconds, because the cometbft of a node that has crashed may need some time to close the port.
+  for (int tries = 100; ; --tries) {
+    boost::asio::io_context ioContext;
+    boost::asio::ip::tcp::socket socket(ioContext);
+    boost::system::error_code ec;
+    socket.connect({LOCALHOST, static_cast<uint16_t>(rpcPort_)}, ec);
+    if (ec) break;
+    if (stop_) return;
+    if (tries == 100) LOGWARNING("The cometbft RPC port " + std::to_string(rpcPort_) + " is in use. Waiting up to 10 seconds for it.");
+    if (tries == 0) {
+      setErrorCode(CometError::RUN);
+      throw DynamicException("Another program (for example another node) already uses the cometbft RPC port " + std::to_string(rpcPort_));
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  }
+
   try {
     doStartCometBFT(cometArgs, process_, processDone_,
       saveOutput ? std::make_shared<CometProcessOutput>() : nullptr, instanceIdStr_);
@@ -1635,6 +1654,13 @@ void CometImpl::startCometBFT(const std::vector<std::string>& cometArgs, bool sa
 
 void CometImpl::stopCometBFT() {
   doStopCometBFT(process_);
+}
+
+void CometImpl::requireCometBFT() {
+  std::error_code ec;
+  if (process_->running(ec)) return;
+  setErrorCode(CometError::RPC_TIMEOUT);
+  throw DynamicException("cometbft has stopped.");
 }
 
 void CometImpl::doStartCometBFT(
@@ -2711,6 +2737,9 @@ void CometImpl::workerLoopInner() {
       LOGTRACE("Parsed block successfully; last block hash: " + hashStr);
     }
 
+    // Two nodes with the same RPC port can start at the same moment. Then the answers above can come from the other one.
+    requireCometBFT();
+
     // Notify the application of the height that CometBFT has in its block store.
     // If the application is ahead of this, it will need a strategy to cope with it.
     // NOTE: This callback may load state snapshots and take an arbitrarily long time to complete.
@@ -2942,6 +2971,9 @@ void CometImpl::workerLoopInner() {
         }
         LOGINFO("Cometbft RPC connection restarted successfully.");
       }
+
+      // The RPC connection can also work because another node uses the port now. So look at our own process too.
+      requireCometBFT();
 
       // --------------------------------------------------------------------------------
       // Process all ready-to-read async RPC responses here
