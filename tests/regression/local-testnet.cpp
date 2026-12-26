@@ -58,14 +58,15 @@ void createProject(const fs::path& project) {
     "CMAKE_BUILD_TYPE:STRING=\nCOMETBFT_EXEC:FILEPATH=" + (testBinaryFolder() / "cometbft-bdk").string() + "\n");
 }
 
+// Runs a command like a user does: without the settings (search paths, compilers) of the test environment.
 entry_test::ChildResult runInSandbox(const fs::path& root, std::vector<std::string> command,
                                      std::chrono::milliseconds timeout) {
   std::vector<std::string> arguments = {
     "--unshare-net", "--unshare-pid", "--new-session", "--die-with-parent", "--ro-bind", "/", "/",
     "--dev", "/dev", "--proc", "/proc", "--bind", root.string(), "/tmp",
     "--tmpfs", "/run", "--tmpfs", "/var", "--chdir", "/tmp/my project",
-    "--setenv", "HOME", "/tmp", "--setenv", "TMPDIR", "/tmp", "--setenv", "SHELL", "/bin/sh",
-    "--unsetenv", "TMUX", "--unsetenv", "TMUX_TMPDIR", "--"
+    "--", "/usr/bin/env", "-i", "HOME=/tmp", "TMPDIR=/tmp", "SHELL=/bin/sh", "LANG=C.UTF-8",
+    "PATH=/usr/local/bin:/usr/bin:/bin"
   };
   std::ranges::copy(command, std::back_inserter(arguments));
   return entry_test::runProcess("/usr/bin/bwrap", root, arguments, timeout);
@@ -453,9 +454,9 @@ TEST_CASE("The local testnet script builds the project and starts it",
   }
   for (const auto& file : generated) fs::remove(file);
 
-  // Without the settings of the test environment. Only the end of the long build output is needed.
-  const auto result = runInSandbox(root.path, {"/usr/bin/env", "-i", "HOME=/tmp", "PATH=/usr/local/bin:/usr/bin:/bin",
-    "LANG=C.UTF-8", "SHELL=/bin/sh", "/bin/bash", "-c",
+  // deps/README.md asks for an installed static LZ4 library. If this machine has none, the linker finds the one of the
+  // test environment. Only the end of the long build output is needed.
+  const auto result = runInSandbox(root.path, {"LIBRARY_PATH=" + (source() / "deps/target/lib").string(), "/bin/bash", "-c",
     "./scripts/AIO-setup.sh --cores=4 > ../output 2>&1; code=$?; tail -n 40 ../output | cut -c 1-300; "
     "[ $code = 0 ] && [ $(pgrep -c bdkd) = 12 ] && ./scripts/AIO-setup.sh --stop && ! pgrep bdkd"}, 55min);
   INFO(result.output);
