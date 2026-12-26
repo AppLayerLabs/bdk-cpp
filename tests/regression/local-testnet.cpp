@@ -63,17 +63,17 @@ entry_test::ChildResult runInSandbox(const fs::path& root, std::vector<std::stri
   std::vector<std::string> arguments = {
     "--unshare-net", "--unshare-pid", "--new-session", "--die-with-parent", "--ro-bind", "/", "/",
     "--dev", "/dev", "--proc", "/proc", "--bind", root.string(), "/tmp",
-    "--tmpfs", "/run", "--tmpfs", "/var", "--chdir", "/tmp/project",
+    "--tmpfs", "/run", "--tmpfs", "/var", "--chdir", "/tmp/my project",
     "--setenv", "HOME", "/tmp", "--setenv", "TMPDIR", "/tmp", "--setenv", "SHELL", "/bin/sh",
     "--unsetenv", "TMUX", "--unsetenv", "TMUX_TMPDIR", "--"
   };
-  arguments.insert(arguments.end(), command.begin(), command.end());
+  std::ranges::copy(command, std::back_inserter(arguments));
   return entry_test::runProcess("/usr/bin/bwrap", root, arguments, timeout);
 }
 
 // The functions that the controllers of both tests with real nodes use.
 constexpr const char* controllerHead = R"PYTHON(
-import json, os, subprocess, sys, time, urllib.request
+import json, os, socket, subprocess, sys, time, urllib.request
 
 def rpc(port, method, *params):
   request = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).encode()
@@ -205,54 +205,90 @@ TEST_CASE("Every node of the local testnet gets its own ports and keys",
   CHECK(genesis == expected);
 }
 
-// The build part of the script, with programs that only write down how they are called.
+// The parts of the script that need no node, with programs that only write down how they are called.
 TEST_CASE("The local testnet script stops at the first error",
           "[regression][testnet-script]") {
   using namespace LocalTestnetScript;
   const entry_test::TemporaryRoot root;
-  const auto project = root.path / "project";
-  REQUIRE(fs::create_directories(project / "stubs"));
+  const auto project = root.path / "my project";
+  const auto tools = root.path / "tools", noTmux = root.path / "no tmux", calls = root.path / "calls";
+  REQUIRE(fs::create_directories(project / "local_testnet/keep"));
+  REQUIRE(fs::create_directory(tools));
+  REQUIRE(fs::create_directory(noTmux));
   fs::copy(source() / "scripts", project / "scripts");
-  for (const std::string tool : {"cmake", "make", "tmux"}) {
-    const auto stub = project / "stubs" / tool;
-    writeText(stub, "#!/bin/sh\necho \"" + tool + " $*\" >> /tmp/project/calls\n[ \"$FAILING\" != " + tool + " ]\n");
-    fs::permissions(stub, fs::perms::owner_all);
-  }
-  const auto run = [&](const std::string& failing, const std::string& arguments) {
-    fs::remove(project / "calls");
-    return runInSandbox(root.path, {"/bin/sh", "-c",
-      "FAILING=" + failing + " PATH=/tmp/project/stubs:$PATH ./scripts/AIO-setup.sh " + arguments}, 20s);
+  fs::copy(source() / "nodeopts", project / "nodeopts");
+  fs::create_symlink("/usr/bin/grep", noTmux / "grep");
+  const auto program = [](const fs::path& file, const std::string& text) {
+    writeText(file, "#!/bin/sh\n" + text);
+    fs::permissions(file, fs::perms::owner_all);
   };
-  const auto calls = [&] { return fs::exists(project / "calls") ? readText(project / "calls") : std::string(); };
+  for (const std::string tool : {"cmake", "make", "tmux"}) {
+    program(tools / tool, "echo \"" + tool + " $*\" >> \"$CALLS\"\n[ \"$FAILING\" != " + tool + " ]\n");
+  }
+  const std::string path = std::getenv("PATH");
+  const auto run = [&](const std::string& failing, std::vector<std::string> arguments, const std::string& programs) {
+    fs::remove(calls);
+    arguments.insert(arguments.begin(), {"CALLS=" + calls.string(), "FAILING=" + failing, "PATH=" + programs,
+                                         "/bin/bash", "scripts/AIO-setup.sh"});
+    return entry_test::runProcess("/usr/bin/env", project, arguments, 20s);
+  };
+  const auto runTools = [&](const std::string& failing, const std::vector<std::string>& arguments) {
+    return run(failing, arguments, tools.string() + ":" + path);
+  };
+  const auto called = [&] { return fs::exists(calls) ? readText(calls) : std::string(); };
+  const auto testnetIsLeftAlone = [&] {
+    CHECK(called().find("tmux") == std::string::npos);
+    CHECK(fs::exists(project / "local_testnet/keep"));
+  };
 
-  // Only the build. No tmux session and no running testnet is touched.
-  fs::create_directories(project / "local_testnet/keep");
-  auto result = run("none", "--no-deploy --clean --debug=ON --cores=3");
+  // Only the build.
+  auto result = runTools("none", {"--no-deploy", "--clean", "--debug=ON", "--cores=3"});
   INFO(result.output);
   CHECK(result.exitCode == 0);
-  CHECK(calls() == "cmake -DDEBUG=ON -DBUILD_TESTS=OFF ..\nmake -j3\n");
-  CHECK(fs::exists(project / "local_testnet/keep"));
-
-  // The names of the settings exist in CMake.
-  const std::string cmake = readText(source() / "CMakeLists.txt");
-  CHECK(cmake.find("set(DEBUG ") != std::string::npos);
-  CHECK(cmake.find("set(BUILD_TESTS ") != std::string::npos);
-  CHECK(cmake.find("set(BUILD_DISCOVERY ON ") != std::string::npos);
+  CHECK(called() == "cmake -DDEBUG=ON -DBUILD_TESTS=OFF ..\nmake -j3\n");
+  testnetIsLeftAlone();
 
   // A failed build is an error, and nothing is deployed.
-  result = run("cmake", "--cores=1");
+  result = runTools("cmake", {"--cores=1"});
   CHECK(result.exitCode != 0);
-  CHECK(calls() == "cmake -DDEBUG=OFF -DBUILD_TESTS=OFF ..\n");
-  result = run("make", "--cores=1");
+  CHECK(called() == "cmake -DDEBUG=OFF -DBUILD_TESTS=OFF ..\n");
+  testnetIsLeftAlone();
+  result = runTools("make", {"--cores=1"});
   CHECK(result.exitCode != 0);
-  CHECK(calls() == "cmake -DDEBUG=OFF -DBUILD_TESTS=OFF ..\nmake -j1\n");
-  CHECK(fs::exists(project / "local_testnet/keep"));
+  CHECK(called() == "cmake -DDEBUG=OFF -DBUILD_TESTS=OFF ..\nmake -j1\n");
+  testnetIsLeftAlone();
+
+  // The build left no programs. The running testnet stays as it is.
+  writeText(project / "build_local_testnet/CMakeCache.txt",
+            "COMETBFT_EXEC:FILEPATH=" + (testBinaryFolder() / "cometbft-bdk").string() + "\n");
+  CHECK(runTools("none", {"--only-deploy"}).exitCode != 0);
+  testnetIsLeftAlone();
+
+  // The same with an options file that is not valid.
+  for (const std::string daemon : {"bdkd", "bdkd-discovery"}) {
+    fs::create_directories(project / "build_local_testnet/src/bins" / daemon);
+    program(project / "build_local_testnet/src/bins" / daemon / daemon, "exit 1\n");
+  }
+  writeText(project / "nodeopts/options.json", "{ \"chainID\": 1, }");
+  result = runTools("none", {"--only-deploy"});
+  CHECK(result.exitCode != 0);
+  CHECK(result.output.find("JSONDecodeError") != std::string::npos);
+  testnetIsLeftAlone();
 
   // A wrong option is not ignored.
-  result = run("none", "--only-deply");
+  result = runTools("none", {"--only-deply"});
   CHECK(result.exitCode != 0);
   CHECK(result.output.find("Unknown option: --only-deply") != std::string::npos);
-  CHECK(calls().empty());
+  CHECK(called().empty());
+
+  // Stop without a testnet, and without the tool that is needed for it.
+  result = runTools("tmux", {"--stop"});
+  CHECK(result.exitCode == 0);
+  CHECK(result.output == "No tmux session of the local testnet was found\n");
+  result = run("none", {"--stop"}, noTmux.string());
+  CHECK(result.exitCode != 0);
+  CHECK(result.output == "Please install tmux, the local testnet needs it\n");
+  CHECK(fs::exists(project / "local_testnet/keep"));
 }
 
 // The real thing: 12 nodes, started by the script.
@@ -260,7 +296,7 @@ TEST_CASE("The local testnet script starts 12 nodes that build one chain",
           "[.][testnet-run]") {
   using namespace LocalTestnetScript;
   const entry_test::TemporaryRoot root;
-  createProject(root.path / "project");
+  createProject(root.path / "my project");
 
   // The chain owner of the default options, with the key from the README.
   const std::string readme = readText(source() / "README.md");
@@ -275,7 +311,7 @@ TEST_CASE("The local testnet script starts 12 nodes that build one chain",
 transaction = sys.argv[1]
 deployer = sys.argv[2]
 http = [9999] + list(range(8090, 8101))
-script = "./scripts/AIO-setup.sh"
+script = ["bash", "./scripts/AIO-setup.sh"]
 
 def processes(name): return int(subprocess.run(["pgrep", "-c", name], stdout=subprocess.PIPE, text=True).stdout)
 def sessions(): return subprocess.check_output(["tmux", "list-sessions", "-F", "#{session_name}"], text=True).split()
@@ -283,9 +319,9 @@ def sessions(): return subprocess.check_output(["tmux", "list-sessions", "-F", "
 # A session of the user, which the script must not touch.
 subprocess.check_call(["tmux", "new-session", "-d", "-s", "mine", "exec sleep 1000"])
 
-subprocess.check_call([script, "--only-deploy"])
+subprocess.check_call(script + ["--only-deploy"])
+assert processes("bdkd") == 12, f"{processes('bdkd')} of 12 nodes are running"
 assert len(sessions()) == 13 and "mine" in sessions(), sessions()
-assert processes("bdkd") == 12, processes("bdkd")
 assert processes("cometbft-bdk") == 12, processes("cometbft-bdk")
 
 # All five validators take part, and every node knows them.
@@ -309,7 +345,7 @@ proposers = {comet(8131, f"block?height={number}")["block"]["header"]["proposer_
 assert len(proposers) == 5, proposers
 
 # Stop: every process ends, and the session of the user stays.
-subprocess.check_call([script, "--stop"])
+subprocess.check_call(script + ["--stop"])
 assert sessions() == ["mine"], sessions()
 wait("the end of every process", lambda: processes("bdkd") + processes("cometbft-bdk") == 0, 10)
 
@@ -320,14 +356,23 @@ for start in range(2):
   assert min(height(port) for port in http) >= 1
   assert rpc(8100, "eth_getTransactionReceipt", tx_hash) is None
 
-# A node that cannot start is an error. The port of normal node 3 is taken.
-subprocess.check_call([script, "--stop"])
-import socket
-taken = socket.create_server(("0.0.0.0", 8097))
-failed = subprocess.run(["timeout", "200", script, "--only-deploy"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-assert failed.returncode == 1 and "Success" not in failed.stdout, failed
-assert "local_testnet_normal3 has no block" in failed.stderr and failed.stderr.count("has no block") == 1, failed.stderr
-subprocess.check_call([script, "--stop"])
+# Another program has the port of a node. The script says it, and starts nothing.
+def fails():
+  result = subprocess.run(script + ["--only-deploy"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+  assert result.returncode == 1 and "Success" not in result.stdout, result
+  return result.stderr
+subprocess.check_call(script + ["--stop"])
+taken = socket.create_server(("127.0.0.1", 8097))
+assert fails() == "Another program uses port 8097, which local_testnet_normal3 needs\n"
+assert sessions() == ["mine"], sessions()
+taken.close()
+
+# The nodes do not accept this options file of the user. The script does not call that a success.
+options = json.load(open("nodeopts/defaults.json"))
+options["chainOwner"] = "nobody"
+json.dump(options, open("nodeopts/options.json", "w"))
+assert fails().count("has no block after 120 seconds") == 12
+subprocess.check_call(script + ["--stop"])
 print("The local testnet works")
 )PYTHON");
 
@@ -343,7 +388,7 @@ TEST_CASE("A node runs with a validator key created like the README says",
           "[.][own-keys]") {
   using namespace LocalTestnetScript;
   const entry_test::TemporaryRoot root;
-  createProject(root.path / "project");
+  createProject(root.path / "my project");
 
   const std::string readme = readText(source() / "README.md");
   const std::string fence = "```bash\n";
@@ -373,6 +418,8 @@ node = subprocess.Popen([sys.argv[1]], cwd="node")
 wait("block 12", lambda: height(8081) >= 12)
 validators = comet(20002, "validators")["validators"]
 assert [v["pub_key"]["value"] for v in validators] == [values["pub_key"]], validators
+node_id = subprocess.check_output(["./cometbft-bdk", "show-node-id", "--home", "blockchain/comet"], cwd="node", text=True)
+assert node_id.strip() == comet(20002, "status")["node_info"]["id"], node_id
 node.terminate()
 assert node.wait(20) == 15, node.returncode
 print("The own key works")
@@ -382,4 +429,30 @@ print("The own key works")
   INFO(result.output);
   REQUIRE(result.exitCode == 0);
   CHECK(result.output.find("The own key works") != std::string::npos);
+}
+
+// Everything together, like a user does it: build the project with the script, start the testnet, stop it.
+// This takes some minutes (recipe bdk-entry-long-v1).
+TEST_CASE("The local testnet script builds the project and starts it",
+          "[.][testnet-build]") {
+  using namespace LocalTestnetScript;
+  const entry_test::TemporaryRoot root;
+  const auto project = root.path / "my project";
+  REQUIRE(fs::create_directories(project / "deps"));
+  for (const auto& entry : fs::directory_iterator(source())) {
+    const auto name = entry.path().filename();
+    if (name == "build" || name == "deps" || name == ".git") continue;
+    fs::copy(entry.path(), project / name, fs::copy_options::recursive | fs::copy_options::copy_symlinks);
+  }
+  fs::create_directory_symlink(source() / "deps/target", project / "deps/target");
+
+  // Without the settings of the test environment. Only the end of the long build output is needed.
+  const auto result = runInSandbox(root.path, {"/usr/bin/env", "-i", "HOME=/tmp", "PATH=/usr/local/bin:/usr/bin:/bin",
+    "LANG=C.UTF-8", "SHELL=/bin/sh", "/bin/bash", "-c",
+    "./scripts/AIO-setup.sh --cores=4 > ../output 2>&1; code=$?; tail -n 40 ../output | cut -c 1-300; "
+    "[ $code = 0 ] && [ $(pgrep -c bdkd) = 12 ] && ./scripts/AIO-setup.sh --stop && ! pgrep bdkd"}, 55min);
+  INFO(result.output);
+  REQUIRE(result.exitCode == 0);
+  CHECK(result.output.find("Success! All nodes are running") != std::string::npos);
+  CHECK(result.output.find("The local testnet is stopped") != std::string::npos);
 }

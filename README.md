@@ -86,7 +86,7 @@ First, clone the project: `git clone https://github.com/AppLayer/bdk-cpp`. Then 
 
 ## Configuring
 
-Before deploying, go to the `nodeopts` directory in the project's root folder - you'll find a `defaults.json` file which is the template for a node's configuration. The template has sane default values, but if you wish, you can copy it to an `options.json` file and customize it to your liking. The deploy script (see below) will use your custom config over the default one if it exists in the folder.
+Before deploying, go to the `nodeopts` directory in the project's root folder - you'll find a `defaults.json` file which is the template for a node's configuration. The template has sane default values, but if you wish, you can copy it to an `options.json` file and customize it to your liking. The deploy script (see below) will use your custom config over the default one if it exists in the folder. Only the ports, the peers, the node keys, the validator keys and the validator list always come from the script (see [Testnet defaults](#testnet-defaults)).
 
 NOTE: if you're deploying nodes manually for some reason (as in NOT using the deploy script), keep in mind you'll have to create and configure one `options.json` file for EACH different node you want to run. If that's the case, make sure that things like HTTP ports and the like are not conflicting with each other.
 
@@ -174,10 +174,13 @@ The voting power is the number of delegated coins times 1,000,000,000. A genesis
 
 **The private keys in `nodeopts/defaults.json` and in the next section are public. Use them only for tests on your own machine.** With the default validator key, anybody can sign blocks as the only validator of your network. With the default chain owner key, anybody can use the coins of the chain owner and approve validators.
 
+`AIO-setup.sh` is only for tests on one machine. It always uses the public validator keys from the next section, also with your own `nodeopts/options.json`. Start the nodes of a real network without it.
+
 Before you start a real network, change these values in the `options.json` file of each node:
 
+* `chainID`: your own number, the same on every node. If two networks have the same number, a transaction from one of them can be repeated on the other one.
 * `chainOwner`: the address of an account that only you control. It must be the same on every node.
-* `priv_validator_key.json`: a different key for each validator. Its private key is also the key of the account of the validator, so keep it secret. The commands of CometBFT create a type of key that the BDK does not use. Create one like this:
+* `priv_validator_key.json`: a different key for each validator. Never run two nodes with the same key, and remove this entry on every node that is not a validator. Its private key is also the key of the account of the validator, so keep it secret. The commands of CometBFT create a type of key that the BDK does not use. Create one like this:
 
 ```bash
 openssl ecparam -name secp256k1 -genkey -noout -outform DER -out validator.der
@@ -187,8 +190,11 @@ echo "pub_key value: $(openssl ec -inform DER -in validator.der -pubout -conv_fo
 
 * `genesis.json`: the list `validators` must have the `pub_key` of each of your first validators, and not the default one. The file must be the same on every node.
 * `node_key.json`: remove it. CometBFT then creates a new one at the first start.
+* `persistent_peers` (in `config.toml`, `p2p`): the other nodes, as `<node ID>@<IP address>:<P2P port>` with commas between them. After the first start of a node, `./cometbft-bdk show-node-id --home blockchain/comet` shows its ID.
 
 Leave out the `address` in `priv_validator_key.json` and in `validators`. CometBFT calculates it.
+
+The file `validator.der` contains the private key too. Keep it in a safe place, or delete it. Start each node with a new data folder: a node that already ran keeps its old node key.
 
 ## Testnet defaults
 

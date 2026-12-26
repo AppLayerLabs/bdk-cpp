@@ -5,7 +5,9 @@
 
 # Writes the options.json file of every node of the local testnet. Called by AIO-setup.sh.
 # Usage: local-testnet-options.py <base options file> <local_testnet folder>
+#        local-testnet-options.py --check-ports
 # The folder must contain cometbft-bdk, which creates the P2P key of every node.
+# The second form waits until all ports are free, or ends with an error after 30 seconds.
 #
 # Everything comes from the base options file, except what must differ between the nodes
 # (ports, keys, peers, indexing mode) and the validator list of the genesis file.
@@ -14,8 +16,10 @@ import base64
 import json
 import pathlib
 import shutil
+import socket
 import subprocess
 import sys
+import time
 
 # These keys are public (see "Testnet defaults" in the README). Use them ONLY for the local testnet.
 # Private key, compressed public key (base64), CometBFT address.
@@ -42,6 +46,21 @@ NODES += [(f"local_testnet_normal{i}", "blockchain", 8085 + i if i <= 4 else 810
 
 def public_key(value):
   return {"type": "tendermint/PubKeySecp256k1", "value": value}
+
+
+def check_ports():
+  deadline = time.monotonic() + 30
+  while True:
+    used = []
+    for name, _, *ports, _ in NODES:
+      for port in ports:
+        try:
+          socket.create_server(("0.0.0.0", port)).close()
+        except OSError:
+          used.append(f"Another program uses port {port}, which {name} needs")
+    if not used or time.monotonic() > deadline:
+      sys.exit("\n".join(used) or 0)
+    time.sleep(0.5)
 
 
 def main(base_file, testnet):
@@ -93,4 +112,7 @@ def main(base_file, testnet):
 
 
 if __name__ == "__main__":
-  main(*sys.argv[1:])
+  if sys.argv[1:] == ["--check-ports"]:
+    check_ports()
+  else:
+    main(*sys.argv[1:])

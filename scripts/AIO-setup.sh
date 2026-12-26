@@ -9,9 +9,10 @@
 
 # The script does the following:
 # - Build the project inside a folder called "build_local_testnet"
-# - Create a new folder called "local_testnet" with one subfolder for each node (Discovery, Normal and Validator)
-# - Copy the required stuff to the local_testnet folder (bdkd, bdkd-discovery, cometbft-bdk) and write an
-#   options.json for each node (see local-testnet-options.py) based on what was configured in the nodeopts folder
+# - Create a new folder with one subfolder for each node (Discovery, Normal and Validator)
+# - Copy the required stuff to that folder (bdkd, bdkd-discovery, cometbft-bdk) and write an options.json
+#   for each node (see local-testnet-options.py) based on what was configured in the nodeopts folder
+# - Stop the local testnet of a previous run and replace its folder "local_testnet" with the new one
 # - Launch each node in a separate tmux session in a given order (Discovery, then Validator, then Normal)
 # - Wait until every node has the first block
 # TODO: deploy script shouldn't build the project, it should reuse the already existing build in the build folder
@@ -31,7 +32,10 @@ fail() {
 # Only the sessions of the local testnet are closed. Other tmux sessions are left alone.
 stop_nodes() {
   local node pane pid pids=()
+  SESSIONS=0
   for node in "${NODES[@]}"; do
+    tmux has-session -t "=$node" 2>/dev/null || continue
+    SESSIONS=$((SESSIONS + 1))
     for pane in $(tmux list-panes -s -t "=$node" -F '#{pane_pid}' 2>/dev/null); do
       pids+=($(pgrep -P "$pane" -x 'bdkd|bdkd-discovery')) || true
     done
@@ -50,16 +54,17 @@ stop_nodes() {
 # Wait until every node answers and has at least the first block.
 wait_for_nodes() {
   python3 - local_testnet/*/*/options.json <<'PYTHON'
-import json, sys, time, urllib.request
+import http.client, json, sys, time, urllib.request
+node = urllib.request.build_opener(urllib.request.ProxyHandler({}))  # Never ask a proxy for 127.0.0.1
 waiting = {name.split("/")[1]: json.load(open(name))["httpPort"] for name in sys.argv[1:]}
 request = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "eth_blockNumber", "params": []}).encode()
 deadline = time.monotonic() + 120
 while waiting and time.monotonic() < deadline:
   for name, port in list(waiting.items()):
     try:
-      with urllib.request.urlopen(f"http://127.0.0.1:{port}", request, timeout=2) as answer:
+      with node.open(f"http://127.0.0.1:{port}", request, timeout=2) as answer:
         if int(json.load(answer)["result"], 16) >= 1: del waiting[name]
-    except (OSError, ValueError, KeyError): pass
+    except (OSError, ValueError, KeyError, TypeError, http.client.HTTPException): pass
   time.sleep(0.5)
 for name in waiting: print(f"{name} has no block after 120 seconds. Its log: tmux a -t {name}", file=sys.stderr)
 sys.exit(bool(waiting))
@@ -97,9 +102,19 @@ if [ ! -f "scripts/AIO-setup.sh" ]; then
   fail "Please run this script from the main directory of the project"
 fi
 
+if [ "$STOP" = true ] || [ "$DEPLOY" = true ]; then
+  for tool in tmux python3 pgrep; do
+    command -v $tool >/dev/null || fail "Please install $tool, the local testnet needs it"
+  done
+fi
+
 if [ "$STOP" = true ]; then
   stop_nodes
-  echo "The local testnet is stopped"
+  if [ "$SESSIONS" = 0 ]; then
+    echo "No tmux session of the local testnet was found"
+  else
+    echo "The local testnet is stopped"
+  fi
   exit 0
 fi
 
@@ -123,25 +138,27 @@ if [ "$ONLY_DEPLOY" = false ]; then
 fi
 
 if [ "$DEPLOY" = true ]; then
-  for tool in tmux python3 pgrep; do
-    command -v $tool >/dev/null || fail "Please install $tool, the local testnet needs it"
-  done
-
-  # Nodes of a previous run must be stopped before their folders are replaced
-  stop_nodes
-  rm -rf local_testnet
-  mkdir local_testnet
+  # Prepare the new local testnet first. If something is missing or wrong, a running one is left alone.
+  new=build_local_testnet/new_local_testnet
+  rm -rf "$new"
+  mkdir "$new"
 
   # Copy the executables. CMake knows where it found CometBFT.
   cometbft=$(sed -n 's/^COMETBFT_EXEC:[A-Z]*=//p' build_local_testnet/CMakeCache.txt)
-  cp build_local_testnet/src/bins/bdkd/bdkd build_local_testnet/src/bins/bdkd-discovery/bdkd-discovery local_testnet
-  cp "$cometbft" local_testnet/cometbft-bdk
+  cp build_local_testnet/src/bins/bdkd/bdkd build_local_testnet/src/bins/bdkd-discovery/bdkd-discovery "$new"
+  cp "$cometbft" "$new/cometbft-bdk"
 
   # Create the folder and the options.json of each node.
   # Use the user-defined options.json, or defaults.json if the former does not exist.
   options=nodeopts/options.json
   [ -f "$options" ] || options=nodeopts/defaults.json
-  python3 scripts/local-testnet-options.py "$options" local_testnet
+  python3 scripts/local-testnet-options.py "$options" "$new"
+
+  # Nodes of a previous run must be stopped before their folders are replaced
+  stop_nodes
+  python3 scripts/local-testnet-options.py --check-ports
+  rm -rf local_testnet
+  mv "$new" local_testnet
 
   # Launch each node in sequence through tmux - Discovery, then Validators, then Normals.
   # Last part of the command string ensures the session won't exit when the node stops
@@ -166,5 +183,5 @@ if [ "$DEPLOY" = true ]; then
   echo "\"tmux ls\" to list all sessions, then \"tmux a -t session_name\" to attach"
   echo "e.g. \"tmux a -t local_testnet_validator1\" to attach to the first Validator's session"
   echo "OR (CTRL+B, S) inside \"tmux\" (no params) to do it all interactively"
-  echo "\"$0 --stop\" to bring the nodes down if required, then re-run the script to bring them up again"
+  echo "\"$0 --stop\" to bring the nodes down if required. Run the script again to replace them with a new local testnet"
 fi
