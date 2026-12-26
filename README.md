@@ -32,7 +32,7 @@ You should do this after the CMake configuration step (see below), as some heade
 
 ## Environment setup
 
-The only hard requirements for this project are **GCC with support for C++23** or higher, and **CMake 3.19** or higher. You will also need **make**, **git**, **tmux** (for deploying the network) and **setpriv** (part of `util-linux`, for running CometBFT-related tests).
+The only hard requirements for this project are **GCC with support for C++23** or higher, and **CMake 3.19** or higher. You will also need **make**, **git**, **tmux**, **python3** and **pgrep** (part of `procps`; all three for deploying the network) and **setpriv** (part of `util-linux`, for running CometBFT-related tests).
 
 The following distros may serve as a baseline for meeting those requirements (check the repos to be sure):
 
@@ -61,8 +61,8 @@ Then, build the image locally: `docker build -t bdk-cpp-dev:latest .`. This will
 
 Finally, run the container with the following command:
 
-* **For Linux/Mac**: `docker run -it --name bdk-cpp -v $(pwd):/bdk-volume -p 8080-8099:8080-8099 -p 8110-8111:8110-8111 bdk-cpp-dev:latest`
-* **For Windows**: `docker run -it --name bdk-cpp -v %cd%:/bdk-volume -p 8080-8099:8080-8099 -p 8110-8111:8110-8111 bdk-cpp-dev:latest`
+* **For Linux/Mac**: `docker run -it --name bdk-cpp -v $(pwd):/bdk-volume -p 8090-8100:8090-8100 -p 9999:9999 bdk-cpp-dev:latest`
+* **For Windows**: `docker run -it --name bdk-cpp -v %cd%:/bdk-volume -p 8090-8100:8090-8100 -p 9999:9999 bdk-cpp-dev:latest`
 
 You will enter the container as root. The image also contains tmux, vim and other tools for convenience. Remember that we are using our local repo as a volume, so every change in the local folder will be reflected to the container in real time, and vice-versa.
 
@@ -92,7 +92,7 @@ NOTE: if you're deploying nodes manually for some reason (as in NOT using the de
 
 ## Deploying
 
-Go back to the project's root directory and run `./scripts/AIO-setup.sh`. The script will deploy a local testnet with 5 Validator nodes, 6 normal nodes and 1 discovery node. All of them will be rdPoS. Run the script again to re-deploy, or call `tmux kill-server` to stop it entirely.
+Go back to the project's root directory and run `./scripts/AIO-setup.sh`. The script will deploy a local testnet with 5 Validator nodes, 6 normal nodes and 1 discovery node, and wait until all of them have the first block. Run the script again to re-deploy (this deletes the old local testnet), or call `./scripts/AIO-setup.sh --stop` to stop it entirely.
 
 You can use the following flags on the script to customize deployment:
 
@@ -100,7 +100,9 @@ You can use the following flags on the script to customize deployment:
 |------|-------------|---------------|
 | --clean | Clean the build folder before building | false |
 | --no-deploy | Only build the project, don't deploy the network | false |
-| --debug=\<bool\> | Build in debug mode | true |
+| --only-deploy | Only deploy the network, with the programs of the last build | false |
+| --stop | Only stop the nodes of the local testnet | false |
+| --debug=\<bool\> | Build in debug mode | false |
 | --cores=\<int\> | Number of cores to use for building | Maximum available |
 
 Example: `./scripts/AIO-setup.sh --clean --no-deploy --debug=false --cores=4` will clean the build folder, only build the project, build in release mode and use 4 cores for building. Remember that GCC uses around 1.5GB of RAM per core, so, for stability, it is recommended to adjust the number of cores to the available RAM on your system.
@@ -161,11 +163,32 @@ Good to know:
 
 So start a new network like this:
 
-1. Close the P2P port and both RPC ports (BDK and CometBFT) to other people until step 3 is done, and send no coins to them.
-2. Wait for block 11. The first 10 blocks take only some seconds, and in them only the account of a validator itself can be the first to delegate to it. Then delegate coins from the contract creator to all your own validators, at about the same time. If only one of them has votes and it stops, the whole chain stops.
-3. Wait for two more blocks. Then look at the answer of the CometBFT `validators` RPC call and at the transactions in blocks 1 to 10 (`eth_getBlockByNumber` with `true` as the second value shows them). Open the network only if you know every validator and every transaction. The `validators` call does not show an account that delegated to itself in the first 10 blocks but has no slot yet.
+1. Create your own keys (see [Your own keys](#your-own-keys)). Everybody knows the default ones.
+2. Close the P2P port and both RPC ports (BDK and CometBFT) to other people until step 4 is done, and send no coins to them.
+3. Wait for block 11. The first 10 blocks take only some seconds, and in them only the account of a validator itself can be the first to delegate to it. Then delegate coins from the contract creator to all your own validators, at about the same time. If only one of them has votes and it stops, the whole chain stops.
+4. Wait for two more blocks. Then look at the answer of the CometBFT `validators` RPC call and at the transactions in blocks 1 to 10 (`eth_getBlockByNumber` with `true` as the second value shows them). Open the network only if you know every validator and every transaction. The `validators` call does not show an account that delegated to itself in the first 10 blocks but has no slot yet.
 
 The voting power is the number of delegated coins times 1,000,000,000. A genesis validator starts with 0 votes, and until somebody delegates to it, it normally keeps the small power from the genesis file (usually 10). So **the first validator that gets 1 coin can have more than 2/3 of the voting power**, and then it controls the chain. Delegate enough coins to your own validators before you approve somebody else, and make sure that no approved validator can collect too many votes.
+
+## Your own keys
+
+**The private keys in `nodeopts/defaults.json` and in the next section are public. Use them only for tests on your own machine.** With the default validator key, anybody can sign blocks as the only validator of your network. With the default chain owner key, anybody can use the coins of the chain owner and approve validators.
+
+Before you start a real network, change these values in the `options.json` file of each node:
+
+* `chainOwner`: the address of an account that only you control. It must be the same on every node.
+* `priv_validator_key.json`: a different key for each validator. Its private key is also the key of the account of the validator, so keep it secret. The commands of CometBFT create a type of key that the BDK does not use. Create one like this:
+
+```bash
+openssl ecparam -name secp256k1 -genkey -noout -outform DER -out validator.der
+echo "priv_key value: $(tail -c +8 validator.der | head -c 32 | base64)"
+echo "pub_key value: $(openssl ec -inform DER -in validator.der -pubout -conv_form compressed -outform DER 2>/dev/null | tail -c 33 | base64)"
+```
+
+* `genesis.json`: the list `validators` must have the `pub_key` of each of your first validators, and not the default one. The file must be the same on every node.
+* `node_key.json`: remove it. CometBFT then creates a new one at the first start.
+
+Leave out the `address` in `priv_validator_key.json` and in `validators`. CometBFT calculates it.
 
 ## Testnet defaults
 
@@ -175,26 +198,22 @@ The deployed chain will have the following information by default. If you want s
 * Chain Owner: **0x00dead00665771855a34155f5e7405489df2c3c6**
 * Chain Owner Private Key: **0xe89ef6409c467285bcae9f80ab1cfeb3487cfe61ab28fb7d36443e1daa0c2867**
 * Chain Owner Initial Balance: **10000000000000000000000 wei**
-* Genesis Private Key: **0x4d48bdf34d65ef2bed2e4ee9020a7d3162b494ac31d3088153425f286f3d3c8c**
-* Genesis Address: **0x00dead001ae76ac3d3f282ffb8481becdee17357**
-* Genesis Timestamp: **1726597594000000**
 * ContractManager Address: **0x0001cb47ea6d8b55fe44fdd6b1bdb579efb43e61**
-* rdPoS Address: **0xb23aa52dbeda59277ab8a962c69f5971f22904cf**
 * Default RPC URL: **http://127.0.0.1:8090**
 
-Nodes are all deployed on the same machine, under the following ports and tmux sessions:
+Nodes are all deployed on the same machine, under the following ports and tmux sessions. Only the HTTP ports can be reached from other machines:
 
-| Session Name             | Node Type | P2P Port | HTTP Port | Validator Key                                                      |
-|--------------------------|-----------|----------|-----------|--------------------------------------------------------------------|
-| local_testnet_discovery  | Discovery | 8080     | 8090      | XXXX                                                               |
-| local_testnet_validator1 | Validator | 8081     | 8090      | 0xba5e6e9dd9cbd263969b94ee385d885c2d303dfc181db2a09f6bf19a7ba26759 |
-| local_testnet_validator2 | Validator | 8082     | 8091      | 0xfd84d99aa18b474bf383e10925d82194f1b0ca268e7a339032679d6e3a201ad4 |
-| local_testnet_validator3 | Validator | 8083     | 8092      | 0x66ce71abe0b8acd92cfd3965d6f9d80122aed9b0e9bdd3dbe018230bafde5751 |
-| local_testnet_validator4 | Validator | 8084     | 8093      | 0x856aeb3b9c20a80d1520a2406875f405d336e09475f43c478eb4f0dafb765fe7 |
-| local_testnet_validator5 | Validator | 8085     | 8094      | 0x81f288dd776f4edfe256d34af1f7d719f511559f19115af3e3d692e741faadc6 |
-| local_testnet_normal1    | Normal    | 8086     | 8095      | XXXX                                                               |
-| local_testnet_normal2    | Normal    | 8087     | 8096      | XXXX                                                               |
-| local_testnet_normal3    | Normal    | 8088     | 8097      | XXXX                                                               |
-| local_testnet_normal4    | Normal    | 8089     | 8098      | XXXX                                                               |
-| local_testnet_normal5    | Normal    | 8110     | 8099      | XXXX                                                               |
-| local_testnet_normal6    | Normal    | 8111     | 8100      | XXXX                                                               |
+| Session Name             | Node Type | P2P Port | CometBFT RPC Port | HTTP Port | Validator Key                                                      |
+|--------------------------|-----------|----------|-------------------|-----------|--------------------------------------------------------------------|
+| local_testnet_discovery  | Discovery | 8080     | 8120              | 9999      | XXXX                                                               |
+| local_testnet_validator1 | Validator | 8081     | 8121              | 8090      | 0xba5e6e9dd9cbd263969b94ee385d885c2d303dfc181db2a09f6bf19a7ba26759 |
+| local_testnet_validator2 | Validator | 8082     | 8122              | 8091      | 0xfd84d99aa18b474bf383e10925d82194f1b0ca268e7a339032679d6e3a201ad4 |
+| local_testnet_validator3 | Validator | 8083     | 8123              | 8092      | 0x66ce71abe0b8acd92cfd3965d6f9d80122aed9b0e9bdd3dbe018230bafde5751 |
+| local_testnet_validator4 | Validator | 8084     | 8124              | 8093      | 0x856aeb3b9c20a80d1520a2406875f405d336e09475f43c478eb4f0dafb765fe7 |
+| local_testnet_validator5 | Validator | 8085     | 8125              | 8094      | 0x81f288dd776f4edfe256d34af1f7d719f511559f19115af3e3d692e741faadc6 |
+| local_testnet_normal1    | Normal    | 8086     | 8126              | 8095      | XXXX                                                               |
+| local_testnet_normal2    | Normal    | 8087     | 8127              | 8096      | XXXX                                                               |
+| local_testnet_normal3    | Normal    | 8088     | 8128              | 8097      | XXXX                                                               |
+| local_testnet_normal4    | Normal    | 8089     | 8129              | 8098      | XXXX                                                               |
+| local_testnet_normal5    | Normal    | 8110     | 8130              | 8099      | XXXX                                                               |
+| local_testnet_normal6    | Normal    | 8111     | 8131              | 8100      | XXXX                                                               |

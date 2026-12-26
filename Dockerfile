@@ -19,7 +19,7 @@ COPY . /bdk-cpp
 
 # Install Docker-specific and deps-specific dependencies
 RUN apt-get -y install nano vim unison curl jq unzip \
-  build-essential cmake git golang liblz4-dev mold perl python3
+  build-essential cmake git golang liblz4-dev mold perl procps python3 tmux
 
 # Create the synchronized directory
 RUN mkdir /bdk-volume

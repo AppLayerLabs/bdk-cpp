@@ -210,7 +210,7 @@ TEST_CASE("A JSON object with more than 1000 keys is refused",
 }
 
 // The largest number of different keys that fits in one HTTP request. The older
-// version needed about 2 billion comparisons for it, more than 20 seconds.
+// version needed about 2 billion comparisons for it, more than 10 seconds.
 TEST_CASE("A body full of different keys is refused before it is parsed",
           "[regression][json-keys-large]") {
   using namespace RpcLoad;

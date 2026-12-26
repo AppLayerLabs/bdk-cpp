@@ -414,11 +414,11 @@ TEST_CASE("JSON that nests deeper than 64 levels is refused",
   for (const size_t levels : {size_t(65), size_t(400)}) {
     INFO(levels << " levels");
     const json refused = post(chain, nested(levels));
-    CHECK(errorCode(refused) != 0);
+    CHECK(errorCode(refused) == -32600);
     CHECK_FALSE(refused.contains("result"));
     // The same inside a batch, which is one more level.
     const json batch = post(chain, "[" + nested(levels - 1) + "]");
-    CHECK(errorCode(batch) != 0);
+    CHECK(errorCode(batch) == -32600);
   }
 
   // Brackets inside a text are not levels, also after an escaped quote.
