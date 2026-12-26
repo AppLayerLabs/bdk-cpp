@@ -445,6 +445,13 @@ TEST_CASE("The local testnet script builds the project and starts it",
     fs::copy(entry.path(), project / name, fs::copy_options::recursive | fs::copy_options::copy_symlinks);
   }
   fs::create_directory_symlink(source() / "deps/target", project / "deps/target");
+  // A new copy of the project has no generated files.
+  fs::remove(project / "src/utils/options.h");
+  std::vector<fs::path> generated;
+  for (const auto& entry : fs::recursive_directory_iterator(project / "proto")) {
+    if (entry.path().string().ends_with(".pb.h") || entry.path().string().ends_with(".pb.cc")) generated.push_back(entry.path());
+  }
+  for (const auto& file : generated) fs::remove(file);
 
   // Without the settings of the test environment. Only the end of the long build output is needed.
   const auto result = runInSandbox(root.path, {"/usr/bin/env", "-i", "HOME=/tmp", "PATH=/usr/local/bin:/usr/bin:/bin",

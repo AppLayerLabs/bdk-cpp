@@ -86,7 +86,7 @@ First, clone the project: `git clone https://github.com/AppLayer/bdk-cpp`. Then 
 
 ## Configuring
 
-Before deploying, go to the `nodeopts` directory in the project's root folder - you'll find a `defaults.json` file which is the template for a node's configuration. The template has sane default values, but if you wish, you can copy it to an `options.json` file and customize it to your liking. The deploy script (see below) will use your custom config over the default one if it exists in the folder. Only the ports, the peers, the node keys, the validator keys and the validator list always come from the script (see [Testnet defaults](#testnet-defaults)).
+Before deploying, go to the `nodeopts` directory in the project's root folder - you'll find a `defaults.json` file which is the template for a node's configuration. The template has sane default values, but if you wish, you can copy it to an `options.json` file and customize it to your liking. The deploy script (see below) will use your custom config over the default one if it exists in the folder. Only the ports, the peers, the node keys, the validator keys, the validator list and the indexing mode always come from the script (see [Testnet defaults](#testnet-defaults)). The first two validators use the indexing mode `RPC_TRACE`, so ask them for `debug_traceTransaction`. The other nodes use `RPC`.
 
 NOTE: if you're deploying nodes manually for some reason (as in NOT using the deploy script), keep in mind you'll have to create and configure one `options.json` file for EACH different node you want to run. If that's the case, make sure that things like HTTP ports and the like are not conflicting with each other.
 
@@ -180,7 +180,7 @@ Before you start a real network, change these values in the `options.json` file 
 
 * `chainID`: your own number, the same on every node. If two networks have the same number, a transaction from one of them can be repeated on the other one.
 * `chainOwner`: the address of an account that only you control. It must be the same on every node.
-* `priv_validator_key.json`: a different key for each validator. Never run two nodes with the same key, and remove this entry on every node that is not a validator. Its private key is also the key of the account of the validator, so keep it secret. The commands of CometBFT create a type of key that the BDK does not use. Create one like this:
+* `priv_validator_key.json`: a different key for each validator. Never run two nodes with the same key, and remove this entry on every node that will not be a validator. Its private key is also the key of the account of the validator, so keep it secret. The commands of CometBFT create a type of key that the BDK does not use. Create one like this:
 
 ```bash
 openssl ecparam -name secp256k1 -genkey -noout -outform DER -out validator.der
@@ -194,7 +194,7 @@ echo "pub_key value: $(openssl ec -inform DER -in validator.der -pubout -conv_fo
 
 Leave out the `address` in `priv_validator_key.json` and in `validators`. CometBFT calculates it.
 
-The file `validator.der` contains the private key too. Keep it in a safe place, or delete it. Start each node with a new data folder: a node that already ran keeps its old node key.
+The file `validator.der` contains the private key too. Keep it in a safe place, or delete it. Use a new data folder for the first start with your own keys, because a node that already ran keeps its old node key. Keep that folder afterwards: with another new folder the node also gets a new ID, and the other nodes do not find it.
 
 ## Testnet defaults
 
